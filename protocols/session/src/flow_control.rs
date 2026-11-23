@@ -41,8 +41,9 @@ use std::{
 /// Defaults are conservative: the window starts at the floor and grows only on
 /// proven delivery, with the opt-in tail-tolerance knobs disabled.
 ///
-/// Flow control is enabled per session by setting `SessionClientConfig::flow_control`
-/// to `Some(...)`. Passing `None` leaves the session unpaced.
+/// Flow control is enabled per-session by *providing* this config (the transport's
+/// `SessionEntryConfig::flow_control` is an `Option` — `None` leaves the session unpaced with
+/// today's behaviour), so there is no separate `enabled` flag.
 #[derive(Clone, Copy, Debug, PartialEq, smart_default::SmartDefault)]
 pub struct FlowControlConfig {
     /// Minimum in-flight bytes that are always admitted, regardless of delivery feedback or SURB
