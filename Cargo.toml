@@ -256,4 +256,4 @@ ignored = ["oas3", "hopr-session-exit-forwarder", "hopr-utils-session"]
 # Temporary: hopr-api's entry/exit naming (hoprnet/hopr-api#181, 6.2.0) is not released yet. Drop this
 # patch and use the published version once it is; CI's no-git-dependencies check fails until then.
 [patch.crates-io]
-hopr-api = { git = "https://github.com/hoprnet/hopr-api", rev = "3794cecf182503b24f9de18188cf63856aadb573" }
+hopr-api = { git = "https://github.com/hoprnet/hopr-api", rev = "9d1902d306bfe68dc73bded165a1def8e87476ea" }
