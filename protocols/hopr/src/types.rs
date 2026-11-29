@@ -280,7 +280,7 @@ impl DiscardedSurbs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetAsideOutcome {
     /// No ring is marked for the relayer after the pass: no ring that holds SURBs through it also holds one through a
-    /// relayer that is answering. Nothing was removed and no ring refuses the relayer.
+    /// relayer that is answering, and none was marked before. Nothing was removed and no ring refuses the relayer.
     Uncorroborated {
         /// How many rings (admitted and quarantine) hold SURBs through the relayer; zero if it has none at all.
         stock_rings: usize,
@@ -289,9 +289,11 @@ pub enum SetAsideOutcome {
     SetAside {
         /// What the pass removed, per pseudonym: the SURBs through the relayer in the rings that are corroborated.
         purged: Vec<(HoprPseudonym, DiscardedSurbs)>,
-        /// How many rings are marked for the relayer after the pass (some may hold none of its SURBs).
+        /// How many rings are marked for the relayer after the pass: those it purged, and those marked by an earlier
+        /// pass (a pass never clears a mark), some of which may hold none of its SURBs.
         marked_rings: usize,
-        /// How many rings hold SURBs through the relayer and are not corroborated: they keep them, and use them.
+        /// How many rings hold SURBs through the relayer and are *not* marked: no pass has found them corroborated.
+        /// They keep the SURBs and use them.
         kept_rings: usize,
     },
 }

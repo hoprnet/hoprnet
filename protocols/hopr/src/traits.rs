@@ -118,14 +118,16 @@ pub trait SurbStore {
     ///   **not** added to the tally of [`take_discarded_surbs`](Self::take_discarded_surbs), the caller books them
     ///   against the Sessions of those pseudonyms, once), and the ring is *marked*: SURBs through `relayer` that arrive
     ///   later are refused at its pops, and booked through that tally;
-    /// * not corroborated: the SURBs stay, and so does the ring's use of them, and the ring's mark, if it had one, is
-    ///   cleared.
+    /// * not corroborated: the SURBs stay. A ring that is marked keeps its mark (the SURBs through `relayer` stay
+    ///   refused there), an unmarked ring stays unmarked and uses them.
     ///
-    /// A ring that holds no SURB through `relayer` is not touched (a mark it has stays). The mark is a property of
+    /// A ring that holds no SURB through `relayer` is not touched (a mark it has stays). A pass never clears a
+    /// mark: only [`unsilence_relayer`](Self::unsilence_relayer) does (and a mark goes with its ring), because a
+    /// witness must be fresh at the pass and one that is not says nothing about the ring. The mark is a property of
     /// the ring: a SURB through `relayer` is refused only in a ring marked for it, and used like any other in a ring
     /// that is not, also while `relayer` is set aside elsewhere. The outcome is
-    /// [`SetAsideOutcome::Uncorroborated`] when no ring is marked after the pass (also when `relayer` has no SURB at
-    /// all), [`SetAsideOutcome::SetAside`] otherwise.
+    /// [`SetAsideOutcome::Uncorroborated`] when no ring is marked for it after the pass (also when `relayer` has no
+    /// SURB at all), [`SetAsideOutcome::SetAside`] otherwise.
     ///
     /// SURBs with a direct (zero-hop) return path are never touched, and neither corroborate: their "first relayer"
     /// is the final recipient. A stock of direct SURBs plus SURBs through a dead relayer therefore never sets it

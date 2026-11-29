@@ -729,7 +729,9 @@ enum SurbVerdict {
 }
 
 /// What a ring does with the SURBs through one relayer, once the pass of [`SurbStore::set_aside_relayer`] has marked
-/// it.
+/// it. A mark is set by a pass that finds the ring corroborated and cleared only by
+/// [`SurbStore::unsilence_relayer`] (or goes with the ring): a later pass that finds no witness leaves it, because a
+/// witness must be fresh at the tick, and a healthy relayer that is sent few packets is fresh only part of the time.
 ///
 /// A type of its own, not a flag in a set: a later step may add a state in which the SURBs are kept aside instead of
 /// purged.
@@ -1589,13 +1591,14 @@ impl MemorySurbStore {
     ///
     /// For each ring that holds SURBs through `relayer`: corroborated (it also holds one through a witness), then the
     /// SURBs are purged there and then and the ring is marked, so that the ones that arrive later are refused at its
-    /// pops; not corroborated, then the SURBs stay and the ring's mark, if it had one, is cleared. A ring that holds no
-    /// SURB through `relayer` is not touched. The node-wide list gets the relayer if some ring is marked.
+    /// pops; not corroborated, then the SURBs stay, and so does the ring's mark if it has one (a pass never clears a
+    /// mark; an unmarked ring stays unmarked and uses them). A ring that holds no SURB through `relayer` is not
+    /// touched. The node-wide list gets the relayer if some ring is marked.
     ///
     /// Witnesses are `answering` without `relayer` and without relayers whose channel is invalidated (their SURBs are
     /// refused at pop, so they are no stock to fall back on).
     ///
-    /// The marks are the rings' own, so a ring that is not corroborated is never refused, whatever the others are.
+    /// The marks are the rings' own, so a ring that was never corroborated is never refused, whatever the others are.
     /// A ring that `admit` folds into an admitted ring between the quarantine and the admitted pass is missed by both
     /// (or marked after its marks were carried over); the next pass of the policy, which is repeated while the relayer
     /// is set aside, sets it right.
@@ -1617,9 +1620,13 @@ impl MemorySurbStore {
                 |surb| is_through_any(surb, &witnesses),
             ) {
                 RingScan::NoStock { marked } => marked_rings += usize::from(marked),
-                RingScan::Uncorroborated => {
+                RingScan::Uncorroborated { marked } => {
                     stock_rings += 1;
-                    kept_rings += 1;
+                    if marked {
+                        marked_rings += 1;
+                    } else {
+                        kept_rings += 1;
+                    }
                 }
                 RingScan::Purged(removed) => {
                     stock_rings += 1;
@@ -2196,9 +2203,9 @@ fn is_through_any(surb: &HoprSurb, relayers: &HashSet<HoprKeyIdent>) -> bool {
 enum RingScan {
     /// No SURB through the relayer; the ring was not touched. `marked`: it is marked for the relayer all the same.
     NoStock { marked: bool },
-    /// SURBs through the relayer, and none through a witness: nothing was removed, and the ring's mark, if any, is
-    /// gone.
-    Uncorroborated,
+    /// SURBs through the relayer, and none through a witness: nothing was removed. `marked`: the ring was marked
+    /// before and stays so (the SURBs are refused at pop).
+    Uncorroborated { marked: bool },
     /// SURBs through the relayer and through a witness: the former were removed, and the ring is marked.
     Purged(DiscardedSurbs),
 }
@@ -2773,7 +2780,8 @@ impl<S> SurbRingBuffer<S> {
     /// The ring's side of [`SurbStore::set_aside_relayer`], under one acquisition of its lock and in one scan unless
     /// the ring turns out to be corroborated: if `target` holds for some SURB and `witness` for another, the SURBs
     /// `target` holds for are removed (and counted) and the ring is marked for `relayer`; if only `target` holds, the
-    /// SURBs stay and the ring's mark for `relayer` is cleared; with no `target` SURB the ring is left alone.
+    /// SURBs stay and so does the ring's mark for `relayer`, if it has one (never cleared here); with no `target`
+    /// SURB the ring is left alone.
     /// Exactly-once against a concurrent pop, which takes the SURB out under this same lock. Both predicates run under
     /// the lock and must not take any.
     fn set_aside_scan<T, W>(&self, relayer: &HoprKeyIdent, target: T, witness: W) -> RingScan
@@ -2794,10 +2802,9 @@ impl<S> SurbRingBuffer<S> {
             (false, _) => RingScan::NoStock {
                 marked: inner.marks.refuses(relayer),
             },
-            (true, false) => {
-                inner.marks.clear(relayer);
-                RingScan::Uncorroborated
-            }
+            (true, false) => RingScan::Uncorroborated {
+                marked: inner.marks.refuses(relayer),
+            },
             (true, true) => {
                 let before = (inner.shares.len(), inner.plain.len());
                 inner.shares.retain(|(_, surb)| !target(surb));
@@ -6858,33 +6865,53 @@ mod tests {
         Ok(())
     }
 
+    /// A pass never clears a mark: a witness must be fresh at the tick, and one that is not at this tick says nothing
+    /// about the ring. The SURBs of the relayer that are still in the ring stay, and are refused at pop like the ones
+    /// that arrive later; the outcome still says the ring is marked.
     #[test]
-    fn a_pass_clears_the_mark_of_a_ring_that_lost_its_corroboration() -> anyhow::Result<()> {
+    fn a_pass_that_finds_no_witness_keeps_the_mark_of_a_marked_ring_and_leaves_an_unmarked_one_unmarked()
+    -> anyhow::Result<()> {
         let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
         let store = MemorySurbStore::default();
-        let pseudonym = HoprPseudonym::random();
-        store.admit(&pseudonym, 100);
+        let (marked, unmarked) = (HoprPseudonym::random(), HoprPseudonym::random());
+        store.admit(&marked, 100);
+        store.admit(&unmarked, 100);
         store.insert_surbs(
-            pseudonym,
+            marked,
             vec![
                 ([1u8; 8], surb_via(dead, TWO_HOP)?),
                 ([2u8; 8], surb_via(alive, TWO_HOP)?),
             ],
         );
         store.set_aside_relayer(&dead, &answering_set(&[alive]));
-        store.insert_surbs(pseudonym, vec![([3u8; 8], surb_via(dead, TWO_HOP)?)]);
+        store.insert_surbs(marked, vec![([3u8; 8], surb_via(dead, TWO_HOP)?)]);
+        store.insert_surbs(unmarked, vec![([11u8; 8], surb_via(dead, TWO_HOP)?)]);
 
-        // The witness stops answering: nobody vouches for the ring, so the pass lifts the refusal.
+        // The witness is not fresh at this pass.
+        let SetAsideOutcome::SetAside {
+            purged,
+            marked_rings,
+            kept_rings,
+        } = store.set_aside_relayer(&dead, &answering_set(&[]))
+        else {
+            anyhow::bail!("the first ring is still marked");
+        };
+        assert!(purged.is_empty());
+        assert_eq!((1, 1), (marked_rings, kept_rings));
+        assert_eq!(Some((0, 2)), store.tier_lens(&marked), "kept");
+        assert_eq!(vec![2], pop_ids(&store, marked), "and still refused at pop");
+        assert_eq!(
+            DiscardedSurbs { shares: 0, plain: 1 },
+            store.take_discarded_surbs(&marked)
+        );
+        assert_eq!(vec![11], pop_ids(&store, unmarked), "the unmarked ring uses it");
+        // Nothing marked at all: the outcome is Uncorroborated.
+        store.unsilence_relayer(&dead);
+        store.insert_surbs(marked, vec![([4u8; 8], surb_via(dead, TWO_HOP)?)]);
         assert_eq!(
             SetAsideOutcome::Uncorroborated { stock_rings: 1 },
             store.set_aside_relayer(&dead, &answering_set(&[]))
         );
-        assert_eq!(vec![2, 3], {
-            let mut ids = pop_ids(&store, pseudonym);
-            ids.sort();
-            ids
-        });
-        assert_eq!(DiscardedSurbs::default(), store.take_discarded_surbs(&pseudonym));
         Ok(())
     }
 

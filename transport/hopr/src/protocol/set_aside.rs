@@ -19,15 +19,18 @@
 //! A relayer the store does not set aside in any ring for want of a witness is *waiting*, and is treated as any
 //! set-aside the store has not confirmed: nothing is refused, no probe ping goes out, no eviction is booked and no
 //! reinstatement follows. The store is asked again after 1 s, then after 2 s, 4 s and so on up to 30 s, and at the
-//! next step when a peer has become a witness that was not one at the last attempt (at most once a second), for as
-//! long as the verdict stands. An answer, a lapsed verdict or `set_aside_max` (after which the peer is dropped and
-//! judged afresh) end the waiting. The waiting is counted and logged once at info per episode, if there is stock that
-//! is not corroborated; a relayer with no SURB at all is only logged at debug.
+//! next step when a peer becomes a witness that was none at any earlier attempt of the episode (at most once a second;
+//! not for a relayer with no SURB at all, which only the timer asks again), for as long as the verdict stands. An
+//! answer, a lapsed verdict or `set_aside_max` (after which the peer is dropped and judged afresh) end the waiting. The
+//! waiting is counted and logged once at info per episode, if there is stock that is not corroborated; a relayer with
+//! no SURB at all is only logged at debug.
 //!
 //! Once a ring is marked the relayer is confirmed, and the pass is repeated every [`REFRESH_EVERY`] (and at the same
 //! new-witness trigger), while somebody answers: it marks and purges the rings that have become corroborated since (a
-//! Session opened later, a ring whose other relayer came back), books what it purged like the first pass, and clears
-//! marks where corroboration is gone. Probing, reinstatement, the cooldown and `set_aside_max` do not depend on it.
+//! Session opened later, a ring whose other relayer came back) and books what it purged like the first pass. It never
+//! clears a mark (a witness must be fresh at the tick, and a healthy relayer that is sent few packets is fresh only
+//! part of the time): marks go with `unsilence_relayer`, at the relayer's reinstatement. Probing, reinstatement, the
+//! cooldown and `set_aside_max` do not depend on it.
 //!
 //! The mark follows the store's pass instead of preceding the pool's queue, as it did before the guard: a relayer
 //! that is not corroborated must not be refused, not even for a moment. What it costs is that the refusal starts
@@ -108,7 +111,7 @@ pub enum SetAsideAction {
     Dropped(OffchainPublicKey),
     /// The pass of the store is due again for a peer it refuses ([`SetAsidePolicy::refresh_due`]: every
     /// [`REFRESH_EVERY`] while it stays set aside, and when a new witness appears): rings that became corroborated
-    /// since are marked and purged, and marks whose corroboration is gone are cleared. Asked again at every step
+    /// since are marked and purged. Asked again at every step
     /// until the caller has done it ([`SetAsidePolicy::refreshed`]). Probes, reinstatement, the cooldown and
     /// `set_aside_max` do not depend on it.
     Refresh(OffchainPublicKey),
@@ -520,12 +523,24 @@ pub struct AckSilenceStep {
     judge: AckSilenceJudge,
     policy: Option<SetAsidePolicy>,
     set_aside_max: Duration,
-    /// The last attempt of the store for each peer set aside or waiting, and the witnesses it had then: a witness that
-    /// is not among them is a reason to try again at once.
-    attempted: HashMap<OffchainPublicKey, (Instant, HashSet<OffchainPublicKey>)>,
+    /// What the store was asked about each peer set aside or waiting in the current episode: a witness that was none
+    /// at any earlier attempt of the episode is a reason to try again at once. Dropped with the episode, so bounded by
+    /// the peers the policy holds, each with at most the witnesses there are.
+    attempted: HashMap<OffchainPublicKey, Attempts>,
     /// When a waiting episode of a peer with stock was last counted and logged at info, kept for `set_aside_max`: an
     /// episode that lapses and starts again within it counts once.
     counted: HashMap<OffchainPublicKey, Instant>,
+}
+
+/// The attempts of the store at one relayer in the current episode (waiting, or since it was confirmed).
+#[derive(Debug)]
+struct Attempts {
+    /// When the last one was made.
+    last: Instant,
+    /// The witnesses of all of them.
+    seen: HashSet<OffchainPublicKey>,
+    /// The last one found no SURB through the relayer at all: only the timer asks again, new witnesses or not.
+    no_stock: bool,
 }
 
 impl AckSilenceStep {
@@ -576,7 +591,6 @@ impl AckSilenceStep {
             self.judge.retain_peers(policy.set_aside_peers().copied());
         }
         let events = self.judge.observe(now, totals);
-        let mut nobody_answers = false;
         if let Some(policy) = self.policy.as_mut() {
             // A peer that has become a witness since the last attempt for a relayer is a reason to try that relayer
             // again at once (at most once a second per relayer): it may corroborate rings that were not.
@@ -586,11 +600,11 @@ impl AckSilenceStep {
                 .filter(|peer| !policy.is_set_aside(peer))
                 .copied()
                 .collect::<HashSet<_>>();
-            nobody_answers = witnesses.is_empty();
             self.attempted.retain(|peer, _| policy.is_set_aside(peer));
-            for (peer, (at, previous)) in &self.attempted {
-                if now.saturating_duration_since(*at) >= NEW_WITNESS_RETRY_MIN
-                    && witnesses.iter().any(|witness| !previous.contains(witness))
+            for (peer, attempts) in &self.attempted {
+                if !attempts.no_stock
+                    && now.saturating_duration_since(attempts.last) >= NEW_WITNESS_RETRY_MIN
+                    && witnesses.iter().any(|witness| !attempts.seen.contains(witness))
                 {
                     policy.retry_now(peer, now);
                 }
@@ -608,9 +622,9 @@ impl AckSilenceStep {
             }
             None => Vec::new(),
         };
-        // The pass is repeated only while somebody answers: with nobody (a node gone blind, an uplink outage) it
-        // would take every mark away for want of a witness, which says nothing about the rings. It stays due.
-        if let Some(policy) = self.policy.as_ref().filter(|_| !nobody_answers) {
+        // Repeated whether or not somebody answers: a pass that finds no witness changes nothing (it never clears a
+        // mark), so a blind node costs one scan of the rings every 10 s and no more.
+        if let Some(policy) = self.policy.as_ref() {
             actions.extend(policy.refresh_due(now).into_iter().map(SetAsideAction::Refresh));
         }
         // A peer that expired, or whose set-aside was dropped unconfirmed, is judged afresh: if it is dead and
@@ -648,9 +662,17 @@ impl AckSilenceStep {
             .silenced
             .iter()
             .chain(&applied.refreshed)
-            .chain(applied.uncorroborated.iter().map(|(peer, _)| peer));
-        for peer in attempted {
-            self.attempted.insert(*peer, (now, witnesses.clone()));
+            .map(|peer| (peer, false))
+            .chain(applied.uncorroborated.iter().map(|(peer, stock)| (peer, *stock == 0)));
+        for (peer, no_stock) in attempted {
+            let attempts = self.attempted.entry(*peer).or_insert_with(|| Attempts {
+                last: now,
+                seen: HashSet::new(),
+                no_stock,
+            });
+            attempts.last = now;
+            attempts.no_stock = no_stock;
+            attempts.seen.extend(witnesses.iter().copied());
         }
         let set_aside_max = self.set_aside_max;
         self.counted
@@ -979,7 +1001,7 @@ where
                         target: LOG_TARGET,
                         %peer,
                         stock_rings,
-                        "return relayer no longer refused in any ring: nothing vouches for its stock"
+                        "return relayer set-aside pass found no ring that is corroborated or marked"
                     ),
                 }
             }
@@ -3340,5 +3362,110 @@ mod tests {
         );
         let later = t0 + cfg.set_aside_max + secs(2);
         assert_eq!(1, wait(&mut step, later, 3), "a new episode much later counts again");
+    }
+
+    // ---- the extra attempt on a new witness, narrowed ----
+
+    /// The step driven by hand: peers are introduced one by one (so that each can become a witness for the first
+    /// time), and each tick sends 10 packets to, and has 10 acknowledged by, the peers asked to answer.
+    struct Manual {
+        step: AckSilenceStep,
+        start: Instant,
+        elapsed: Duration,
+        peers: Vec<(OffchainPublicKey, u64, u64)>,
+    }
+
+    impl Manual {
+        /// A step with `a`, the relayer, already set aside and waiting, its timer pushed out to 30 s; `stock` is what
+        /// the store said about it.
+        fn waiting(stock: usize) -> (Self, OffchainPublicKey) {
+            let a = peer();
+            let mut step = AckSilenceStep::new(ReturnRelayerSilenceConfig::default());
+            let t0 = Instant::now();
+            let policy = step.policy.as_mut().expect("policy");
+            policy.step(t0, &[silent(a)], |_| true, |_| false);
+            // Six answers of the store leave the next retry 30 s away: the timer stays out of the way.
+            for _ in 0..5 {
+                policy.uncorroborated(&a, t0);
+            }
+            let mut manual = Self {
+                step,
+                start: t0,
+                elapsed: Duration::ZERO,
+                peers: Vec::new(),
+            };
+            manual.attempt(a, stock);
+            (manual, a)
+        }
+
+        fn attempt(&mut self, a: OffchainPublicKey, stock: usize) {
+            let now = self.start + self.elapsed;
+            self.step.applied(
+                &Applied {
+                    uncorroborated: vec![(a, stock)],
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+
+        fn introduce(&mut self) -> OffchainPublicKey {
+            let p = peer();
+            self.peers.push((p, 10, 10));
+            p
+        }
+
+        /// One tick of 250 ms in which the peers in `answering` answer; returns what the step asks.
+        fn tick(&mut self, answering: &[OffchainPublicKey]) -> Vec<SetAsideAction> {
+            self.elapsed += ms(250);
+            for (key, sent, acked) in self.peers.iter_mut().filter(|(key, ..)| answering.contains(key)) {
+                let _ = key;
+                *sent += 10;
+                *acked += 10;
+            }
+            self.step.tick(self.start + self.elapsed, self.peers.clone()).1
+        }
+
+        fn run(&mut self, secs_: u64, answering: &[OffchainPublicKey]) -> Vec<SetAsideAction> {
+            (0..secs_ * 4).flat_map(|_| self.tick(answering)).collect()
+        }
+    }
+
+    #[test]
+    fn a_witness_that_goes_and_comes_back_does_not_bring_a_second_extra_attempt() {
+        let (mut m, a) = Manual::waiting(3);
+        let c = m.introduce();
+        m.run(2, &[c]);
+        let b = m.introduce();
+        // `b` is introduced at the next tick and is fresh from the one after: a witness for the first time.
+        let first = m.run(2, &[c, b]);
+        assert!(first.contains(&SetAsideAction::SetAside(a)), "{first:?}");
+        m.attempt(a, 3);
+
+        // It goes quiet (idle, so not out of any silence), then answers again: a witness again, but not a new one.
+        m.run(3, &[c]);
+        let again = m.run(3, &[c, b]);
+        assert!(!again.contains(&SetAsideAction::SetAside(a)), "{again:?}");
+
+        // Another peer that becomes a witness for the first time does.
+        let d = m.introduce();
+        let third = m.run(2, &[c, b, d]);
+        assert!(third.contains(&SetAsideAction::SetAside(a)), "{third:?}");
+    }
+
+    #[test]
+    fn a_relayer_without_stock_is_retried_by_the_timer_only() {
+        let (mut m, a) = Manual::waiting(0);
+        let c = m.introduce();
+        m.run(2, &[c]);
+        let b = m.introduce();
+        let early = m.run(5, &[c, b]);
+        assert!(
+            !early.contains(&SetAsideAction::SetAside(a)),
+            "no extra attempt for a relayer with no SURB at all: {early:?}"
+        );
+        // The timer (30 s after the last answer of the store) still asks.
+        let later = m.run(30, &[c, b]);
+        assert!(later.contains(&SetAsideAction::SetAside(a)));
     }
 }
