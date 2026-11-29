@@ -6915,6 +6915,116 @@ mod tests {
         Ok(())
     }
 
+    /// The case behind the guard's note on `admit`: a fold between the passes. The pass looks at the admitted rings
+    /// (the pseudonym has none yet), `admit` folds its quarantine ring into a new admitted ring, and the pass then
+    /// finds the quarantine ring empty (or gone): nothing is purged, nothing is booked, and the admitted ring is
+    /// unmarked. The next pass marks it and purges it, once.
+    #[test]
+    fn a_fold_between_the_two_passes_loses_nothing_and_the_next_pass_purges_once() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.insert_surbs(
+            pseudonym,
+            vec![
+                ([1u8; 8], surb_share(dead, 1)?),
+                ([2u8; 8], surb_via(dead, TWO_HOP)?),
+                ([3u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        let witnesses = HashSet::from([alive]);
+        let scan = |ring: &SurbRingBuffer<HoprSurb>| {
+            ring.set_aside_scan(
+                &dead,
+                |surb| is_through(surb, &dead),
+                |surb| is_through_any(surb, &witnesses),
+            )
+        };
+
+        // The admitted pass: no admitted ring yet. The quarantine pass has taken its clone of the ring.
+        assert_eq!(0, store.admitted_surbs_per_pseudonym.iter().count());
+        let clone = store.quarantine_surbs.get(&pseudonym).context("quarantine ring")?;
+        // The fold.
+        store.admit(&pseudonym, 100);
+        assert!(store.quarantine_surbs.get(&pseudonym).is_none());
+        // The quarantine pass resumes on its clone: nothing is left in it.
+        assert!(matches!(scan(&clone), RingScan::NoStock { marked: false }));
+        assert!(!store.is_relayer_silenced(&dead));
+        let admitted = store
+            .admitted_surbs_per_pseudonym
+            .get(&pseudonym)
+            .context("admitted ring")?
+            .ring;
+        assert!(!admitted.marks().refuses(&dead), "the admitted ring is unmarked");
+        assert_eq!(Some((1, 2)), store.tier_lens(&pseudonym), "nothing was purged");
+        assert_eq!(
+            DiscardedSurbs::default(),
+            store.take_discarded_surbs(&pseudonym),
+            "nor booked"
+        );
+
+        // The next pass.
+        let SetAsideOutcome::SetAside { purged, .. } = store.set_aside_relayer(&dead, &witnesses.clone()) else {
+            anyhow::bail!("the admitted ring is corroborated");
+        };
+        assert_eq!(vec![(pseudonym, DiscardedSurbs { shares: 1, plain: 1 })], purged);
+        assert!(admitted.marks().refuses(&dead));
+        let SetAsideOutcome::SetAside { purged, .. } = store.set_aside_relayer(&dead, &witnesses) else {
+            anyhow::bail!("still marked");
+        };
+        assert!(purged.is_empty(), "booked once");
+        Ok(())
+    }
+
+    /// The other order: the fold has read the quarantine ring's marks when a pass marks and purges that ring. The
+    /// ring the SURBs go into is unmarked (the mark was read before it landed), and the pass that follows sets it
+    /// right: it marks the ring, and what the first pass purged is not purged or booked again.
+    #[test]
+    fn a_mark_landing_after_the_fold_read_the_marks_is_set_right_by_the_next_pass() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let witnesses = HashSet::from([alive]);
+        let quarantine = SurbRingBuffer::<HoprSurb>::new(100);
+        quarantine.push(
+            vec![
+                ([1u8; 8], surb_via(dead, TWO_HOP)?),
+                ([2u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+            0,
+        );
+        let target = SurbRingBuffer::<HoprSurb>::new(100);
+        let scan = |ring: &SurbRingBuffer<HoprSurb>| {
+            ring.set_aside_scan(
+                &dead,
+                |surb| is_through(surb, &dead),
+                |surb| is_through_any(surb, &witnesses),
+            )
+        };
+
+        // The fold reads the marks (none), a pass marks and purges the quarantine ring, the fold takes what is left.
+        target.merge_marks(&quarantine.marks());
+        let RingScan::Purged(first) = scan(&quarantine) else {
+            anyhow::bail!("the quarantine ring is corroborated");
+        };
+        assert_eq!(DiscardedSurbs { shares: 0, plain: 1 }, first);
+        let (generation, held) = quarantine.take_all();
+        target.push(held, generation.unwrap_or(0));
+        assert!(!target.marks().refuses(&dead), "the mark did not come along");
+
+        // The next pass finds the target corroborated (it holds the witness's SURB) and no SURB of the relayer to
+        // purge: it marks, and counts nothing a second time.
+        target.push(vec![([3u8; 8], surb_via(dead, TWO_HOP)?)], 0);
+        let RingScan::Purged(second) = scan(&target) else {
+            anyhow::bail!("the target ring is corroborated");
+        };
+        assert_eq!(
+            DiscardedSurbs { shares: 0, plain: 1 },
+            second,
+            "only what arrived since"
+        );
+        assert!(target.marks().refuses(&dead));
+        Ok(())
+    }
+
     #[test]
     fn unsilencing_clears_the_mark_of_every_ring() -> anyhow::Result<()> {
         let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));

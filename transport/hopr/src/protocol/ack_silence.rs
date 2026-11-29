@@ -94,6 +94,11 @@
 //! common outage vouch for nobody until the others have had time to follow. A peer that was merely idle has no stretch
 //! to end and counts as soon as it is fresh.
 //!
+//! A relayer that was sent nothing during an outage has no unacknowledged stretch to end, and is a witness at its first
+//! answer. This is harmless on the assumption that every neighbour is sent probe traffic that counts in the judge's
+//! totals (a ping to a neighbour is acknowledged and counted, as the test of `3cf78dc4e0` pins), so that within an
+//! outage of a few seconds each first relayer has packets outstanding.
+//!
 //! The limit of this guard: silences that begin more than about `silence_after` minus the fresh window apart are not
 //! a common outage for it. The earlier relayer is judged while the later ones still answer, and is set aside.
 //!

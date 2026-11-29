@@ -57,6 +57,10 @@
 //! lifetime) start when the store is told to refuse the relayer, which can be later than the verdict if its key id
 //! cannot be resolved yet; a set-aside that is never confirmed is dropped after `set_aside_max`.
 //!
+//! A ring that is evicted and rebuilt for the same pseudonym, or that is folded into an admitted ring between the two
+//! halves of a pass (the quarantine pass and the admitted pass), is unmarked until the next pass, at most
+//! [`REFRESH_EVERY`] away (sooner on a new witness): the SURBs through the relayer are used there meanwhile.
+//!
 //! The pass runs on the blocking pool behind a `catch_unwind`. The guard only has an effect where panics unwind:
 //! the workspace sets `panic = "abort"` for the `dev`, `candidate` and `release` profiles, so in a node a panic in the
 //! pass aborts the process, and since all state is in memory nothing stale survives the restart. The guard is kept,
@@ -627,6 +631,10 @@ impl AckSilenceStep {
         if let Some(policy) = self.policy.as_ref() {
             actions.extend(policy.refresh_due(now).into_iter().map(SetAsideAction::Refresh));
         }
+        // A waiting episode that ended with an answer is over for good: the next one is counted again. One that ended
+        // with a lapse, a drop or a re-judge stays counted for `set_aside_max`.
+        let judge = &self.judge;
+        self.counted.retain(|peer, _| !judge.answered_now(peer));
         // A peer that expired, or whose set-aside was dropped unconfirmed, is judged afresh: if it is dead and
         // still gets traffic, a new silence follows. A verdict left standing would never be emitted again.
         for action in &actions {
@@ -3467,5 +3475,73 @@ mod tests {
         // The timer (30 s after the last answer of the store) still asks.
         let later = m.run(30, &[c, b]);
         assert!(later.contains(&SetAsideAction::SetAside(a)));
+    }
+
+    /// An episode that ended because the relayer answered is over: the next one is counted again, however soon.
+    #[test]
+    fn an_answer_ends_the_episode_for_the_count() {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        let (mut step, t0, a) = (AckSilenceStep::new(cfg), Instant::now(), peer());
+        let wait = |step: &mut AckSilenceStep, at: Instant| {
+            step.policy
+                .as_mut()
+                .expect("policy")
+                .step(at, &[silent(a)], |_| true, |_| false);
+            step.applied(
+                &Applied {
+                    uncorroborated: vec![(a, 3)],
+                    ..Default::default()
+                },
+                at,
+            )
+        };
+        assert_eq!(1, wait(&mut step, t0));
+        // It answers at 30 s (first sight, then a rising acknowledged total).
+        step.tick(t0 + secs(30), [(a, 10, 10)]);
+        step.tick(t0 + secs(30) + ms(250), [(a, 20, 20)]);
+        assert!(step.judge().answered_now(&a));
+        assert!(!step.policy().expect("policy").is_set_aside(&a), "the waiting ended");
+        assert_eq!(1, wait(&mut step, t0 + secs(200)), "a new episode is counted again");
+    }
+
+    /// The per-ring rule at the node: Session A holds SURBs through R0 and a healthy relayer, Session B through R0 to
+    /// R3, and R0 to R3 all go silent. A's SURBs of R0 are purged and A refuses R0; B is not corroborated, so it keeps
+    /// every SURB and its pops still hand out R0's.
+    #[tokio::test]
+    async fn a_ring_nobody_vouches_for_keeps_using_the_silent_relayers_while_another_refuses_one() -> anyhow::Result<()>
+    {
+        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let (a, b) = (HoprPseudonym::random(), HoprPseudonym::random());
+        net.stock(a, &[0, 4, 0, 4], 1)?;
+        net.stock(b, &[0, 1, 2, 3, 0, 1, 2, 3], 10)?;
+        net.run(ms(500)).await;
+        for i in 0..4 {
+            net.acking[i] = false;
+        }
+        net.run(secs(12)).await;
+
+        assert!(net.store.is_relayer_silenced(&Net::id(0)), "R0 is set aside, in A");
+        assert_eq!(
+            Some((0, 2)),
+            net.store.tier_lens(&a),
+            "A lost its SURBs of R0 and keeps the healthy ones"
+        );
+        assert_eq!(8, net.held(&b), "B keeps every SURB");
+        assert!((1..4).all(|i| !net.store.is_relayer_silenced(&Net::id(i))));
+
+        // A refuses R0 from now on, B does not.
+        net.stock(a, &[0], 30)?;
+        let popped = |pseudonym| {
+            std::iter::from_fn(|| net.store.find_surb(SurbMatcher::Pseudonym(pseudonym)))
+                .map(|found| found.surb.first_relayer)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vec![Net::id(4); 2], popped(a), "A hands out no SURB through R0");
+        assert_eq!(1, net.store.take_discarded_surbs(&a).total());
+        let from_b = popped(b);
+        assert_eq!(8, from_b.len(), "B's pops hand out every SURB");
+        assert_eq!(2, from_b.iter().filter(|id| **id == Net::id(0)).count());
+        assert_eq!(0, net.store.take_discarded_surbs(&b).total());
+        Ok(())
     }
 }
