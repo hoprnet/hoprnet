@@ -804,7 +804,7 @@ where
                 })
                 .await;
                 let (purged, kept_rings) = match outcome {
-                    Some(SetAsideOutcome::SetAside { purged, kept_rings }) => (purged, kept_rings),
+                    Some(SetAsideOutcome::SetAside { purged, kept_rings, .. }) => (purged, kept_rings),
                     Some(SetAsideOutcome::Uncorroborated { stock_rings }) => {
                         applied.uncorroborated.push((*peer, stock_rings));
                         continue;

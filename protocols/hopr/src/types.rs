@@ -279,16 +279,19 @@ impl DiscardedSurbs {
 /// What [`SurbStore::set_aside_relayer`](crate::SurbStore::set_aside_relayer) did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetAsideOutcome {
-    /// No ring that holds SURBs through the relayer also holds one through a relayer that is answering: the relayer
-    /// is not marked and nothing was removed.
+    /// No ring is marked for the relayer after the pass: no ring that holds SURBs through it also holds one through a
+    /// relayer that is answering. Nothing was removed and no ring refuses the relayer.
     Uncorroborated {
         /// How many rings (admitted and quarantine) hold SURBs through the relayer; zero if it has none at all.
         stock_rings: usize,
     },
-    /// The relayer is marked silenced. Its SURBs were removed from the corroborated rings and are counted here per
-    /// pseudonym; in the other rings, `kept_rings` of them, they stay and are refused at pop time.
+    /// At least one ring is marked for the relayer, so that it refuses its SURBs at pop time.
     SetAside {
+        /// What the pass removed, per pseudonym: the SURBs through the relayer in the rings that are corroborated.
         purged: Vec<(HoprPseudonym, DiscardedSurbs)>,
+        /// How many rings are marked for the relayer after the pass (some may hold none of its SURBs).
+        marked_rings: usize,
+        /// How many rings hold SURBs through the relayer and are not corroborated: they keep them, and use them.
         kept_rings: usize,
     },
 }

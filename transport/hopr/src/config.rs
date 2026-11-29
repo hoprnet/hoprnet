@@ -492,7 +492,7 @@ pub struct ReturnRelayerSilenceConfig {
     pub min_unacked: u32,
 
     /// Whether a peer judged silent is set aside as the first relayer of return paths (see
-    /// [`SurbStore::silence_relayer`](hopr_protocol_hopr::SurbStore::silence_relayer)).
+    /// [`SurbStore::set_aside_relayer`](hopr_protocol_hopr::SurbStore::set_aside_relayer)).
     ///
     /// When false the detector stays in shadow mode: it logs and counts and acts on nothing. Defaults to true.
     #[default(default_return_relayer_set_aside())]

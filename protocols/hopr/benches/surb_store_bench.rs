@@ -1,6 +1,5 @@
-//! Cost of the SURB store's silenced-relayer handling: the linear purge (`mark_relayer_silenced` +
-//! `purge_silenced_relayer`) over every ring, the one-pass `set_aside_relayer` (corroborated and not), and the per-pop
-//! silenced-set check.
+//! Cost of the SURB store's silenced-relayer handling: the one-pass `set_aside_relayer` over every ring (corroborated
+//! and not), and the per-pop check of the ring's marks.
 //!
 //! SURBs are real [`HoprSurb`] values assembled from their wire layout (as the store's own test fixtures do),
 //! with two-hop return paths, spread evenly over `k` distinct first relayers, half of them carrying a PIX share.
@@ -115,13 +114,13 @@ fn purge_bench(c: &mut Criterion) {
         // Report the purged count once, outside the timing.
         {
             let (store, _) = build_store(sessions, n, k, &t);
-            let relayer = HoprKeyIdent::from(1u32);
-            store.mark_relayer_silenced(&relayer);
-            let purged: usize = store
-                .purge_silenced_relayer(&relayer)
-                .iter()
-                .map(|(_, d)| d.shares + d.plain)
-                .sum();
+            let answering = HashSet::from([HoprKeyIdent::from(2u32)]);
+            let SetAsideOutcome::SetAside { purged, .. } =
+                store.set_aside_relayer(&HoprKeyIdent::from(1u32), &answering)
+            else {
+                panic!("fixture: the rings are corroborated");
+            };
+            let purged: usize = purged.iter().map(|(_, d)| d.shares + d.plain).sum();
             eprintln!("{label}: purged {purged} of {total} SURBs");
         }
         group.sample_size(samples);
@@ -134,6 +133,7 @@ fn purge_bench(c: &mut Criterion) {
             let outcome = store.set_aside_relayer(&relayer, &none);
             assert_eq!(SetAsideOutcome::Uncorroborated { stock_rings: sessions }, outcome);
             assert_eq!(0, store.silenced_relayer_count());
+            // Nothing is marked, so a second pass finds the same.
             group.bench_function(format!("{label}/set_aside_uncorroborated"), |b| {
                 b.iter(|| store.set_aside_relayer(&relayer, &none))
             });
@@ -149,21 +149,28 @@ fn purge_bench(c: &mut Criterion) {
                 BatchSize::PerIteration,
             )
         });
-        group.bench_function(label, |b| {
-            b.iter_batched(
-                || build_store(sessions, n, k, &t),
-                |(store, pseudonyms)| {
-                    let relayer = HoprKeyIdent::from(1u32);
-                    store.mark_relayer_silenced(&relayer);
-                    let purged = store.purge_silenced_relayer(&relayer);
-                    // Dropping the multi-GiB store is not part of the purge.
-                    (purged, store, pseudonyms)
-                },
-                BatchSize::PerIteration,
-            )
-        });
     }
     group.finish();
+}
+
+/// Marks the (still small) ring of `pseudonym` for relayer number `dead` (key id `dead`), with relayer number `alive`
+/// answering, and leaves it empty.
+fn mark_ring(store: &MemorySurbStore, pseudonym: HoprPseudonym, n: usize, dead: usize, alive: usize, t: &Templates) {
+    store.admit(&pseudonym, n);
+    let first = 1_000_000;
+    let batch = vec![
+        ((first as u64).to_be_bytes(), t.surb(dead - 1, false)),
+        ((first as u64 + 1).to_be_bytes(), t.surb(alive - 1, false)),
+    ];
+    store.insert_surbs(pseudonym, batch);
+    let answering = HashSet::from([HoprKeyIdent::from(alive as u32)]);
+    let outcome = store.set_aside_relayer(&HoprKeyIdent::from(dead as u32), &answering);
+    assert!(
+        matches!(outcome, SetAsideOutcome::SetAside { marked_rings: 1, .. }),
+        "{outcome:?}"
+    );
+    assert!(store.find_surb(SurbMatcher::Pseudonym(pseudonym)).is_some());
+    assert_eq!(Some(0), store.tier_lens(&pseudonym).map(|(s, p)| s + p));
 }
 
 /// Time of `POPS` successful pops from the single ring of `store`.
@@ -180,21 +187,14 @@ fn pop_bench_case(c: &mut Criterion, name: &str, silence_other: bool, lazy: bool
                 let store = MemorySurbStore::new(SurbStoreConfig::default());
                 let pseudonym = HoprPseudonym::random();
                 if silence_other {
-                    // A relayer that appears in no SURB of the ring.
-                    store.mark_relayer_silenced(&HoprKeyIdent::from(1000u32));
+                    // A relayer that is set aside in the ring but whose SURBs no longer come up much: the pop pays the
+                    // lookup of the ring's marks for every SURB, the ones through relayer 1 are not refused.
+                    mark_ring(&store, pseudonym, n, 3, 2, &t);
                 }
                 if lazy {
-                    // Silenced and purged while the ring is still empty: everything inserted below
-                    // through relayer 1 is refused at pop time.
-                    store.admit(&pseudonym, n);
-                    let r = HoprKeyIdent::from(1u32);
-                    store.mark_relayer_silenced(&r);
-                    assert!(
-                        store
-                            .purge_silenced_relayer(&r)
-                            .iter()
-                            .all(|(_, d)| d.shares + d.plain == 0)
-                    );
+                    // Marked while the ring holds only a few SURBs: everything inserted below through relayer 1 is
+                    // refused at pop time.
+                    mark_ring(&store, pseudonym, n, 1, 2, &t);
                 }
                 fill(&store, pseudonym, &t, k, n);
                 let start = Instant::now();

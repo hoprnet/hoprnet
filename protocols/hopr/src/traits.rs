@@ -106,59 +106,41 @@ pub trait SurbStore {
     /// Defaults to a no-op, for stores that do not track edge validity.
     fn revalidate_relayer(&self, _relayer: &HoprKeyIdent) {}
 
-    /// Sets `relayer` aside as the first hop of return paths because it stopped acknowledging the packets
-    /// this node sends it: stored SURBs through it are dropped now, and no more are spent through it.
+    /// Sets `relayer` aside as the first hop of return paths because it stopped acknowledging the packets this node
+    /// sends it, in the rings where another first relayer of the same stock is answering (`answering`), in one pass
+    /// over the rings. Meant to be repeated while the relayer stays set aside.
     ///
-    /// The SURBs through `relayer` are removed from every ring, and returned as the counts per pseudonym,
-    /// split into share-bearing and share-less SURBs. They are **not** added to the tally of
-    /// [`take_discarded_surbs`](Self::take_discarded_surbs): the caller books them against the Sessions of
-    /// those pseudonyms, once. SURBs of `relayer` that arrive later are refused at pop time instead, and booked
-    /// through that tally. SURBs with a direct return path are never touched.
+    /// A ring that holds SURBs through `relayer` is *corroborated* when it also holds at least one through a relayer in
+    /// `answering` (other than `relayer`, and not one whose channel is invalidated). Purging only helps when healthy
+    /// SURBs remain to be spent instead; when every first relayer of a stock is silent, it gains nothing and costs the
+    /// stock. For each ring that holds SURBs through `relayer`:
+    /// * corroborated: the SURBs are removed, counted per pseudonym (split into share-bearing and share-less SURBs;
+    ///   **not** added to the tally of [`take_discarded_surbs`](Self::take_discarded_surbs), the caller books them
+    ///   against the Sessions of those pseudonyms, once), and the ring is *marked*: SURBs through `relayer` that arrive
+    ///   later are refused at its pops, and booked through that tally;
+    /// * not corroborated: the SURBs stay, and so does the ring's use of them, and the ring's mark, if it had one, is
+    ///   cleared.
     ///
-    /// The store never lets a SURB through a set-aside relayer, not even to test it: whether it answers again
-    /// is the caller's business, to be found out with traffic that spends no SURB.
+    /// A ring that holds no SURB through `relayer` is not touched (a mark it has stays). The mark is a property of
+    /// the ring: a SURB through `relayer` is refused only in a ring marked for it, and used like any other in a ring
+    /// that is not, also while `relayer` is set aside elsewhere. The outcome is
+    /// [`SetAsideOutcome::Uncorroborated`] when no ring is marked after the pass (also when `relayer` has no SURB at
+    /// all), [`SetAsideOutcome::SetAside`] otherwise.
     ///
-    /// Independent of [`invalidate_relayer`](Self::invalidate_relayer): a SURB is usable only if neither
-    /// applies. Defaults to a no-op that purges nothing.
-    fn silence_relayer(&self, relayer: &HoprKeyIdent) -> Vec<(HoprPseudonym, DiscardedSurbs)> {
-        self.mark_relayer_silenced(relayer);
-        self.purge_silenced_relayer(relayer)
-    }
-
-    /// The first half of [`silence_relayer`](Self::silence_relayer): from now on the store refuses the SURBs through
-    /// `relayer` at pop time. Cheap and synchronous, so that a caller that hands the purge to another thread can
-    /// have the relayer refused before the purge is even queued. Defaults to a no-op.
-    fn mark_relayer_silenced(&self, _relayer: &HoprKeyIdent) {}
-
-    /// The second half of [`silence_relayer`](Self::silence_relayer): walks every ring and removes the SURBs through
-    /// `relayer`, returning the counts per pseudonym. It may be slow, and is meant to follow
-    /// [`mark_relayer_silenced`](Self::mark_relayer_silenced). Defaults to a no-op that purges nothing.
-    fn purge_silenced_relayer(&self, _relayer: &HoprKeyIdent) -> Vec<(HoprPseudonym, DiscardedSurbs)> {
-        Vec::new()
-    }
-
-    /// Sets `relayer` aside as the first hop of return paths, if another first relayer of the same stock is
-    /// answering (`answering`), in one pass over the rings.
-    ///
-    /// A ring that holds SURBs through `relayer` is *corroborated* when it also holds at least one through a relayer
-    /// in `answering`. Purging only helps when healthy SURBs remain to be spent instead; when every first relayer
-    /// of a stock is silent, it gains nothing and costs the stock.
-    /// * No corroborated ring (also when `relayer` has no SURB at all): nothing changes, `relayer` is not marked, and
-    ///   the outcome is [`SetAsideOutcome::Uncorroborated`].
-    /// * Otherwise `relayer` is marked silenced (its SURBs are refused at pop time in every ring) and its SURBs are
-    ///   removed from the corroborated rings and counted per pseudonym as [`silence_relayer`](Self::silence_relayer)
-    ///   does. In the other rings they stay, and are refused when they come up.
-    ///
-    /// The mark follows the pass: a relayer that is not corroborated must not be refused, not even for a moment, so
-    /// the refusal starts once the pass is done. Defaults to "uncorroborated": a store that cannot tell sets nothing
+    /// SURBs with a direct (zero-hop) return path are never touched, and neither corroborate: their "first relayer"
+    /// is the final recipient. A stock of direct SURBs plus SURBs through a dead relayer therefore never sets it
     /// aside.
+    ///
+    /// The mark follows the pass: a relayer that is not corroborated must not be refused, not even for a moment.
+    /// Independent of [`invalidate_relayer`](Self::invalidate_relayer): a SURB is usable only if neither applies.
+    /// Defaults to "uncorroborated": a store that cannot tell sets nothing aside.
     fn set_aside_relayer(&self, _relayer: &HoprKeyIdent, _answering: &HashSet<HoprKeyIdent>) -> SetAsideOutcome {
         SetAsideOutcome::Uncorroborated { stock_rings: 0 }
     }
 
-    /// Reverts [`SurbStore::silence_relayer`]: SURBs through `relayer` are spent again. Does not touch
-    /// [`invalidate_relayer`](Self::invalidate_relayer): a relayer whose channel is closed stays unusable. Defaults to
-    /// a no-op.
+    /// Reverts [`SurbStore::set_aside_relayer`]: the marks for `relayer` are cleared in every ring, and SURBs through
+    /// it are spent again. Does not touch [`invalidate_relayer`](Self::invalidate_relayer): a relayer whose channel is
+    /// closed stays unusable. Defaults to a no-op.
     fn unsilence_relayer(&self, _relayer: &HoprKeyIdent) {}
 
     /// Current SURB-batch generation to stamp into SURBs minted for `pseudonym`.
