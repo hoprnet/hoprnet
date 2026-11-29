@@ -13,10 +13,15 @@ use hopr_api::types::crypto::types::OffchainPublicKey;
 ///
 /// Tracks the number of messages sent and acknowledgments received for a
 /// single peer. All operations are lock-free using relaxed atomic ordering.
+///
+/// Next to the counters that every flush swaps to zero, it keeps totals that never reset, so a
+/// second reader (the ack-silence judge) can follow a peer without disturbing the flush.
 #[derive(Debug, Default)]
 pub struct PeerProtocolCounters {
     messages_sent: AtomicU64,
     acks_received: AtomicU64,
+    total_sent: AtomicU64,
+    total_acked: AtomicU64,
 }
 
 impl PeerProtocolCounters {
@@ -24,18 +29,32 @@ impl PeerProtocolCounters {
     #[inline]
     pub fn record_message_sent(&self) {
         self.messages_sent.fetch_add(1, Ordering::Relaxed);
+        self.total_sent.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record that an acknowledgment was received from this peer.
     #[inline]
     pub fn record_ack_received(&self) {
         self.acks_received.fetch_add(1, Ordering::Relaxed);
+        self.total_acked.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record that `count` acknowledgments were received from this peer in a batch.
     #[inline]
     pub fn record_acks_received(&self, count: u64) {
         self.acks_received.fetch_add(count, Ordering::Relaxed);
+        self.total_acked.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Cumulative `(sent, acknowledged)` counts since creation; unlike [`Self::take`] a read leaves
+    /// them untouched.
+    ///
+    /// The two loads are independent, like the swaps in [`Self::take`].
+    pub fn totals(&self) -> (u64, u64) {
+        (
+            self.total_sent.load(Ordering::Relaxed),
+            self.total_acked.load(Ordering::Relaxed),
+        )
     }
 
     /// Swap the sent-message counter to 0, returning the accumulated value.
@@ -117,6 +136,20 @@ impl PeerProtocolCounterRegistry {
             .filter_map(|(peer, counters, sent)| {
                 let received = counters.take_acks();
                 (sent > 0 || received > 0).then_some((peer, sent, received))
+            })
+            .collect()
+    }
+
+    /// Cumulative `(peer, total_sent, total_acked)` of every peer, including idle ones.
+    ///
+    /// Not reset by [`Self::drain`] or [`Self::drain_settled`], so it can be read at any rate next to
+    /// the flush.
+    pub fn totals_snapshot(&self) -> Vec<(OffchainPublicKey, u64, u64)> {
+        self.inner
+            .iter()
+            .map(|entry| {
+                let (sent, acked) = entry.value().totals();
+                (*entry.key(), sent, acked)
             })
             .collect()
     }
@@ -255,6 +288,52 @@ mod tests {
 
         let second_drain = registry.drain();
         assert!(second_drain.is_empty(), "counters should be zero after drain");
+    }
+
+    #[tokio::test]
+    async fn totals_should_survive_every_way_of_draining() -> anyhow::Result<()> {
+        let registry = PeerProtocolCounterRegistry::default();
+        let peer = *OffchainKeypair::random().public();
+        let counters = registry.get_or_create(&peer);
+
+        for _ in 0..5 {
+            counters.record_message_sent();
+        }
+        counters.record_ack_received();
+        counters.record_acks_received(2);
+        assert_eq!(counters.totals(), (5, 3));
+
+        assert_eq!(counters.take(), (5, 3));
+        assert_eq!(counters.totals(), (5, 3), "take must not touch the totals");
+
+        counters.record_message_sent();
+        assert_eq!(registry.drain().len(), 1);
+        counters.record_message_sent();
+        assert_eq!(registry.drain_settled(Duration::ZERO).await.len(), 1);
+        counters.record_acks_received(4);
+
+        let snapshot = registry.totals_snapshot();
+        let (_, sent, acked) = snapshot.first().context("the peer must be in the snapshot")?;
+        assert_eq!(
+            (*sent, *acked),
+            (7, 7),
+            "drain and drain_settled must not touch the totals"
+        );
+        assert_eq!(
+            counters.take(),
+            (0, 4),
+            "reading the totals must not disturb the swapped counters"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn totals_snapshot_should_list_idle_peers_too() {
+        let registry = PeerProtocolCounterRegistry::default();
+        let peer = *OffchainKeypair::random().public();
+        registry.get_or_create(&peer);
+
+        assert_eq!(registry.totals_snapshot(), vec![(peer, 0, 0)]);
     }
 
     #[tokio::test]

@@ -262,6 +262,151 @@ pub struct TransitLatencyConfig {
     pub std_dev: Duration,
 }
 
+const DEFAULT_RETURN_RELAYER_SILENCE_TICK: Duration = Duration::from_millis(250);
+const DEFAULT_RETURN_RELAYER_SILENCE_AFTER: Duration = Duration::from_secs(2);
+const DEFAULT_RETURN_RELAYER_ACK_GRACE: Duration = Duration::from_millis(500);
+const DEFAULT_RETURN_RELAYER_MIN_UNACKED: u32 = 16;
+
+/// Bounds of [`ReturnRelayerSilenceConfig::tick`].
+pub const MIN_RETURN_RELAYER_SILENCE_TICK: Duration = Duration::from_millis(10);
+/// Bounds of [`ReturnRelayerSilenceConfig::tick`].
+pub const MAX_RETURN_RELAYER_SILENCE_TICK: Duration = Duration::from_secs(5);
+/// Bounds of [`ReturnRelayerSilenceConfig::silence_after`].
+///
+/// The ceiling of the range is the longest a dead relayer may go unnoticed.
+pub const MIN_RETURN_RELAYER_SILENCE_AFTER: Duration = Duration::from_millis(100);
+/// Bounds of [`ReturnRelayerSilenceConfig::silence_after`].
+pub const MAX_RETURN_RELAYER_SILENCE_AFTER: Duration = Duration::from_secs(60);
+
+fn default_return_relayer_silence_tick() -> Duration {
+    DEFAULT_RETURN_RELAYER_SILENCE_TICK
+}
+
+fn default_return_relayer_silence_after() -> Duration {
+    DEFAULT_RETURN_RELAYER_SILENCE_AFTER
+}
+
+fn default_return_relayer_ack_grace() -> Duration {
+    DEFAULT_RETURN_RELAYER_ACK_GRACE
+}
+
+fn default_return_relayer_min_unacked() -> u32 {
+    DEFAULT_RETURN_RELAYER_MIN_UNACKED
+}
+
+fn validate_return_relayer_silence_tick(value: &Duration) -> Result<(), ValidationError> {
+    if (MIN_RETURN_RELAYER_SILENCE_TICK..=MAX_RETURN_RELAYER_SILENCE_TICK).contains(value) {
+        Ok(())
+    } else {
+        Err(ValidationError::new("silence tick must be between 10 ms and 5 s"))
+    }
+}
+
+fn validate_return_relayer_silence_after(value: &Duration) -> Result<(), ValidationError> {
+    if (MIN_RETURN_RELAYER_SILENCE_AFTER..=MAX_RETURN_RELAYER_SILENCE_AFTER).contains(value) {
+        Ok(())
+    } else {
+        Err(ValidationError::new("silence_after must be between 100 ms and 60 s"))
+    }
+}
+
+/// Most ticks `ack_grace` may span; it bounds the per-peer history the judge keeps.
+pub const MAX_RETURN_RELAYER_SILENCE_SAMPLES: u32 = 1000;
+
+/// A grace at or above `silence_after` would leave the window of sent packets empty, a grace below
+/// one tick would mean "acknowledged at this very tick" for corroboration and fail intermittently
+/// for healthy peers, a tick above `silence_after` could not notice a silence before it was twice as long, and more
+/// than 1000 ticks per `ack_grace` would make the history of a peer too long (it spans the grace).
+fn validate_return_relayer_silence_ordering(cfg: &ReturnRelayerSilenceConfig) -> Result<(), ValidationError> {
+    if cfg.ack_grace >= cfg.silence_after {
+        return Err(ValidationError::new("ack_grace must be shorter than silence_after"));
+    }
+    if cfg.ack_grace < cfg.tick {
+        return Err(ValidationError::new("ack_grace must be at least one tick"));
+    }
+    if cfg.tick > cfg.silence_after {
+        return Err(ValidationError::new("tick must not exceed silence_after"));
+    }
+    if cfg.tick.saturating_mul(MAX_RETURN_RELAYER_SILENCE_SAMPLES) < cfg.ack_grace {
+        return Err(ValidationError::new("ack_grace must not exceed 1000 ticks"));
+    }
+    Ok(())
+}
+
+/// Detector for next hops that stop acknowledging the packets this node sends them.
+///
+/// A node that replies through SURBs can only tell that a return relayer has died by the lack of
+/// acknowledgments. The detector watches the per-peer totals of the protocol counters on every node
+/// role. It only observes: it logs and counts its verdicts and acts on nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Validate, smart_default::SmartDefault)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default, deny_unknown_fields)
+)]
+#[validate(schema(function = "validate_return_relayer_silence_ordering", skip_on_field_errors = true))]
+pub struct ReturnRelayerSilenceConfig {
+    /// Whether the detector runs.
+    ///
+    /// Defaults to true.
+    #[default(true)]
+    pub enabled: bool,
+
+    /// How often the totals are sampled and judged.
+    ///
+    /// It is the resolution of every duration the detector reports, and the delay of a verdict
+    /// beyond `silence_after`. Between 10 ms and 5 s, not above `silence_after`, and at least a
+    /// thousandth of `ack_grace`. Defaults to 250 ms.
+    #[default(default_return_relayer_silence_tick())]
+    #[validate(custom(function = "validate_return_relayer_silence_tick"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_return_relayer_silence_tick", with = "humantime_serde")
+    )]
+    pub tick: Duration,
+
+    /// How long, counted from its first unanswered packet, a peer must go without any acknowledgment while
+    /// others are acknowledging, to be judged silent: the corroborated time of its loaded gap (at least
+    /// `min_unacked` packets in it, and sending observed in its second half), the same that makes the judge's
+    /// `GapCrossed` event at this length.
+    ///
+    /// It has to outlast the relayer's ack buffering and the mixer delay, and the lag a cold burst
+    /// shows (hoprnet#8484), or a slow peer reads as a dead one. Between 100 ms and 60 s. Defaults
+    /// to 2 s.
+    #[default(default_return_relayer_silence_after())]
+    #[validate(custom(function = "validate_return_relayer_silence_after"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_return_relayer_silence_after", with = "humantime_serde")
+    )]
+    pub silence_after: Duration,
+
+    /// How long a packet is given to be acknowledged before it counts against its next hop.
+    ///
+    /// It has two roles. It is the grace of the loaded gap: packets sent within it of now are
+    /// not evidence yet. And it is the freshness window of corroboration: a peer counts as
+    /// vouching for the network only if an acknowledgment from it was seen at most this long
+    /// ago (plus half a tick, against timer jitter). Must be at least one `tick` and shorter than
+    /// `silence_after`. Defaults to 500 ms.
+    #[default(default_return_relayer_ack_grace())]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_return_relayer_ack_grace", with = "humantime_serde")
+    )]
+    pub ack_grace: Duration,
+
+    /// Packets that must have been sent to a peer in its unanswered gap, at least `ack_grace` ago, for its
+    /// silence to count. The gap must also have been sent to in its second half (from `silence_after / 2` past its
+    /// start, at least `ack_grace` ago): an isolated burst, with nothing after it, is not judged.
+    ///
+    /// Without traffic a quiet peer is just idle; a peer that gets few packets is judged on the few. Between 1 and
+    /// 100,000. Defaults to 16.
+    #[default(default_return_relayer_min_unacked())]
+    #[validate(range(min = 1, max = 100_000))]
+    #[cfg_attr(feature = "serde", serde(default = "default_return_relayer_min_unacked"))]
+    pub min_unacked: u32,
+}
+
 /// Complete configuration of the HOPR protocol stack.
 #[derive(Debug, smart_default::SmartDefault, Validate, Clone, PartialEq)]
 #[cfg_attr(
@@ -321,6 +466,10 @@ pub struct HoprProtocolConfig {
     #[validate(nested)]
     #[cfg_attr(feature = "serde", serde(default))]
     pub path_planner: crate::path::PathPlannerConfig,
+    /// Detector for next hops that stop acknowledging (shadow mode: observes and reports only).
+    #[validate(nested)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub return_relayer_silence: ReturnRelayerSilenceConfig,
     /// Interval at which per-peer protocol conformance counters are flushed
     /// into the network graph.
     ///
@@ -1808,6 +1957,96 @@ mod tests {
             cfg.validate()
                 .unwrap_or_else(|error| panic!("an idle timeout of {idle_timeout:?} must validate: {error}"));
         }
+    }
+
+    #[test]
+    fn return_relayer_silence_defaults_are_valid_and_checked() {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(
+            (cfg.tick, cfg.silence_after, cfg.ack_grace, cfg.min_unacked),
+            (
+                Duration::from_millis(250),
+                Duration::from_secs(2),
+                Duration::from_millis(500),
+                16
+            )
+        );
+        assert!(cfg.validate().is_ok());
+        assert!(HoprProtocolConfig::default().validate().is_ok());
+
+        // A grace of exactly one tick is the least.
+        assert!(
+            ReturnRelayerSilenceConfig {
+                ack_grace: cfg.tick,
+                ..cfg
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // Exactly 1000 ticks per ack_grace is the limit (the history of a peer spans the grace).
+        for (ack_grace, ok) in [(Duration::from_secs(10), true), (Duration::from_millis(10_001), false)] {
+            let cfg = ReturnRelayerSilenceConfig {
+                tick: Duration::from_millis(10),
+                silence_after: Duration::from_secs(30),
+                ack_grace,
+                ..cfg
+            };
+            assert_eq!(cfg.validate().is_ok(), ok, "{cfg:?}");
+        }
+
+        let invalid = [
+            ReturnRelayerSilenceConfig {
+                ack_grace: cfg.silence_after,
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                tick: Duration::from_secs(3),
+                ..cfg
+            },
+            // A grace below one tick.
+            ReturnRelayerSilenceConfig {
+                ack_grace: Duration::from_millis(249),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                tick: Duration::ZERO,
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                silence_after: Duration::from_secs(61),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig { min_unacked: 0, ..cfg },
+            // 1100 samples per peer.
+            ReturnRelayerSilenceConfig {
+                tick: Duration::from_millis(10),
+                silence_after: Duration::from_secs(60),
+                ack_grace: Duration::from_secs(11),
+                ..cfg
+            },
+        ];
+        for cfg in invalid {
+            assert!(cfg.validate().is_err(), "{cfg:?} must be rejected");
+        }
+
+        let nested = HoprProtocolConfig {
+            return_relayer_silence: ReturnRelayerSilenceConfig { min_unacked: 0, ..cfg },
+            ..Default::default()
+        };
+        assert!(nested.validate().is_err(), "the parent must validate the nested config");
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn return_relayer_silence_is_configurable_in_humantime() -> anyhow::Result<()> {
+        let cfg: ReturnRelayerSilenceConfig =
+            serde_saphyr::from_str("silence_after: 3s\nack_grace: 1s\n").context("a partial block must parse")?;
+        assert_eq!(Duration::from_secs(3), cfg.silence_after);
+        assert_eq!(DEFAULT_RETURN_RELAYER_SILENCE_TICK, cfg.tick);
+        assert!(cfg.validate().is_ok());
+        Ok(())
     }
 
     #[test]
