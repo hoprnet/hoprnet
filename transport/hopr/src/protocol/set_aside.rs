@@ -1936,9 +1936,11 @@ mod tests {
     // ---- the task: key ids, panics, the blocking pool ----
 
     /// A store whose purge panics.
+    #[cfg(panic = "unwind")]
     #[derive(Clone)]
     struct PanickingPurge(MemorySurbStore);
 
+    #[cfg(panic = "unwind")]
     impl SurbStore for PanickingPurge {
         fn find_surb(&self, matcher: SurbMatcher) -> Option<hopr_protocol_hopr::FoundSurb> {
             self.0.find_surb(matcher)
@@ -1989,7 +1991,9 @@ mod tests {
 
     /// Where panics unwind (the test profile; `dev`, `candidate` and `release` abort instead, so this is no claim about
     /// a node), a panic in the purge does not reach the caller: the relayer stays silenced (it was marked before the
-    /// purge was queued), nothing is booked.
+    /// purge was queued), nothing is booked. It is compiled only where panics unwind, because the nightly test job
+    /// builds the tests with `-Z panic-abort-tests`.
+    #[cfg(panic = "unwind")]
     #[tokio::test]
     async fn a_purge_that_unwinds_is_caught_and_leaves_the_relayer_silenced() {
         let (a, relayer) = (peer(), HoprKeyIdent::from(7u32));
