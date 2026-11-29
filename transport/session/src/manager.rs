@@ -9394,6 +9394,22 @@ where
             .is_some()
     }
 
+    /// Books `count` SURBs the counterparty-facing store dropped on its own, for a reason the Session did not see
+    /// (their first return relayer was set aside), as evicted in the level estimate of the Exit-side Session
+    /// `session`, so the level it reports falls by what is gone. `false` if there is no such Session, or it is not
+    /// one that replies through SURBs.
+    pub fn book_evicted_surbs(&self, session: &SessionId, count: u64) -> bool {
+        self.sessions
+            .get(session)
+            .filter(|slot| matches!(slot.routing_opts, DestinationRouting::Return(_)))
+            .map(|slot| {
+                slot.surb_estimator
+                    .evicted
+                    .fetch_add(count, std::sync::atomic::Ordering::Relaxed)
+            })
+            .is_some()
+    }
+
     /// Whether an `SsaRequest` for `session_id` names SSA state this node holds or is making.
     ///
     /// Only the Exit asks for SSA commitments, and only of its own Entry: a Session this node holds
@@ -23429,6 +23445,53 @@ mod tests {
             0,
             organic(other_session)?,
             "other sessions to the same destination are untouched"
+        );
+        Ok(())
+    }
+
+    /// SURBs the store drops for a set-aside relayer are booked as evicted in the Exit-side Session of their
+    /// pseudonym only, and the level the Session reports falls by exactly that.
+    #[test]
+    fn book_evicted_surbs_should_lower_the_level_of_the_return_session_only() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use hopr_api::types::internal::routing::SurbMatcher;
+
+        use crate::balancer::SurbFlowEstimator;
+
+        let mgr: TestManager = SessionManager::new(Default::default());
+        let [exit_session, entry_session, unknown] = [(); 3].map(|_| HoprPseudonym::random());
+        mgr.pre_populate_session(
+            exit_session,
+            DestinationRouting::Return(SurbMatcher::Pseudonym(exit_session)),
+        );
+        mgr.pre_populate_session(
+            entry_session,
+            DestinationRouting::Forward {
+                destination: Box::new(Address::from(&ChainKeypair::random()).into()),
+                pseudonym: Some(entry_session),
+                forward_options: RoutingOptions::Hops(1.try_into()?),
+                return_options: None,
+            },
+        );
+        let slot = mgr.sessions.get(&exit_session).context("slot must exist")?;
+        slot.surb_estimator
+            .produced
+            .store(100, std::sync::atomic::Ordering::Relaxed);
+        slot.surb_estimator
+            .consumed
+            .store(10, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(90, slot.surb_estimator.saturating_diff());
+
+        assert!(mgr.book_evicted_surbs(&exit_session, 25));
+        assert_eq!(
+            65,
+            slot.surb_estimator.saturating_diff(),
+            "the level falls by the purged count"
+        );
+        assert!(!mgr.book_evicted_surbs(&unknown, 5), "no session, nothing booked");
+        assert!(
+            !mgr.book_evicted_surbs(&entry_session, 5),
+            "an Entry-side session replies through no SURB"
         );
         Ok(())
     }

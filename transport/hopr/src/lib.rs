@@ -172,13 +172,19 @@ lazy_static::lazy_static! {
     static ref METRIC_ACK_SILENCE_VERDICTS: hopr_api::types::telemetry::SimpleCounter =
         hopr_api::types::telemetry::SimpleCounter::new(
             "hopr_ack_silence_verdicts_total",
-            "Next hops judged silent, that is unacknowledging despite traffic while others acknowledge (they are only observed, not acted on)",
+            "Next hops judged silent, that is unacknowledging despite traffic while others acknowledge (whether they are set aside depends on `set_aside`)",
+        )
+        .unwrap();
+    static ref METRIC_ACK_SILENCE_PROBES: hopr_api::types::telemetry::SimpleCounter =
+        hopr_api::types::telemetry::SimpleCounter::new(
+            "hopr_ack_silence_probes_total",
+            "Probe pings sent to next hops that are set aside for silence, to see whether they acknowledge again",
         )
         .unwrap();
     static ref METRIC_ACK_SILENT_PEERS: hopr_api::types::telemetry::SimpleGauge =
         hopr_api::types::telemetry::SimpleGauge::new(
             "hopr_ack_silence_silent_peers",
-            "Next hops currently judged silent (they are only observed, not acted on)",
+            "Next hops currently judged silent (whether they are set aside depends on `set_aside`)",
         )
         .unwrap();
 }
@@ -313,7 +319,7 @@ pub enum HoprTransportProcess {
     CounterFlush,
     /// Periodically reports SURB round-trip counts into the network graph.
     SurbFlush,
-    #[strum(to_string = "ack silence detector (shadow)")]
+    #[strum(to_string = "ack silence detector")]
     AckSilence,
     #[strum(to_string = "mixer→wire forwarder")]
     MixerForwarder,
@@ -1467,35 +1473,66 @@ where
             crossfire::mpsc::bounded_async::<(OffchainPublicKey, PingQueryReplier)>(manual_ping_channel_capacity);
         let manual_ping_rx = manual_ping_rx_raw.into_stream();
 
-        // -- ack silence detector (shadow mode: logs and counts, acts on nothing)
+        // -- ack silence detector: sets silent return relayers aside, or only reports (shadow mode)
         if self.cfg.return_relayer_silence.enabled {
             let silence_cfg = self.cfg.return_relayer_silence;
             let silence_counters = self.counters.clone();
+            let silence_store = self.path_planner.surb_store.clone();
+            let silence_smgr = self.smgr.clone();
+            let silence_chain = self.chain_api.clone();
+            // The probe pings of a set-aside relayer go through the same channel as a manual ping. It is
+            // created above this block's spawn for that reason: the detector used to be spawned earlier.
+            let silence_ping_tx = manual_ping_tx.clone();
+            let silence_ping_timeout = self.cfg.probe.timeout;
             #[cfg(all(feature = "telemetry", not(test)))]
             {
                 lazy_static::initialize(&METRIC_ACK_SILENCE_VERDICTS);
                 lazy_static::initialize(&METRIC_ACK_SILENT_PEERS);
+                lazy_static::initialize(&METRIC_ACK_SILENCE_PROBES);
             }
             processes.insert(
                 HoprTransportProcess::AckSilence,
                 hopr_utils::spawn_as_abortable!(async move {
-                    use protocol::ack_silence::AckSilenceJudge;
+                    use hopr_api::chain::KeyIdMapping;
+                    use protocol::set_aside::{AckSilenceStep, ProbePinger, apply_actions};
 
-                    let mut judge = AckSilenceJudge::new(silence_cfg);
+                    let mut step = AckSilenceStep::new(silence_cfg);
+                    let mut pinger = ProbePinger::new(silence_ping_tx, silence_ping_timeout);
+                    // The key id each peer was silenced by in the store, kept for its reinstatement.
+                    let mut silenced_ids = protocol::set_aside::SilencedIds::default();
                     let mut ticks =
                         futures_time::stream::interval(futures_time::time::Duration::from(silence_cfg.tick));
                     while ticks.next().await.is_some() {
                         let now = std::time::Instant::now();
-                        let events = judge.observe(now, silence_counters.totals_snapshot());
+                        let (events, actions) = step.tick(now, silence_counters.totals_snapshot());
+                        pinger.poll(now);
                         for event in events {
                             #[cfg(all(feature = "telemetry", not(test)))]
                             if matches!(event, protocol::ack_silence::AckSilenceEvent::BecameSilent { .. }) {
                                 METRIC_ACK_SILENCE_VERDICTS.increment();
                             }
-                            protocol::ack_silence::log_event(&event, false);
+                            protocol::ack_silence::log_event(&event, silence_cfg.set_aside);
                         }
+                        let applied = apply_actions(
+                            &actions,
+                            now,
+                            &silence_store,
+                            |peer| silence_chain.key_id_mapper_ref().map_key_to_id(peer),
+                            &mut silenced_ids,
+                            |pseudonym, count| silence_smgr.book_evicted_surbs(pseudonym, count),
+                            |peer| {
+                                let sent = pinger.send(peer, now);
+                                #[cfg(all(feature = "telemetry", not(test)))]
+                                if sent {
+                                    METRIC_ACK_SILENCE_PROBES.increment();
+                                }
+                                sent
+                            },
+                        )
+                        .await;
+                        step.applied(&applied, now);
                         #[cfg(all(feature = "telemetry", not(test)))]
-                        METRIC_ACK_SILENT_PEERS.set(judge.silent_count() as f64);
+                        METRIC_ACK_SILENT_PEERS.set(step.judge().silent_count() as f64);
                     }
                 }),
             );
@@ -1561,6 +1598,17 @@ where
             (on_incoming_data_rx.boxed(), unresolved_routing_msg_tx).into(),
             processes,
         ))
+    }
+
+    /// Cumulative `(messages sent, acknowledgements received)` for one peer, as the ack-silence
+    /// detector reads them, or `None` when the peer has no counters yet.
+    #[cfg(feature = "testing")]
+    pub fn peer_protocol_totals(&self, peer: &OffchainPublicKey) -> Option<(u64, u64)> {
+        self.counters
+            .totals_snapshot()
+            .into_iter()
+            .find(|(key, ..)| key == peer)
+            .map(|(_, sent, acked)| (sent, acked))
     }
 
     #[tracing::instrument(level = "debug", skip(self))]

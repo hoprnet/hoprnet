@@ -1,0 +1,193 @@
+//! Cost of the SURB store's silenced-relayer handling: the linear purge (`mark_relayer_silenced` +
+//! `purge_silenced_relayer`) over every ring, and the per-pop silenced-set check.
+//!
+//! SURBs are real [`HoprSurb`] values assembled from their wire layout (as the store's own test fixtures do),
+//! with two-hop return paths, spread evenly over `k` distinct first relayers, half of them carrying a PIX share.
+
+use std::time::{Duration, Instant};
+
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use hopr_api::types::{
+    crypto::crypto_traits::Randomizable,
+    internal::{prelude::HoprPseudonym, routing::SurbMatcher},
+    primitive::prelude::BytesRepresentable,
+};
+use hopr_crypto_packet::{prelude::*, sphinx::prelude::SphinxHeaderSpec};
+use hopr_protocol_hopr::{MemorySurbStore, SurbStore, SurbStoreConfig};
+
+const TWO_HOP: u8 = 2;
+/// Pops per measured iteration of the `pop_*` scenarios.
+const POPS: usize = 10_000;
+/// SURBs per `insert_surbs` batch.
+const BATCH: usize = 1_000;
+
+/// Wire-layout templates, one per first relayer: `[share-less, share-bearing]`.
+struct Templates(Vec<[Vec<u8>; 2]>);
+
+impl Templates {
+    fn new(k: usize) -> Self {
+        let share_at = HoprSurb::SIZE - 1 - HoprEncryptedPartialSsaShare::SIZE;
+        Self(
+            (0..k)
+                .map(|r| {
+                    let relayer = HoprKeyIdent::from(r as u32 + 1);
+                    let mut plain = vec![0u8; HoprSurb::SIZE];
+                    plain[..HoprSphinxHeaderSpec::KEY_ID_SIZE.get()].copy_from_slice(relayer.as_ref());
+                    plain[HoprSurb::SIZE - HoprSphinxHeaderSpec::SURB_RECEIVER_DATA_SIZE] = TWO_HOP;
+                    let mut share = plain.clone();
+                    // The SSA index (non-zero) marks a share-bearing SURB; the store reads nothing else of it.
+                    share[share_at..share_at + 4].copy_from_slice(&1u32.to_be_bytes());
+                    [plain, share]
+                })
+                .collect(),
+        )
+    }
+
+    fn surb(&self, relayer: usize, share: bool) -> HoprSurb {
+        let surb = HoprSurb::try_from(self.0[relayer][usize::from(share)].as_slice()).expect("valid SURB layout");
+        assert_eq!(HoprKeyIdent::from(relayer as u32 + 1), surb.first_relayer);
+        surb
+    }
+}
+
+/// SURBs number `first..first + n`, spread evenly over the first `k` relayers (round robin), alternating share-less /
+/// share-bearing every `k` entries so that each relayer has both kinds.
+fn make_surbs(t: &Templates, k: usize, first: usize, n: usize) -> Vec<(HoprSurbId, HoprSurb)> {
+    (first..first + n)
+        .map(|i| {
+            let id = (i as u64).to_be_bytes();
+            (id, t.surb(i % k, (i / k) % 2 == 1))
+        })
+        .collect()
+}
+
+fn fill(store: &MemorySurbStore, pseudonym: HoprPseudonym, t: &Templates, k: usize, n: usize) {
+    store.admit(&pseudonym, n);
+    let mut sent = 0;
+    while sent < n {
+        let m = BATCH.min(n - sent);
+        let out = store.insert_surbs(pseudonym, make_surbs(t, k, sent, m));
+        assert_eq!(0, out.evicted, "ring too small for the fixture");
+        sent += m;
+    }
+    assert_eq!(
+        Some(n),
+        store.tier_lens(&pseudonym).map(|(s, p)| s + p),
+        "fixture: unexpected ring content"
+    );
+}
+
+fn build_store(sessions: usize, n: usize, k: usize, t: &Templates) -> (MemorySurbStore, Vec<HoprPseudonym>) {
+    let store = MemorySurbStore::new(SurbStoreConfig::default());
+    let pseudonyms: Vec<_> = (0..sessions).map(|_| HoprPseudonym::random()).collect();
+    for p in &pseudonyms {
+        fill(&store, *p, t, k, n);
+    }
+    assert_eq!(sessions * n, store.surbs_held(), "fixture: unexpected store content");
+    (store, pseudonyms)
+}
+
+fn purge_bench(c: &mut Criterion) {
+    let entry = size_of::<(HoprSurbId, HoprSurb)>();
+    eprintln!("size_of::<(HoprSurbId, HoprSurb)>() = {entry} bytes");
+
+    let mut group = c.benchmark_group("purge");
+    // (label, sessions, SURBs per session, k relayers, sample size)
+    let cases: [(&str, usize, usize, usize, usize); 4] = [
+        ("1x7000_k7", 1, 7_000, 7, 50),
+        ("1x20000_k3", 1, 20_000, 3, 50),
+        ("100x7000_k7", 100, 7_000, 7, 10),
+        ("100x20000_k3", 100, 20_000, 3, 10),
+    ];
+    for (label, sessions, n, k, samples) in cases {
+        let total = sessions * n;
+        let gib = (total * entry) as f64 / (1u64 << 30) as f64;
+        eprintln!("{label}: {total} SURBs, ~{gib:.2} GiB of entries");
+        if gib > 4.0 {
+            eprintln!("{label}: skipped, needs more than 4 GiB");
+            continue;
+        }
+        let t = Templates::new(k);
+        // Report the purged count once, outside the timing.
+        {
+            let (store, _) = build_store(sessions, n, k, &t);
+            let relayer = HoprKeyIdent::from(1u32);
+            store.mark_relayer_silenced(&relayer);
+            let purged: usize = store
+                .purge_silenced_relayer(&relayer)
+                .iter()
+                .map(|(_, d)| d.shares + d.plain)
+                .sum();
+            eprintln!("{label}: purged {purged} of {total} SURBs");
+        }
+        group.sample_size(samples);
+        group.bench_function(label, |b| {
+            b.iter_batched(
+                || build_store(sessions, n, k, &t),
+                |(store, pseudonyms)| {
+                    let relayer = HoprKeyIdent::from(1u32);
+                    store.mark_relayer_silenced(&relayer);
+                    let purged = store.purge_silenced_relayer(&relayer);
+                    // Dropping the multi-GiB store is not part of the purge.
+                    (purged, store, pseudonyms)
+                },
+                BatchSize::PerIteration,
+            )
+        });
+    }
+    group.finish();
+}
+
+/// Time of `POPS` successful pops from the single ring of `store`.
+fn pop_bench_case(c: &mut Criterion, name: &str, silence_other: bool, lazy: bool) {
+    let (n, k) = (20_000usize, 3usize);
+    let t = Templates::new(k);
+    let mut group = c.benchmark_group(name);
+    group.sample_size(30);
+    group.throughput(criterion::Throughput::Elements(POPS as u64));
+    group.bench_function(format!("{POPS}_pops_of_{n}_k{k}"), |b| {
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                let store = MemorySurbStore::new(SurbStoreConfig::default());
+                let pseudonym = HoprPseudonym::random();
+                if silence_other {
+                    // A relayer that appears in no SURB of the ring.
+                    store.mark_relayer_silenced(&HoprKeyIdent::from(1000u32));
+                }
+                if lazy {
+                    // Silenced and purged while the ring is still empty: everything inserted below
+                    // through relayer 1 is refused at pop time.
+                    store.admit(&pseudonym, n);
+                    let r = HoprKeyIdent::from(1u32);
+                    store.mark_relayer_silenced(&r);
+                    assert!(
+                        store
+                            .purge_silenced_relayer(&r)
+                            .iter()
+                            .all(|(_, d)| d.shares + d.plain == 0)
+                    );
+                }
+                fill(&store, pseudonym, &t, k, n);
+                let start = Instant::now();
+                for _ in 0..POPS {
+                    let found = store.find_surb(SurbMatcher::Pseudonym(pseudonym));
+                    std::hint::black_box(&found);
+                    assert!(found.is_some(), "ring ran dry");
+                }
+                total += start.elapsed();
+            }
+            total
+        })
+    });
+    group.finish();
+}
+
+fn pop_benches(c: &mut Criterion) {
+    pop_bench_case(c, "pop_baseline", false, false);
+    pop_bench_case(c, "pop_other_silenced", true, false);
+    pop_bench_case(c, "pop_lazy_refusal", false, true);
+}
+
+criterion_group!(benches, purge_bench, pop_benches);
+criterion_main!(benches);

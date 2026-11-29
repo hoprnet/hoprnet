@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -536,6 +536,14 @@ pub struct MemorySurbStore {
     /// cache's own `max_capacity` × `quarantine_rb_capacity` is the hard bound, and a few SURBs of
     /// drift between a `ring.len()` read and the listener cannot exceed it.
     ///
+    /// A purge for a silenced relayer ([`SurbStore::silence_relayer`]) refunds what it removed from a quarantine ring
+    /// the same way. It can run between a pop's (or a promotion's) read of the ring's length before and after, so
+    /// that the same SURBs are refunded twice, once by the purge and once as part of the delta that other site
+    /// computes. The counter then reads lower than what the quarantine holds, by at most the SURBs purged in that
+    /// window, and the saturation keeps it from wrapping. That is harmless: the budget is only the backstop of the
+    /// quarantine's cap, which the cache's own `max_capacity` × `quarantine_rb_capacity` enforces structurally, and
+    /// an under-count only admits a few more SURBs until the next insert or drain tops it back up.
+    ///
     /// Refunds saturate at zero rather than wrapping: the refund sites read ring lengths without the
     /// ring lock, so a stale reader could otherwise drive the counter past zero and permanently lock
     /// out every quarantine insert — see [`refund_quarantine_budget`].
@@ -543,6 +551,16 @@ pub struct MemorySurbStore {
     /// Relayers this node can no longer pay. Holds at most a handful of entries (our own closing
     /// channels), so a plain set behind an `RwLock` beats a concurrent map on this read-heavy path.
     invalidated_relayers: Arc<parking_lot::RwLock<std::collections::HashSet<HoprKeyIdent>>>,
+    /// Relayers this node has set aside because they stopped acknowledging (see [`SurbStore::silence_relayer`]).
+    ///
+    /// Kept apart from [`invalidated_relayers`](Self::invalidated_relayers) on purpose: that set
+    /// follows the channel (a `Open` event takes a relayer out of it), this one follows the relayer's
+    /// answers. Merged, a channel opening would un-silence a relayer that is still mute, and
+    /// un-silencing one would revalidate a relayer whose channel is closed.
+    silenced_relayers: Arc<parking_lot::RwLock<std::collections::HashSet<HoprKeyIdent>>>,
+    /// Size of [`silenced_relayers`](Self::silenced_relayers), so that the pop path, which runs for
+    /// every SURB, takes no lock at all while nothing is set aside.
+    silenced_count: Arc<std::sync::atomic::AtomicUsize>,
     /// Current SURB-batch generation per pseudonym we originate for (sending side). Advanced on a
     /// return-path change so the replying side can drop SURBs for the superseded path.
     ///
@@ -570,13 +588,13 @@ pub struct MemorySurbStore {
 lazy_static::lazy_static! {
     static ref METRIC_SURB_STORE_EVICTIONS: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
         "hopr_surb_store_evictions_count",
-        "Number of entries evicted from the SURB store caches, by cache and removal cause (SURBs discarded at pop time included)",
+        "Number of entries evicted from the SURB store caches, by cache and removal cause (SURBs discarded at pop time and those of set-aside return relayers included)",
         &["cache", "cause"],
     )
     .unwrap();
     static ref METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
         "hopr_surb_store_evictions_last_interval",
-        "Entries evicted from the SURB store caches during the last completed report interval, by cache and removal cause (SURBs discarded at pop time included)",
+        "Entries evicted from the SURB store caches during the last completed report interval, by cache and removal cause (SURBs discarded at pop time and those of set-aside return relayers included)",
         &["cache", "cause"],
     )
     .unwrap();
@@ -590,6 +608,11 @@ lazy_static::lazy_static! {
         "hopr_surb_store_surbs_held",
         "SURBs currently held by the SURB store, by trust class",
         &["class"],
+    )
+    .unwrap();
+    static ref METRIC_SURB_STORE_SILENCED_RELAYERS: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
+        "hopr_surb_store_silenced_relayers",
+        "Return relayers currently set aside because they stopped acknowledging: stored SURBs through them are dropped and no new ones are spent",
     )
     .unwrap();
 }
@@ -688,6 +711,21 @@ fn cause_label(cause: RemovalCause) -> &'static str {
 #[cfg(all(feature = "telemetry", not(test)))]
 const DISCARDED_CAUSE_LABEL: &str = "discarded";
 
+/// Value of the `cause` label for SURBs of a set-aside relayer, purged or refused at pop time.
+#[cfg(all(feature = "telemetry", not(test)))]
+const SILENCED_CAUSE_LABEL: &str = "silenced";
+
+/// What the store makes of a stored SURB at pop time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurbVerdict {
+    /// May be spent.
+    Usable,
+    /// Its first relayer is no longer payable (closing or closed channel).
+    Invalidated,
+    /// Its first relayer is set aside for silence.
+    Silenced,
+}
+
 /// Evictions from one cache in one report interval, by cause.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct EvictionCounts {
@@ -697,6 +735,9 @@ struct EvictionCounts {
     /// SURBs a pop discarded for an invalidated first relayer. Not a moka removal cause, so it has no
     /// [`RemovalCause`] of its own; it is recorded through [`EvictionStats::record_discarded`].
     discarded: u64,
+    /// SURBs of a set-aside relayer, purged when it was set aside or refused at pop time after. Recorded
+    /// through [`EvictionStats::record_silenced`].
+    silenced: u64,
 }
 
 impl EvictionCounts {
@@ -713,7 +754,7 @@ impl EvictionCounts {
     }
 
     fn total(&self) -> u64 {
-        self.expired + self.size + self.replaced + self.discarded
+        self.expired + self.size + self.replaced + self.discarded + self.silenced
     }
 }
 
@@ -781,6 +822,26 @@ impl EvictionStats {
         #[cfg(all(feature = "telemetry", not(test)))]
         if n > 0 {
             METRIC_SURB_STORE_EVICTIONS.increment_by(&[cache.into(), DISCARDED_CAUSE_LABEL], n);
+        }
+        report
+    }
+
+    /// Counts `n` SURBs of a set-aside relayer that left `cache` (`RingShare` or `RingPlain`), purged or refused.
+    ///
+    /// A cause of its own, not [`record_discarded`](Self::record_discarded) and not a size eviction: the
+    /// integration tests read `cause="size"` as overflow, and an operator reads `discarded` as closing channels.
+    fn record_silenced(&self, cache: EvictedCache, n: u64) {
+        if let Some(report) = self.record_silenced_at(cache, n, Instant::now()) {
+            report.log();
+        }
+    }
+
+    fn record_silenced_at(&self, cache: EvictedCache, n: u64, now: Instant) -> Option<EvictionReport> {
+        let report = self.count_at(cache, n, now, |counts| counts.silenced += n);
+
+        #[cfg(all(feature = "telemetry", not(test)))]
+        if n > 0 {
+            METRIC_SURB_STORE_EVICTIONS.increment_by(&[cache.into(), SILENCED_CAUSE_LABEL], n);
         }
         report
     }
@@ -867,6 +928,8 @@ impl EvictionReport {
             if matches!(cache, EvictedCache::RingShare | EvictedCache::RingPlain) {
                 METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL
                     .set(&[cache.into(), DISCARDED_CAUSE_LABEL], counts.discarded as f64);
+                METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL
+                    .set(&[cache.into(), SILENCED_CAUSE_LABEL], counts.silenced as f64);
             }
 
             if counts.total() == 0 {
@@ -879,6 +942,7 @@ impl EvictionReport {
                     size = counts.size,
                     replaced = counts.replaced,
                     discarded = counts.discarded,
+                    silenced = counts.silenced,
                     interval_secs,
                     "SURB store evicted entries in the last interval"
                 );
@@ -889,6 +953,7 @@ impl EvictionReport {
                     size = counts.size,
                     replaced = counts.replaced,
                     discarded = counts.discarded,
+                    silenced = counts.silenced,
                     interval_secs,
                     "SURB store evicted entries in the last interval"
                 );
@@ -906,6 +971,7 @@ impl MemorySurbStore {
             lazy_static::initialize(&METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL);
             lazy_static::initialize(&METRIC_SURB_STORE_ADMISSIONS);
             lazy_static::initialize(&METRIC_SURB_STORE_SURBS_HELD);
+            lazy_static::initialize(&METRIC_SURB_STORE_SILENCED_RELAYERS);
         }
         let stats = Arc::new(EvictionStats::new(&cfg));
         let budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -985,6 +1051,8 @@ impl MemorySurbStore {
                 .max_capacity(cfg.quarantine_max_pseudonyms.max(MINIMUM_QUARANTINE_PSEUDONYMS) as u64)
                 .build(),
             invalidated_relayers: Default::default(),
+            silenced_relayers: Default::default(),
+            silenced_count: Default::default(),
             generations: moka::sync::Cache::builder()
                 // Sending-side state, so it is sized and aged like the sibling sending-side
                 // `pseudonym_openers` cache — NOT like the receiving-side admitted/quarantine SURB
@@ -1021,6 +1089,17 @@ impl MemorySurbStore {
     /// Whether `relayer` is currently unusable as a return path's first hop.
     pub fn is_relayer_invalidated(&self, relayer: &HoprKeyIdent) -> bool {
         self.invalidated_relayers.read().contains(relayer)
+    }
+
+    /// Whether `relayer` is currently set aside for silence (see [`SurbStore::silence_relayer`]).
+    pub fn is_relayer_silenced(&self, relayer: &HoprKeyIdent) -> bool {
+        self.silenced_count.load(std::sync::atomic::Ordering::Relaxed) > 0
+            && self.silenced_relayers.read().contains(relayer)
+    }
+
+    /// Number of relayers currently set aside for silence.
+    pub fn silenced_relayer_count(&self) -> usize {
+        self.silenced_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Ceiling on how many SURBs the admitted ring for `pseudonym` can hold, or `None` when it holds
@@ -1446,15 +1525,65 @@ impl MemorySurbStore {
         }
     }
 
-    /// Whether a stored SURB can still be used to reply: its first relayer must still be payable.
+    /// Puts `relayer` into the silenced set, from which moment every pop refuses its SURBs.
     ///
-    /// A direct return path is exempt — its "first relayer" is the final recipient, which needs no
-    /// channel (RFC-0003 §3.2, RFC-0006 §6.1). Without that exemption, closing an unrelated channel
-    /// to a session's originator would discard perfectly good SURBs.
+    /// The set's lock is released before any ring is touched, so no lock order is created: the pop path takes the
+    /// set's lock (read) only while it holds no ring lock.
+    fn mark_silenced(&self, relayer: &HoprKeyIdent) {
+        let mut set = self.silenced_relayers.write();
+        set.insert(*relayer);
+        self.silenced_count
+            .store(set.len(), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_SURB_STORE_SILENCED_RELAYERS.set(set.len() as f64);
+    }
+
+    /// Purges the admitted rings of the SURBs through `relayer`, adding the counts per pseudonym to `into`.
+    fn purge_admitted(&self, relayer: &HoprKeyIdent, into: &mut HashMap<HoprPseudonym, DiscardedSurbs>) {
+        for (pseudonym, admitted) in self.admitted_surbs_per_pseudonym.iter() {
+            add_purged(
+                into,
+                &pseudonym,
+                admitted.ring.purge_where(|surb| is_through(surb, relayer)),
+            );
+        }
+    }
+
+    /// Purges the quarantine rings, as [`purge_admitted`](Self::purge_admitted) does the admitted ones.
+    ///
+    /// A ring that `admit` folds into an admitted ring between the two passes is missed by both: the admitted pass
+    /// ran before the fold, and this one finds the quarantine ring gone, or empty if it holds a clone taken before.
+    /// Its SURBs of `relayer` are then not purged but refused at pop time, which books them through the tally of the
+    /// admitted ring, once. The set was written before either pass, so no pop spends them in between.
+    fn purge_quarantined(&self, relayer: &HoprKeyIdent, into: &mut HashMap<HoprPseudonym, DiscardedSurbs>) {
+        for (pseudonym, ring) in self.quarantine_surbs.iter() {
+            let purged = ring.purge_where(|surb| is_through(surb, relayer));
+            // What left the quarantine is no longer held against its budget.
+            refund_quarantine_budget(&self.quarantine_budget, purged.total());
+            add_purged(into, &pseudonym, purged);
+        }
+    }
+
+    /// Whether a stored SURB can still be used to reply: its first relayer must still be payable and
+    /// must not be set aside. See [`surb_verdict`](Self::surb_verdict).
+    #[cfg(test)]
     fn is_surb_usable(&self, surb: &HoprSurb) -> bool {
+        self.surb_verdict(surb) == SurbVerdict::Usable
+    }
+
+    /// What to do with a stored SURB at pop time.
+    ///
+    /// A direct return path is exempt from both checks — its "first relayer" is the final recipient, which
+    /// needs no channel (RFC-0003 §3.2, RFC-0006 §6.1) and is not a relayer this node sets aside. Without
+    /// that exemption, closing an unrelated channel to a session's originator would discard perfectly good
+    /// SURBs.
+    ///
+    /// An invalidated relayer is refused before the silenced set is looked at; the set is read only
+    /// when something is set aside.
+    fn surb_verdict(&self, surb: &HoprSurb) -> SurbVerdict {
         match surb.additional_data_receiver.proof_of_relay_values().chain_length() {
             // Direct return path: the "first relayer" is the final recipient, which needs no channel.
-            1 => true,
+            1 => SurbVerdict::Usable,
             // A chain length is hops + 1, so 0 cannot occur on a well-formed SURB. Refuse it rather
             // than let a malformed value pass as "direct" and bypass the check below.
             //
@@ -1465,19 +1594,31 @@ impl MemorySurbStore {
                     first_relayer = %surb.first_relayer,
                     "refusing a malformed SURB declaring a zero-length return path"
                 );
-                false
+                SurbVerdict::Invalidated
             }
             _ => {
-                let usable = !self.invalidated_relayers.read().contains(&surb.first_relayer);
-                if !usable {
+                if self.invalidated_relayers.read().contains(&surb.first_relayer) {
                     tracing::trace!(
                         first_relayer = %surb.first_relayer,
                         "refusing a SURB whose first relayer is invalidated"
                     );
+                    return SurbVerdict::Invalidated;
                 }
-                usable
+                self.silenced_verdict(&surb.first_relayer)
             }
         }
+    }
+
+    /// The silenced half of [`surb_verdict`](Self::surb_verdict): one relaxed load while nothing is set
+    /// aside, a read of the (tiny) set otherwise.
+    fn silenced_verdict(&self, first_relayer: &HoprKeyIdent) -> SurbVerdict {
+        if self.silenced_count.load(std::sync::atomic::Ordering::Relaxed) == 0
+            || !self.silenced_relayers.read().contains(first_relayer)
+        {
+            return SurbVerdict::Usable;
+        }
+        tracing::trace!(%first_relayer, "refusing a SURB whose first relayer is set aside");
+        SurbVerdict::Silenced
     }
 }
 
@@ -1516,12 +1657,33 @@ impl SurbStore for MemorySurbStore {
             // that spends this pseudonym's SURBs has to learn that they are gone, and a pop that
             // discards them all has no `FoundSurb` to tell it with.
             SurbMatcher::Pseudonym(_) => {
+                // Told apart by cause for the eviction stats; the tally the Session books from does not
+                // care, a SURB that is gone is gone.
+                let silenced = std::cell::Cell::new(DiscardedSurbs::default());
                 let (popped, discarded) =
-                    surbs_for_pseudonym.pop_next_valid_counting(|_, surb| self.is_surb_usable(surb));
+                    surbs_for_pseudonym.pop_next_valid_counting(|_, surb| match self.surb_verdict(surb) {
+                        SurbVerdict::Usable => true,
+                        SurbVerdict::Invalidated => false,
+                        SurbVerdict::Silenced => {
+                            let mut tally = silenced.get();
+                            if surb.ssa_index().is_some() {
+                                tally.shares += 1;
+                            } else {
+                                tally.plain += 1;
+                            }
+                            silenced.set(tally);
+                            false
+                        }
+                    });
+                let silenced = silenced.get();
                 self.stats
-                    .record_discarded(EvictedCache::RingShare, discarded.shares as u64);
+                    .record_discarded(EvictedCache::RingShare, (discarded.shares - silenced.shares) as u64);
                 self.stats
-                    .record_discarded(EvictedCache::RingPlain, discarded.plain as u64);
+                    .record_discarded(EvictedCache::RingPlain, (discarded.plain - silenced.plain) as u64);
+                self.stats
+                    .record_silenced(EvictedCache::RingShare, silenced.shares as u64);
+                self.stats
+                    .record_silenced(EvictedCache::RingPlain, silenced.plain as u64);
                 surbs_for_pseudonym.add_unbooked_discards(discarded);
                 if is_quarantine {
                     self.move_discards_of_admitted_quarantine_pop(&pseudonym, &surbs_for_pseudonym);
@@ -1839,6 +2001,35 @@ impl SurbStore for MemorySurbStore {
         }
     }
 
+    #[tracing::instrument(skip_all, level = "trace", fields(first_relayer = %relayer))]
+    fn mark_relayer_silenced(&self, relayer: &HoprKeyIdent) {
+        self.mark_silenced(relayer);
+    }
+
+    #[tracing::instrument(skip_all, level = "trace", fields(first_relayer = %relayer))]
+    fn purge_silenced_relayer(&self, relayer: &HoprKeyIdent) -> Vec<(HoprPseudonym, DiscardedSurbs)> {
+        let mut purged: HashMap<HoprPseudonym, DiscardedSurbs> = HashMap::new();
+        self.purge_admitted(relayer, &mut purged);
+        self.purge_quarantined(relayer, &mut purged);
+
+        let (shares, plain) = purged.values().fold((0, 0), |(s, p), d| (s + d.shares, p + d.plain));
+        self.stats.record_silenced(EvictedCache::RingShare, shares as u64);
+        self.stats.record_silenced(EvictedCache::RingPlain, plain as u64);
+
+        purged.into_iter().collect()
+    }
+
+    #[tracing::instrument(skip_all, level = "trace", fields(first_relayer = %relayer))]
+    fn unsilence_relayer(&self, relayer: &HoprKeyIdent) {
+        let mut set = self.silenced_relayers.write();
+        if set.remove(relayer) {
+            self.silenced_count
+                .store(set.len(), std::sync::atomic::Ordering::Relaxed);
+            #[cfg(all(feature = "telemetry", not(test)))]
+            METRIC_SURB_STORE_SILENCED_RELAYERS.set(set.len() as f64);
+        }
+    }
+
     #[tracing::instrument(skip_all, level = "trace", fields(?sender_id), ret)]
     fn find_reply_opener(&self, sender_id: &HoprSenderId) -> Option<ReplyOpener> {
         self.pseudonym_openers
@@ -1869,6 +2060,21 @@ impl SurbStore for MemorySurbStore {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1)
     }
+}
+
+/// Adds `purged` to the count of `pseudonym`, if it is anything.
+fn add_purged(into: &mut HashMap<HoprPseudonym, DiscardedSurbs>, pseudonym: &HoprPseudonym, purged: DiscardedSurbs) {
+    if purged.total() > 0 {
+        let total = into.entry(*pseudonym).or_default();
+        total.shares += purged.shares;
+        total.plain += purged.plain;
+    }
+}
+
+/// Whether `surb`'s return path starts at the relayer `relayer`. A direct path (chain length 1) names the final
+/// recipient as its "first relayer", which is not a relayer in this sense, and never counts.
+fn is_through(surb: &HoprSurb, relayer: &HoprKeyIdent) -> bool {
+    surb.first_relayer == *relayer && surb.additional_data_receiver.proof_of_relay_values().chain_length() != 1
 }
 
 /// Represents a single SURB along with its ID popped from the [`SurbRingBuffer`].
@@ -2396,6 +2602,26 @@ impl<S> SurbRingBuffer<S> {
             } else {
                 discarded.plain += 1;
             }
+        }
+    }
+
+    /// Removes every SURB `purge` accepts, from both tiers, and counts what went, leaving the order of the
+    /// rest as it was. The counts are returned and **not** added to the unbooked tally: the caller books them.
+    ///
+    /// Exactly-once against a concurrent pop: a pop takes the SURB out of the ring under this same lock and
+    /// judges it afterwards, so a SURB is either still in the ring when the purge runs, and counted here
+    /// only, or already out, and counted by the pop only. `purge` runs under the lock and must not take any.
+    fn purge_where<F>(&self, purge: F) -> DiscardedSurbs
+    where
+        F: Fn(&S) -> bool,
+    {
+        let mut inner = self.inner.lock();
+        let before = (inner.shares.len(), inner.plain.len());
+        inner.shares.retain(|(_, surb)| !purge(surb));
+        inner.plain.retain(|(_, surb)| !purge(surb));
+        DiscardedSurbs {
+            shares: before.0 - inner.shares.len(),
+            plain: before.1 - inner.plain.len(),
         }
     }
 
@@ -5889,6 +6115,379 @@ mod tests {
                 "the message must name {bound}: {message}"
             );
         }
+        Ok(())
+    }
+
+    // ---- set-aside (silenced) relayers ----
+
+    /// The ids, in pop order, of what `find_surb` hands out until the pseudonym runs dry.
+    fn pop_ids(store: &MemorySurbStore, pseudonym: HoprPseudonym) -> Vec<u8> {
+        std::iter::from_fn(|| store.find_surb(SurbMatcher::Pseudonym(pseudonym)))
+            .map(|found| found.sender_id.surb_id()[0])
+            .collect()
+    }
+
+    fn silenced_counts(store: &MemorySurbStore, cache: EvictedCache) -> u64 {
+        store.stats.state.lock().counts[cache as usize].silenced
+    }
+
+    #[test]
+    fn silencing_should_purge_every_ring_and_tier_with_exact_counts_and_keep_the_rest_in_order() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let (admitted, quarantined) = (HoprPseudonym::random(), HoprPseudonym::random());
+        store.admit(&admitted, 100);
+
+        store.insert_surbs(
+            admitted,
+            vec![
+                ([1u8; 8], surb_share(dead, 1)?),
+                ([2u8; 8], surb_via(alive, TWO_HOP)?),
+                ([3u8; 8], surb_via(dead, TWO_HOP)?),
+                ([4u8; 8], surb_share(alive, 2)?),
+                ([5u8; 8], surb_via(dead, DIRECT)?),
+                ([6u8; 8], surb_via(dead, TWO_HOP)?),
+                ([7u8; 8], surb_share(dead, 3)?),
+            ],
+        );
+        store.insert_surbs(
+            quarantined,
+            vec![
+                ([11u8; 8], surb_share(dead, 1)?),
+                ([12u8; 8], surb_via(dead, TWO_HOP)?),
+                ([13u8; 8], surb_via(alive, TWO_HOP)?),
+                ([14u8; 8], surb_via(dead, TWO_HOP)?),
+            ],
+        );
+        assert_eq!(4, store.quarantine_budget.load(Ordering::Relaxed));
+
+        let purged: HashMap<_, _> = store.silence_relayer(&dead).into_iter().collect();
+        assert_eq!(2, purged.len());
+        assert_eq!(DiscardedSurbs { shares: 2, plain: 2 }, purged[&admitted]);
+        assert_eq!(DiscardedSurbs { shares: 1, plain: 2 }, purged[&quarantined]);
+
+        assert_eq!(
+            1,
+            store.quarantine_budget.load(Ordering::Relaxed),
+            "what left the quarantine is refunded"
+        );
+        assert_eq!(Some((1, 2)), store.tier_lens(&admitted));
+        assert_eq!(
+            DiscardedSurbs::default(),
+            store.take_discarded_surbs(&admitted),
+            "the caller books a purge, the tally must not"
+        );
+        assert_eq!(DiscardedSurbs::default(), store.take_discarded_surbs(&quarantined));
+        assert_eq!(3, silenced_counts(&store, EvictedCache::RingShare));
+        assert_eq!(4, silenced_counts(&store, EvictedCache::RingPlain));
+
+        // The direct SURB stays, behind the share-bearing one, and the order of the rest is as it was.
+        assert_eq!(vec![4, 2, 5], pop_ids(&store, admitted));
+        assert_eq!(vec![13], pop_ids(&store, quarantined));
+        Ok(())
+    }
+
+    #[test]
+    fn silencing_a_relayer_with_nothing_stored_purges_nothing() {
+        let store = MemorySurbStore::default();
+        assert!(store.silence_relayer(&HoprKeyIdent::from(1u32)).is_empty());
+        assert!(store.is_relayer_silenced(&HoprKeyIdent::from(1u32)));
+        assert_eq!(1, store.silenced_relayer_count());
+    }
+
+    #[test]
+    fn surbs_arriving_after_the_purge_are_discarded_at_pop_and_booked_through_the_tally() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.admit(&pseudonym, 100);
+        store.silence_relayer(&dead);
+
+        store.insert_surbs(
+            pseudonym,
+            vec![
+                ([1u8; 8], surb_share(dead, 1)?),
+                ([2u8; 8], surb_via(dead, TWO_HOP)?),
+                ([3u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        assert_eq!(vec![3], pop_ids(&store, pseudonym));
+        assert_eq!(
+            DiscardedSurbs { shares: 1, plain: 1 },
+            store.take_discarded_surbs(&pseudonym)
+        );
+        assert_eq!(1, silenced_counts(&store, EvictedCache::RingShare));
+        assert_eq!(1, silenced_counts(&store, EvictedCache::RingPlain));
+        let discarded = store.stats.state.lock().counts;
+        assert_eq!(
+            0,
+            discarded[EvictedCache::RingShare as usize].discarded
+                + discarded[EvictedCache::RingPlain as usize].discarded,
+            "not counted as invalidated-relayer discards"
+        );
+        assert_eq!(
+            0,
+            discarded[EvictedCache::RingShare as usize].size + discarded[EvictedCache::RingPlain as usize].size,
+            "and never as size evictions"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn silencing_and_invalidation_are_independent_in_both_directions() -> anyhow::Result<()> {
+        let relayer = HoprKeyIdent::from(1u32);
+        let store = MemorySurbStore::default();
+        let surb = surb_via(relayer, TWO_HOP)?;
+        assert!(store.is_surb_usable(&surb));
+
+        store.silence_relayer(&relayer);
+        store.invalidate_relayer(&relayer);
+        // A channel Open must not take the relayer out of the silenced set.
+        store.revalidate_relayer(&relayer);
+        assert!(store.is_relayer_silenced(&relayer));
+        assert!(
+            !store.is_surb_usable(&surb),
+            "still silenced, and no SURB passes as a probe"
+        );
+
+        // Un-silencing must not revalidate a relayer whose channel is closed.
+        store.invalidate_relayer(&relayer);
+        store.unsilence_relayer(&relayer);
+        assert!(!store.is_relayer_silenced(&relayer));
+        assert!(store.is_relayer_invalidated(&relayer));
+        assert!(!store.is_surb_usable(&surb), "still invalidated");
+
+        store.revalidate_relayer(&relayer);
+        assert!(store.is_surb_usable(&surb));
+        assert!(
+            store.is_surb_usable(&surb_via(relayer, DIRECT)?),
+            "direct paths are exempt"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsilencing_restores_the_use_of_surbs_that_arrive_afterwards() -> anyhow::Result<()> {
+        let relayer = HoprKeyIdent::from(1u32);
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.silence_relayer(&relayer);
+        store.unsilence_relayer(&relayer);
+        assert_eq!(0, store.silenced_relayer_count());
+        store.insert_surbs(pseudonym, vec![([1u8; 8], surb_via(relayer, TWO_HOP)?)]);
+        assert_eq!(vec![1], pop_ids(&store, pseudonym));
+        assert_eq!(DiscardedSurbs::default(), store.take_discarded_surbs(&pseudonym));
+        Ok(())
+    }
+
+    #[test]
+    fn a_purge_racing_pops_books_every_surb_exactly_once() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        for _ in 0..30 {
+            let store = MemorySurbStore::default();
+            let pseudonym = HoprPseudonym::random();
+            store.admit(&pseudonym, 1000);
+            let total = 200usize;
+            store.insert_surbs(
+                pseudonym,
+                (0..total)
+                    .map(|n| {
+                        let relayer = if n % 2 == 0 { dead } else { alive };
+                        Ok(([(n % 250) as u8 + 1; 8], surb_via(relayer, TWO_HOP)?))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            );
+            let (purged, popped) = std::thread::scope(|scope| {
+                let popper = scope.spawn(|| {
+                    // Pops until dry; the silenced SURBs are discarded here, the live ones handed out.
+                    std::iter::from_fn(|| store.find_surb(SurbMatcher::Pseudonym(pseudonym))).count()
+                });
+                let purger = scope.spawn(|| {
+                    store
+                        .silence_relayer(&dead)
+                        .into_iter()
+                        .map(|(_, d)| d.total())
+                        .sum::<usize>()
+                });
+                (purger.join(), popper.join())
+            });
+            let (purged, popped) = (
+                purged.map_err(|_| anyhow::anyhow!("purger"))?,
+                popped.map_err(|_| anyhow::anyhow!("popper"))?,
+            );
+            // The popper may have run dry before the purge started: whatever it left the purge sees, and
+            // what is left in the tally is what the pop discarded after the relayer was set aside.
+            let tally = store.take_discarded_surbs(&pseudonym).total();
+            let left = store.tier_lens(&pseudonym).map(|(s, p)| s + p).unwrap_or(0);
+            assert_eq!(total, purged + tally + popped + left);
+        }
+        Ok(())
+    }
+
+    /// The two halves of `silence_relayer`: the mark alone refuses the relayer's SURBs at pop (nothing is purged yet),
+    /// and the purge that follows returns the counts the one-call form returns.
+    #[test]
+    fn marking_refuses_the_relayer_at_once_and_the_purge_that_follows_counts_what_the_one_call_form_does()
+    -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let make = || -> anyhow::Result<(MemorySurbStore, HoprPseudonym)> {
+            let store = MemorySurbStore::default();
+            let pseudonym = HoprPseudonym::random();
+            store.admit(&pseudonym, 100);
+            store.insert_surbs(
+                pseudonym,
+                vec![
+                    ([1u8; 8], surb_via(dead, TWO_HOP)?),
+                    ([2u8; 8], surb_share(dead, 1)?),
+                    ([3u8; 8], surb_via(alive, TWO_HOP)?),
+                ],
+            );
+            Ok((store, pseudonym))
+        };
+        let (split, pseudonym) = make()?;
+        split.mark_relayer_silenced(&dead);
+        assert!(!split.is_surb_usable(&surb_via(dead, TWO_HOP)?));
+        assert_eq!(
+            Some((1, 2)),
+            split.tier_lens(&pseudonym),
+            "nothing was purged by the mark"
+        );
+        let purged = split.purge_silenced_relayer(&dead);
+
+        let (whole, whole_pseudonym) = make()?;
+        assert_eq!(1, purged.len());
+        assert_eq!(pseudonym, purged[0].0);
+        assert_eq!(vec![(whole_pseudonym, purged[0].1)], whole.silence_relayer(&dead));
+        assert_eq!(DiscardedSurbs { shares: 1, plain: 1 }, purged[0].1);
+        Ok(())
+    }
+
+    /// What the Session books from a purge is what leaves the store: with the level kept as the manager keeps it
+    /// (`produced - consumed - evicted`), it equals what the store holds. The transport crate runs the same check
+    /// with the real estimator and the booking the node uses.
+    #[test]
+    fn the_purged_counts_are_exactly_what_left_the_store() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.admit(&pseudonym, 100);
+        let batch = (1..=10u8)
+            .map(|n| Ok(([n; 8], surb_via(if n % 3 == 0 { dead } else { alive }, TWO_HOP)?)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let produced = batch.len() as u64;
+        store.insert_surbs(pseudonym, batch);
+
+        let evicted: u64 = store
+            .silence_relayer(&dead)
+            .into_iter()
+            .inspect(|(purged_for, _)| assert_eq!(pseudonym, *purged_for))
+            .map(|(_, d)| d.total() as u64)
+            .sum();
+        let held = store.tier_lens(&pseudonym).map(|(s, p)| (s + p) as u64).unwrap_or(0);
+        assert_eq!(3, evicted);
+        assert_eq!(held, produced - evicted);
+        Ok(())
+    }
+
+    /// `silence_relayer`'s passes replayed in the order that loses to `admit`: the admitted pass runs before the
+    /// fold, the quarantine pass after it. Nothing is purged then, and the SURBs of the relayer, now in the
+    /// admitted ring, are refused at pop and booked through the tally: once, and none lost.
+    #[test]
+    fn a_purge_racing_the_fold_of_admission_loses_nothing_and_books_once() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.insert_surbs(
+            pseudonym,
+            vec![
+                ([1u8; 8], surb_share(dead, 1)?),
+                ([2u8; 8], surb_via(dead, TWO_HOP)?),
+                ([3u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+
+        let mut purged = HashMap::new();
+        store.mark_silenced(&dead);
+        store.purge_admitted(&dead, &mut purged);
+        // A purge that took its clone of the quarantine ring before the fold keeps it across the fold.
+        let clone = store.quarantine_surbs.get(&pseudonym).context("quarantine ring")?;
+        store.admit(&pseudonym, 100);
+        assert_eq!(
+            DiscardedSurbs::default(),
+            clone.purge_where(|surb| is_through(surb, &dead))
+        );
+        store.purge_quarantined(&dead, &mut purged);
+        assert!(purged.is_empty(), "the fold took the SURBs out of both passes' reach");
+
+        assert_eq!(
+            vec![3],
+            pop_ids(&store, pseudonym),
+            "the live SURB is the only one handed out"
+        );
+        assert_eq!(
+            DiscardedSurbs { shares: 1, plain: 1 },
+            store.take_discarded_surbs(&pseudonym),
+            "the relayer's SURBs are booked at pop"
+        );
+        assert_eq!(
+            DiscardedSurbs::default(),
+            store.take_discarded_surbs(&pseudonym),
+            "once"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_silence_after_a_reinstatement_books_only_the_new_arrivals() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.admit(&pseudonym, 100);
+        store.insert_surbs(
+            pseudonym,
+            vec![
+                ([1u8; 8], surb_via(dead, TWO_HOP)?),
+                ([2u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        assert_eq!(1, store.silence_relayer(&dead)[0].1.total());
+        store.unsilence_relayer(&dead);
+
+        store.insert_surbs(
+            pseudonym,
+            vec![
+                ([3u8; 8], surb_via(dead, TWO_HOP)?),
+                ([4u8; 8], surb_share(dead, 1)?),
+                ([5u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        let second = store.silence_relayer(&dead);
+        assert_eq!(vec![(pseudonym, DiscardedSurbs { shares: 1, plain: 1 })], second);
+        assert_eq!(2, store.tier_lens(&pseudonym).map(|(s, p)| s + p).unwrap_or(0));
+        assert_eq!(DiscardedSurbs::default(), store.take_discarded_surbs(&pseudonym));
+        Ok(())
+    }
+
+    #[test]
+    fn the_eviction_summary_should_count_silenced_apart_and_warn_on_a_silenced_share() -> anyhow::Result<()> {
+        let stats = eviction_stats(10);
+        let t0 = Instant::now();
+        stats.record_silenced_at(EvictedCache::RingShare, 1, t0);
+        stats.record_silenced_at(EvictedCache::RingPlain, 3, t0);
+        assert!(stats.record_silenced_at(EvictedCache::RingPlain, 0, t0).is_none());
+
+        let report = stats
+            .record_at(EvictedCache::SurbRing, RemovalCause::Explicit, t0 + REPORT_INTERVAL)
+            .context("the interval has elapsed, so a report is due")?;
+        assert_eq!(
+            EvictionCounts {
+                silenced: 3,
+                ..Default::default()
+            },
+            report.counts(EvictedCache::RingPlain)
+        );
+        assert!(report.exceeds_threshold(EvictedCache::RingShare));
+        assert!(!report.exceeds_threshold(EvictedCache::RingPlain));
         Ok(())
     }
 }

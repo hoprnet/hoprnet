@@ -102,7 +102,7 @@ use hopr_api::types::crypto::types::OffchainPublicKey;
 
 use crate::config::ReturnRelayerSilenceConfig;
 
-/// The target of every log line of this feature, so one filter selects it all.
+/// The target of every log line of this feature, here and in [`super::set_aside`], so one filter selects it all.
 pub const LOG_TARGET: &str = "hopr_transport::protocol::ack_silence";
 
 /// How long a peer's totals may stay unchanged before the judge drops it, verdict and all: the idle floor, or

@@ -266,6 +266,18 @@ const DEFAULT_RETURN_RELAYER_SILENCE_TICK: Duration = Duration::from_millis(250)
 const DEFAULT_RETURN_RELAYER_SILENCE_AFTER: Duration = Duration::from_secs(2);
 const DEFAULT_RETURN_RELAYER_ACK_GRACE: Duration = Duration::from_millis(500);
 const DEFAULT_RETURN_RELAYER_MIN_UNACKED: u32 = 16;
+const DEFAULT_RETURN_RELAYER_PROBE_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const DEFAULT_RETURN_RELAYER_PROBE_BACKOFF_MAX: Duration = Duration::from_secs(25);
+const DEFAULT_RETURN_RELAYER_SET_ASIDE_MAX: Duration = Duration::from_secs(600);
+const DEFAULT_RETURN_RELAYER_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Bounds of [`ReturnRelayerSilenceConfig::probe_backoff_initial`], [`ReturnRelayerSilenceConfig::probe_backoff_max`]
+/// and [`ReturnRelayerSilenceConfig::cooldown`].
+pub const MIN_RETURN_RELAYER_PROBE_BACKOFF: Duration = Duration::from_millis(100);
+/// Upper bound of the same.
+pub const MAX_RETURN_RELAYER_PROBE_AND_COOLDOWN: Duration = Duration::from_secs(600);
+/// Upper bound of [`ReturnRelayerSilenceConfig::set_aside_max`].
+pub const MAX_RETURN_RELAYER_SET_ASIDE_MAX: Duration = Duration::from_secs(24 * 3600);
 
 /// Bounds of [`ReturnRelayerSilenceConfig::tick`].
 pub const MIN_RETURN_RELAYER_SILENCE_TICK: Duration = Duration::from_millis(10);
@@ -292,6 +304,44 @@ fn default_return_relayer_ack_grace() -> Duration {
 
 fn default_return_relayer_min_unacked() -> u32 {
     DEFAULT_RETURN_RELAYER_MIN_UNACKED
+}
+
+fn default_return_relayer_set_aside() -> bool {
+    true
+}
+
+fn default_return_relayer_probe_backoff_initial() -> Duration {
+    DEFAULT_RETURN_RELAYER_PROBE_BACKOFF_INITIAL
+}
+
+fn default_return_relayer_probe_backoff_max() -> Duration {
+    DEFAULT_RETURN_RELAYER_PROBE_BACKOFF_MAX
+}
+
+fn default_return_relayer_set_aside_max() -> Duration {
+    DEFAULT_RETURN_RELAYER_SET_ASIDE_MAX
+}
+
+fn validate_return_relayer_set_aside_max(value: &Duration) -> Result<(), ValidationError> {
+    if (MIN_RETURN_RELAYER_PROBE_BACKOFF..=MAX_RETURN_RELAYER_SET_ASIDE_MAX).contains(value) {
+        Ok(())
+    } else {
+        Err(ValidationError::new("set_aside_max must be between 100 ms and 24 h"))
+    }
+}
+
+fn default_return_relayer_cooldown() -> Duration {
+    DEFAULT_RETURN_RELAYER_COOLDOWN
+}
+
+fn validate_return_relayer_probe_or_cooldown(value: &Duration) -> Result<(), ValidationError> {
+    if (MIN_RETURN_RELAYER_PROBE_BACKOFF..=MAX_RETURN_RELAYER_PROBE_AND_COOLDOWN).contains(value) {
+        Ok(())
+    } else {
+        Err(ValidationError::new(
+            "probe back-offs and the cooldown must be between 100 ms and 10 min",
+        ))
+    }
 }
 
 fn validate_return_relayer_silence_tick(value: &Duration) -> Result<(), ValidationError> {
@@ -330,6 +380,32 @@ fn validate_return_relayer_silence_ordering(cfg: &ReturnRelayerSilenceConfig) ->
     if cfg.tick.saturating_mul(MAX_RETURN_RELAYER_SILENCE_SAMPLES) < cfg.ack_grace {
         return Err(ValidationError::new("ack_grace must not exceed 1000 ticks"));
     }
+    if cfg.probe_backoff_max < cfg.probe_backoff_initial {
+        return Err(ValidationError::new(
+            "probe_backoff_max must not be shorter than probe_backoff_initial",
+        ));
+    }
+    if cfg.set_aside_max < cfg.probe_backoff_max {
+        return Err(ValidationError::new(
+            "set_aside_max must not be shorter than probe_backoff_max",
+        ));
+    }
+    // A set-aside peer is held by the judge, which does not drop it as idle, so this is no matter of
+    // correctness. It keeps the margin that makes the probes the judge's evidence of life even if it did not:
+    // each ping moves the peer's sent total, and two probes, one of them skipped, plus one more initial wait must
+    // fit in the idle retention.
+    if cfg.set_aside
+        && cfg
+            .probe_backoff_max
+            .saturating_mul(2)
+            .saturating_add(cfg.probe_backoff_initial)
+            > crate::protocol::ack_silence::idle_retention(cfg)
+    {
+        return Err(ValidationError::new(
+            "2 * probe_backoff_max + probe_backoff_initial must not exceed the judge's idle retention, max(60 s, 3 * \
+             silence_after)",
+        ));
+    }
     Ok(())
 }
 
@@ -337,7 +413,16 @@ fn validate_return_relayer_silence_ordering(cfg: &ReturnRelayerSilenceConfig) ->
 ///
 /// A node that replies through SURBs can only tell that a return relayer has died by the lack of
 /// acknowledgments. The detector watches the per-peer totals of the protocol counters on every node
-/// role. It only observes: it logs and counts its verdicts and acts on nothing.
+/// role. With `set_aside` it acts on its verdicts at the replying node: it stops spending SURBs through a
+/// silent peer as a first return relayer, drops the ones it holds, and takes the peer back when it answers again.
+/// Without it, it only reports (shadow mode): it logs and counts its verdicts and acts on nothing.
+///
+/// Two operational facts. After a relayer whose link was cut comes back, it stays set aside until the next probe is
+/// acknowledged, which is up to `probe_backoff_max` away (25 s by default); during that time the SURBs through it that
+/// reach the head of a ring are discarded, and the share a SURB carries goes with it. And with `set_aside` off the
+/// detector observes only, but its verdict rule is the same loaded-gap rule (at least `min_unacked` packets in the
+/// gap, and sending observed in its second half), so its numbers are not comparable with those of builds before the
+/// set-aside step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Validate, smart_default::SmartDefault)]
 #[cfg_attr(
     feature = "serde",
@@ -405,6 +490,73 @@ pub struct ReturnRelayerSilenceConfig {
     #[validate(range(min = 1, max = 100_000))]
     #[cfg_attr(feature = "serde", serde(default = "default_return_relayer_min_unacked"))]
     pub min_unacked: u32,
+
+    /// Whether a peer judged silent is set aside as the first relayer of return paths (see
+    /// [`SurbStore::silence_relayer`](hopr_protocol_hopr::SurbStore::silence_relayer)).
+    ///
+    /// When false the detector stays in shadow mode: it logs and counts and acts on nothing. Defaults to true.
+    #[default(default_return_relayer_set_aside())]
+    #[cfg_attr(feature = "serde", serde(default = "default_return_relayer_set_aside"))]
+    pub set_aside: bool,
+
+    /// How long after a relayer is set aside the first probe ping is queued to it.
+    ///
+    /// A set-aside relayer is spent no SURBs, so it would never be seen answering again; the probe is a ping,
+    /// an ordinary zero-hop packet to it that carries no Session data and spends no SURB, and the relayer's
+    /// acknowledgment of it reinstates it. Every probe doubles the wait up to `probe_backoff_max`; a ping that
+    /// could not be sent is retried at the next tick and does not advance the schedule.
+    /// Between 100 ms and 10 min. Defaults to 2 s.
+    #[default(default_return_relayer_probe_backoff_initial())]
+    #[validate(custom(function = "validate_return_relayer_probe_or_cooldown"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_return_relayer_probe_backoff_initial", with = "humantime_serde")
+    )]
+    pub probe_backoff_initial: Duration,
+
+    /// The longest wait between two probes of a set-aside relayer.
+    ///
+    /// Not shorter than `probe_backoff_initial`, and with `set_aside` on, `2 * probe_backoff_max +
+    /// probe_backoff_initial` must not exceed the judge's idle retention, max(60 s, 3 * `silence_after`). A set-aside
+    /// peer is held by the judge and not dropped as idle, but the probes are also what keep its totals moving: this
+    /// margin lets one probe be skipped and the next still arrive before the retention would have run out. Defaults
+    /// to 25 s.
+    #[default(default_return_relayer_probe_backoff_max())]
+    #[validate(custom(function = "validate_return_relayer_probe_or_cooldown"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_return_relayer_probe_backoff_max", with = "humantime_serde")
+    )]
+    pub probe_backoff_max: Duration,
+
+    /// How long a relayer stays set aside without answering before it is reinstated anyway.
+    ///
+    /// A set-aside ends only when the peer is seen to answer, or here: it bounds the state and the pinging for a
+    /// peer that is gone for good. If it is still dead and still gets traffic, the judge sets it aside again after
+    /// a fresh silence. Every expiry without an answer doubles the lifetime of that peer's next set-aside, up to eight
+    /// times this value, and an answer resets it (expiring un-silences, so SURBs that arrived meanwhile are spent into
+    /// a peer that may still be dead until it is judged again). Not shorter than `probe_backoff_max`, at most 24 h.
+    /// Defaults to 10 min.
+    #[default(default_return_relayer_set_aside_max())]
+    #[validate(custom(function = "validate_return_relayer_set_aside_max"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_return_relayer_set_aside_max", with = "humantime_serde")
+    )]
+    pub set_aside_max: Duration,
+
+    /// How long after a relayer was reinstated because it answered, a new silence verdict on it is not acted on.
+    ///
+    /// A peer that proved alive and is judged silent again within the cooldown is left alone until the cooldown
+    /// has passed, and set aside then if it is still judged silent. It keeps a flapping relayer from being
+    /// purged over and over. Between 100 ms and 10 min. Defaults to 30 s.
+    #[default(default_return_relayer_cooldown())]
+    #[validate(custom(function = "validate_return_relayer_probe_or_cooldown"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_return_relayer_cooldown", with = "humantime_serde")
+    )]
+    pub cooldown: Duration,
 }
 
 /// Complete configuration of the HOPR protocol stack.
@@ -466,7 +618,8 @@ pub struct HoprProtocolConfig {
     #[validate(nested)]
     #[cfg_attr(feature = "serde", serde(default))]
     pub path_planner: crate::path::PathPlannerConfig,
-    /// Detector for next hops that stop acknowledging (shadow mode: observes and reports only).
+    /// Detector for next hops that stop acknowledging, and the set-aside of silent first return relayers that acts on
+    /// its verdicts.
     #[validate(nested)]
     #[cfg_attr(feature = "serde", serde(default))]
     pub return_relayer_silence: ReturnRelayerSilenceConfig,
@@ -2036,6 +2189,111 @@ mod tests {
             ..Default::default()
         };
         assert!(nested.validate().is_err(), "the parent must validate the nested config");
+    }
+
+    #[test]
+    fn return_relayer_set_aside_defaults_and_validation() {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        assert!(cfg.set_aside);
+        assert_eq!(
+            (
+                cfg.probe_backoff_initial,
+                cfg.probe_backoff_max,
+                cfg.cooldown,
+                cfg.set_aside_max
+            ),
+            (
+                Duration::from_secs(2),
+                Duration::from_secs(25),
+                Duration::from_secs(30),
+                Duration::from_secs(600)
+            )
+        );
+
+        let secs = Duration::from_secs;
+        let valid = [
+            // 2 * 29 + 2 = 60 s: exactly the idle retention of 60 s.
+            ReturnRelayerSilenceConfig {
+                probe_backoff_max: secs(29),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                probe_backoff_initial: secs(5),
+                probe_backoff_max: secs(5),
+                ..cfg
+            },
+            // A longer silence_after lengthens the retention (3 * 40 s) and with it the room.
+            ReturnRelayerSilenceConfig {
+                silence_after: secs(40),
+                tick: secs(1),
+                ack_grace: secs(1),
+                probe_backoff_max: secs(59),
+                set_aside_max: secs(3600),
+                ..cfg
+            },
+            // Shadow mode probes nothing, so the cap is not checked against the retention.
+            ReturnRelayerSilenceConfig {
+                set_aside: false,
+                probe_backoff_max: secs(300),
+                ..cfg
+            },
+        ];
+        for cfg in valid {
+            assert!(cfg.validate().is_ok(), "{cfg:?} must validate");
+        }
+        let invalid = [
+            ReturnRelayerSilenceConfig {
+                probe_backoff_initial: secs(26),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                probe_backoff_max: Duration::from_millis(1999),
+                ..cfg
+            },
+            // 2 * 29.001 + 2 > 60 s: no margin of one initial wait.
+            ReturnRelayerSilenceConfig {
+                probe_backoff_max: Duration::from_millis(29_001),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                probe_backoff_initial: Duration::ZERO,
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                cooldown: Duration::ZERO,
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                cooldown: secs(601),
+                ..cfg
+            },
+            // The expiry is not shorter than the longest probe wait, and at most a day.
+            ReturnRelayerSilenceConfig {
+                set_aside_max: secs(24),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                set_aside_max: secs(24 * 3600 + 1),
+                ..cfg
+            },
+        ];
+        for cfg in invalid {
+            assert!(cfg.validate().is_err(), "{cfg:?} must be rejected");
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn return_relayer_set_aside_is_configurable() -> anyhow::Result<()> {
+        let cfg: ReturnRelayerSilenceConfig =
+            serde_saphyr::from_str("set_aside: false\ncooldown: 1m\nprobe_backoff_initial: 500ms\nset_aside_max: 1h\n")
+                .context("a partial block must parse")?;
+        assert!(!cfg.set_aside);
+        assert_eq!(Duration::from_secs(60), cfg.cooldown);
+        assert_eq!(Duration::from_millis(500), cfg.probe_backoff_initial);
+        assert_eq!(DEFAULT_RETURN_RELAYER_PROBE_BACKOFF_MAX, cfg.probe_backoff_max);
+        assert_eq!(Duration::from_secs(3600), cfg.set_aside_max);
+        Ok(())
     }
 
     #[cfg(feature = "serde")]

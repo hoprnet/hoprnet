@@ -101,6 +101,42 @@ pub trait SurbStore {
     /// Defaults to a no-op, for stores that do not track edge validity.
     fn revalidate_relayer(&self, _relayer: &HoprKeyIdent) {}
 
+    /// Sets `relayer` aside as the first hop of return paths because it stopped acknowledging the packets
+    /// this node sends it: stored SURBs through it are dropped now, and no more are spent through it.
+    ///
+    /// The SURBs through `relayer` are removed from every ring, and returned as the counts per pseudonym,
+    /// split into share-bearing and share-less SURBs. They are **not** added to the tally of
+    /// [`take_discarded_surbs`](Self::take_discarded_surbs): the caller books them against the Sessions of
+    /// those pseudonyms, once. SURBs of `relayer` that arrive later are refused at pop time instead, and booked
+    /// through that tally. SURBs with a direct return path are never touched.
+    ///
+    /// The store never lets a SURB through a set-aside relayer, not even to test it: whether it answers again
+    /// is the caller's business, to be found out with traffic that spends no SURB.
+    ///
+    /// Independent of [`invalidate_relayer`](Self::invalidate_relayer): a SURB is usable only if neither
+    /// applies. Defaults to a no-op that purges nothing.
+    fn silence_relayer(&self, relayer: &HoprKeyIdent) -> Vec<(HoprPseudonym, DiscardedSurbs)> {
+        self.mark_relayer_silenced(relayer);
+        self.purge_silenced_relayer(relayer)
+    }
+
+    /// The first half of [`silence_relayer`](Self::silence_relayer): from now on the store refuses the SURBs through
+    /// `relayer` at pop time. Cheap and synchronous, so that a caller that hands the purge to another thread can
+    /// have the relayer refused before the purge is even queued. Defaults to a no-op.
+    fn mark_relayer_silenced(&self, _relayer: &HoprKeyIdent) {}
+
+    /// The second half of [`silence_relayer`](Self::silence_relayer): walks every ring and removes the SURBs through
+    /// `relayer`, returning the counts per pseudonym. It may be slow, and is meant to follow
+    /// [`mark_relayer_silenced`](Self::mark_relayer_silenced). Defaults to a no-op that purges nothing.
+    fn purge_silenced_relayer(&self, _relayer: &HoprKeyIdent) -> Vec<(HoprPseudonym, DiscardedSurbs)> {
+        Vec::new()
+    }
+
+    /// Reverts [`SurbStore::silence_relayer`]: SURBs through `relayer` are spent again. Does not touch
+    /// [`invalidate_relayer`](Self::invalidate_relayer): a relayer whose channel is closed stays unusable. Defaults to
+    /// a no-op.
+    fn unsilence_relayer(&self, _relayer: &HoprKeyIdent) {}
+
     /// Current SURB-batch generation to stamp into SURBs minted for `pseudonym`.
     ///
     /// Used by the sending side at mint time. The value is written into every SURB of the batch so
