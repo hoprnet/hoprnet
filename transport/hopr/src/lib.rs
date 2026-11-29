@@ -1521,7 +1521,7 @@ where
                             protocol::ack_silence::log_event(&event, silence_cfg.set_aside);
                         }
                         // A relayer is set aside only if another first relayer of its stock is answering.
-                        let answering = step.answering_peers(now);
+                        let answering = step.answering_peers();
                         let applied = apply_actions(
                             &actions,
                             now,
