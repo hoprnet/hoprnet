@@ -276,7 +276,7 @@ impl DiscardedSurbs {
     }
 }
 
-/// What [`SurbStore::set_aside_relayer`] did.
+/// What [`SurbStore::set_aside_relayer`](crate::SurbStore::set_aside_relayer) did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetAsideOutcome {
     /// No ring that holds SURBs through the relayer also holds one through a relayer that is answering: the relayer
