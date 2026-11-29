@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,7 +10,7 @@ use hopr_protocol_pix::SsaIndex;
 use moka::notification::RemovalCause;
 use validator::ValidationError;
 
-use crate::{DiscardedSurbs, FoundSurb, SurbInsertOutcome, traits::SurbStore};
+use crate::{DiscardedSurbs, FoundSurb, SetAsideOutcome, SurbInsertOutcome, traits::SurbStore};
 
 /// Lower bound on [`SurbStoreConfig::pseudonyms_lifetime`], enforced by the config validator.
 ///
@@ -1564,6 +1564,52 @@ impl MemorySurbStore {
         }
     }
 
+    /// The single pass of [`SurbStore::set_aside_relayer`]: every ring is looked at under one acquisition of its lock,
+    /// and a ring that is corroborated is purged there and then. Marks the relayer afterwards, only if some ring was.
+    ///
+    /// The mark is written after the rings, so a relayer that is not corroborated is never refused, not even for the
+    /// length of the pass. What a ring that is not corroborated, or that was purged before the mark, receives or
+    /// still holds in between is refused at pop time once the mark is there. A ring that `admit` folds into an
+    /// admitted ring between the quarantine and the admitted pass is missed by both and is refused at pop time too,
+    /// and booked through the tally of the admitted ring, once.
+    fn set_aside(&self, relayer: &HoprKeyIdent, answering: &HashSet<HoprKeyIdent>) -> SetAsideOutcome {
+        let mut purged: HashMap<HoprPseudonym, DiscardedSurbs> = HashMap::new();
+        let (mut stock_rings, mut corroborated_rings) = (0, 0);
+        let mut visit = |pseudonym: &HoprPseudonym, ring: &SurbRingBuffer<HoprSurb>, quarantine: bool| {
+            match ring.purge_if_corroborated(|surb| is_through(surb, relayer), |surb| is_through_any(surb, answering)) {
+                RingScan::NoStock => {}
+                RingScan::Uncorroborated => stock_rings += 1,
+                RingScan::Purged(removed) => {
+                    stock_rings += 1;
+                    corroborated_rings += 1;
+                    if quarantine {
+                        // What left the quarantine is no longer held against its budget.
+                        refund_quarantine_budget(&self.quarantine_budget, removed.total());
+                    }
+                    add_purged(&mut purged, pseudonym, removed);
+                }
+            }
+        };
+        for (pseudonym, admitted) in self.admitted_surbs_per_pseudonym.iter() {
+            visit(&pseudonym, &admitted.ring, false);
+        }
+        for (pseudonym, ring) in self.quarantine_surbs.iter() {
+            visit(&pseudonym, &ring, true);
+        }
+
+        if corroborated_rings == 0 {
+            return SetAsideOutcome::Uncorroborated { stock_rings };
+        }
+        self.mark_silenced(relayer);
+        let (shares, plain) = purged.values().fold((0, 0), |(s, p), d| (s + d.shares, p + d.plain));
+        self.stats.record_silenced(EvictedCache::RingShare, shares as u64);
+        self.stats.record_silenced(EvictedCache::RingPlain, plain as u64);
+        SetAsideOutcome::SetAside {
+            purged: purged.into_iter().collect(),
+            kept_rings: stock_rings - corroborated_rings,
+        }
+    }
+
     /// Whether a stored SURB can still be used to reply: its first relayer must still be payable and
     /// must not be set aside. See [`surb_verdict`](Self::surb_verdict).
     #[cfg(test)]
@@ -2020,6 +2066,11 @@ impl SurbStore for MemorySurbStore {
     }
 
     #[tracing::instrument(skip_all, level = "trace", fields(first_relayer = %relayer))]
+    fn set_aside_relayer(&self, relayer: &HoprKeyIdent, answering: &HashSet<HoprKeyIdent>) -> SetAsideOutcome {
+        self.set_aside(relayer, answering)
+    }
+
+    #[tracing::instrument(skip_all, level = "trace", fields(first_relayer = %relayer))]
     fn unsilence_relayer(&self, relayer: &HoprKeyIdent) {
         let mut set = self.silenced_relayers.write();
         if set.remove(relayer) {
@@ -2075,6 +2126,21 @@ fn add_purged(into: &mut HashMap<HoprPseudonym, DiscardedSurbs>, pseudonym: &Hop
 /// recipient as its "first relayer", which is not a relayer in this sense, and never counts.
 fn is_through(surb: &HoprSurb, relayer: &HoprKeyIdent) -> bool {
     surb.first_relayer == *relayer && surb.additional_data_receiver.proof_of_relay_values().chain_length() != 1
+}
+
+/// Whether `surb`'s return path starts at one of `relayers` (a direct path never does, see [`is_through`]).
+fn is_through_any(surb: &HoprSurb, relayers: &HashSet<HoprKeyIdent>) -> bool {
+    relayers.contains(&surb.first_relayer) && surb.additional_data_receiver.proof_of_relay_values().chain_length() != 1
+}
+
+/// What [`SurbRingBuffer::purge_if_corroborated`] found in a ring.
+enum RingScan {
+    /// No SURB through the relayer.
+    NoStock,
+    /// SURBs through the relayer, and none through an answering relayer: nothing was removed.
+    Uncorroborated,
+    /// SURBs through the relayer and through an answering one: the former were removed.
+    Purged(DiscardedSurbs),
 }
 
 /// Represents a single SURB along with its ID popped from the [`SurbRingBuffer`].
@@ -2622,6 +2688,38 @@ impl<S> SurbRingBuffer<S> {
         DiscardedSurbs {
             shares: before.0 - inner.shares.len(),
             plain: before.1 - inner.plain.len(),
+        }
+    }
+
+    /// Removes the SURBs for which `target` holds if the ring also holds one for which `witness` holds, all under one
+    /// acquisition of the lock, and in one scan unless the ring turns out to be corroborated. Exactly-once against a
+    /// concurrent pop, as [`purge_where`](Self::purge_where). Both predicates run under the lock and must not take any.
+    fn purge_if_corroborated<T, W>(&self, target: T, witness: W) -> RingScan
+    where
+        T: Fn(&S) -> bool,
+        W: Fn(&S) -> bool,
+    {
+        let mut inner = self.inner.lock();
+        let (mut has_target, mut has_witness) = (false, false);
+        for (_, surb) in inner.shares.iter().chain(inner.plain.iter()) {
+            has_target |= target(surb);
+            has_witness = has_witness || witness(surb);
+            if has_target && has_witness {
+                break;
+            }
+        }
+        match (has_target, has_witness) {
+            (false, _) => RingScan::NoStock,
+            (true, false) => RingScan::Uncorroborated,
+            (true, true) => {
+                let before = (inner.shares.len(), inner.plain.len());
+                inner.shares.retain(|(_, surb)| !target(surb));
+                inner.plain.retain(|(_, surb)| !target(surb));
+                RingScan::Purged(DiscardedSurbs {
+                    shares: before.0 - inner.shares.len(),
+                    plain: before.1 - inner.plain.len(),
+                })
+            }
         }
     }
 
@@ -6184,6 +6282,184 @@ mod tests {
         // The direct SURB stays, behind the share-bearing one, and the order of the rest is as it was.
         assert_eq!(vec![4, 2, 5], pop_ids(&store, admitted));
         assert_eq!(vec![13], pop_ids(&store, quarantined));
+        Ok(())
+    }
+
+    fn answering_set(ids: &[HoprKeyIdent]) -> HashSet<HoprKeyIdent> {
+        ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_corroborated_ring_is_purged_with_exact_counts_and_the_relayer_is_marked() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.admit(&pseudonym, 100);
+        store.insert_surbs(
+            pseudonym,
+            vec![
+                ([1u8; 8], surb_share(dead, 1)?),
+                ([2u8; 8], surb_via(alive, TWO_HOP)?),
+                ([3u8; 8], surb_via(dead, TWO_HOP)?),
+                ([4u8; 8], surb_via(dead, DIRECT)?),
+            ],
+        );
+
+        let SetAsideOutcome::SetAside { purged, kept_rings } = store.set_aside_relayer(&dead, &answering_set(&[alive]))
+        else {
+            anyhow::bail!("a corroborated ring must be purged");
+        };
+        assert_eq!(0, kept_rings);
+        assert_eq!(vec![(pseudonym, DiscardedSurbs { shares: 1, plain: 1 })], purged);
+        assert!(store.is_relayer_silenced(&dead));
+        assert_eq!(1, silenced_counts(&store, EvictedCache::RingShare));
+        assert_eq!(1, silenced_counts(&store, EvictedCache::RingPlain));
+        assert_eq!(
+            DiscardedSurbs::default(),
+            store.take_discarded_surbs(&pseudonym),
+            "the caller books a purge, the tally must not"
+        );
+        // The direct SURB through the "dead" id is no relayer's SURB, and stays.
+        assert_eq!(vec![2, 4], pop_ids(&store, pseudonym));
+        Ok(())
+    }
+
+    #[test]
+    fn an_uncorroborated_ring_is_untouched_and_the_relayer_is_not_marked() -> anyhow::Result<()> {
+        let (dead, other, alive) = (
+            HoprKeyIdent::from(1u32),
+            HoprKeyIdent::from(2u32),
+            HoprKeyIdent::from(3u32),
+        );
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.admit(&pseudonym, 100);
+        // `alive` answers but holds no SURB here, `other` holds one and is silent too; a direct SURB through an
+        // answering id is no witness either.
+        store.insert_surbs(
+            pseudonym,
+            vec![
+                ([1u8; 8], surb_share(dead, 1)?),
+                ([2u8; 8], surb_via(other, TWO_HOP)?),
+                ([3u8; 8], surb_via(dead, TWO_HOP)?),
+                ([4u8; 8], surb_via(alive, DIRECT)?),
+            ],
+        );
+
+        assert_eq!(
+            SetAsideOutcome::Uncorroborated { stock_rings: 1 },
+            store.set_aside_relayer(&dead, &answering_set(&[alive]))
+        );
+        assert!(!store.is_relayer_silenced(&dead));
+        assert_eq!(0, store.silenced_relayer_count());
+        assert_eq!(Some((1, 3)), store.tier_lens(&pseudonym));
+        assert_eq!(0, silenced_counts(&store, EvictedCache::RingShare));
+        assert_eq!(0, silenced_counts(&store, EvictedCache::RingPlain));
+        assert_eq!(vec![1, 2, 3, 4], pop_ids(&store, pseudonym), "nothing is refused");
+        Ok(())
+    }
+
+    #[test]
+    fn with_two_rings_the_corroborated_one_is_purged_and_the_other_kept_but_refused_at_pop() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let (good, bad) = (HoprPseudonym::random(), HoprPseudonym::random());
+        store.admit(&good, 100);
+        store.admit(&bad, 100);
+        store.insert_surbs(
+            good,
+            vec![
+                ([1u8; 8], surb_via(dead, TWO_HOP)?),
+                ([2u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        store.insert_surbs(
+            bad,
+            vec![([11u8; 8], surb_via(dead, TWO_HOP)?), ([12u8; 8], surb_share(dead, 1)?)],
+        );
+
+        let SetAsideOutcome::SetAside { purged, kept_rings } = store.set_aside_relayer(&dead, &answering_set(&[alive]))
+        else {
+            anyhow::bail!("one ring is corroborated");
+        };
+        assert_eq!(1, kept_rings);
+        assert_eq!(vec![(good, DiscardedSurbs { shares: 0, plain: 1 })], purged);
+        assert!(store.is_relayer_silenced(&dead));
+        assert_eq!(Some((0, 1)), store.tier_lens(&good));
+        assert_eq!(Some((1, 1)), store.tier_lens(&bad), "kept where it is");
+
+        // Refused when they come up, and booked through the tally of the ring.
+        assert!(pop_ids(&store, bad).is_empty());
+        assert_eq!(DiscardedSurbs { shares: 1, plain: 1 }, store.take_discarded_surbs(&bad));
+        assert_eq!(vec![2], pop_ids(&store, good));
+        Ok(())
+    }
+
+    #[test]
+    fn a_relayer_without_stock_is_not_marked() {
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.admit(&pseudonym, 100);
+        assert_eq!(
+            SetAsideOutcome::Uncorroborated { stock_rings: 0 },
+            store.set_aside_relayer(&HoprKeyIdent::from(1u32), &answering_set(&[HoprKeyIdent::from(2u32)]))
+        );
+        assert_eq!(0, store.silenced_relayer_count());
+    }
+
+    #[test]
+    fn a_quarantine_ring_is_corroborated_and_purged_and_its_budget_refunded() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let (silent_only, mixed) = (HoprPseudonym::random(), HoprPseudonym::random());
+        store.insert_surbs(silent_only, vec![([1u8; 8], surb_via(dead, TWO_HOP)?)]);
+        store.insert_surbs(
+            mixed,
+            vec![
+                ([11u8; 8], surb_via(dead, TWO_HOP)?),
+                ([12u8; 8], surb_share(dead, 1)?),
+                ([13u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        assert_eq!(4, store.quarantine_budget.load(Ordering::Relaxed));
+
+        let SetAsideOutcome::SetAside { purged, kept_rings } = store.set_aside_relayer(&dead, &answering_set(&[alive]))
+        else {
+            anyhow::bail!("the mixed ring is corroborated");
+        };
+        assert_eq!(1, kept_rings);
+        assert_eq!(vec![(mixed, DiscardedSurbs { shares: 1, plain: 1 })], purged);
+        assert_eq!(2, store.quarantine_budget.load(Ordering::Relaxed));
+        assert_eq!(Some((0, 1)), store.tier_lens(&silent_only));
+        Ok(())
+    }
+
+    #[test]
+    fn the_counts_returned_equal_what_left_the_rings() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let (admitted, quarantined) = (HoprPseudonym::random(), HoprPseudonym::random());
+        store.admit(&admitted, 100);
+        for (n, pseudonym) in [(0u8, admitted), (10u8, quarantined)] {
+            store.insert_surbs(
+                pseudonym,
+                vec![
+                    ([n + 1; 8], surb_share(dead, 1)?),
+                    ([n + 2; 8], surb_via(alive, TWO_HOP)?),
+                    ([n + 3; 8], surb_via(dead, TWO_HOP)?),
+                    ([n + 4; 8], surb_via(dead, TWO_HOP)?),
+                ],
+            );
+        }
+        let held_before = store.surbs_held();
+        let SetAsideOutcome::SetAside { purged, .. } = store.set_aside_relayer(&dead, &answering_set(&[alive])) else {
+            anyhow::bail!("corroborated");
+        };
+        let counted: usize = purged.iter().map(|(_, d)| d.total()).sum();
+        assert_eq!(6, counted);
+        assert_eq!(held_before - counted, store.surbs_held());
+        let stats = silenced_counts(&store, EvictedCache::RingShare) + silenced_counts(&store, EvictedCache::RingPlain);
+        assert_eq!(counted as u64, stats);
         Ok(())
     }
 

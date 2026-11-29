@@ -1,10 +1,14 @@
 //! Cost of the SURB store's silenced-relayer handling: the linear purge (`mark_relayer_silenced` +
-//! `purge_silenced_relayer`) over every ring, and the per-pop silenced-set check.
+//! `purge_silenced_relayer`) over every ring, the one-pass `set_aside_relayer` (corroborated and not), and the per-pop
+//! silenced-set check.
 //!
 //! SURBs are real [`HoprSurb`] values assembled from their wire layout (as the store's own test fixtures do),
 //! with two-hop return paths, spread evenly over `k` distinct first relayers, half of them carrying a PIX share.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use hopr_api::types::{
@@ -13,7 +17,7 @@ use hopr_api::types::{
     primitive::prelude::BytesRepresentable,
 };
 use hopr_crypto_packet::{prelude::*, sphinx::prelude::SphinxHeaderSpec};
-use hopr_protocol_hopr::{MemorySurbStore, SurbStore, SurbStoreConfig};
+use hopr_protocol_hopr::{MemorySurbStore, SetAsideOutcome, SurbStore, SurbStoreConfig};
 
 const TWO_HOP: u8 = 2;
 /// Pops per measured iteration of the `pop_*` scenarios.
@@ -121,6 +125,30 @@ fn purge_bench(c: &mut Criterion) {
             eprintln!("{label}: purged {purged} of {total} SURBs");
         }
         group.sample_size(samples);
+        // `set_aside_relayer`, one pass: corroborated (relayer 2 answers, so the SURBs of relayer 1 are purged) and
+        // uncorroborated (nobody who holds SURBs answers: every ring is scanned, nothing is removed or marked).
+        {
+            let (store, _) = build_store(sessions, n, k, &t);
+            let none = HashSet::from([HoprKeyIdent::from(9_999u32)]);
+            let relayer = HoprKeyIdent::from(1u32);
+            let outcome = store.set_aside_relayer(&relayer, &none);
+            assert_eq!(SetAsideOutcome::Uncorroborated { stock_rings: sessions }, outcome);
+            assert_eq!(0, store.silenced_relayer_count());
+            group.bench_function(format!("{label}/set_aside_uncorroborated"), |b| {
+                b.iter(|| store.set_aside_relayer(&relayer, &none))
+            });
+        }
+        group.bench_function(format!("{label}/set_aside_corroborated"), |b| {
+            b.iter_batched(
+                || build_store(sessions, n, k, &t),
+                |(store, pseudonyms)| {
+                    let answering = HashSet::from([HoprKeyIdent::from(2u32)]);
+                    let outcome = store.set_aside_relayer(&HoprKeyIdent::from(1u32), &answering);
+                    (outcome, store, pseudonyms)
+                },
+                BatchSize::PerIteration,
+            )
+        });
         group.bench_function(label, |b| {
             b.iter_batched(
                 || build_store(sessions, n, k, &t),

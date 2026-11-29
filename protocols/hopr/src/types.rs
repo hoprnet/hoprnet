@@ -276,6 +276,23 @@ impl DiscardedSurbs {
     }
 }
 
+/// What [`SurbStore::set_aside_relayer`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetAsideOutcome {
+    /// No ring that holds SURBs through the relayer also holds one through a relayer that is answering: the relayer
+    /// is not marked and nothing was removed.
+    Uncorroborated {
+        /// How many rings (admitted and quarantine) hold SURBs through the relayer; zero if it has none at all.
+        stock_rings: usize,
+    },
+    /// The relayer is marked silenced. Its SURBs were removed from the corroborated rings and are counted here per
+    /// pseudonym; in the other rings, `kept_rings` of them, they stay and are refused at pop time.
+    SetAside {
+        purged: Vec<(HoprPseudonym, DiscardedSurbs)>,
+        kept_rings: usize,
+    },
+}
+
 /// Determines the result of how an acknowledgement was resolved.
 #[derive(Debug, strum::EnumTryAs)]
 pub enum ResolvedAcknowledgement {

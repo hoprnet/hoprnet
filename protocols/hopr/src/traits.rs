@@ -1,10 +1,15 @@
+use std::collections::HashSet;
+
 use bytes::Bytes;
 use hopr_api::types::{crypto::prelude::*, internal::prelude::*};
 use hopr_crypto_packet::prelude::*;
 
 pub use crate::{
     errors::IncomingPacketError,
-    types::{DiscardedSurbs, FoundSurb, IncomingPacket, OutgoingPacket, ResolvedAcknowledgement, SurbInsertOutcome},
+    types::{
+        DiscardedSurbs, FoundSurb, IncomingPacket, OutgoingPacket, ResolvedAcknowledgement, SetAsideOutcome,
+        SurbInsertOutcome,
+    },
 };
 
 /// A trait defining the operations required to store and retrieve SURBs (Single Use Reply Blocks) and their reply
@@ -130,6 +135,25 @@ pub trait SurbStore {
     /// [`mark_relayer_silenced`](Self::mark_relayer_silenced). Defaults to a no-op that purges nothing.
     fn purge_silenced_relayer(&self, _relayer: &HoprKeyIdent) -> Vec<(HoprPseudonym, DiscardedSurbs)> {
         Vec::new()
+    }
+
+    /// Sets `relayer` aside as the first hop of return paths, if another first relayer of the same stock is
+    /// answering (`answering`), in one pass over the rings.
+    ///
+    /// A ring that holds SURBs through `relayer` is *corroborated* when it also holds at least one through a relayer
+    /// in `answering`. Purging only helps when healthy SURBs remain to be spent instead; when every first relayer
+    /// of a stock is silent, it gains nothing and costs the stock.
+    /// * No corroborated ring (also when `relayer` has no SURB at all): nothing changes, `relayer` is not marked, and
+    ///   the outcome is [`SetAsideOutcome::Uncorroborated`].
+    /// * Otherwise `relayer` is marked silenced (its SURBs are refused at pop time in every ring) and its SURBs are
+    ///   removed from the corroborated rings and counted per pseudonym as [`silence_relayer`](Self::silence_relayer)
+    ///   does. In the other rings they stay, and are refused when they come up.
+    ///
+    /// The mark follows the pass: a relayer that is not corroborated must not be refused, not even for a moment, so
+    /// the refusal starts once the pass is done. Defaults to "uncorroborated": a store that cannot tell sets nothing
+    /// aside.
+    fn set_aside_relayer(&self, _relayer: &HoprKeyIdent, _answering: &HashSet<HoprKeyIdent>) -> SetAsideOutcome {
+        SetAsideOutcome::Uncorroborated { stock_rings: 0 }
     }
 
     /// Reverts [`SurbStore::silence_relayer`]: SURBs through `relayer` are spent again. Does not touch
