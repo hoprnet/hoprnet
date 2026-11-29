@@ -483,6 +483,22 @@ impl AckSilenceJudge {
         self.peers.get(peer).is_some_and(|s| s.acked_now)
     }
 
+    /// How recent an answer must be for a peer to count as *fresh*: `ack_grace` plus half a tick.
+    fn fresh_window(&self) -> Duration {
+        self.cfg.ack_grace + self.cfg.tick / 2
+    }
+
+    /// The peers that are fresh at the tick last observed: an answer seen at that tick, or at most `ack_grace` plus
+    /// half a tick before it. The notion the judge's own corroboration uses (see the module doc), at the same
+    /// instant; empty before the first tick and at a tick that was blind (nobody is fresh then).
+    pub fn fresh_peers(&self) -> impl Iterator<Item = &OffchainPublicKey> {
+        let (now, window) = (self.last_tick, self.fresh_window());
+        self.peers
+            .iter()
+            .filter(move |(_, state)| now.is_some_and(|now| state.is_fresh(now, window)))
+            .map(|(peer, _)| peer)
+    }
+
     /// Whether the peer is currently judged silent.
     pub fn is_silent(&self, peer: &OffchainPublicKey) -> bool {
         self.peers.get(peer).is_some_and(|s| s.silent_since.is_some())
@@ -564,7 +580,7 @@ impl AckSilenceJudge {
 
         // Fresh means an answer at this tick, or within the grace plus half a tick: the half tick
         // keeps a tick that comes a little late from turning a healthy peer stale.
-        let fresh_window = cfg.ack_grace + cfg.tick / 2;
+        let fresh_window = self.fresh_window();
         let step = interval.unwrap_or_default();
         let fresh = self.peers.values().filter(|s| s.is_fresh(now, fresh_window)).count();
 
@@ -800,6 +816,36 @@ mod tests {
             .filter(|(_, e)| matches!(e, AckSilenceEvent::BecameSilent { .. }))
             .map(|(at, e)| (*at, e))
             .collect()
+    }
+
+    #[test]
+    fn the_fresh_peers_are_those_that_answered_within_the_grace_and_half_a_tick_of_the_last_tick() {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        let window = cfg.ack_grace + cfg.tick / 2;
+        let mut sim = Sim::new(3);
+        assert_eq!(0, sim.judge.fresh_peers().count(), "before the first tick");
+        // Peers 0 and 1 answer for one second; then peer 0 stops. Peer 2 never has any traffic.
+        sim.run(ms(1000), &[10, 10, 0], &[true, true, false]);
+        let (a, b) = (sim.peer(0), sim.peer(1));
+        assert_eq!(
+            HashSet::from([a, b]),
+            sim.judge.fresh_peers().copied().collect::<HashSet<_>>()
+        );
+
+        // The answers of peer 0 were last seen at 1000 ms: fresh while that is at most `window` old.
+        let mut at = ms(1000);
+        loop {
+            at += TICK;
+            sim.run(at, &[10, 10, 0], &[false, true, false]);
+            let age = at - ms(1000);
+            let is_fresh = sim.judge.fresh_peers().any(|p| *p == a);
+            assert_eq!(age <= window, is_fresh, "at age {age:?}, window {window:?}");
+            assert!(sim.judge.fresh_peers().any(|p| *p == b));
+            assert_eq!(1 + usize::from(is_fresh), sim.judge.fresh_peers().count());
+            if !is_fresh {
+                break;
+            }
+        }
     }
 
     #[test]

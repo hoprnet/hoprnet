@@ -181,6 +181,12 @@ lazy_static::lazy_static! {
             "Probe pings sent to next hops that are set aside for silence, to see whether they acknowledge again",
         )
         .unwrap();
+    static ref METRIC_ACK_SILENCE_UNCORROBORATED: hopr_api::types::telemetry::SimpleCounter =
+        hopr_api::types::telemetry::SimpleCounter::new(
+            "hopr_ack_silence_uncorroborated_total",
+            "Next hops judged silent but not set aside, because no other first return relayer of their SURB stock was answering (once per waiting episode)",
+        )
+        .unwrap();
     static ref METRIC_ACK_SILENT_PEERS: hopr_api::types::telemetry::SimpleGauge =
         hopr_api::types::telemetry::SimpleGauge::new(
             "hopr_ack_silence_silent_peers",
@@ -1489,6 +1495,7 @@ where
                 lazy_static::initialize(&METRIC_ACK_SILENCE_VERDICTS);
                 lazy_static::initialize(&METRIC_ACK_SILENT_PEERS);
                 lazy_static::initialize(&METRIC_ACK_SILENCE_PROBES);
+                lazy_static::initialize(&METRIC_ACK_SILENCE_UNCORROBORATED);
             }
             processes.insert(
                 HoprTransportProcess::AckSilence,
@@ -1513,11 +1520,14 @@ where
                             }
                             protocol::ack_silence::log_event(&event, silence_cfg.set_aside);
                         }
+                        // A relayer is set aside only if another first relayer of its stock is answering.
+                        let answering = step.answering_peers(now);
                         let applied = apply_actions(
                             &actions,
                             now,
                             &silence_store,
                             |peer| silence_chain.key_id_mapper_ref().map_key_to_id(peer),
+                            &answering,
                             &mut silenced_ids,
                             |pseudonym, count| silence_smgr.book_evicted_surbs(pseudonym, count),
                             |peer| {
@@ -1530,7 +1540,11 @@ where
                             },
                         )
                         .await;
-                        step.applied(&applied, now);
+                        let _episodes = step.applied(&applied, now);
+                        #[cfg(all(feature = "telemetry", not(test)))]
+                        for _ in 0.._episodes {
+                            METRIC_ACK_SILENCE_UNCORROBORATED.increment();
+                        }
                         #[cfg(all(feature = "telemetry", not(test)))]
                         METRIC_ACK_SILENT_PEERS.set(step.judge().silent_count() as f64);
                     }
