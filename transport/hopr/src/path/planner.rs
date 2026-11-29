@@ -1346,6 +1346,18 @@ where
         Ok(drawn)
     }
 
+    /// The function return-path resolution asks, after each attempt, how many SURBs the store discarded for a
+    /// pseudonym since it was last asked (see [`resolve_routing_stage_with_context`](super::resolve)). It is
+    /// the one place that wires the store's [`take_discarded_surbs`](SurbStore::take_discarded_surbs) to the
+    /// resolution stage, so the node and its tests cannot disagree about it.
+    pub(crate) fn discarded_surbs_taker(&self) -> impl Fn(&HoprPseudonym) -> u64 + Clone + use<Surb, R, S>
+    where
+        Surb: Clone,
+    {
+        let surb_store = self.surb_store.clone();
+        move |pseudonym| surb_store.take_discarded_surbs(pseudonym).total() as u64
+    }
+
     /// Resolve a [`DestinationRouting`] to a [`ResolvedTransportRouting`].
     ///
     /// Returns the resolved routing and, for `Return` variants, the number of remaining SURBs.
@@ -3938,6 +3950,130 @@ mod tests {
         );
         assert_eq!(1, resolved.iter().filter(|(_, _, succeeded)| !succeeded).count());
         assert_eq!(3, resolved.len(), "the planner reports resolves only, no searches");
+        Ok(())
+    }
+
+    /// A SURB assembled from its wire layout (which the parser does not validate): the store reads only the
+    /// first relayer and the chain length, so that is all the fixture sets.
+    fn surb_via(first_relayer: HoprKeyIdent, chain_length: u8) -> anyhow::Result<HoprSurb> {
+        use hopr_crypto_packet::sphinx::prelude::SphinxHeaderSpec;
+
+        let mut bytes = vec![0u8; HoprSurb::SIZE];
+        let key_id_size = HoprSphinxHeaderSpec::KEY_ID_SIZE.get();
+        bytes[..key_id_size].copy_from_slice(first_relayer.as_ref());
+        bytes[HoprSurb::SIZE - HoprSphinxHeaderSpec::SURB_RECEIVER_DATA_SIZE] = chain_length;
+        let surb = HoprSurb::try_from(bytes.as_slice())?;
+        assert_eq!(first_relayer, surb.first_relayer, "fixture: wrong first relayer");
+        assert_eq!(
+            chain_length,
+            surb.additional_data_receiver.proof_of_relay_values().chain_length(),
+            "fixture: wrong chain length"
+        );
+        Ok(surb)
+    }
+
+    /// The production wiring, end to end: the real store behind the real planner, asked through the very
+    /// function the node hands to return-path resolution. Two pseudonyms, each with its own evictions counter
+    /// attached the way a Session attaches it, must each be booked exactly the SURBs the store discarded for
+    /// them, for a packet that finds a SURB and for one that starves.
+    #[tokio::test]
+    async fn resolution_should_book_each_pseudonyms_discards_on_its_own_counter() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use hopr_api::types::internal::{prelude::HoprPseudonym, routing::SurbMatcher};
+        use hopr_protocol_app::prelude::{ApplicationData, ApplicationDataOut, SurbRefund, Tag};
+
+        let me = pubkey(&SECRET_ME);
+        let a = pubkey(&SECRET_A);
+        let dest = pubkey(&SECRET_DEST);
+        let cfg = small_config();
+        let selector = HoprGraphPathSelector::new(
+            me,
+            ChannelGraph::new(me),
+            cfg.max_cached_paths,
+            cfg.edge_penalty,
+            cfg.min_ack_rate,
+            cfg.min_paths_anonymity_floor,
+        );
+        let chain_api = TestChainApi::new(me, me_addr(), vec![(a, a_addr()), (dest, dest_addr())]);
+        let planner = PathPlanner::new(
+            me,
+            hopr_protocol_hopr::MemorySurbStore::default(),
+            chain_api,
+            selector,
+            small_config(),
+        );
+
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let (served, starved) = (HoprPseudonym::random(), HoprPseudonym::random());
+        // `served` holds two SURBs through the dead relayer ahead of a healthy one; `starved` holds three
+        // and nothing else.
+        for (pseudonym, ids, healthy) in [(served, 1u8..=2, true), (starved, 11u8..=13, false)] {
+            planner.surb_store.admit(&pseudonym, 100);
+            let mut batch = ids
+                .map(|id| Ok(([id; 8], surb_via(dead, 2)?)))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            if healthy {
+                batch.push(([99u8; 8], surb_via(alive, 2)?));
+            }
+            planner.surb_store.insert_surbs(pseudonym, batch);
+        }
+        planner.surb_store.invalidate_relayer(&dead);
+
+        // Built the way `count_return_packet_surb` builds it: one refunds and one evictions counter per Session.
+        fn counters() -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+            (Arc::default(), Arc::default())
+        }
+        let ((served_refunds, served_evicted), (starved_refunds, starved_evicted)) = (counters(), counters());
+        let packet = |refunds: &Arc<AtomicU64>, evicted: &Arc<AtomicU64>| {
+            let mut data = ApplicationDataOut::with_no_packet_info(ApplicationData::new(Tag::from(1234u64), &[0u8])?);
+            data.surb_refund = SurbRefund::to(refunds.clone()).and_book_evictions_to(evicted.clone());
+            anyhow::Ok(data)
+        };
+        // One lookup for `starved` ahead of the stream: it discards all three SURBs and leaves the tally
+        // untaken, so a store or taker that kept one tally for every pseudonym would hand them to `served`,
+        // which resolves first.
+        assert!(planner.surb_store.find_surb(SurbMatcher::Pseudonym(starved)).is_none());
+        let input = futures::stream::iter(vec![
+            (
+                DestinationRouting::Return(SurbMatcher::Pseudonym(served)),
+                packet(&served_refunds, &served_evicted)?,
+            ),
+            (
+                DestinationRouting::Return(SurbMatcher::Pseudonym(starved)),
+                packet(&starved_refunds, &starved_evicted)?,
+            ),
+        ]);
+
+        let planner = Arc::new(planner);
+        let resolver = planner.clone();
+        let emitted = crate::path::resolve::resolve_routing_stage_with_context(
+            input.map(Into::into),
+            move |size_hint, max_surbs, routing| {
+                let resolver = resolver.clone();
+                async move { resolver.resolve_routing(size_hint, max_surbs, routing).await }
+            },
+            planner.discarded_surbs_taker(),
+            0,
+            1,
+            crate::path::resolve::surb_resolution_wait(Some(Duration::ZERO)),
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        assert_eq!(1, emitted.len(), "only the pseudonym with a healthy SURB is served");
+        assert_eq!(
+            2,
+            served_evicted.load(Ordering::Relaxed),
+            "the served packet books its own two"
+        );
+        assert_eq!(0, served_refunds.load(Ordering::Relaxed), "and keeps its SURB");
+        assert_eq!(
+            3,
+            starved_evicted.load(Ordering::Relaxed),
+            "the starved packet books its own three"
+        );
+        assert_eq!(1, starved_refunds.load(Ordering::Relaxed), "and gives its SURB back");
         Ok(())
     }
 }

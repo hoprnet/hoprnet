@@ -1115,6 +1115,7 @@ where
                 let path_planner = path_planner.clone();
                 async move { path_planner.resolve_routing(size_hint, max_surbs, unresolved).await }
             },
+            self.path_planner.discarded_surbs_taker(),
             distress_threshold,
             routing_concurrency,
             crate::path::resolve::surb_resolution_wait(self.cfg.packet.pipeline.surb_resolution_wait),

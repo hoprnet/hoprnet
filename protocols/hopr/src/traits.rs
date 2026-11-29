@@ -4,7 +4,7 @@ use hopr_crypto_packet::prelude::*;
 
 pub use crate::{
     errors::IncomingPacketError,
-    types::{FoundSurb, IncomingPacket, OutgoingPacket, ResolvedAcknowledgement, SurbInsertOutcome},
+    types::{DiscardedSurbs, FoundSurb, IncomingPacket, OutgoingPacket, ResolvedAcknowledgement, SurbInsertOutcome},
 };
 
 /// A trait defining the operations required to store and retrieve SURBs (Single Use Reply Blocks) and their reply
@@ -19,6 +19,18 @@ pub trait SurbStore {
     /// This is used by the replying side when it is about to send a reply packet back
     /// to the sender.
     fn find_surb(&self, matcher: SurbMatcher) -> Option<FoundSurb>;
+
+    /// Takes the count of SURBs that [`find_surb`](Self::find_surb) discarded for `pseudonym` since the last
+    /// call, and resets it.
+    ///
+    /// A pop discards the SURBs it cannot use (see [`invalidate_relayer`](Self::invalidate_relayer)), on a
+    /// miss as well as on a hit, so the count cannot ride on [`FoundSurb`]. The caller asks right after
+    /// `find_surb` and books what it gets, once: a second call returns zero.
+    ///
+    /// Defaults to zero, for stores that discard nothing.
+    fn take_discarded_surbs(&self, _pseudonym: &HoprPseudonym) -> DiscardedSurbs {
+        DiscardedSurbs::default()
+    }
 
     /// Stores the `surbs` and associates them with the given [`pseudonym`](HoprPseudonym).
     ///

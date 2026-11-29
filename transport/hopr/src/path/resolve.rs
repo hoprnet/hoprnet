@@ -81,15 +81,24 @@ pub(crate) fn surb_resolution_wait(configured: Option<std::time::Duration>) -> s
 /// [`DEFAULT_SURB_RESOLUTION_WAIT`] for why that bound has to exist.
 /// A pong is the exception: its SURB came with its ping, so it gets one attempt.
 ///
+/// `take_discarded` is asked, after every attempt on a return route, how many SURBs the store discarded for the
+/// pseudonym since it was last asked (in production
+/// [`SurbStore::take_discarded_surbs`](hopr_protocol_hopr::SurbStore::take_discarded_surbs)). They are booked on the
+/// packet's [`SurbRefund`], if its sender wants them: a pop that discards the SURBs it cannot use may find no SURB
+/// at all, and no resolved route would then carry the news back. Asking after the attempt, and not only after a
+/// success, is what lets the packet that times out book them, and the zero a later ask returns is what keeps each
+/// from being booked twice.
+///
 /// Ordering is deliberate: out-of-order delivery to the entry's reassembler makes the sequencer
 /// discard frames that arrive after `frame_timeout`. Forward routes are resolved concurrently in a
 /// [`buffered`](futures::StreamExt::buffered) stage that keeps submission order. A return route may
 /// wait for a SURB, and `buffered` withholds completed futures behind an unfinished one, so return
 /// routes are resolved after that stage, one at a time per pseudonym (see [`resolve_per_pseudonym`]):
 /// a packet that waits is overtaken by packets of other pseudonyms, never by one of its own.
-pub(crate) fn resolve_routing_stage_with_context<St, F, Fut>(
+pub(crate) fn resolve_routing_stage_with_context<St, F, Fut, D>(
     input: St,
     resolve: F,
+    take_discarded: D,
     distress_threshold: usize,
     concurrency: usize,
     surb_wait: std::time::Duration,
@@ -98,6 +107,7 @@ where
     St: Stream<Item = crate::trace_context::WithContext<(DestinationRouting, ApplicationDataOut)>>,
     F: Fn(usize, usize, DestinationRouting) -> Fut + Clone,
     Fut: Future<Output = PathResult<(ResolvedTransportRouting<HoprSurb>, Option<usize>, Option<u8>)>>,
+    D: Fn(&HoprPseudonym) -> u64 + Clone,
 {
     let staged = input
         .map(move |message| {
@@ -110,6 +120,7 @@ where
             let span = if request_span.is_disabled() { span } else { request_span };
             let output_span = span.clone();
             let resolve = resolve.clone();
+            let take_discarded = take_discarded.clone();
             // Only a return route can wait for a SURB, and that wait must not run in the ordered stage.
             let returns_to = match &unresolved {
                 DestinationRouting::Return(matcher) => Some((matcher.pseudonym(), data.surb_refund.clone())),
@@ -130,13 +141,21 @@ where
                     trace!(?unresolved, "resolving routing for packet");
                     let pong = matches!(unresolved, DestinationRouting::Return(_))
                         && data.data.application_tag == hopr_protocol_app::prelude::ReservedTag::Ping.into();
-                    match resolve(
+                    let attempt = resolve(
                         data.data.total_len(),
                         data.estimate_surbs_with_msg(),
                         unresolved.clone(),
                     )
-                    .await
+                    .await;
+                    // The attempt may have discarded SURBs on its way to the one it took, or to none: book
+                    // them now, before the packet is resolved or dropped. A packet whose sender has no use
+                    // for them leaves them where they are, for one that has.
+                    if let DestinationRouting::Return(matcher) = &unresolved
+                        && data.surb_refund.books_evictions()
                     {
+                        data.surb_refund.book_evicted(take_discarded(&matcher.pseudonym()));
+                    }
+                    match attempt {
                         Ok((resolved, rem_surbs, generation)) => {
                             // Set the SURB distress/out-of-SURBs flag if applicable.
                             // These flags are translated into HOPR protocol packet signals and are
@@ -342,6 +361,7 @@ where
     resolve_routing_stage_with_context(
         input.map(Into::into),
         resolve,
+        |_| 0,
         distress_threshold,
         concurrency,
         surb_wait,
@@ -415,6 +435,7 @@ mod tests {
                     tracing::debug!("session route resolved");
                     Ok((resolved(), None, None))
                 },
+                |_| 0,
                 TEST_DISTRESS_THRESHOLD,
                 2,
                 TEST_SURB_WAIT,
@@ -863,6 +884,84 @@ mod tests {
             "the dropped pong was not counted, so the drop stays invisible"
         );
 
+        Ok(())
+    }
+
+    /// The SURBs a store discards while a return packet is resolved are booked on that packet's handle, once,
+    /// whether the packet finds a SURB or starves, and only if its sender asked to hear of them.
+    #[test_log::test(tokio::test)]
+    async fn discarded_surbs_should_be_booked_once_for_the_packet_whose_resolution_discarded_them() -> anyhow::Result<()>
+    {
+        // What the store has discarded and nobody has taken yet, as the planner's store keeps it.
+        let pending = Arc::new(AtomicU64::new(0));
+        let (refunds, evicted) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let booking = |marker| {
+            let mut data = packet(marker);
+            data.surb_refund = SurbRefund::to(refunds.clone()).and_book_evictions_to(evicted.clone());
+            data
+        };
+        let (starved, served) = (HoprPseudonym::random(), HoprPseudonym::random());
+        let input = futures::stream::iter(vec![
+            (return_routing(served), booking(0)),
+            (return_routing(starved), booking(1)),
+            // A packet whose sender does not book leaves what its attempt discarded for the next one that does.
+            (return_routing(starved), packet(2)),
+            (return_routing(starved), booking(3)),
+        ]);
+
+        let discards = pending.clone();
+        let take = pending.clone();
+        let emitted = resolve_routing_stage_with_context(
+            input.map(Into::into),
+            move |_size_hint, _max_surbs, routing: DestinationRouting| {
+                let discards = discards.clone();
+                async move {
+                    match &routing {
+                        // This attempt discards three SURBs, then takes a fourth.
+                        DestinationRouting::Return(matcher) if matcher.pseudonym() == served => {
+                            discards.fetch_add(3, Ordering::Relaxed);
+                            Ok((resolved(), Some(5), None))
+                        }
+                        // This one discards two and finds none.
+                        _ => {
+                            discards.fetch_add(2, Ordering::Relaxed);
+                            Err(no_surb(&routing))
+                        }
+                    }
+                }
+            },
+            move |_| take.swap(0, Ordering::Relaxed),
+            TEST_DISTRESS_THRESHOLD,
+            1,
+            surb_resolution_wait(Some(std::time::Duration::ZERO)),
+        )
+        .map(|message| message.value)
+        .collect::<Vec<_>>()
+        .timeout(futures_time::time::Duration::from(TEST_TIMEOUT))
+        .await
+        .map_err(|_| anyhow::anyhow!("the stage stalled"))?;
+
+        assert_eq!(
+            vec![0],
+            emitted.iter().map(|(_, data)| marker_of(data)).collect::<Vec<_>>()
+        );
+        // 3 for the packet that took a SURB, 2 for the first starved packet, and the 2 the unbooking packet's
+        // attempt discarded plus the 2 of the last packet's own: nothing is lost and nothing counted twice.
+        assert_eq!(
+            3 + 2 + 2 + 2,
+            evicted.load(Ordering::Relaxed),
+            "every discard is booked"
+        );
+        assert_eq!(
+            0,
+            pending.load(Ordering::Relaxed),
+            "and none is left to be booked again"
+        );
+        assert_eq!(
+            2,
+            refunds.load(Ordering::Relaxed),
+            "the starved packets that counted give theirs back"
+        );
         Ok(())
     }
 

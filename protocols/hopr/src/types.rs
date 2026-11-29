@@ -254,6 +254,28 @@ pub struct SurbInsertOutcome {
     pub superseded: usize,
 }
 
+/// The SURBs a pop discarded because their return path could no longer be paid for (their first relayer was
+/// invalidated), as taken by `SurbStore::take_discarded_surbs`.
+///
+/// A pop discards rather than skips such a SURB, so it leaves the store without ever being handed out, and the
+/// popping packet may find no SURB at all. Whoever tracks what the store holds (the Exit's flow estimate) has to
+/// learn of these as well, or its level stays above the real one. They are told apart by what they cost, as
+/// [`SurbInsertOutcome::evicted_shares`] is: a discarded share-bearing SURB takes its PIX share with it for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiscardedSurbs {
+    /// Share-bearing SURBs discarded.
+    pub shares: usize,
+    /// Share-less SURBs discarded.
+    pub plain: usize,
+}
+
+impl DiscardedSurbs {
+    /// All SURBs discarded, whatever they carried.
+    pub fn total(&self) -> usize {
+        self.shares + self.plain
+    }
+}
+
 /// Determines the result of how an acknowledgement was resolved.
 #[derive(Debug, strum::EnumTryAs)]
 pub enum ResolvedAcknowledgement {
