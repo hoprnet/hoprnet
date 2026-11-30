@@ -597,14 +597,44 @@ fn alternating_configs(n: usize) -> Vec<TestNodeConfig> {
 }
 
 pub fn build_blokli_client() -> BlokliTestClient<FullStateEmulator> {
-    build_blokli_client_impl(INITIAL_SAFE_TOKEN, MINIMUM_INCOMING_WIN_PROB)
+    build_blokli_client_impl(INITIAL_SAFE_TOKEN, MINIMUM_INCOMING_WIN_PROB, HoprBalance::new_base(1))
 }
 
-fn build_stress_blokli_client() -> BlokliTestClient<FullStateEmulator> {
-    build_blokli_client_impl(STRESS_INITIAL_SAFE_TOKEN, STRESS_WIN_PROB)
+pub fn build_stress_blokli_client() -> BlokliTestClient<FullStateEmulator> {
+    build_blokli_client_impl(STRESS_INITIAL_SAFE_TOKEN, STRESS_WIN_PROB, HoprBalance::new_base(1))
 }
 
-fn build_blokli_client_impl(initial_safe_token: u64, min_win_prob: f64) -> BlokliTestClient<FullStateEmulator> {
+/// Minimum winning probability of the `piz-palu-prod` network (what a production node sends at).
+///
+/// Read from the network's `winning_probability_oracle` (`currentWinProb()` = 62257761247 of
+/// 2^56-1) on Gnosis chain on 2026-11-29. The oracle address is `networks.piz-palu-prod` in
+/// <https://github.com/hoprnet/contracts> `ethereum/bindings/contracts-addresses.json`. The deploy
+/// script's `PRODUCTION_WINNING_PROBABILITY` (0.000004) is only the initial value and is stale.
+pub const PIZ_PALU_PROD_WIN_PROB: f64 = 8.64e-7;
+
+/// Ticket price of the `piz-palu-prod` network, in wxHOPR (2 160 000 000 000 wei).
+///
+/// Read from the network's `ticket_price_oracle` (`currentTicketPrice()`) on 2026-11-29; source as
+/// for [`PIZ_PALU_PROD_WIN_PROB`]. The deploy script's `PRODUCTION_TICKET_PRICE` is stale.
+pub const PIZ_PALU_PROD_TICKET_PRICE: &str = "0.00000216 wxHOPR";
+
+/// Mock chain with the `piz-palu-prod` ticket price and minimum winning probability, and safes
+/// funded for long runs.
+pub fn build_piz_palu_prod_blokli_client() -> BlokliTestClient<FullStateEmulator> {
+    build_blokli_client_impl(
+        STRESS_INITIAL_SAFE_TOKEN,
+        PIZ_PALU_PROD_WIN_PROB,
+        PIZ_PALU_PROD_TICKET_PRICE
+            .parse()
+            .expect("the piz-palu-prod ticket price constant must parse"),
+    )
+}
+
+fn build_blokli_client_impl(
+    initial_safe_token: u64,
+    min_win_prob: f64,
+    ticket_price: HoprBalance,
+) -> BlokliTestClient<FullStateEmulator> {
     BlokliTestStateBuilder::default()
         .with_hopr_network_chain_info("anvil-localhost")
         .with_balances(
@@ -642,7 +672,7 @@ fn build_blokli_client_impl(initial_safe_token: u64, min_win_prob: f64) -> Blokl
             },
         ))
         .with_minimum_win_prob(WinningProbability::try_from(min_win_prob).unwrap())
-        .with_ticket_price(HoprBalance::new_base(1))
+        .with_ticket_price(ticket_price)
         .with_closure_grace_period(Duration::ZERO)
         .build_dynamic_client(Address::default()) // Placeholder module address, to be filled in later
         .with_tx_simulation_delay(Duration::from_millis(100))
@@ -972,7 +1002,60 @@ where
         + Sync
         + 'static,
 {
-    let total_size = 1 + relay_cfgs.len() + 1;
+    let FanInClusterGuard {
+        mut entries,
+        relays,
+        exit,
+        chain_client,
+    } = build_fan_in_cluster(
+        vec![entry_cfg],
+        relay_cfgs,
+        exit_cfg,
+        exit_server,
+        build_blokli_client(),
+    )
+    .await?;
+
+    Ok(RoleClusterGuard {
+        entry: entries.remove(0),
+        relays,
+        exit,
+        chain_client,
+    })
+}
+
+/// A role-typed cluster with several Entries (clients) sharing the same Relays and one Exit.
+///
+/// Models the production shape of many VPN clients saturating one exit.
+pub struct FanInClusterGuard {
+    pub entries: Vec<TestedHopr<()>>,
+    pub relays: Vec<TestedHopr>,
+    pub exit: TestedHopr<()>,
+    pub chain_client: BlokliTestClient<FullStateEmulator>,
+}
+
+/// [`build_role_cluster_with_exit_server`] generalised to `entry_cfgs.len()` Entries.
+///
+/// Node order is entries, relays, exit; the total size is bounded by [`SWARM_N`]. The caller picks
+/// the chain: [`build_stress_blokli_client`] allows low win probabilities and funds the safes for
+/// sustained traffic, where [`build_blokli_client`] does not.
+pub async fn build_fan_in_cluster<Srv>(
+    entry_cfgs: Vec<TestNodeConfig>,
+    relay_cfgs: Vec<TestNodeConfig>,
+    exit_cfg: TestNodeConfig,
+    exit_server: Srv,
+    chain_client: BlokliTestClient<FullStateEmulator>,
+) -> anyhow::Result<FanInClusterGuard>
+where
+    Srv: hopr_api::node::HoprSessionServer<Session = hopr_transport::IncomingSession, Error: std::fmt::Display>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    anyhow::ensure!(!entry_cfgs.is_empty(), "a fan-in cluster needs at least one entry");
+    let n_entries = entry_cfgs.len();
+    let total_size = n_entries + relay_cfgs.len() + 1;
     if !(3..=SWARM_N).contains(&total_size) {
         anyhow::bail!("total cluster size {total_size} must be between 3 and {SWARM_N}");
     }
@@ -985,11 +1068,9 @@ where
         unsafe { std::env::set_var("HOPR_INTERNAL_MIXER_DELAY_RANGE_IN_MS", "20") };
     });
 
-    let chain_client = build_blokli_client();
-
-    // Assign onchain keys: entry = 0, relays = 1..N, exit = N
+    // Assign onchain keys: entries = 0..E, relays = E..N-1, exit = N-1
     let all_cfgs = {
-        let mut cfgs = vec![entry_cfg];
+        let mut cfgs = entry_cfgs;
         cfgs.extend(relay_cfgs);
         cfgs.push(exit_cfg);
         cfgs
@@ -1013,7 +1094,7 @@ where
             let blokli_client = chain_client
                 .clone()
                 .with_mutator(FullStateEmulator::new(safes[i].module_address));
-            let is_entry = i == 0;
+            let is_entry = i < n_entries;
             let is_exit = i == total_size - 1;
             // Cloned per thread rather than moved: only the Exit's branch reads it, but each thread's
             // closure must own something, and the server is `Clone` precisely so a captured session
@@ -1121,7 +1202,8 @@ where
         })
         .collect();
 
-    let mut entry: Option<TestedHopr<()>> = None;
+    // Handles are joined in node-index order, so `entries` keeps the order of `entry_cfgs`.
+    let mut entries: Vec<TestedHopr<()>> = Vec::with_capacity(n_entries);
     let mut relays: Vec<TestedHopr> = Vec::new();
     let mut exit: Option<TestedHopr<()>> = None;
 
@@ -1132,17 +1214,18 @@ where
             .map_err(|e| anyhow::anyhow!("hopr node build failed: {e}"))?;
 
         match thread_result {
-            RoleThreadNode::Entry(n) => entry = Some(n),
+            RoleThreadNode::Entry(n) => entries.push(n),
             RoleThreadNode::Relay(n) => relays.push(n),
             RoleThreadNode::Exit(n) => exit = Some(n),
         }
     }
 
-    let entry = entry.expect("entry should be set");
     let exit = exit.expect("exit should be set");
 
     // Wait for all nodes to reach Running state
-    wait_for_status(&entry, &HoprState::Running).await;
+    for entry in &entries {
+        wait_for_status(entry, &HoprState::Running).await;
+    }
     for relay in &relays {
         wait_for_status(relay, &HoprState::Running).await;
     }
@@ -1152,7 +1235,9 @@ where
     // Probe warmup is only meaningful for relays — Entry/Exit nodes use
     // `drain_incoming_data` for their socket reader which drops probe
     // echo responses, making probe warmup stall indefinitely.
-    wait_for_p2p_connectivity(&entry, total_size).await;
+    for entry in &entries {
+        wait_for_p2p_connectivity(entry, total_size).await;
+    }
     for relay in &relays {
         wait_for_connectivity(relay, total_size).await;
     }
@@ -1160,8 +1245,8 @@ where
 
     info!(total_size, "ROLE CLUSTER STARTED");
 
-    Ok(RoleClusterGuard {
-        entry,
+    Ok(FanInClusterGuard {
+        entries,
         relays,
         exit,
         chain_client,

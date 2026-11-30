@@ -107,6 +107,65 @@ impl hopr_api::node::HoprSessionServer for EchoServer {
     }
 }
 
+/// Exit-side session server that streams bytes back to the client as fast as the session accepts
+/// them, like a VPN exit serving a download.
+///
+/// Each reply byte spends return-path SURBs, so this is the load that saturates an exit when many
+/// clients download at once. Bytes the client sends are drained and discarded.
+#[derive(Debug, Clone)]
+pub struct DownloadServer {
+    /// Reply bytes accepted by the session across every incoming session.
+    pub written_bytes: Arc<AtomicU64>,
+}
+
+impl DownloadServer {
+    pub fn new() -> (Self, Arc<AtomicU64>) {
+        let written_bytes = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                written_bytes: written_bytes.clone(),
+            },
+            written_bytes,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl hopr_api::node::HoprSessionServer for DownloadServer {
+    type Error = HoprLibError;
+    type Session = IncomingSession;
+
+    async fn process(&self, session: IncomingSession) -> Result<(), HoprLibError> {
+        const CHUNK: usize = 32 * 1024;
+        let written = self.written_bytes.clone();
+        let (r, w) = session.session.split();
+
+        tokio::spawn(async move {
+            let mut r = r.compat();
+            let mut sink = vec![0u8; 8192];
+            while matches!(r.read(&mut sink).await, Ok(n) if n > 0) {}
+        });
+
+        tokio::spawn(async move {
+            let mut w = w.compat_write();
+            let chunk = vec![0x5a_u8; CHUNK];
+            loop {
+                if let Err(error) = w.write_all(&chunk).await {
+                    tracing::debug!(?error, "download server write error");
+                    break;
+                }
+                written.fetch_add(CHUNK as u64, Ordering::Relaxed);
+                if let Err(error) = w.flush().await {
+                    tracing::debug!(?error, "download server flush error");
+                    break;
+                }
+            }
+        });
+
+        Ok(())
+    }
+}
+
 /// A [`hopr_api::node::HoprSessionServer`] that captures the first incoming [`IncomingSession`]
 /// into a shared `Arc<Mutex<Option<IncomingSession>>>` for test access.
 ///
