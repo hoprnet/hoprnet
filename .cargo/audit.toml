@@ -27,6 +27,7 @@ ignore = [
   "RUSTSEC-2026-0249", # `smartstring` unmaintained, requires `opentelemetry-prometheus-text-exporter` > 0.3.0
   "RUSTSEC-2026-0542", # `humantime` unmaintained, pulled by humantime-serde 1.1.1 (via hopr-transport-session); no maintained replacement wired up yet
   "RUSTSEC-2026-0543", # `chrono` unmaintained, pulled by the alloy signer stack; migration is tracked separately
+  "RUSTSEC-2026-0620", # `curve25519-dalek` 4.1.3 AVX-512 backend bug, pulled by ed25519-dalek 2.2.0 via libp2p-identity; only >=5.1.0 is fixed, so this needs a libp2p-identity bump (5.x is already updated)
   "RUSTSEC-2026-0387", # `crypto-bigint` 0.5.5 timing variability, pulled by elliptic-curve 0.13.8 -> k256 0.13.4 (alloy's signer stack); fix needs elliptic-curve 0.14.x / k256 0.14.x, needs an alloy bump
 ]
 informational_warnings = ["unmaintained"]
