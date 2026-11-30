@@ -16,6 +16,9 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SegmentRequest<const C: usize>(pub(super) BTreeMap<FrameId, SeqNum>);
 
+/// Size of a single segment retransmission request entry.
+const SEGMENT_ENTRY_SIZE: usize = size_of::<FrameId>() + size_of::<SeqNum>();
+
 /// Bitmap of segments missing in a frame.
 ///
 /// Represented by `u8`, it can cover up to 8 segments per frame.
@@ -24,7 +27,7 @@ pub type MissingSegmentsBitmap = BitArr!(for 1, in SeqNum, Msb0);
 
 impl<const C: usize> SegmentRequest<C> {
     /// Size of a single segment retransmission request entry.
-    pub const ENTRY_SIZE: usize = size_of::<FrameId>() + size_of::<SeqNum>();
+    pub const ENTRY_SIZE: usize = SEGMENT_ENTRY_SIZE;
     /// Maximum number of segment retransmission entries.
     pub const MAX_ENTRIES: usize = Self::SIZE / Self::ENTRY_SIZE;
     /// Maximum number of missing segments per frame.
@@ -84,7 +87,9 @@ impl<const C: usize> TryFrom<&[u8]> for SegmentRequest<C> {
         if value.len() == Self::SIZE {
             let mut ret = Self::default();
             for (frame_id, missing) in value
-                .chunks_exact(Self::ENTRY_SIZE)
+                .as_chunks::<{ SEGMENT_ENTRY_SIZE }>()
+                .0
+                .iter()
                 .map(|c| c.split_at(size_of::<FrameId>()))
             {
                 let frame_id = FrameId::from_be_bytes(frame_id.try_into().map_err(|_| SessionError::ParseError)?);
@@ -213,10 +218,12 @@ impl<'a, const C: usize> TryFrom<&'a [u8]> for FrameAcknowledgements<C> {
     fn try_from(value: &'a [u8]) -> Result<Self, Self::Error> {
         if value.len() == Self::SIZE {
             Ok(Self(
-                // chunks_exact discards the remainder bytes
+                // as_chunks discards the remainder bytes
                 value
-                    .chunks_exact(size_of::<FrameId>())
-                    .map(|v| FrameId::from_be_bytes(v.try_into().unwrap()))
+                    .as_chunks::<{ size_of::<FrameId>() }>()
+                    .0
+                    .iter()
+                    .map(|v| FrameId::from_be_bytes(*v))
                     .filter(|f| *f > 0)
                     .collect(),
             ))
