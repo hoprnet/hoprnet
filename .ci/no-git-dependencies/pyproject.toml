@@ -2,7 +2,7 @@
 name = "no-git-dependencies-check"
 version = "0.1.0"
 description = "Checks Cargo.toml files for disallowed git-based dependencies"
-requires-python = ">=3.15.2"
+requires-python = ">=3.14.7"
 dependencies = ["tomli>=2.5.0; python_version < '3.11'"]
 
 [tool.uv]

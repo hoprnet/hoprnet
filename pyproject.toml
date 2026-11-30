@@ -3,7 +3,7 @@ name = "hoprnet"
 version = "3.0.0"
 description = "HOPR network"
 readme = "README.md"
-requires-python = ">=3.15.2,<3.16"
+requires-python = ">=3.14.7,<3.15"
 dependencies = ["sdk-localcluster", "sdk-api"]
 
 [tool.uv]
