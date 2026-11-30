@@ -184,6 +184,8 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> TryFrom<PacketMessage<
             return Err(GeneralError::ParseError("HoprPacketMessage.num_surbs not valid".into()).into());
         }
 
+        // `as_chunks` needs a const generic argument, which cannot depend on the generics `S` and `H`
+        #[allow(clippy::chunks_exact_to_as_chunks)]
         let surbs = data[1..1 + surb_end]
             .chunks_exact(SURB::<S, H>::SIZE)
             .map(SURB::<S, H>::try_from)
@@ -642,6 +644,9 @@ mod tests {
     /// change that stops checking, which on a cofactor-8 curve is a real hazard rather than a
     /// hypothetical one.
     ///
+    /// `SsaPartCommitment::decode_commitment` decodes unchecked, so there `is_torsion_free` is the
+    /// acting check, and the first assertion below pins it.
+    ///
     /// On secp256k1 the cofactor is 1, no such point exists, and the case is vacuous.
     #[cfg(all(feature = "pix-bjj", not(feature = "pix-secp256k1")))]
     #[test]
@@ -668,6 +673,10 @@ mod tests {
         );
 
         let repr = hopr_protocol_pix::GroupEncoding::to_bytes(&PixGroup::<HoprPixSpec>::from(order_two));
+        assert!(
+            hopr_protocol_pix::SsaPartCommitment::<HoprPixSpec>::decode_commitment(&repr).is_err(),
+            "a small-order point must not decode as a coefficient commitment"
+        );
         assert!(
             HoprPixGroupElement(repr).try_into_pix_group().is_err(),
             "a small-order point must not parse into a pix group element"
