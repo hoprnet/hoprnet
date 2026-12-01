@@ -1904,6 +1904,41 @@ impl MemorySurbStore {
     }
 }
 
+impl MemorySurbStore {
+    /// The usability test of a pop: counts into `silenced` what the ring's own marks refuse.
+    fn pop_test<'a>(
+        &'a self,
+        silenced: &'a std::cell::Cell<DiscardedSurbs>,
+    ) -> impl Fn(&HoprSurbId, &HoprSurb, bool) -> bool + 'a {
+        move |_, surb, ring_refuses| match self.surb_verdict(surb, ring_refuses) {
+            SurbVerdict::Usable => true,
+            SurbVerdict::Invalidated => false,
+            SurbVerdict::Silenced => {
+                let mut tally = silenced.get();
+                if surb.ssa_index().is_some() {
+                    tally.shares += 1;
+                } else {
+                    tally.plain += 1;
+                }
+                silenced.set(tally);
+                false
+            }
+        }
+    }
+
+    /// Books what a pop discarded into the eviction stats, `silenced` of it by cause.
+    fn record_pop_discards(&self, discarded: DiscardedSurbs, silenced: DiscardedSurbs) {
+        self.stats
+            .record_discarded(EvictedCache::RingShare, (discarded.shares - silenced.shares) as u64);
+        self.stats
+            .record_discarded(EvictedCache::RingPlain, (discarded.plain - silenced.plain) as u64);
+        self.stats
+            .record_silenced(EvictedCache::RingShare, silenced.shares as u64);
+        self.stats
+            .record_silenced(EvictedCache::RingPlain, silenced.plain as u64);
+    }
+}
+
 impl Default for MemorySurbStore {
     fn default() -> Self {
         Self::new(SurbStoreConfig::default())
@@ -1940,32 +1975,8 @@ impl SurbStore for MemorySurbStore {
             SurbMatcher::Pseudonym(_) => {
                 // Told apart by cause for the eviction stats; the tally the Session books from counts both alike.
                 let silenced = std::cell::Cell::new(DiscardedSurbs::default());
-                let (popped, discarded) =
-                    surbs_for_pseudonym.pop_next_valid_counting(|_, surb, ring_refuses| {
-                        match self.surb_verdict(surb, ring_refuses) {
-                            SurbVerdict::Usable => true,
-                            SurbVerdict::Invalidated => false,
-                            SurbVerdict::Silenced => {
-                                let mut tally = silenced.get();
-                                if surb.ssa_index().is_some() {
-                                    tally.shares += 1;
-                                } else {
-                                    tally.plain += 1;
-                                }
-                                silenced.set(tally);
-                                false
-                            }
-                        }
-                    });
-                let silenced = silenced.get();
-                self.stats
-                    .record_discarded(EvictedCache::RingShare, (discarded.shares - silenced.shares) as u64);
-                self.stats
-                    .record_discarded(EvictedCache::RingPlain, (discarded.plain - silenced.plain) as u64);
-                self.stats
-                    .record_silenced(EvictedCache::RingShare, silenced.shares as u64);
-                self.stats
-                    .record_silenced(EvictedCache::RingPlain, silenced.plain as u64);
+                let (popped, discarded) = surbs_for_pseudonym.pop_next_valid_counting(self.pop_test(&silenced));
+                self.record_pop_discards(discarded, silenced.get());
                 surbs_for_pseudonym.add_unbooked_discards(discarded);
                 if is_quarantine {
                     self.move_discards_of_admitted_quarantine_pop(&pseudonym, &surbs_for_pseudonym);
@@ -1977,9 +1988,18 @@ impl SurbStore for MemorySurbStore {
             // not search the entire RB.
             // This is because the exact match use-case is suited only for situations
             // when there is a single SURB in the RB.
-            SurbMatcher::Exact(id) => surbs_for_pseudonym
-                .pop_one_if_has_id(&id.surb_id())
-                .map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining)), // = likely 0
+            // A matching head that fails the pseudonym pop's test is discarded and booked, and the pop finds nothing.
+            SurbMatcher::Exact(id) => {
+                let silenced = std::cell::Cell::new(DiscardedSurbs::default());
+                let (popped, discarded) =
+                    surbs_for_pseudonym.pop_one_if_has_id_counting(&id.surb_id(), self.pop_test(&silenced));
+                self.record_pop_discards(discarded, silenced.get());
+                surbs_for_pseudonym.add_unbooked_discards(discarded);
+                if is_quarantine {
+                    self.move_discards_of_admitted_quarantine_pop(&pseudonym, &surbs_for_pseudonym);
+                }
+                popped.map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining)) // = likely 0
+            }
         };
 
         if is_quarantine {
@@ -3290,20 +3310,50 @@ impl<S> SurbRingBuffer<S> {
         (inner.held_shares.len(), inner.held_plain.len())
     }
 
-    /// Pops the next SURB (the one `pop_next_valid` would take first) only if it has the given ID.
-    pub fn pop_one_if_has_id(&self, id: &HoprSurbId) -> Option<PoppedSurb<S>> {
-        let mut inner = self.inner.lock();
-
-        if inner.peek_next().is_some_and(|(surb_id, ..)| surb_id == id) {
-            let (id, surb) = inner.pop_next()?;
-            Some(PoppedSurb {
-                id,
-                surb,
-                remaining: inner.usable_len(),
-            })
-        } else {
-            None
+    /// Pops the next SURB (the one [`pop_next_valid_counting`](Self::pop_next_valid_counting) would take first) only if
+    /// it has the given ID and `is_valid` accepts it, as there. A matching SURB that fails the
+    /// test is discarded and counted, and nothing is returned.
+    pub fn pop_one_if_has_id_counting<F>(&self, id: &HoprSurbId, is_valid: F) -> (Option<PoppedSurb<S>>, DiscardedSurbs)
+    where
+        F: Fn(&HoprSurbId, &S, bool) -> bool,
+        S: SurbShareInfo,
+    {
+        let popped = {
+            let mut inner = self.inner.lock();
+            if inner.peek_next().is_some_and(|(surb_id, ..)| surb_id == id) {
+                inner.pop_next().map(|(id, surb)| {
+                    let refused = !inner.marks.is_empty()
+                        && surb
+                            .through_relayer()
+                            .is_some_and(|relayer| inner.marks.refuses(&relayer));
+                    (id, surb, inner.usable_len(), refused)
+                })
+            } else {
+                None
+            }
+        };
+        let Some((id, surb, remaining, refused)) = popped else {
+            return (None, DiscardedSurbs::default());
+        };
+        if is_valid(&id, &surb, refused) {
+            return (Some(PoppedSurb { id, surb, remaining }), DiscardedSurbs::default());
         }
+        let mut discarded = DiscardedSurbs::default();
+        if surb.ssa_index().is_some() {
+            discarded.shares += 1;
+        } else {
+            discarded.plain += 1;
+        }
+        (None, discarded)
+    }
+
+    /// Pops the next SURB as [`pop_one_if_has_id_counting`](Self::pop_one_if_has_id_counting) does, accepting any.
+    #[cfg(test)]
+    pub fn pop_one_if_has_id(&self, id: &HoprSurbId) -> Option<PoppedSurb<S>>
+    where
+        S: SurbShareInfo,
+    {
+        self.pop_one_if_has_id_counting(id, |_, _, _| true).0
     }
 }
 
@@ -6764,6 +6814,10 @@ mod tests {
         store.stats.state.lock().counts[cache as usize].silenced
     }
 
+    fn discarded_counts(store: &MemorySurbStore, cache: EvictedCache) -> u64 {
+        store.stats.state.lock().counts[cache as usize].discarded
+    }
+
     #[test]
     fn silencing_should_purge_every_ring_and_tier_with_exact_counts_and_keep_the_rest_in_order() -> anyhow::Result<()> {
         let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
@@ -6857,6 +6911,83 @@ mod tests {
         );
         // The direct SURB through the "dead" id is no relayer's SURB, and stays.
         assert_eq!(vec![2, 4], pop_ids(&store, pseudonym));
+        Ok(())
+    }
+
+    fn exact(pseudonym: HoprPseudonym, id: u8) -> SurbMatcher {
+        SurbMatcher::Exact(HoprSenderId::from_pseudonym_and_id(&pseudonym, [id; 8]))
+    }
+
+    #[test]
+    fn an_exact_pop_refuses_what_a_pseudonym_pop_refuses() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.admit(&pseudonym, 100);
+        store.insert_surbs(
+            pseudonym,
+            vec![
+                ([1u8; 8], surb_via(dead, TWO_HOP)?),
+                ([2u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        store.set_aside_relayer(&dead, &answering_set(&[alive]));
+        store.insert_surbs(pseudonym, vec![([3u8; 8], surb_via(dead, TWO_HOP)?)]);
+        // The refused SURB is the head once the older one is gone.
+        assert_eq!(
+            [2u8; 8],
+            store
+                .find_surb(SurbMatcher::Pseudonym(pseudonym))
+                .context("the SURB through the witness")?
+                .sender_id
+                .surb_id()
+        );
+
+        let (silenced, discarded) = (
+            silenced_counts(&store, EvictedCache::RingPlain),
+            discarded_counts(&store, EvictedCache::RingPlain),
+        );
+        assert!(
+            store.find_surb(exact(pseudonym, 3)).is_none(),
+            "a refused head is not handed out"
+        );
+        assert_eq!(
+            DiscardedSurbs { shares: 0, plain: 1 },
+            store.take_discarded_surbs(&pseudonym)
+        );
+        assert_eq!(silenced + 1, silenced_counts(&store, EvictedCache::RingPlain));
+        assert_eq!(
+            discarded,
+            discarded_counts(&store, EvictedCache::RingPlain),
+            "booked once, as silenced"
+        );
+
+        // An invalidated head.
+        store.insert_surbs(
+            pseudonym,
+            vec![([4u8; 8], surb_via(HoprKeyIdent::from(3u32), TWO_HOP)?)],
+        );
+        store.invalidate_relayer(&HoprKeyIdent::from(3u32));
+        let (silenced, discarded) = (
+            silenced_counts(&store, EvictedCache::RingPlain),
+            discarded_counts(&store, EvictedCache::RingPlain),
+        );
+        assert!(store.find_surb(exact(pseudonym, 4)).is_none());
+        assert_eq!(
+            DiscardedSurbs { shares: 0, plain: 1 },
+            store.take_discarded_surbs(&pseudonym)
+        );
+        assert_eq!(discarded + 1, discarded_counts(&store, EvictedCache::RingPlain));
+        assert_eq!(
+            silenced,
+            silenced_counts(&store, EvictedCache::RingPlain),
+            "booked once, as discarded"
+        );
+
+        // A usable head is handed out.
+        store.insert_surbs(pseudonym, vec![([5u8; 8], surb_via(alive, TWO_HOP)?)]);
+        assert!(store.find_surb(exact(pseudonym, 5)).is_some());
+        assert_eq!(DiscardedSurbs::default(), store.take_discarded_surbs(&pseudonym));
         Ok(())
     }
 
