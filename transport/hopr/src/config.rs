@@ -2233,6 +2233,17 @@ mod tests {
                 ..cfg
             },
             ReturnRelayerSilenceConfig { min_unacked: 0, ..cfg },
+            ReturnRelayerSilenceConfig {
+                hold: MAX_RETURN_RELAYER_HOLD + Duration::from_millis(1),
+                ..cfg
+            },
+            // Not shorter than `hold` (the other bounds are met: backoff 5 s, set-aside 10 s).
+            ReturnRelayerSilenceConfig {
+                hold: Duration::from_secs(10),
+                set_aside_max: Duration::from_secs(10),
+                probe_backoff_max: Duration::from_secs(5),
+                ..cfg
+            },
             // 1100 samples per peer.
             ReturnRelayerSilenceConfig {
                 tick: Duration::from_millis(10),
@@ -2244,12 +2255,124 @@ mod tests {
         for cfg in invalid {
             assert!(cfg.validate().is_err(), "{cfg:?} must be rejected");
         }
+        assert_eq!(Duration::from_secs(10), cfg.hold, "the hold defaults to 10 s");
+        for hold in [Duration::ZERO, MAX_RETURN_RELAYER_HOLD] {
+            assert!(
+                ReturnRelayerSilenceConfig { hold, ..cfg }.validate().is_ok(),
+                "a hold of {hold:?} is allowed"
+            );
+        }
 
         let nested = HoprProtocolConfig {
             return_relayer_silence: ReturnRelayerSilenceConfig { min_unacked: 0, ..cfg },
             ..Default::default()
         };
         assert!(nested.validate().is_err(), "the parent must validate the nested config");
+    }
+
+    #[test]
+    fn return_relayer_set_aside_defaults_and_validation() {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        assert!(cfg.set_aside);
+        assert_eq!(
+            (
+                cfg.probe_backoff_initial,
+                cfg.probe_backoff_max,
+                cfg.cooldown,
+                cfg.set_aside_max
+            ),
+            (
+                Duration::from_secs(2),
+                Duration::from_secs(25),
+                Duration::from_secs(30),
+                Duration::from_secs(600)
+            )
+        );
+
+        let secs = Duration::from_secs;
+        let valid = [
+            // 2 * 29 + 2 = 60 s: exactly the idle retention of 60 s.
+            ReturnRelayerSilenceConfig {
+                probe_backoff_max: secs(29),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                probe_backoff_initial: secs(5),
+                probe_backoff_max: secs(5),
+                ..cfg
+            },
+            // A longer silence_after lengthens the retention (3 * 40 s) and with it the room.
+            ReturnRelayerSilenceConfig {
+                silence_after: secs(40),
+                tick: secs(1),
+                ack_grace: secs(1),
+                probe_backoff_max: secs(59),
+                set_aside_max: secs(3600),
+                ..cfg
+            },
+            // Shadow mode probes nothing, so the cap is not checked against the retention.
+            ReturnRelayerSilenceConfig {
+                set_aside: false,
+                probe_backoff_max: secs(300),
+                ..cfg
+            },
+        ];
+        for cfg in valid {
+            assert!(cfg.validate().is_ok(), "{cfg:?} must validate");
+        }
+        let invalid = [
+            ReturnRelayerSilenceConfig {
+                probe_backoff_initial: secs(26),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                probe_backoff_max: Duration::from_millis(1999),
+                ..cfg
+            },
+            // 2 * 29.001 + 2 > 60 s: no margin of one initial wait.
+            ReturnRelayerSilenceConfig {
+                probe_backoff_max: Duration::from_millis(29_001),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                probe_backoff_initial: Duration::ZERO,
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                cooldown: Duration::ZERO,
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                cooldown: secs(601),
+                ..cfg
+            },
+            // The expiry is not shorter than the longest probe wait, and at most a day.
+            ReturnRelayerSilenceConfig {
+                set_aside_max: secs(24),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
+                set_aside_max: secs(24 * 3600 + 1),
+                ..cfg
+            },
+        ];
+        for cfg in invalid {
+            assert!(cfg.validate().is_err(), "{cfg:?} must be rejected");
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn return_relayer_set_aside_is_configurable() -> anyhow::Result<()> {
+        let cfg: ReturnRelayerSilenceConfig =
+            serde_saphyr::from_str("set_aside: false\ncooldown: 1m\nprobe_backoff_initial: 500ms\nset_aside_max: 1h\n")
+                .context("a partial block must parse")?;
+        assert!(!cfg.set_aside);
+        assert_eq!(Duration::from_secs(60), cfg.cooldown);
+        assert_eq!(Duration::from_millis(500), cfg.probe_backoff_initial);
+        assert_eq!(DEFAULT_RETURN_RELAYER_PROBE_BACKOFF_MAX, cfg.probe_backoff_max);
+        assert_eq!(Duration::from_secs(3600), cfg.set_aside_max);
+        Ok(())
     }
 
     #[cfg(feature = "serde")]

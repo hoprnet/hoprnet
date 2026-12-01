@@ -905,6 +905,36 @@ mod tests {
     }
 
     #[test]
+    fn the_fresh_peers_are_those_that_answered_within_the_grace_and_half_a_tick_of_the_last_tick() {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        let window = cfg.ack_grace + cfg.tick / 2;
+        let mut sim = Sim::new(3);
+        assert_eq!(0, sim.judge.fresh_peers().count(), "before the first tick");
+        // Peers 0 and 1 answer for one second; then peer 0 stops. Peer 2 never has any traffic.
+        sim.run(ms(1000), &[10, 10, 0], &[true, true, false]);
+        let (a, b) = (sim.peer(0), sim.peer(1));
+        assert_eq!(
+            HashSet::from([a, b]),
+            sim.judge.fresh_peers().copied().collect::<HashSet<_>>()
+        );
+
+        // The answers of peer 0 were last seen at 1000 ms: fresh while that is at most `window` old.
+        let mut at = ms(1000);
+        loop {
+            at += TICK;
+            sim.run(at, &[10, 10, 0], &[false, true, false]);
+            let age = at - ms(1000);
+            let is_fresh = sim.judge.fresh_peers().any(|p| *p == a);
+            assert_eq!(age <= window, is_fresh, "at age {age:?}, window {window:?}");
+            assert!(sim.judge.fresh_peers().any(|p| *p == b));
+            assert_eq!(1 + usize::from(is_fresh), sim.judge.fresh_peers().count());
+            if !is_fresh {
+                break;
+            }
+        }
+    }
+
+    #[test]
     fn a_peer_that_stops_acking_is_judged_after_the_silence_and_not_before() {
         let mut sim = Sim::new(2);
         let events = sim.run(ms(10_000), &[10, 10], &[false, true]);

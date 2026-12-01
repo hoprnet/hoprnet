@@ -2504,6 +2504,7 @@ mod tests {
         let admission = StoreSurbAdmission {
             store: MemorySurbStore::new(SurbStoreConfig::default()),
             round_trips: Default::default(),
+            sets_relayers_aside: false,
         };
         let pseudonym: super::SessionId = HoprPseudonym::random();
         let before = admission.store.current_generation(&pseudonym);
@@ -2531,6 +2532,7 @@ mod tests {
         let admission = StoreSurbAdmission {
             store: MemorySurbStore::new(SurbStoreConfig::default()),
             round_trips: Default::default(),
+            sets_relayers_aside: false,
         };
         let pseudonym: super::SessionId = HoprPseudonym::random();
 
@@ -2600,6 +2602,7 @@ mod tests {
                 ..Default::default()
             }),
             round_trips: Default::default(),
+            sets_relayers_aside: false,
         };
         let pseudonym: super::SessionId = HoprPseudonym::random();
 

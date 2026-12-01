@@ -2372,6 +2372,73 @@ mod tests {
         Ok(())
     }
 
+    /// A set-aside notice survives the wire for one relayer and for two, in the order given, and costs the size of
+    /// any keep-alive. Beside a figure flag the figure owns the field and the notice reads as none.
+    #[test]
+    fn a_set_aside_notice_round_trips_with_its_relayers() -> anyhow::Result<()> {
+        type Protocol = StartProtocol<i32, String, u8, Box<[u8]>, Box<[u8]>, MinimalDeposit>;
+
+        let plain = KeepAliveMessage::from(10_i32);
+        for (first, second, expected) in [
+            (7_u32, 7_u32, [7_u32, 7_u32]),
+            (0xdead_beef, 1, [0xdead_beef, 1]),
+            (0, u32::MAX, [0, u32::MAX]),
+        ] {
+            let notice = KeepAliveMessage::set_aside_notice(10_i32, first, second);
+            assert_eq!(
+                plain.max_surbs()?,
+                notice.max_surbs()?,
+                "the flag lives in a byte already sent"
+            );
+            let (tag, encoded) = Protocol::KeepAlive(notice.clone()).encode()?;
+            match Protocol::decode(tag, &encoded)? {
+                StartProtocol::KeepAlive(decoded) => {
+                    assert_eq!(notice, decoded);
+                    assert_eq!(Some(expected), decoded.set_aside_relayers());
+                    assert_eq!(KeepAliveFlags::from(KeepAliveFlag::SettingRelayersAside), decoded.flags);
+                }
+                other => anyhow::bail!("expected KeepAlive, got {other:?}"),
+            }
+        }
+
+        assert_eq!(None, plain.set_aside_relayers(), "a plain keep-alive names nobody");
+        Ok(())
+    }
+
+    /// The figure of a balancer keep-alive owns `additional_data`: with the set-aside bit beside it the figure is
+    /// read and no relayer is named. Beside `BalancerState` the bit is the capability mark, and beside `BalancerTarget`
+    /// it is nothing.
+    #[test]
+    fn the_figure_of_a_balancer_keep_alive_wins_over_the_set_aside_bit() -> anyhow::Result<()> {
+        type Protocol = StartProtocol<i32, String, u8, Box<[u8]>, Box<[u8]>, MinimalDeposit>;
+
+        for (figure, capability) in [
+            (KeepAliveFlag::BalancerState, true),
+            (KeepAliveFlag::BalancerTarget, false),
+        ] {
+            let ka = KeepAliveMessage {
+                session_id: 10_i32,
+                flags: figure | KeepAliveFlag::SettingRelayersAside,
+                additional_data: (1_u64 << 32) | 2,
+            };
+            let (tag, encoded) = Protocol::KeepAlive(ka.clone()).encode()?;
+            match Protocol::decode(tag, &encoded)? {
+                StartProtocol::KeepAlive(decoded) => {
+                    assert_eq!(ka, decoded, "the figure is untouched");
+                    assert!(decoded.flags.contains(figure), "the figure flag is kept");
+                    assert_eq!(None, decoded.set_aside_relayers(), "the figure owns the field");
+                    assert_eq!(capability, decoded.shows_set_aside_capability());
+                }
+                other => anyhow::bail!("expected KeepAlive, got {other:?}"),
+            }
+        }
+        assert!(
+            !KeepAliveMessage::set_aside_notice(10_i32, 1, 2).shows_set_aside_capability(),
+            "a notice is not the capability mark"
+        );
+        Ok(())
+    }
+
     /// A keep-alive carrying a flag this build does not know must still decode.
     ///
     /// The flags are the one field of this message that a later protocol version can extend without

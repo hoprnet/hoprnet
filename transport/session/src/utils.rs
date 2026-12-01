@@ -1047,7 +1047,10 @@ mod tests {
             pseudonym,
             tx,
             DestinationRouting::Return(pseudonym.into()),
-            SurbNotificationMode::Level(crate::balancer::AtomicSurbFlowEstimator::default()),
+            SurbNotificationMode::Level {
+                estimator: crate::balancer::AtomicSurbFlowEstimator::default(),
+                set_aside: SetAsideSource::nothing(),
+            },
             state.clone(),
             &controller,
             || true,
@@ -1096,7 +1099,10 @@ mod tests {
             pseudonym,
             tx,
             DestinationRouting::Return(pseudonym.into()),
-            SurbNotificationMode::Level(estimator),
+            SurbNotificationMode::Level {
+                estimator,
+                set_aside: SetAsideSource::nothing(),
+            },
             state,
             &controller,
             || true,
@@ -1118,6 +1124,306 @@ mod tests {
             }
             other => anyhow::bail!("not a keep-alive: {other:?}"),
         }
+        Ok(())
+    }
+
+    fn relayer(key_id: u32, since_ago: Duration) -> SetAsideRelayer {
+        SetAsideRelayer {
+            key_id,
+            since: Instant::now() - since_ago,
+        }
+    }
+
+    /// A relayer is due for 45 s after it was first named and not a moment longer, oldest first.
+    #[test]
+    fn a_relayer_is_due_inside_its_window_only_oldest_first() {
+        let at = Instant::now();
+        let ago = |key_id, by: Duration| SetAsideRelayer { key_id, since: at - by };
+        assert!(set_aside_due_at(Vec::new(), at).is_empty());
+        let due = set_aside_due_at(
+            vec![
+                ago(3, Duration::from_secs(1)),
+                ago(1, SET_ASIDE_NOTICE_WINDOW - Duration::from_millis(1)),
+                ago(2, SET_ASIDE_NOTICE_WINDOW),
+                ago(4, Duration::from_secs(600)),
+                ago(5, Duration::from_secs(10)),
+            ],
+            at,
+        );
+        assert_eq!(vec![1, 5, 3], due.iter().map(|r| r.key_id).collect::<Vec<_>>());
+    }
+
+    fn due_ids(at: Instant, ids: &[u32]) -> Vec<SetAsideRelayer> {
+        ids.iter()
+            .enumerate()
+            .map(|(n, id)| SetAsideRelayer {
+                key_id: *id,
+                since: at - Duration::from_secs(30 - n as u64),
+            })
+            .collect()
+    }
+
+    /// Plays `slots` slots `period` apart against `due`, every message admitted, and returns for each slot the key ids
+    /// the notice named, or `None` for a level report.
+    fn play(due: &[SetAsideRelayer], at: Instant, period: Duration, slots: u32) -> Vec<Option<(u32, u32)>> {
+        let mut schedule = NoticeSchedule::default();
+        (0..slots)
+            .map(|n| {
+                let now = at + period * n;
+                match schedule.notice_at(due, now) {
+                    Some(named) => {
+                        schedule.notice_sent(now);
+                        Some(named)
+                    }
+                    None => {
+                        schedule.report_sent();
+                        None
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// One relayer is named in both halves; the slot after a notice is a report, and at the degraded period of 1 s a
+    /// notice goes every 2 s; more than two relayers rotate, oldest first, so that all are named.
+    #[test]
+    fn notices_are_spaced_and_rotate_through_the_relayers_due() {
+        let at = Instant::now();
+        let schedule = NoticeSchedule::default();
+        assert_eq!(None, schedule.notice_at(&[], at), "nothing due: no notice");
+
+        let one = due_ids(at, &[7]);
+        assert_eq!(
+            vec![Some((7, 7)), None, Some((7, 7)), None, Some((7, 7))],
+            play(&one, at, Duration::from_secs(1), 5),
+            "alternating at the degraded period"
+        );
+
+        let three = due_ids(at, &[10, 20, 30]);
+        let named: Vec<_> = play(&three, at, Duration::from_secs(1), 6)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(vec![(10, 20), (30, 10), (20, 30)], named);
+    }
+
+    /// A notice never takes two slots in a row, whatever the slot period: at the normal 15 s period, and past 2 s
+    /// generally, notices and level reports alternate, so a Session at the keep-alive reserve (which the driver does
+    /// not degrade) keeps its level reports for the whole window.
+    #[test]
+    fn a_notice_never_takes_two_slots_in_a_row_at_any_period() {
+        let at = Instant::now();
+        let one = due_ids(at, &[7]);
+        for period in [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(15),
+            Duration::from_secs(40),
+        ] {
+            let slots = play(&one, at, period, 8);
+            for pair in slots.windows(2) {
+                assert!(
+                    pair[0].is_none() || pair[1].is_none(),
+                    "two notices in a row at {period:?}: {slots:?}"
+                );
+            }
+            assert!(slots[0].is_some(), "the first slot is a notice at {period:?}");
+            assert!(
+                slots.iter().filter(|slot| slot.is_none()).count() >= slots.len() / 2,
+                "at least every other slot is a level report at {period:?}"
+            );
+        }
+    }
+
+    /// The schedule moves only when a message was sent: a notice slot `admit` dropped does not delay the next notice.
+    #[test]
+    fn a_dropped_notice_slot_does_not_delay_the_next_notice() {
+        let at = Instant::now();
+        let one = due_ids(at, &[7]);
+        let schedule = NoticeSchedule::default();
+        assert_eq!(Some((7, 7)), schedule.notice_at(&one, at));
+        // Dropped: nothing is recorded, so the next slot, a second later, is a notice again, not 2 s later.
+        assert_eq!(Some((7, 7)), schedule.notice_at(&one, at + Duration::from_secs(1)));
+
+        let mut schedule = NoticeSchedule::default();
+        schedule.notice_sent(at);
+        assert_eq!(
+            None,
+            schedule.notice_at(&one, at + Duration::from_secs(3)),
+            "after a sent notice: a report"
+        );
+        schedule.report_sent();
+        assert_eq!(Some((7, 7)), schedule.notice_at(&one, at + Duration::from_secs(3)));
+    }
+
+    /// Pins the accepted limit of the rotation: one to four relayers are named within the freshness the Entry believes
+    /// a notice for; six are not, each is unnamed for longer than that.
+    #[test]
+    fn six_relayers_leave_gaps_longer_than_the_entrys_freshness() {
+        let at = Instant::now();
+        let gaps = |ids: &[u32]| -> Duration {
+            let due = due_ids(at, ids);
+            let slots = play(&due, at, Duration::from_secs(1), 60);
+            let mut worst = Duration::ZERO;
+            for id in ids {
+                let times: Vec<u64> = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| slot.is_some_and(|(a, b)| a == *id || b == *id))
+                    .map(|(n, _)| n as u64)
+                    .collect();
+                worst = worst.max(Duration::from_secs(
+                    times.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0),
+                ));
+            }
+            worst
+        };
+        // What an Entry that reads notices believes one for.
+        let fresh = Duration::from_secs(5);
+        for n in 1..=4u32 {
+            let ids: Vec<u32> = (1..=n).collect();
+            assert!(
+                gaps(&ids) <= fresh,
+                "{n} relayers are named without a gap: {:?}",
+                gaps(&ids)
+            );
+        }
+        let six: Vec<u32> = (1..=6).collect();
+        assert!(gaps(&six) > fresh, "six are not: {:?}", gaps(&six));
+    }
+
+    /// The stream sends a notice on the first slot with a relayer due and level reports in between, and a notice
+    /// never carries `BalancerState`, nor a level report the set-aside bit. Reinstated (nothing due) or past the
+    /// window, no notice goes at all.
+    #[tokio::test]
+    async fn the_stream_alternates_notices_and_level_reports_and_stops_at_reinstatement() -> anyhow::Result<()> {
+        async fn run(
+            due: Vec<SetAsideRelayer>,
+            n: usize,
+        ) -> anyhow::Result<Vec<hopr_protocol_start::KeepAliveMessage<SessionId>>> {
+            let (tx, mut sent) = futures::channel::mpsc::unbounded();
+            let controller = RateController::new(50, Duration::from_secs(1));
+            let pseudonym = HoprPseudonym::random();
+            let abort = spawn_keep_alive_stream(
+                pseudonym,
+                tx,
+                DestinationRouting::Return(pseudonym.into()),
+                SurbNotificationMode::Level {
+                    estimator: crate::balancer::AtomicSurbFlowEstimator::default(),
+                    set_aside: SetAsideSource::new(move || due.clone(), || false),
+                },
+                Arc::new(BalancerStateValues::default()),
+                &controller,
+                || true,
+            );
+            let mut messages = Vec::new();
+            for _ in 0..n {
+                let (_, data) = tokio::time::timeout(Duration::from_secs(5), sent.next())
+                    .await
+                    .map_err(|_| anyhow!("no keep-alive arrived"))?
+                    .ok_or_else(|| anyhow!("the stream ended"))?;
+                match HoprStartProtocol::decode(data.data.application_tag, &data.data.plain_text)? {
+                    HoprStartProtocol::KeepAlive(ka) => messages.push(ka),
+                    other => anyhow::bail!("not a keep-alive: {other:?}"),
+                }
+            }
+            abort.abort();
+            Ok(messages)
+        }
+
+        let named = run(
+            vec![
+                relayer(11, Duration::from_secs(10)),
+                relayer(22, Duration::from_secs(5)),
+            ],
+            4,
+        )
+        .await?;
+        assert_eq!(
+            Some([11, 22]),
+            named[0].set_aside_relayers(),
+            "the first slot is a notice"
+        );
+        assert_eq!(
+            hopr_protocol_start::KeepAliveFlags::from(KeepAliveFlag::SettingRelayersAside),
+            named[0].flags
+        );
+        for report in &named[1..] {
+            assert_eq!(
+                hopr_protocol_start::KeepAliveFlags::from(KeepAliveFlag::BalancerState),
+                report.flags,
+                "then level reports"
+            );
+            assert_eq!(None, report.set_aside_relayers());
+        }
+
+        for none in [
+            Vec::new(),
+            vec![relayer(11, SET_ASIDE_NOTICE_WINDOW + Duration::from_secs(1))],
+        ] {
+            let reports = run(none, 3).await?;
+            assert!(
+                reports
+                    .iter()
+                    .all(|r| r.flags == hopr_protocol_start::KeepAliveFlags::from(KeepAliveFlag::BalancerState)),
+                "reinstated or lapsed: only level reports"
+            );
+        }
+        Ok(())
+    }
+
+    /// While the node sets relayers aside, every level report carries `SettingRelayersAside` beside `BalancerState`
+    /// and names nobody: the level is untouched, and it reads as the capability mark, not as a notice.
+    #[tokio::test]
+    async fn level_reports_carry_the_capability_mark_while_the_node_sets_relayers_aside() -> anyhow::Result<()> {
+        let (tx, mut sent) = futures::channel::mpsc::unbounded();
+        let controller = RateController::new(50, Duration::from_secs(1));
+        let pseudonym = HoprPseudonym::random();
+        let capable = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let capable_for_source = capable.clone();
+        let estimator = crate::balancer::AtomicSurbFlowEstimator::default();
+        estimator.produced.store(50, Ordering::Relaxed);
+        let abort = spawn_keep_alive_stream(
+            pseudonym,
+            tx,
+            DestinationRouting::Return(pseudonym.into()),
+            SurbNotificationMode::Level {
+                estimator,
+                set_aside: SetAsideSource::new(Vec::new, move || capable_for_source.load(Ordering::Relaxed)),
+            },
+            Arc::new(BalancerStateValues::default()),
+            &controller,
+            || true,
+        );
+        let mut next = async || -> anyhow::Result<hopr_protocol_start::KeepAliveMessage<SessionId>> {
+            let (_, data) = tokio::time::timeout(Duration::from_secs(5), sent.next())
+                .await
+                .map_err(|_| anyhow!("no keep-alive arrived"))?
+                .ok_or_else(|| anyhow!("the stream ended"))?;
+            match HoprStartProtocol::decode(data.data.application_tag, &data.data.plain_text)? {
+                HoprStartProtocol::KeepAlive(ka) => Ok(ka),
+                other => anyhow::bail!("not a keep-alive: {other:?}"),
+            }
+        };
+
+        let marked = next().await?;
+        assert!(
+            marked.shows_set_aside_capability(),
+            "marked while the node sets relayers aside"
+        );
+        assert_eq!(None, marked.set_aside_relayers(), "and it names nobody");
+        assert_eq!(50, marked.additional_data, "the level is the level");
+
+        capable.store(false, Ordering::Relaxed);
+        let mut plain = false;
+        for _ in 0..4 {
+            if !next().await?.flags.contains(KeepAliveFlag::SettingRelayersAside) {
+                plain = true;
+                break;
+            }
+        }
+        abort.abort();
+        assert!(plain, "no mark once the policy is off");
         Ok(())
     }
 

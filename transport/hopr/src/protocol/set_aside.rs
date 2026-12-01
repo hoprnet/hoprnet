@@ -1485,3 +1485,3367 @@ impl ProbePinger {
         self.pending.len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::atomic::Ordering};
+
+    use anyhow::Context;
+    use hopr_api::types::{
+        crypto::{
+            crypto_traits::Randomizable,
+            prelude::{Keypair, OffchainKeypair},
+        },
+        internal::routing::SurbMatcher,
+    };
+    use hopr_crypto_packet::prelude::HoprSurb;
+    use hopr_protocol_hopr::MemorySurbStore;
+    use hopr_transport_session::AtomicSurbFlowEstimator;
+
+    use super::*;
+    use crate::protocol::ack_silence::LapseReason;
+
+    fn peer() -> OffchainPublicKey {
+        *OffchainKeypair::random().public()
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn silent(peer: OffchainPublicKey) -> AckSilenceEvent {
+        AckSilenceEvent::BecameSilent {
+            peer,
+            sent_in_gap: 16,
+            gap: ms(2000),
+            wall: ms(2000),
+            censored: false,
+            last_ack_age: None,
+        }
+    }
+
+    fn answering(peer: OffchainPublicKey) -> AckSilenceEvent {
+        AckSilenceEvent::AnsweringAgain {
+            peer,
+            silent_for: ms(1000),
+        }
+    }
+
+    fn lapsed(peer: OffchainPublicKey, reason: LapseReason) -> AckSilenceEvent {
+        AckSilenceEvent::VerdictLapsed {
+            peer,
+            silent_for: ms(1000),
+            reason,
+        }
+    }
+
+    const COOLDOWN: Duration = Duration::from_secs(30);
+
+    fn policy() -> SetAsidePolicy {
+        SetAsidePolicy::new(&ReturnRelayerSilenceConfig::default())
+    }
+
+    /// A policy with the hold off: probes follow the doubling back-off from the first (the hold probes every second).
+    fn policy_hold_off() -> SetAsidePolicy {
+        SetAsidePolicy::new(&ReturnRelayerSilenceConfig {
+            hold: Duration::ZERO,
+            ..Default::default()
+        })
+    }
+
+    /// One step of the policy with the judge saying `silent` and `answered` about every peer, and the store
+    /// silencing every peer that is asked to be.
+    fn step(
+        policy: &mut SetAsidePolicy,
+        now: Instant,
+        events: &[AckSilenceEvent],
+        silent: bool,
+        answered: bool,
+    ) -> Vec<SetAsideAction> {
+        let actions = policy.step(now, events, |_| silent, |_| answered, |_| answered);
+        for action in &actions {
+            if let SetAsideAction::SetAside(peer) = action {
+                policy.silenced(peer, now);
+            }
+        }
+        actions
+    }
+
+    /// As [`step`], and every probe asked for goes out.
+    fn step_sending(
+        policy: &mut SetAsidePolicy,
+        now: Instant,
+        events: &[AckSilenceEvent],
+        silent: bool,
+        answered: bool,
+    ) -> Vec<SetAsideAction> {
+        let actions = step(policy, now, events, silent, answered);
+        for action in &actions {
+            if let SetAsideAction::Probe(peer) = action {
+                policy.probe_sent(peer, now);
+            }
+        }
+        actions
+    }
+
+    fn without_probes(actions: Vec<SetAsideAction>) -> Vec<SetAsideAction> {
+        actions
+            .into_iter()
+            .filter(|a| !matches!(a, SetAsideAction::Probe(_)))
+            .collect()
+    }
+
+    fn reinstated(peer: OffchainPublicKey, reason: ReinstateReason, set_aside_for: Duration) -> SetAsideAction {
+        SetAsideAction::Reinstate {
+            peer,
+            reason,
+            set_aside_for,
+        }
+    }
+
+    #[test]
+    fn a_silent_peer_is_set_aside_and_an_answer_reinstates_it() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            step(&mut policy, t0, &[silent(a)], true, false)
+        );
+        assert!(policy.is_set_aside(&a));
+        // The judge reports the answer twice, as an event and as the predicate: one action.
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Answered, ms(1000))],
+            step(&mut policy, t0 + ms(1000), &[answering(a)], true, true)
+        );
+        assert!(!policy.is_set_aside(&a));
+    }
+
+    #[test]
+    fn an_answer_seen_without_a_standing_verdict_reinstates_and_starts_the_cooldown() {
+        let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
+        step(&mut policy, t0, &[silent(a)], true, false);
+        // The verdict lapsed (blind node); the peer is still set aside, and then it answers.
+        assert!(
+            without_probes(step(
+                &mut policy,
+                t0 + ms(500),
+                &[lapsed(a, LapseReason::Blind)],
+                false,
+                false
+            ))
+            .is_empty()
+        );
+        assert!(policy.is_set_aside(&a));
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Answered, ms(3000))],
+            without_probes(step(&mut policy, t0 + ms(3000), &[], false, true))
+        );
+        // The cooldown runs from the answer: a silence 10 s later is deferred.
+        assert_eq!(
+            vec![SetAsideAction::SilentInsideCooldown(a)],
+            step(&mut policy, t0 + ms(13_000), &[silent(a)], true, false)
+        );
+    }
+
+    #[test]
+    fn a_blind_lapse_keeps_the_peer_set_aside_and_the_probes_continue() {
+        let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
+        step_sending(&mut policy, t0, &[silent(a)], true, false);
+        let actions = step_sending(
+            &mut policy,
+            t0 + ms(2000),
+            &[lapsed(a, LapseReason::Blind)],
+            false,
+            false,
+        );
+        assert_eq!(
+            vec![SetAsideAction::Probe(a)],
+            actions,
+            "probe at 2 s, no reinstatement"
+        );
+        assert!(policy.is_set_aside(&a));
+        // The next probe is 4 s after, whatever the judge says in between.
+        assert!(step_sending(&mut policy, t0 + ms(5999), &[], false, false).is_empty());
+        assert_eq!(
+            vec![SetAsideAction::Probe(a)],
+            step_sending(&mut policy, t0 + ms(6000), &[], false, false)
+        );
+    }
+
+    #[test]
+    fn an_idle_drop_keeps_the_peer_set_aside() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        step_sending(&mut policy, t0, &[silent(a)], true, false);
+        let actions = step(
+            &mut policy,
+            t0 + ms(100),
+            &[lapsed(a, LapseReason::IdleDrop)],
+            false,
+            false,
+        );
+        assert!(actions.is_empty());
+        assert!(policy.is_set_aside(&a));
+        assert_eq!(1, policy.set_aside_count());
+    }
+
+    #[test]
+    fn a_set_aside_expires_without_a_cooldown_and_the_probes_stop() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        let max = ReturnRelayerSilenceConfig::default().set_aside_max;
+        step_sending(&mut policy, t0, &[silent(a)], true, false);
+        assert!(policy.is_set_aside(&a));
+        let just_before = step_sending(&mut policy, t0 + max - ms(1), &[], false, false);
+        assert!(
+            just_before.iter().all(|a| matches!(a, SetAsideAction::Probe(_))),
+            "{just_before:?}"
+        );
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Expired, max)],
+            step_sending(&mut policy, t0 + max, &[], false, false),
+            "no probe in the step that expires it"
+        );
+        assert!(step_sending(&mut policy, t0 + max + ms(60_000), &[], false, false).is_empty());
+        // No cooldown: if the judge says it is silent again, it is set aside at once.
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            step(&mut policy, t0 + max + ms(61_000), &[silent(a)], true, false)
+        );
+    }
+
+    #[test]
+    fn an_answer_wins_over_the_expiry_in_the_same_step() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        let max = ReturnRelayerSilenceConfig::default().set_aside_max;
+        step(&mut policy, t0, &[silent(a)], true, false);
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Answered, max)],
+            without_probes(step(&mut policy, t0 + max, &[], false, true))
+        );
+    }
+
+    #[test]
+    fn a_peer_that_answered_and_is_silent_again_inside_the_cooldown_is_not_set_aside_until_it_ends() {
+        let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
+        step(&mut policy, t0, &[silent(a)], true, false);
+        step(&mut policy, t0 + ms(2000), &[answering(a)], false, true);
+
+        // Silent again 10 s after the answer: inside the cooldown.
+        assert_eq!(
+            vec![SetAsideAction::SilentInsideCooldown(a)],
+            step(&mut policy, t0 + ms(12_000), &[silent(a)], true, false)
+        );
+        assert!(!policy.is_set_aside(&a));
+
+        // Still inside it, still silent: nothing.
+        assert!(step(&mut policy, t0 + ms(31_000), &[], true, false).is_empty());
+        // The cooldown ends 30 s after the answer: set aside without a new BecameSilent.
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            step(&mut policy, t0 + ms(32_000), &[], true, false)
+        );
+        assert!(policy.is_set_aside(&a));
+        assert!(
+            without_probes(step(&mut policy, t0 + ms(32_250), &[], true, false)).is_empty(),
+            "once"
+        );
+    }
+
+    /// A relayer that answers once in a while must still be set aside: an answer from a peer that is merely
+    /// deferred clears the deferral and leaves the end of the cooldown where it was.
+    #[test]
+    fn a_relayer_that_acks_once_in_a_while_is_set_aside_when_the_cooldown_ends() {
+        let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
+        let at = |secs: f64| t0 + Duration::from_secs_f64(secs);
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            step(&mut policy, at(0.0), &[silent(a)], true, false)
+        );
+        // t5: it answers a probe and is reinstated; the cooldown runs to t35.
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Answered, Duration::from_secs(5))],
+            step(&mut policy, at(5.0), &[answering(a)], false, true)
+        );
+        // t7.5: silent again, deferred.
+        assert_eq!(
+            vec![SetAsideAction::SilentInsideCooldown(a)],
+            step(&mut policy, at(7.5), &[silent(a)], true, false)
+        );
+        // t25: one ack lifts the verdict: the deferral goes, the cooldown does not restart.
+        assert!(step(&mut policy, at(25.0), &[answering(a)], false, true).is_empty());
+        // t27.5: silent again, deferred again (still inside the first cooldown).
+        assert_eq!(
+            vec![SetAsideAction::SilentInsideCooldown(a)],
+            step(&mut policy, at(27.5), &[silent(a)], true, false)
+        );
+        assert!(step(&mut policy, at(34.75), &[], true, false).is_empty());
+        // t35: the first cooldown is over and the judge still holds it silent.
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            step(&mut policy, at(35.0), &[], true, false)
+        );
+    }
+
+    #[test]
+    fn a_deferred_peer_whose_verdict_lapsed_is_not_set_aside_when_the_cooldown_ends() {
+        let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
+        step(&mut policy, t0, &[silent(a)], true, false);
+        step(&mut policy, t0, &[answering(a)], false, true);
+        step(&mut policy, t0 + ms(5000), &[silent(a)], true, false);
+        step(
+            &mut policy,
+            t0 + ms(6000),
+            &[lapsed(a, LapseReason::Blind)],
+            false,
+            false,
+        );
+        assert!(step(&mut policy, t0 + ms(40_000), &[], true, false).is_empty());
+        assert!(!policy.is_set_aside(&a));
+
+        // And one the judge no longer holds at the end of the cooldown, with no event to say so.
+        let b = peer();
+        step(&mut policy, t0 + ms(41_000), &[silent(b)], true, false);
+        step(&mut policy, t0 + ms(42_000), &[answering(b)], false, true);
+        step(&mut policy, t0 + ms(45_000), &[silent(b)], true, false);
+        assert!(step(&mut policy, t0 + ms(72_000), &[], false, false).is_empty());
+        assert!(!policy.is_set_aside(&b));
+    }
+
+    #[test]
+    fn the_cooldown_boundary_is_exclusive_and_peers_are_independent() {
+        let (mut policy, t0, a, b) = (policy_hold_off(), Instant::now(), peer(), peer());
+        step(&mut policy, t0, &[silent(a)], true, false);
+        step(&mut policy, t0, &[answering(a)], false, true);
+        assert_eq!(
+            vec![SetAsideAction::SilentInsideCooldown(a)],
+            step(&mut policy, t0 + COOLDOWN - ms(1), &[silent(a)], true, false)
+        );
+        assert_eq!(
+            vec![SetAsideAction::SetAside(b)],
+            step(&mut policy, t0 + ms(1), &[silent(b)], true, false)
+        );
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            without_probes(step(&mut policy, t0 + COOLDOWN, &[], true, false)),
+            "at exactly the cooldown it is over"
+        );
+    }
+
+    #[test]
+    fn a_set_aside_peer_is_probed_after_the_first_back_off_then_at_doubling_intervals_up_to_the_cap() {
+        let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            step_sending(&mut policy, t0, &[silent(a)], true, false)
+        );
+
+        assert!(
+            step_sending(&mut policy, t0 + ms(1999), &[], true, false).is_empty(),
+            "nothing before the first back-off"
+        );
+        assert_eq!(
+            vec![SetAsideAction::Probe(a)],
+            step_sending(&mut policy, t0 + ms(2000), &[], true, false)
+        );
+        assert!(
+            step_sending(&mut policy, t0 + ms(2250), &[], true, false).is_empty(),
+            "one probe when due"
+        );
+
+        // The waits after the probes: 4 s, 8 s, 16 s, then the cap of 25 s, which holds.
+        let mut at = ms(2000);
+        for wait in [4000, 8000, 16_000, 25_000, 25_000] {
+            assert!(step_sending(&mut policy, t0 + at + ms(wait - 1), &[], true, false).is_empty());
+            at += ms(wait);
+            assert_eq!(
+                vec![SetAsideAction::Probe(a)],
+                step_sending(&mut policy, t0 + at, &[], true, false),
+                "wait {wait}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_probe_that_could_not_be_sent_is_asked_again_and_the_schedule_does_not_move() {
+        let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
+        step(&mut policy, t0, &[silent(a)], true, false);
+        for tick in 0..4 {
+            assert_eq!(
+                vec![SetAsideAction::Probe(a)],
+                step(&mut policy, t0 + ms(2000 + 250 * tick), &[], true, false),
+                "asked again at every step"
+            );
+        }
+        // It goes out one second late; the next wait is the first doubling, counted from then.
+        policy.probe_sent(&a, t0 + ms(3000));
+        assert!(step(&mut policy, t0 + ms(6999), &[], true, false).is_empty());
+        assert_eq!(
+            vec![SetAsideAction::Probe(a)],
+            step(&mut policy, t0 + ms(7000), &[], true, false)
+        );
+    }
+
+    #[test]
+    fn the_probe_schedule_is_cleared_on_reinstatement_and_starts_afresh_on_a_later_set_aside() {
+        let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
+        step_sending(&mut policy, t0, &[silent(a)], true, false);
+        step_sending(&mut policy, t0 + ms(2000), &[], true, false); // probe, next wait 4 s
+        step_sending(&mut policy, t0 + ms(3000), &[answering(a)], false, true);
+        assert!(
+            step_sending(&mut policy, t0 + ms(60_000), &[], false, false).is_empty(),
+            "no probes for a peer taken back"
+        );
+
+        let t1 = t0 + ms(61_000);
+        step_sending(&mut policy, t1, &[silent(a)], true, false);
+        assert!(step_sending(&mut policy, t1 + ms(1999), &[], true, false).is_empty());
+        assert_eq!(
+            vec![SetAsideAction::Probe(a)],
+            step_sending(&mut policy, t1 + ms(2000), &[], true, false),
+            "a fresh 2 s"
+        );
+    }
+
+    #[test]
+    fn probes_of_several_peers_are_independent() {
+        let (mut policy, t0, a, b) = (policy_hold_off(), Instant::now(), peer(), peer());
+        step_sending(&mut policy, t0, &[silent(a)], true, false);
+        step_sending(&mut policy, t0 + ms(1000), &[silent(b)], true, false);
+        assert_eq!(
+            vec![SetAsideAction::Probe(a)],
+            step_sending(&mut policy, t0 + ms(2000), &[], true, false)
+        );
+        assert_eq!(
+            vec![SetAsideAction::Probe(b)],
+            step_sending(&mut policy, t0 + ms(3000), &[], true, false)
+        );
+    }
+
+    // ---- the wiring from judge events to the store, the pings and the Session level ----
+
+    use hopr_api::chain::HoprKeyIdent;
+    use hopr_protocol_hopr::SurbStore;
+
+    fn surb_via(first_relayer: HoprKeyIdent, chain_length: u8) -> anyhow::Result<HoprSurb> {
+        use hopr_crypto_packet::{HoprSphinxHeaderSpec, sphinx::prelude::SphinxHeaderSpec};
+
+        let mut bytes = vec![0u8; HoprSurb::SIZE];
+        let key_id_size = HoprSphinxHeaderSpec::KEY_ID_SIZE.get();
+        bytes[..key_id_size].copy_from_slice(first_relayer.as_ref());
+        bytes[HoprSurb::SIZE - HoprSphinxHeaderSpec::SURB_RECEIVER_DATA_SIZE] = chain_length;
+        let surb = HoprSurb::try_from(bytes.as_slice())?;
+        assert_eq!(first_relayer, surb.first_relayer, "fixture: wrong first relayer");
+        Ok(surb)
+    }
+
+    /// The ids, in pop order, of what `find_surb` hands out until the pseudonym runs dry.
+    fn pop_ids(store: &MemorySurbStore, pseudonym: HoprPseudonym) -> Vec<u8> {
+        std::iter::from_fn(|| store.find_surb(SurbMatcher::Pseudonym(pseudonym)))
+            .map(|found| found.sender_id.surb_id()[0])
+            .collect()
+    }
+
+    /// As [`surb_via`] (two hops), carrying the PIX share of SSA `ssa_index` (non-zero), as the store's own fixture
+    /// does.
+    fn surb_share(first_relayer: HoprKeyIdent, ssa_index: u32) -> anyhow::Result<HoprSurb> {
+        use hopr_api::types::primitive::prelude::BytesRepresentable;
+        use hopr_crypto_packet::prelude::HoprEncryptedPartialSsaShare;
+
+        let mut bytes = surb_via(first_relayer, 2)?.into_boxed().into_vec();
+        let share_at = HoprSurb::SIZE - 1 - HoprEncryptedPartialSsaShare::SIZE;
+        bytes[share_at..share_at + 4].copy_from_slice(&ssa_index.max(1).to_be_bytes());
+        let surb = HoprSurb::try_from(bytes.as_slice())?;
+        assert!(
+            !surb.additional_data_receiver.encrypted_partial_ssa_share().is_empty(),
+            "fixture: a share"
+        );
+        Ok(surb)
+    }
+
+    /// What the network does in one tick. The other peer (the corroborator) sends 10 packets and has them all
+    /// acknowledged while `alive`; the first peer is sent `dead_sends` and acknowledges `dead_acks`.
+    #[derive(Clone, Copy)]
+    struct Traffic {
+        alive: bool,
+        dead_sends: u64,
+        dead_acks: u64,
+    }
+
+    /// The first peer is dead, and gets traffic only as the tests say, or from probe pings.
+    const WHILE_DEAD: Traffic = Traffic {
+        alive: true,
+        dead_sends: 10,
+        dead_acks: 0,
+    };
+    /// Nothing is sent to the set-aside peer (its SURBs are refused), the others carry on.
+    const SET_ASIDE: Traffic = Traffic {
+        alive: true,
+        dead_sends: 0,
+        dead_acks: 0,
+    };
+    /// The node is idle: no packets to anybody.
+    const IDLE: Traffic = Traffic {
+        alive: false,
+        dead_sends: 0,
+        dead_acks: 0,
+    };
+
+    /// The judge and policy driven tick by tick (250 ms) on explicit instants, against a real store.
+    struct World {
+        step: AckSilenceStep,
+        start: Instant,
+        elapsed: Duration,
+        totals: Vec<(OffchainPublicKey, u64, u64)>,
+        ids: HashMap<OffchainPublicKey, HoprKeyIdent>,
+        store: MemorySurbStore,
+        /// Per pseudonym, the Session's level estimate, as the Session manager keeps it.
+        estimators: HashMap<HoprPseudonym, AtomicSurbFlowEstimator>,
+        pinger: ProbePinger,
+        /// What the manual ping channel received.
+        ping_rx: crossfire::AsyncRx<crossfire::mpsc::Array<(OffchainPublicKey, PingQueryReplier)>>,
+        /// The peers pinged so far, in order.
+        pings: Vec<OffchainPublicKey>,
+        /// Whether the pings the channel holds are taken out each tick.
+        drain_pings: bool,
+        /// How many times the store was told to refuse a peer (and so purged), and when.
+        set_asides: usize,
+        silenced_at: Vec<Duration>,
+        /// The key ids the node can map peers to; a test may take one away or add one later.
+        mapping: HashMap<OffchainPublicKey, HoprKeyIdent>,
+        silenced_ids: SilencedIds,
+        probes_sent: usize,
+        reinstates: Vec<ReinstateReason>,
+        lapses: Vec<LapseReason>,
+        /// Distinguishes the SURBs `fill` stores.
+        surb_seq: u8,
+    }
+
+    impl World {
+        fn new(cfg: ReturnRelayerSilenceConfig) -> Self {
+            Self::with_ping_channel(cfg, 16, true)
+        }
+
+        fn with_ping_channel(cfg: ReturnRelayerSilenceConfig, capacity: usize, drain_pings: bool) -> Self {
+            let totals: Vec<_> = (0..2).map(|_| (peer(), 0, 0)).collect();
+            let ids: HashMap<OffchainPublicKey, HoprKeyIdent> = totals
+                .iter()
+                .enumerate()
+                .map(|(i, (peer, ..))| (*peer, HoprKeyIdent::from(i as u32 + 1)))
+                .collect();
+            let (ping_tx, ping_rx) = crossfire::mpsc::bounded_async::<(OffchainPublicKey, PingQueryReplier)>(capacity);
+            let mut world = Self {
+                pinger: ProbePinger::new(ping_tx, Duration::from_secs(3)),
+                ping_rx,
+                pings: Vec::new(),
+                drain_pings,
+                // The World has no hold. The hold has its own tests below (`Net`).
+                step: AckSilenceStep::new(ReturnRelayerSilenceConfig {
+                    hold: Duration::ZERO,
+                    ..cfg
+                }),
+                start: Instant::now(),
+                elapsed: Duration::ZERO,
+                totals,
+                mapping: ids.clone(),
+                ids,
+                store: MemorySurbStore::default(),
+                estimators: HashMap::new(),
+                set_asides: 0,
+                silenced_at: Vec::new(),
+                silenced_ids: SilencedIds::default(),
+                probes_sent: 0,
+                reinstates: Vec::new(),
+                lapses: Vec::new(),
+                surb_seq: 0,
+            };
+            // Stock for the dead relayer to be set aside from: two SURBs through it and two through the healthy one.
+            world.fill(HoprPseudonym::random(), 2, 2).expect("fixture");
+            world
+        }
+
+        fn dead(&self) -> OffchainPublicKey {
+            self.totals[0].0
+        }
+
+        fn dead_id(&self) -> HoprKeyIdent {
+            self.ids[&self.totals[0].0]
+        }
+
+        fn alive_id(&self) -> HoprKeyIdent {
+            self.ids[&self.totals[1].0]
+        }
+
+        /// Stores SURBs for a Session: `via_dead` through the first peer, `via_alive` through the other.
+        fn fill(&mut self, pseudonym: HoprPseudonym, via_dead: usize, via_alive: usize) -> anyhow::Result<()> {
+            let (dead, alive) = (self.dead_id(), self.alive_id());
+            self.store.admit(&pseudonym, 1000);
+            let first = self.surb_seq;
+            self.surb_seq += (via_dead + via_alive) as u8;
+            let batch = (0..via_dead + via_alive)
+                .map(|n| {
+                    Ok((
+                        [first + n as u8 + 1; 8],
+                        surb_via(if n < via_dead { dead } else { alive }, 2)?,
+                    ))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            self.estimators
+                .entry(pseudonym)
+                .or_default()
+                .produced
+                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            self.store.insert_surbs(pseudonym, batch);
+            Ok(())
+        }
+
+        /// One tick. Applies the actions with the booking the Session manager does, and the ping sink of the
+        /// node: a ping that goes out is one more packet sent to the peer, seen at the next tick.
+        async fn tick(&mut self, traffic: Traffic) -> (Vec<AckSilenceEvent>, Vec<SetAsideAction>) {
+            self.elapsed += ms(250);
+            if traffic.alive {
+                self.totals[1].1 += 10;
+                self.totals[1].2 += 10;
+            }
+            self.totals[0].1 += traffic.dead_sends;
+            self.totals[0].2 += traffic.dead_acks;
+
+            let now = self.start + self.elapsed;
+            let (events, actions) = self.step.tick(now, self.totals.clone());
+            let (ids, estimators) = (self.mapping.clone(), self.estimators.clone());
+            let answering = self.step.answering_peers();
+            let pinger = &mut self.pinger;
+            let applied = apply_actions(
+                &actions,
+                now,
+                &self.store,
+                |peer| ids.get(peer).copied(),
+                &answering,
+                &mut self.silenced_ids,
+                |pseudonym, count| {
+                    estimators.get(pseudonym).is_some_and(|e| {
+                        e.evicted.fetch_add(count, Ordering::Relaxed);
+                        true
+                    })
+                },
+                |peer| pinger.send(peer, now),
+            )
+            .await;
+            self.step.applied(&applied, now);
+            self.probes_sent += applied.probed.len();
+            self.pinger.poll(now);
+            // The pings are packets sent to the peer.
+            for peer in &applied.probed {
+                let i = self.totals.iter().position(|(p, ..)| p == peer).expect("a known peer");
+                self.totals[i].1 += 1;
+            }
+            if self.drain_pings {
+                while let Ok((peer, _replier)) = self.ping_rx.try_recv() {
+                    self.pings.push(peer);
+                }
+            }
+
+            self.set_asides += applied.silenced.len();
+            self.silenced_at.extend(applied.silenced.iter().map(|_| self.elapsed));
+            self.reinstates.extend(actions.iter().filter_map(|a| match a {
+                SetAsideAction::Reinstate { reason, .. } => Some(*reason),
+                _ => None,
+            }));
+            self.lapses.extend(events.iter().filter_map(|e| match e {
+                AckSilenceEvent::VerdictLapsed { reason, .. } => Some(*reason),
+                _ => None,
+            }));
+            (events, actions)
+        }
+
+        /// Ticks with `traffic` until the peer is reinstated (at most 40 s of them); returns how many ticks it took and
+        /// the actions of the tick that did it.
+        async fn tick_until_reinstated(&mut self, traffic: Traffic) -> anyhow::Result<(usize, Vec<SetAsideAction>)> {
+            for n in 1..=160 {
+                let (_, actions) = self.tick(traffic).await;
+                if actions.iter().any(|a| matches!(a, SetAsideAction::Reinstate { .. })) {
+                    return Ok((n, actions));
+                }
+            }
+            anyhow::bail!("the peer was never reinstated")
+        }
+
+        async fn run_until_set_aside(&mut self) -> anyhow::Result<()> {
+            for _ in 0..40 {
+                self.tick(WHILE_DEAD).await;
+                if self.set_asides > 0 {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("the peer was never set aside")
+        }
+
+        /// `SurbFlowEstimator::saturating_diff`, which the session crate does not export: produced and given
+        /// back, less consumed and evicted.
+        fn level(&self, pseudonym: &HoprPseudonym) -> u64 {
+            let e = &self.estimators[pseudonym];
+            let load = |counter: &std::sync::Arc<std::sync::atomic::AtomicU64>| counter.load(Ordering::Relaxed);
+            (load(&e.produced) + load(&e.refunded))
+                .saturating_sub(load(&e.consumed))
+                .saturating_sub(load(&e.evicted))
+        }
+
+        fn held(&self, pseudonym: &HoprPseudonym) -> u64 {
+            self.store
+                .tier_lens(pseudonym)
+                .map(|(s, p)| (s + p) as u64)
+                .unwrap_or(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_relayer_is_purged_and_booked_and_the_level_matches_the_store() -> anyhow::Result<()> {
+        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let (a, b, unknown) = (
+            HoprPseudonym::random(),
+            HoprPseudonym::random(),
+            HoprPseudonym::random(),
+        );
+        world.fill(a, 5, 3)?;
+        world.fill(b, 2, 0)?;
+        // A pseudonym the store holds SURBs for and no Session knows.
+        world.store.admit(&unknown, 100);
+        // It holds a SURB through the healthy relayer as well, so that the purge of the dead one is corroborated
+        // there, and the booking finds no Session to book it against.
+        world.store.insert_surbs(
+            unknown,
+            vec![
+                ([9u8; 8], surb_via(world.dead_id(), 2)?),
+                ([10u8; 8], surb_via(world.alive_id(), 2)?),
+            ],
+        );
+
+        world.run_until_set_aside().await?;
+        assert!(world.store.is_relayer_silenced(&world.dead_id()));
+        assert_eq!(3, world.held(&a));
+        // The ring of `b` holds SURBs through the dead relayer only: nobody there answers, so it is not purged.
+        assert_eq!(2, world.held(&b));
+        assert_eq!(
+            world.held(&a),
+            world.level(&a),
+            "the level the Session reports is what the store holds"
+        );
+        assert_eq!(world.held(&b), world.level(&b));
+        // The purge is booked once: the tally holds nothing for the pops to book again.
+        assert_eq!(0, world.store.take_discarded_surbs(&a).total());
+        assert_eq!(0, world.store.take_discarded_surbs(&b).total());
+
+        // A SURB arriving later is refused at pop and booked through the tally.
+        let (dead, alive) = (world.dead_id(), world.alive_id());
+        world.store.insert_surbs(
+            a,
+            vec![([50u8; 8], surb_via(dead, 2)?), ([51u8; 8], surb_via(alive, 2)?)],
+        );
+        world.estimators[&a].produced.fetch_add(2, Ordering::Relaxed);
+        let found = world
+            .store
+            .find_surb(SurbMatcher::Pseudonym(a))
+            .context("a live SURB remains")?;
+        world.estimators[&a].consumed.fetch_add(1, Ordering::Relaxed);
+        let tally = world.store.take_discarded_surbs(&a).total() as u64;
+        world.estimators[&a].evicted.fetch_add(tally, Ordering::Relaxed);
+        assert_eq!(world.held(&a), world.level(&a));
+        drop(found);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_session_level_falls_by_exactly_the_purged_count() -> anyhow::Result<()> {
+        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        world.fill(pseudonym, 7, 4)?;
+        assert_eq!(11, world.level(&pseudonym));
+        assert_eq!(world.held(&pseudonym), world.level(&pseudonym));
+
+        world.run_until_set_aside().await?;
+        assert_eq!(4, world.level(&pseudonym), "11 produced, 7 purged and booked");
+        assert_eq!(world.held(&pseudonym), world.level(&pseudonym));
+        assert_eq!(7, world.estimators[&pseudonym].evicted.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_answering_relayer_is_reinstated_and_stays_unusable_while_its_channel_is_closed() -> anyhow::Result<()> {
+        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let dead_id = world.dead_id();
+        world.run_until_set_aside().await?;
+        world.store.invalidate_relayer(&dead_id);
+
+        // Its answers are prompt from here on: it is reinstated when the judge counts it as a witness, not at the
+        // first.
+        let answering = Traffic {
+            dead_acks: 1,
+            ..SET_ASIDE
+        };
+        let (_, first) = world.tick(answering).await;
+        assert!(!first.iter().any(|a| matches!(a, SetAsideAction::Reinstate { .. })));
+        let (_, actions) = world.tick_until_reinstated(answering).await?;
+        assert_eq!(
+            1,
+            actions
+                .iter()
+                .filter(|a| matches!(
+                    a,
+                    SetAsideAction::Reinstate {
+                        reason: ReinstateReason::Answered,
+                        ..
+                    }
+                ))
+                .count()
+        );
+        assert!(!world.store.is_relayer_silenced(&dead_id));
+        assert!(
+            world.store.is_relayer_invalidated(&dead_id),
+            "the closed channel stays closed"
+        );
+        Ok(())
+    }
+
+    /// The ping's own acknowledgment is the only signal: after the set-aside nothing is sent to the peer but the
+    /// probe. The acknowledgment of that one packet does not reinstate the peer by itself (a first answer after a
+    /// silence says only that it delivered something sent that long ago): it reinstates it once the judge counts it as
+    /// a witness, `2 * silence_after` later.
+    #[tokio::test]
+    async fn a_set_aside_peer_is_pinged_and_is_reinstated_when_its_answers_make_it_a_witness_not_at_the_first()
+    -> anyhow::Result<()> {
+        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let (dead, dead_id) = (world.dead(), world.dead_id());
+        world.run_until_set_aside().await?;
+        let sent_when_set_aside = world.totals[0].1;
+
+        // 2 s of 250 ms ticks: no ping until the first back-off is over.
+        for _ in 0..7 {
+            world.tick(SET_ASIDE).await;
+            assert!(world.pings.is_empty());
+        }
+        world.tick(SET_ASIDE).await;
+        assert_eq!(vec![dead], world.pings, "one ping, for the right peer, at 2 s");
+        assert_eq!(
+            sent_when_set_aside + 1,
+            world.totals[0].1,
+            "and that is the only packet sent to it since"
+        );
+        assert!(world.store.is_relayer_silenced(&dead_id));
+        assert_eq!(1, world.pinger.pending());
+
+        // The ping is seen as sent; nobody acknowledges it yet.
+        world.tick(SET_ASIDE).await;
+        assert!(world.reinstates.is_empty() && world.store.is_relayer_silenced(&dead_id));
+        // The peer acknowledges exactly that one packet: seen, and not enough.
+        let answering = Traffic {
+            dead_acks: 1000,
+            ..SET_ASIDE
+        };
+        let (_, actions) = world.tick(answering).await;
+        assert!(world.step.judge().answered_now(&dead));
+        assert!(!actions.iter().any(|a| matches!(a, SetAsideAction::Reinstate { .. })));
+        assert!(world.store.is_relayer_silenced(&dead_id));
+        // From then on it answers promptly (probes every second for as long as it takes): reinstated `4 s` after.
+        let (ticks, actions) = world.tick_until_reinstated(answering).await?;
+        assert_eq!(
+            1,
+            actions
+                .iter()
+                .filter(|a| matches!(a, SetAsideAction::Reinstate { .. }))
+                .count(),
+            "one action"
+        );
+        assert!(
+            (15..=17).contains(&(ticks + 1)),
+            "after 2 * silence_after of answers: {ticks}"
+        );
+        assert_eq!(vec![ReinstateReason::Answered], world.reinstates);
+        assert!(!world.store.is_relayer_silenced(&dead_id));
+        Ok(())
+    }
+
+    /// An idle node goes blind every few seconds. The verdict lapses; the set-aside does not, and the pings go on.
+    #[tokio::test]
+    async fn a_blind_node_keeps_the_relayer_set_aside_and_the_purge_is_booked_once() -> anyhow::Result<()> {
+        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let (dead, dead_id) = (world.dead(), world.dead_id());
+        let pseudonym = HoprPseudonym::random();
+        world.fill(pseudonym, 6, 2)?;
+        world.run_until_set_aside().await?;
+        let booked = world.estimators[&pseudonym].evicted.load(Ordering::Relaxed);
+        assert_eq!(6, booked);
+
+        // The node goes idle: nobody is heard for the silence time, the verdict lapses.
+        for _ in 0..24 {
+            world.tick(IDLE).await;
+        }
+        assert_eq!(vec![LapseReason::Blind], world.lapses);
+        assert!(world.reinstates.is_empty(), "a lapse reinstates nobody");
+        assert!(world.store.is_relayer_silenced(&dead_id));
+        assert!(world.step.policy().is_some_and(|p| p.is_set_aside(&dead)));
+        assert!(world.pings.len() >= 2, "the pings go on: {:?}", world.pings.len());
+
+        // Traffic to the others resumes. The relayer stays set aside once; the pass the store repeats as soon as a
+        // witness is back (the one-second rule of the new-witness retry) purges the SURB through it that arrived
+        // meanwhile and books it, so it is not left to be refused and booked at pop.
+        world.store.insert_surbs(
+            pseudonym,
+            vec![
+                ([60u8; 8], surb_via(dead_id, 2)?),
+                ([61u8; 8], surb_via(world.alive_id(), 2)?),
+            ],
+        );
+        for _ in 0..16 {
+            world.tick(SET_ASIDE).await;
+        }
+        assert_eq!(1, world.set_asides, "set aside once, for the whole run");
+        assert!(world.reinstates.is_empty());
+        assert!(world.store.is_relayer_silenced(&dead_id));
+        assert_eq!(
+            booked + 1,
+            world.estimators[&pseudonym].evicted.load(Ordering::Relaxed),
+            "the SURB that arrived is purged and booked once, by the repeated pass"
+        );
+        // Three SURBs through the other relayer are left; the dead relayer's is gone.
+        for _ in 0..3 {
+            let found = world
+                .store
+                .find_surb(SurbMatcher::Pseudonym(pseudonym))
+                .context("a live SURB")?;
+            assert_eq!(
+                world.alive_id(),
+                found.surb.first_relayer,
+                "the dead relayer's SURB is never handed out"
+            );
+        }
+        assert_eq!(
+            0,
+            world.store.take_discarded_surbs(&pseudonym).total(),
+            "nothing to book at pop"
+        );
+
+        // Its answers to the pings reinstate it once it is a witness.
+        let (_, actions) = world
+            .tick_until_reinstated(Traffic {
+                dead_acks: 1,
+                ..SET_ASIDE
+            })
+            .await?;
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SetAsideAction::Reinstate {
+                reason: ReinstateReason::Answered,
+                ..
+            }
+        )));
+        assert!(!world.store.is_relayer_silenced(&dead_id));
+        Ok(())
+    }
+
+    /// With no probe able to go out the peer's totals stand still for longer than the idle retention. The judge
+    /// does not drop a set-aside peer, so a late answer is still seen at the tick it arrives.
+    #[tokio::test]
+    async fn a_set_aside_peer_is_not_dropped_as_idle_and_its_late_answer_is_seen() -> anyhow::Result<()> {
+        // A channel of one that nobody empties: the first ping fills it, the later ones cannot be sent.
+        let mut world = World::with_ping_channel(ReturnRelayerSilenceConfig::default(), 1, false);
+        let (dead, dead_id) = (world.dead(), world.dead_id());
+        world.run_until_set_aside().await?;
+
+        for _ in 0..400 {
+            world.tick(IDLE).await;
+        }
+        assert_eq!(1, world.probes_sent, "only the first ping could go out");
+        assert!(
+            world.lapses.iter().all(|r| *r == LapseReason::Blind),
+            "{:?}",
+            world.lapses
+        );
+        assert_eq!(
+            1,
+            world.step.judge().tracked_peers(),
+            "after 100 s of idle the other peer was dropped, and the set-aside one was not"
+        );
+        assert!(world.step.policy().is_some_and(|p| p.is_set_aside(&dead)));
+
+        // Now the channel is emptied: the probe that was asked for at every tick goes out at the very next.
+        assert!(world.ping_rx.try_recv().is_ok());
+        let before = world.totals[0].1;
+        world.tick(IDLE).await;
+        assert_eq!(
+            before + 1,
+            world.totals[0].1,
+            "the retry is not delayed by the failed attempts"
+        );
+
+        // Its answer, arriving alone after 100 s, is noticed on the spot (and makes the probes fast); the peer is
+        // reinstated once its answers have made it a witness.
+        let answering = Traffic { dead_acks: 1, ..IDLE };
+        world.tick(answering).await;
+        assert!(world.step.judge().answered_now(&dead));
+        assert!(world.reinstates.is_empty());
+        let (_, actions) = world.tick_until_reinstated(answering).await?;
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SetAsideAction::Reinstate {
+                reason: ReinstateReason::Answered,
+                ..
+            }
+        )));
+        assert!(!world.store.is_relayer_silenced(&dead_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_expired_set_aside_is_reinstated_and_the_peer_is_judged_afresh() -> anyhow::Result<()> {
+        let cfg = ReturnRelayerSilenceConfig {
+            set_aside_max: Duration::from_secs(20),
+            ..Default::default()
+        };
+        let mut world = World::new(cfg);
+        let (dead, dead_id) = (world.dead(), world.dead_id());
+        world.run_until_set_aside().await?;
+
+        for _ in 0..79 {
+            world.tick(SET_ASIDE).await;
+        }
+        assert!(world.reinstates.is_empty() && world.store.is_relayer_silenced(&dead_id));
+        world.tick(SET_ASIDE).await;
+        assert_eq!(vec![ReinstateReason::Expired], world.reinstates);
+        assert!(!world.store.is_relayer_silenced(&dead_id));
+        assert!(world.step.policy().is_some_and(|p| !p.is_set_aside(&dead)));
+
+        // Still dead, and it gets traffic again: a fresh silence sets it aside once more (the first one purged the
+        // stock through it, and a relayer with no stock is not set aside, so some arrives).
+        world.fill(HoprPseudonym::random(), 2, 2)?;
+        let mut set_aside_again = false;
+        for _ in 0..40 {
+            let (_, actions) = world.tick(WHILE_DEAD).await;
+            set_aside_again |= actions.iter().any(|a| matches!(a, SetAsideAction::SetAside(_)));
+        }
+        assert!(
+            set_aside_again,
+            "the expired verdict does not stand in the way of a new one"
+        );
+        assert_eq!(2, world.set_asides);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn without_set_aside_the_judge_runs_and_nothing_is_touched() -> anyhow::Result<()> {
+        let mut world = World::new(ReturnRelayerSilenceConfig {
+            set_aside: false,
+            ..Default::default()
+        });
+        let pseudonym = HoprPseudonym::random();
+        world.fill(pseudonym, 4, 1)?;
+        let mut verdicts = 0;
+        for _ in 0..40 {
+            let (events, actions) = world.tick(WHILE_DEAD).await;
+            assert!(actions.is_empty());
+            verdicts += events
+                .iter()
+                .filter(|e| matches!(e, AckSilenceEvent::BecameSilent { .. }))
+                .count();
+        }
+        assert_eq!(1, verdicts, "the verdict is still reached");
+        assert_eq!(0, world.store.silenced_relayer_count());
+        assert_eq!(5, world.held(&pseudonym));
+        assert!(world.pings.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_full_ping_channel_skips_the_probe_without_blocking() {
+        let (tx, _rx) = crossfire::mpsc::bounded_async::<(OffchainPublicKey, PingQueryReplier)>(1);
+        let mut pinger = ProbePinger::new(tx, Duration::from_secs(3));
+        let (now, a) = (Instant::now(), peer());
+        assert!(pinger.send(&a, now));
+        assert!(!pinger.send(&a, now), "the channel holds one request");
+        assert_eq!(1, pinger.pending());
+        pinger.poll(now + Duration::from_secs(7));
+        assert_eq!(
+            0,
+            pinger.pending(),
+            "an unanswered request is forgotten after twice the timeout"
+        );
+    }
+
+    // ---- the escalation of expiries ----
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    /// Every expiry without an answer doubles the next set-aside, up to eight times `set_aside_max` (600 s).
+    #[test]
+    fn each_expiry_without_an_answer_doubles_the_next_set_aside_up_to_eight_times() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            step(&mut policy, t0, &[silent(a)], true, false)
+        );
+        let mut at = t0;
+        for lifetime in [600, 1200, 2400, 4800, 4800, 4800] {
+            assert!(
+                without_probes(step(&mut policy, at + secs(lifetime) - ms(1), &[], false, false)).is_empty(),
+                "set aside for {lifetime} s"
+            );
+            assert_eq!(
+                vec![reinstated(a, ReinstateReason::Expired, secs(lifetime))],
+                without_probes(step(&mut policy, at + secs(lifetime), &[], false, false))
+            );
+            // Still dead, and judged again a second later.
+            at = at + secs(lifetime) + secs(1);
+            assert_eq!(
+                vec![SetAsideAction::SetAside(a)],
+                step(&mut policy, at, &[silent(a)], true, false)
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_resets_the_escalation() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        step(&mut policy, t0, &[silent(a)], true, false);
+        step(&mut policy, t0 + secs(600), &[], false, false); // expires, next lasts 1200 s
+        let t1 = t0 + secs(601);
+        step(&mut policy, t1, &[silent(a)], true, false);
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Answered, secs(10))],
+            without_probes(step(&mut policy, t1 + secs(10), &[answering(a)], false, true))
+        );
+        // Past the cooldown it is set aside again, for the base lifetime.
+        let t2 = t1 + secs(100);
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            step(&mut policy, t2, &[silent(a)], true, false)
+        );
+        assert!(without_probes(step(&mut policy, t2 + secs(599), &[], false, false)).is_empty());
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Expired, secs(600))],
+            without_probes(step(&mut policy, t2 + secs(600), &[], false, false))
+        );
+    }
+
+    /// The escalation of a peer that was not set aside again within twice its lifetime after an expiry is forgotten:
+    /// the memory is bounded by the peers that keep coming back.
+    #[test]
+    fn the_escalation_of_a_peer_that_does_not_come_back_is_forgotten() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        step(&mut policy, t0, &[silent(a)], true, false);
+        step(&mut policy, t0 + secs(600), &[], false, false); // expires; the next would last 1200 s
+        assert_eq!(1, policy.escalation.len());
+        step(&mut policy, t0 + secs(600 + 2399), &[], false, false);
+        assert_eq!(
+            1,
+            policy.escalation.len(),
+            "kept for twice the lifetime that would have followed"
+        );
+        step(&mut policy, t0 + secs(600 + 2400), &[], false, false);
+        assert_eq!(0, policy.escalation.len());
+
+        let t1 = t0 + secs(600 + 2401);
+        step(&mut policy, t1, &[silent(a)], true, false);
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Expired, secs(600))],
+            without_probes(step(&mut policy, t1 + secs(600), &[], false, false)),
+            "back to the base lifetime"
+        );
+    }
+
+    /// A peer the store was not told about (no key id yet) is asked for at every step, probed only once the store
+    /// refuses it.
+    #[test]
+    fn a_set_aside_the_store_has_not_heard_of_is_asked_again_and_not_probed() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        let mut ask = |at: Instant| {
+            policy.step(
+                at,
+                &if at == t0 { vec![silent(a)] } else { vec![] },
+                |_| true,
+                |_| false,
+                |_| false,
+            )
+        };
+        assert_eq!(vec![SetAsideAction::SetAside(a)], ask(t0));
+        for k in 1..6 {
+            assert_eq!(
+                vec![SetAsideAction::SetAside(a)],
+                ask(t0 + ms(2500 * k)),
+                "no probe, asked again"
+            );
+        }
+    }
+
+    /// The clocks start when the store is told, not when the peer is judged: a peer confirmed 15 s late gets its first
+    /// probe `probe_backoff_initial` (2 s) after the confirmation, and its full lifetime (600 s) from then.
+    #[test]
+    fn a_late_confirmation_starts_the_probe_schedule_and_the_lifetime() {
+        let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
+        let t1 = t0 + secs(15);
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false)
+        );
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(t1, &[], |_| true, |_| false, |_| false)
+        );
+        policy.silenced(&a, t1);
+        assert!(
+            policy
+                .step(t1 + ms(1999), &[], |_| true, |_| false, |_| false)
+                .is_empty()
+        );
+        assert_eq!(
+            vec![SetAsideAction::Probe(a)],
+            policy.step(t1 + ms(2000), &[], |_| true, |_| false, |_| false),
+            "exactly the first back-off after the confirmation"
+        );
+        // A second confirmation changes nothing.
+        policy.silenced(&a, t1 + secs(100));
+        // The lifetime is measured from the confirmation: not expired 600 s after the verdict ...
+        assert!(without_probes(policy.step(t0 + secs(600), &[], |_| true, |_| false, |_| false)).is_empty());
+        // ... but 600 s after the confirmation.
+        assert!(without_probes(policy.step(t1 + secs(600) - ms(1), &[], |_| true, |_| false, |_| false)).is_empty());
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Expired, secs(600))],
+            without_probes(policy.step(t1 + secs(600), &[], |_| true, |_| false, |_| false))
+        );
+    }
+
+    /// A set-aside the store never heard of (no key id for its whole life) is dropped after `set_aside_max` without
+    /// a reinstatement, an escalation or a cooldown.
+    #[test]
+    fn an_unconfirmed_set_aside_is_dropped_silently_after_set_aside_max() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(t0 + secs(599), &[], |_| true, |_| false, |_| false)
+        );
+        assert_eq!(
+            vec![SetAsideAction::Dropped(a)],
+            policy.step(t0 + secs(600), &[], |_| true, |_| false, |_| false)
+        );
+        assert!(!policy.is_set_aside(&a));
+        assert!(policy.escalation.is_empty(), "no escalation");
+        // No cooldown either: judged silent again, it is set aside at once, for the base lifetime.
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(t0 + secs(601), &[silent(a)], |_| true, |_| false, |_| false)
+        );
+    }
+
+    #[test]
+    fn an_answer_from_a_peer_that_was_never_confirmed_just_drops_it() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+        assert!(
+            policy
+                .step(t0 + secs(5), &[answering(a)], |_| false, |_| true, |_| true)
+                .is_empty(),
+            "nothing to reinstate"
+        );
+        assert!(!policy.is_set_aside(&a));
+        assert!(policy.escalation.is_empty());
+        // No cooldown: the next verdict sets it aside at once.
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(t0 + secs(6), &[silent(a)], |_| true, |_| false, |_| false)
+        );
+    }
+
+    /// The missing key id is logged once, then at most once a minute while it stays missing.
+    #[test]
+    fn a_missing_key_id_is_logged_once_and_then_once_a_minute() {
+        let (mut ids, t0, a, b) = (SilencedIds::default(), Instant::now(), peer(), peer());
+        assert!(ids.should_log_unresolved(&a, t0));
+        assert!(ids.should_log_unresolved(&b, t0 + ms(10)), "per peer");
+        for k in 1..240 {
+            assert!(
+                !ids.should_log_unresolved(&a, t0 + ms(250 * k)),
+                "every 250 ms retry up to 60 s is silent"
+            );
+        }
+        assert!(ids.should_log_unresolved(&a, t0 + secs(60)));
+        assert!(!ids.should_log_unresolved(&a, t0 + secs(60) + ms(250)));
+        // Peers not asked about for two intervals are forgotten.
+        assert!(ids.should_log_unresolved(&a, t0 + secs(300)));
+        assert_eq!(1, ids.unresolved_logged.len());
+    }
+
+    // ---- the task: key ids, panics, the blocking pool ----
+
+    /// A store whose set-aside pass panics.
+    #[cfg(panic = "unwind")]
+    #[derive(Clone)]
+    struct PanickingPurge(MemorySurbStore);
+
+    #[cfg(panic = "unwind")]
+    impl SurbStore for PanickingPurge {
+        fn find_surb(&self, matcher: SurbMatcher) -> Option<hopr_protocol_hopr::FoundSurb> {
+            self.0.find_surb(matcher)
+        }
+
+        fn insert_surbs(
+            &self,
+            pseudonym: HoprPseudonym,
+            surbs: Vec<(hopr_api::types::internal::prelude::HoprSurbId, HoprSurb)>,
+        ) -> hopr_protocol_hopr::SurbInsertOutcome {
+            self.0.insert_surbs(pseudonym, surbs)
+        }
+
+        fn insert_reply_opener(
+            &self,
+            sender_id: hopr_api::types::internal::prelude::HoprSenderId,
+            opener: hopr_crypto_packet::prelude::ReplyOpener,
+        ) {
+            self.0.insert_reply_opener(sender_id, opener)
+        }
+
+        fn find_reply_opener(
+            &self,
+            sender_id: &hopr_api::types::internal::prelude::HoprSenderId,
+        ) -> Option<hopr_crypto_packet::prelude::ReplyOpener> {
+            self.0.find_reply_opener(sender_id)
+        }
+
+        fn remove_reply_opener(&self, sender_id: &hopr_api::types::internal::prelude::HoprSenderId) {
+            self.0.remove_reply_opener(sender_id)
+        }
+
+        fn set_aside_relayer(&self, _relayer: &HoprKeyIdent, _answering: &HashSet<HoprKeyIdent>) -> SetAsideOutcome {
+            panic!("the pass fails")
+        }
+
+        fn unsilence_relayer(&self, relayer: &HoprKeyIdent) -> Vec<ReturnedSurbs> {
+            self.0.unsilence_relayer(relayer)
+        }
+    }
+
+    /// Where panics unwind (the test profile; `dev`, `candidate` and `release` abort instead, so this is no claim about
+    /// a node), a panic in the pass does not reach the caller: nothing is booked, and the relayer is not marked (the
+    /// mark is the last thing the pass does). The policy keeps asking at every step. It is compiled only where panics
+    /// unwind, because the nightly test job builds the tests with `-Z panic-abort-tests`.
+    #[cfg(panic = "unwind")]
+    #[tokio::test]
+    async fn a_pass_that_unwinds_is_caught_and_leaves_the_relayer_unmarked_and_asked_for_again() {
+        let (a, relayer) = (peer(), HoprKeyIdent::from(7u32));
+        let store = PanickingPurge(MemorySurbStore::default());
+        let mut ids = SilencedIds::default();
+        let applied = apply_actions(
+            &[SetAsideAction::SetAside(a)],
+            Instant::now(),
+            &store,
+            |_| Some(relayer),
+            &HashSet::new(),
+            &mut ids,
+            |_, _| panic!("nothing to book"),
+            |_| false,
+        )
+        .await;
+        assert_eq!(Applied::default(), applied, "neither silenced nor uncorroborated");
+        assert!(!store.0.is_relayer_silenced(&relayer));
+        assert_eq!(None, ids.get(&a));
+
+        // The policy, told nothing, asks again at the next step.
+        let (mut policy, t0) = (policy(), Instant::now());
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false)
+        );
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(t0 + ms(250), &[], |_| true, |_| false, |_| false)
+        );
+    }
+
+    /// The relayer is not refused while the pass runs, and is marked by it: a relayer that is not corroborated must
+    /// not be refused, not even for a moment.
+    #[tokio::test]
+    async fn the_relayer_is_marked_by_the_pass_and_not_before() -> anyhow::Result<()> {
+        let (a, b) = (peer(), peer());
+        let (relayer, other, pseudonym) = (
+            HoprKeyIdent::from(7u32),
+            HoprKeyIdent::from(8u32),
+            HoprPseudonym::random(),
+        );
+        let store = MemorySurbStore::default();
+        store.admit(&pseudonym, 100);
+        store.insert_surbs(
+            pseudonym,
+            vec![([1u8; 8], surb_via(relayer, 2)?), ([2u8; 8], surb_via(other, 2)?)],
+        );
+        let refused_when_queued = std::sync::atomic::AtomicBool::new(true);
+        let mut ids = SilencedIds::default();
+        let applied = apply_actions_with(
+            &[SetAsideAction::SetAside(a)],
+            Instant::now(),
+            &store,
+            |p| Some(if *p == a { relayer } else { other }),
+            &HashSet::from([b]),
+            &mut ids,
+            |_, _| true,
+            &mut |_| false,
+            |store: MemorySurbStore, relayer, answering, _stance| {
+                refused_when_queued.store(store.is_relayer_silenced(&relayer), Ordering::Relaxed);
+                async move { Offloaded::Done(store.set_aside_relayer(&relayer, &answering)) }
+            },
+        )
+        .await;
+        assert!(!refused_when_queued.load(Ordering::Relaxed));
+        assert_eq!(vec![a], applied.silenced);
+        assert!(store.is_relayer_silenced(&relayer));
+        Ok(())
+    }
+
+    /// The pool refusing the task (`QueueFull`, which `HOPR_CPU_TASK_QUEUE_LIMIT` sets up process-wide and cannot be
+    /// provoked from one test) is stood in for by an offload that refuses: the purge then runs inline, and is booked.
+    #[tokio::test]
+    async fn a_refusing_pool_gets_the_purge_run_inline() -> anyhow::Result<()> {
+        let (a, relayer, pseudonym) = (peer(), HoprKeyIdent::from(7u32), HoprPseudonym::random());
+        let store = MemorySurbStore::default();
+        store.admit(&pseudonym, 100);
+        store.insert_surbs(
+            pseudonym,
+            vec![
+                ([1u8; 8], surb_via(relayer, 2)?),
+                ([2u8; 8], surb_via(HoprKeyIdent::from(8u32), 2)?),
+            ],
+        );
+        let booked = std::sync::Mutex::new(Vec::new());
+        let mut ids = SilencedIds::default();
+        let b = peer();
+        let applied = apply_actions_with(
+            &[SetAsideAction::SetAside(a)],
+            Instant::now(),
+            &store,
+            |p| Some(if *p == a { relayer } else { HoprKeyIdent::from(8u32) }),
+            &HashSet::from([b]),
+            &mut ids,
+            |pseudonym, count| {
+                booked.lock().expect("lock").push((*pseudonym, count));
+                true
+            },
+            &mut |_| false,
+            |_, _, _, _| async { Offloaded::Refused("queue full".into()) },
+        )
+        .await;
+        assert_eq!(vec![a], applied.silenced);
+        assert_eq!(vec![(pseudonym, 1)], *booked.lock().expect("lock"));
+        assert_eq!(Some((0, 1)), store.tier_lens(&pseudonym));
+        Ok(())
+    }
+
+    /// No key id when the peer is judged silent: it stays set aside in the policy, which asks again at every tick,
+    /// and it is silenced once the mapping appears, with the purge booked then. Its reinstatement un-silences by
+    /// the id taken at that time, though the mapping is gone by then.
+    #[tokio::test]
+    async fn a_relayer_without_a_key_id_is_silenced_when_the_mapping_appears_and_reinstated_by_the_carried_id()
+    -> anyhow::Result<()> {
+        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let (dead, dead_id) = (world.dead(), world.dead_id());
+        let pseudonym = HoprPseudonym::random();
+        world.fill(pseudonym, 5, 2)?;
+        world.mapping.remove(&dead);
+
+        for _ in 0..40 {
+            world.tick(WHILE_DEAD).await;
+            if world.step.policy().is_some_and(|p| p.is_set_aside(&dead)) {
+                break;
+            }
+        }
+        assert!(world.step.policy().is_some_and(|p| p.is_set_aside(&dead)));
+        // Asked again for many ticks, the store is not told, nothing is purged or probed.
+        for _ in 0..16 {
+            world.tick(SET_ASIDE).await;
+        }
+        assert!(!world.store.is_relayer_silenced(&dead_id));
+        assert_eq!((0, 7), (world.set_asides, world.held(&pseudonym) as usize));
+        assert!(world.pings.is_empty());
+
+        world.mapping.insert(dead, dead_id);
+        world.tick(SET_ASIDE).await;
+        assert!(world.store.is_relayer_silenced(&dead_id));
+        assert_eq!(1, world.set_asides);
+        assert_eq!(2, world.level(&pseudonym), "the purge of 5 is booked now");
+
+        // The mapping is gone when the peer answers; the store is un-silenced all the same.
+        world.mapping.clear();
+        world
+            .tick_until_reinstated(Traffic {
+                dead_acks: 1,
+                ..SET_ASIDE
+            })
+            .await?;
+        assert_eq!(vec![ReinstateReason::Answered], world.reinstates);
+        assert!(!world.store.is_relayer_silenced(&dead_id));
+        assert!(world.silenced_ids.is_empty());
+        Ok(())
+    }
+
+    /// A peer with no key id for its whole life is dropped after `set_aside_max`, nothing is touched in the store, and
+    /// the judge judges the peer afresh: a peer that is still dead and still gets traffic is set aside again.
+    #[tokio::test]
+    async fn a_set_aside_without_a_key_id_for_its_whole_life_is_dropped_and_the_peer_judged_afresh()
+    -> anyhow::Result<()> {
+        let cfg = ReturnRelayerSilenceConfig {
+            set_aside_max: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let mut world = World::new(cfg);
+        let (dead, dead_id) = (world.dead(), world.dead_id());
+        world.mapping.remove(&dead);
+        let mut first = None;
+        for _ in 0..40 {
+            world.tick(WHILE_DEAD).await;
+            if world.step.policy().is_some_and(|p| p.is_set_aside(&dead)) {
+                first = Some(world.elapsed);
+                break;
+            }
+        }
+        let first = first.context("the peer was judged silent")?;
+        // Still sent to, and dead, the whole time: the verdict stands, the store is never told.
+        let mut dropped_at = None;
+        for _ in 0..200 {
+            let (_, actions) = world.tick(WHILE_DEAD).await;
+            if actions.iter().any(|a| matches!(a, SetAsideAction::Dropped(_))) {
+                dropped_at = Some(world.elapsed);
+                break;
+            }
+        }
+        assert_eq!(
+            Some(first + secs(30)),
+            dropped_at,
+            "dropped exactly `set_aside_max` after the policy set the peer aside"
+        );
+        assert!(!world.store.is_relayer_silenced(&dead_id));
+        assert!(world.reinstates.is_empty() && world.set_asides == 0);
+        assert!(!world.step.judge().is_silent(&dead), "the judge forgot the verdict");
+
+        // Judged afresh, it is set aside again (after the 2.5 s the judge takes with a fresh gap).
+        let mut again = false;
+        for _ in 0..40 {
+            world.tick(WHILE_DEAD).await;
+            again |= world.step.policy().is_some_and(|p| p.is_set_aside(&dead));
+        }
+        assert!(again);
+        Ok(())
+    }
+
+    /// The verdict lapsed (the node went blind) before the ping was acknowledged: the answer is seen by
+    /// `answered_now`, with no `AnsweringAgain` to go with it.
+    #[tokio::test]
+    async fn a_ping_acknowledged_after_the_verdict_lapsed_reinstates_through_answered_now() -> anyhow::Result<()> {
+        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let (dead, dead_id) = (world.dead(), world.dead_id());
+        world.run_until_set_aside().await?;
+        for _ in 0..16 {
+            world.tick(IDLE).await;
+        }
+        assert_eq!(vec![LapseReason::Blind], world.lapses);
+        assert!(!world.step.judge().is_silent(&dead), "no verdict stands");
+        assert!(!world.pings.is_empty());
+
+        let answering = Traffic { dead_acks: 1, ..IDLE };
+        let (events, first) = world.tick(answering).await;
+        assert!(world.step.judge().answered_now(&dead));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AckSilenceEvent::AnsweringAgain { .. }))
+        );
+        assert!(
+            !first.iter().any(|a| matches!(a, SetAsideAction::Reinstate { .. })),
+            "the first answer is seen, and is not enough"
+        );
+        let (_, actions) = world.tick_until_reinstated(answering).await?;
+        assert_eq!(
+            1,
+            actions
+                .iter()
+                .filter(|a| matches!(
+                    a,
+                    SetAsideAction::Reinstate {
+                        reason: ReinstateReason::Answered,
+                        ..
+                    }
+                ))
+                .count()
+        );
+        assert!(!world.store.is_relayer_silenced(&dead_id));
+        Ok(())
+    }
+
+    /// A relayer whose link stalls for 4 s out of every 5: from `5k + 1` s to `5k + 5` s no acknowledgment comes
+    /// through, those of the packets sent meanwhile are held, and all of them arrive when the link is back, for the
+    /// one second until the next stall. It gets 7 packets per second (2, 2, 2, 1 in a second's four ticks) whether
+    /// or not it is set aside, and a probe ping is such a packet as well. The other peer is healthy.
+    struct Flapping {
+        /// Packets sent and not acknowledged yet.
+        waiting: u64,
+        sent_at_tick: usize,
+    }
+
+    impl Flapping {
+        fn new() -> Self {
+            Self {
+                waiting: 0,
+                sent_at_tick: 0,
+            }
+        }
+
+        async fn tick(&mut self, world: &mut World) -> (Vec<AckSilenceEvent>, Vec<SetAsideAction>) {
+            let at = world.elapsed + ms(250);
+            let link_up = at.as_millis() % 5000 < 1000;
+            let sends = [2, 2, 2, 1][self.sent_at_tick % 4];
+            self.sent_at_tick += 1;
+            self.waiting += sends;
+            let acks = if link_up { std::mem::take(&mut self.waiting) } else { 0 };
+
+            let probes_before = world.probes_sent;
+            let result = world
+                .tick(Traffic {
+                    alive: true,
+                    dead_sends: sends,
+                    dead_acks: acks,
+                })
+                .await;
+            // A probe is one more packet that waits like the others, or is acknowledged with the next ones.
+            self.waiting += (world.probes_sent - probes_before) as u64;
+            result
+        }
+    }
+
+    /// A relayer that stalls 4 s in 5 is set aside once, purged once, and stays set aside: its answers come in
+    /// bursts when the link is back, each of them ending a silence, and it is never out of its silence for the
+    /// `2 * silence_after` that make it a witness. (Before the rule that a relayer is taken back when it is a witness,
+    /// its first burst reinstated it, and the cooldown then counted purges per period.) The verdicts the judge goes
+    /// on giving change nothing.
+    #[tokio::test]
+    async fn a_relayer_that_stalls_four_seconds_in_five_is_set_aside_once_and_stays_set_aside() -> anyhow::Result<()> {
+        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        world.fill(pseudonym, 50, 5)?;
+        let mut flapping = Flapping::new();
+        for _ in 0..280 {
+            flapping.tick(&mut world).await;
+        }
+        assert_eq!(vec![ms(3750)], world.silenced_at, "one purge in 70 s");
+        assert!(world.reinstates.is_empty(), "never a witness: {:?}", world.reinstates);
+        assert_eq!(1, world.set_asides);
+        assert!(world.store.is_relayer_silenced(&world.dead_id()));
+        assert_eq!(
+            5,
+            world.held(&pseudonym),
+            "the stock through the other relayer is whole"
+        );
+        Ok(())
+    }
+
+    // ---- the common-mode guard ----
+
+    /// Waiting for corroboration: the store is asked again after 1 s, then 2, 4, 8, 16 and 30 s, and a retry that
+    /// is not due asks for nothing. No probe, no reinstatement and no eviction booking meanwhile.
+    #[test]
+    fn a_peer_not_corroborated_is_asked_again_after_one_second_doubling_to_thirty() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false)
+        );
+        assert!(policy.uncorroborated(&a, t0), "the first answer of an episode");
+        assert!(policy.is_waiting(&a));
+
+        let mut at = t0;
+        for wait in [1, 2, 4, 8, 16, 30, 30, 30] {
+            let due = at + secs(wait);
+            assert!(
+                policy.step(due - ms(1), &[], |_| true, |_| false, |_| false).is_empty(),
+                "nothing before {wait} s"
+            );
+            assert_eq!(
+                vec![SetAsideAction::SetAside(a)],
+                policy.step(due, &[], |_| true, |_| false, |_| false),
+                "asked again {wait} s after the last answer"
+            );
+            assert!(!policy.uncorroborated(&a, due), "a retry does not start an episode");
+            at = due;
+        }
+    }
+
+    #[test]
+    fn a_waiting_peer_is_not_probed_reinstated_or_expired_before_set_aside_max() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+        policy.uncorroborated(&a, t0);
+        for k in 1..=500 {
+            let now = t0 + secs(k);
+            let actions = policy.step(now, &[], |_| true, |_| false, |_| false);
+            assert!(
+                actions.iter().all(|a| matches!(a, SetAsideAction::SetAside(_))),
+                "at {k} s: {actions:?}"
+            );
+            if !actions.is_empty() {
+                policy.uncorroborated(&a, now);
+            }
+        }
+        assert!(policy.is_set_aside(&a) && policy.is_waiting(&a));
+    }
+
+    #[test]
+    fn an_answer_or_a_lapsed_verdict_ends_the_waiting() {
+        let (mut policy, t0, (a, b)) = (policy(), Instant::now(), (peer(), peer()));
+        policy.step(t0, &[silent(a), silent(b)], |_| true, |_| false, |_| false);
+        policy.uncorroborated(&a, t0);
+        policy.uncorroborated(&b, t0);
+
+        // `a` answers, `b`'s verdict lapses (the node went blind).
+        let actions = policy.step(
+            t0 + ms(500),
+            &[answering(a), lapsed(b, LapseReason::Blind)],
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert!(actions.is_empty(), "nothing to reinstate, nothing to ask: {actions:?}");
+        assert!(!policy.is_set_aside(&a) && !policy.is_set_aside(&b));
+        assert_eq!(0, policy.set_aside_count());
+        // The next verdict starts a new episode, with no cooldown in the way.
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(t0 + secs(5), &[silent(a)], |_| true, |_| false, |_| false)
+        );
+        assert!(policy.uncorroborated(&a, t0 + secs(5)), "a new episode");
+    }
+
+    #[test]
+    fn the_cooldown_still_defers_a_peer_that_would_wait() {
+        let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
+        step(&mut policy, t0, &[silent(a)], true, false);
+        step(&mut policy, t0 + ms(2000), &[answering(a)], false, true);
+        assert_eq!(
+            vec![SetAsideAction::SilentInsideCooldown(a)],
+            step(&mut policy, t0 + ms(12_000), &[silent(a)], true, false)
+        );
+        assert!(!policy.is_set_aside(&a), "deferred, and not waiting either");
+        // The cooldown ends 30 s after the answer: the set-aside is asked for, and may then wait.
+        let end = t0 + ms(2000) + COOLDOWN;
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(end, &[], |_| true, |_| false, |_| false)
+        );
+        assert!(policy.uncorroborated(&a, end));
+    }
+
+    /// With the hold on, a peer reinstated as a witness and judged silent 10 s later (inside the cooldown) is set aside
+    /// at once: nothing is deferred. Taken back when it is a witness again.
+    #[test]
+    fn with_the_hold_on_the_cooldown_does_not_defer_the_set_aside_and_a_witness_takes_it_back() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        step(&mut policy, t0, &[silent(a)], true, false);
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Answered, ms(2000))],
+            without_probes(step(&mut policy, t0 + ms(2000), &[answering(a)], false, true)),
+            "reinstated as a witness: the cooldown starts"
+        );
+        assert!(policy.in_cooldown(&a, t0 + ms(12_000)));
+
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            step(&mut policy, t0 + ms(12_000), &[silent(a)], true, false),
+            "set aside at once, inside the cooldown"
+        );
+        assert!(policy.is_set_aside(&a));
+        assert!(policy.deferred.is_empty(), "nothing is deferred");
+
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Answered, ms(3000))],
+            without_probes(step(&mut policy, t0 + ms(15_000), &[], false, true)),
+            "taken back by the witness rule"
+        );
+        assert!(!policy.is_set_aside(&a));
+    }
+
+    /// With the hold on, a peer set aside inside the cooldown that stays silent is given up at `confirmed + hold`,
+    /// inside the cooldown as outside it, and is not set aside a second time when the cooldown ends.
+    #[test]
+    fn with_the_hold_on_a_peer_set_aside_inside_the_cooldown_is_given_up_at_confirmed_plus_hold() {
+        let hold = ReturnRelayerSilenceConfig::default().hold;
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        step(&mut policy, t0, &[silent(a)], true, false);
+        step(&mut policy, t0 + ms(2000), &[answering(a)], false, true);
+        let confirmed = t0 + ms(12_000);
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            step(&mut policy, confirmed, &[silent(a)], true, false)
+        );
+        assert!(hold < COOLDOWN - ms(10_000), "the give-up falls inside the cooldown");
+
+        assert!(policy.give_up_due(confirmed + hold - ms(1)).is_empty());
+        assert_eq!(
+            vec![a],
+            policy.give_up_due(confirmed + hold),
+            "given up at confirmed + hold"
+        );
+        policy.gave_up(&a);
+        assert!(policy.is_given_up(&a));
+
+        let end = t0 + ms(2000) + COOLDOWN;
+        assert!(
+            without_probes(step(&mut policy, end, &[], true, false))
+                .iter()
+                .all(|action| *action != SetAsideAction::SetAside(a)),
+            "the end of the cooldown sets nothing aside again"
+        );
+        assert!(policy.deferred.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_peer_is_dropped_after_set_aside_max_and_judged_afresh() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        let max = ReturnRelayerSilenceConfig::default().set_aside_max;
+        policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+        policy.uncorroborated(&a, t0);
+        let mut now = t0;
+        while now + secs(30) < t0 + max {
+            now += secs(30);
+            if !policy.step(now, &[], |_| true, |_| false, |_| false).is_empty() {
+                policy.uncorroborated(&a, now);
+            }
+        }
+        assert!(policy.is_waiting(&a));
+        assert_eq!(
+            vec![SetAsideAction::Dropped(a)],
+            policy.step(t0 + max, &[], |_| true, |_| false, |_| false)
+        );
+        assert!(!policy.is_set_aside(&a));
+        assert!(policy.escalation.is_empty(), "no escalation, no reinstatement");
+    }
+
+    // ---- the task: who answers ----
+
+    /// A network of peers on explicit instants, with a judge and a policy, a real store and the application of the
+    /// actions as the node's task does it.
+    struct Net {
+        step: AckSilenceStep,
+        start: Instant,
+        elapsed: Duration,
+        peers: Vec<(OffchainPublicKey, u64, u64)>,
+        /// Whether each peer acknowledges what it is sent.
+        acking: Vec<bool>,
+        /// Whether each peer is sent packets at all.
+        sending: Vec<bool>,
+        store: MemorySurbStore,
+        silenced_ids: SilencedIds,
+        pings: usize,
+        /// When the store set a peer aside, per peer index.
+        silenced_at: Vec<(usize, Duration)>,
+        /// `(index, stock_sessions)` of every uncorroborated answer.
+        uncorroborated: Vec<(usize, usize)>,
+        /// What the Sessions were told was evicted, per pseudonym.
+        booked: Vec<(HoprPseudonym, u64)>,
+        /// When the store was asked about each relayer (set aside, not corroborated, or refreshed), per peer index.
+        attempts: Vec<(usize, Duration)>,
+        /// When the hold of each peer was given up, per peer index.
+        gave_up_at: Vec<(usize, Duration)>,
+        /// When each peer was reinstated, per peer index.
+        reinstated_at: Vec<(usize, Duration)>,
+        /// A link that holds the datagrams to a peer: `(from, to, hold)`: what is sent in `[from, to)` is delivered
+        /// (and acknowledged) `hold` later. What is sent before or after is delivered at once.
+        stalls: Vec<Option<(Duration, Duration, Duration)>>,
+        /// What was sent to each peer, per tick: `(tick, sent, sent total)`, for the peers that have a stall.
+        sent_log: Vec<Vec<(Duration, u64, u64)>>,
+        /// A link that drops everything for a while: what is sent in `[from, to)` is never acknowledged, so the
+        /// totals keep the deficit for good (`acked` trails `sent` by it).
+        drops: Vec<Option<(Duration, Duration)>>,
+        /// How far each peer's `acked` total trails its `sent` total: what was lost for good, before and during.
+        deficit: Vec<u64>,
+    }
+
+    impl Net {
+        /// Peers `0..n`, with key id `i + 1`, all acknowledging.
+        fn new(n: usize, cfg: ReturnRelayerSilenceConfig) -> Self {
+            Self {
+                step: AckSilenceStep::new(cfg),
+                start: Instant::now(),
+                elapsed: Duration::ZERO,
+                peers: (0..n).map(|_| (peer(), 0, 0)).collect(),
+                acking: vec![true; n],
+                sending: vec![true; n],
+                store: MemorySurbStore::default(),
+                silenced_ids: SilencedIds::with_hold(!cfg.hold.is_zero()),
+                pings: 0,
+                silenced_at: Vec::new(),
+                uncorroborated: Vec::new(),
+                booked: Vec::new(),
+                attempts: Vec::new(),
+                gave_up_at: Vec::new(),
+                reinstated_at: Vec::new(),
+                stalls: vec![None; n],
+                sent_log: vec![Vec::new(); n],
+                drops: vec![None; n],
+                deficit: vec![0; n],
+            }
+        }
+
+        /// Peer `i` has lost `deficit` packets for good before the run starts: its totals start that far apart.
+        fn carry_deficit(&mut self, i: usize, deficit: u64) {
+            self.peers[i].1 = deficit;
+            self.deficit[i] = deficit;
+        }
+
+        fn key(&self, i: usize) -> OffchainPublicKey {
+            self.peers[i].0
+        }
+
+        fn id(i: usize) -> HoprKeyIdent {
+            HoprKeyIdent::from(i as u32 + 1)
+        }
+
+        /// Stores SURBs of `pseudonym` through the given peers, one each, in order, ids from `first`.
+        fn stock(&self, pseudonym: HoprPseudonym, through: &[usize], first: u8) -> anyhow::Result<()> {
+            self.store.admit(&pseudonym, 1000);
+            let batch = through
+                .iter()
+                .enumerate()
+                .map(|(n, i)| Ok(([first + n as u8; 8], surb_via(Self::id(*i), 2)?)))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            self.store.insert_surbs(pseudonym, batch);
+            Ok(())
+        }
+
+        fn held(&self, pseudonym: &HoprPseudonym) -> usize {
+            self.store.tier_lens(pseudonym).map_or(0, |(s, p)| s + p)
+                + self.store.held_lens(pseudonym).map_or(0, |(s, p)| s + p)
+        }
+
+        /// As [`stock`](Self::stock), into any store, with every other SURB carrying a share.
+        fn stock_mixed(
+            store: &MemorySurbStore,
+            pseudonym: HoprPseudonym,
+            through: &[usize],
+            first: u8,
+        ) -> anyhow::Result<()> {
+            store.admit(&pseudonym, 1000);
+            let batch = through
+                .iter()
+                .enumerate()
+                .map(|(n, i)| {
+                    let surb = if n % 2 == 0 {
+                        surb_share(Self::id(*i), n as u32 + 1)?
+                    } else {
+                        surb_via(Self::id(*i), 2)?
+                    };
+                    Ok(([first + n as u8; 8], surb))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            store.insert_surbs(pseudonym, batch);
+            Ok(())
+        }
+
+        /// Ticks of 250 ms up to and including `until`: every peer is sent 10 packets per tick, and acknowledges
+        /// them if it is `acking`.
+        async fn run(&mut self, until: Duration) {
+            while self.elapsed + ms(250) <= until {
+                self.elapsed += ms(250);
+                for (i, (_, sent, acked)) in self.peers.iter_mut().enumerate() {
+                    if self.sending[i] {
+                        *sent += 10;
+                        if self.drops[i].is_some_and(|(from, to)| self.elapsed >= from && self.elapsed < to) {
+                            self.deficit[i] += 10;
+                        }
+                    }
+                    // A peer that answers again acknowledges what was held for it as well (the link was stalled, the
+                    // packets were not lost): its answers after a stall come with that backlog.
+                    if let Some((from, to, hold)) = self.stalls[i] {
+                        let before = self.sent_log[i].last().map_or(0, |(_, _, total)| *total);
+                        self.sent_log[i].push((self.elapsed, *sent - before, *sent));
+                        if self.acking[i] {
+                            // What has been delivered by now, counted: a datagram after the stall overtakes the held
+                            // ones.
+                            let delivered: u64 = self.sent_log[i]
+                                .iter()
+                                .filter(|(at, ..)| {
+                                    let due = if *at >= from && *at < to { *at + hold } else { *at };
+                                    due <= self.elapsed
+                                })
+                                .map(|(_, increment, _)| *increment)
+                                .sum();
+                            *acked = (*acked).max(delivered);
+                        }
+                    } else if self.acking[i] {
+                        *acked = (*sent).saturating_sub(self.deficit[i]).max(*acked);
+                    }
+                }
+                let now = self.start + self.elapsed;
+                let (_, actions) = self.step.tick(now, self.peers.clone());
+                let answering = self.step.answering_peers();
+                let keys: HashMap<_, _> = self.peers.iter().enumerate().map(|(i, (k, ..))| (*k, i)).collect();
+                let booked = std::cell::RefCell::new(Vec::new());
+                let applied = apply_actions(
+                    &actions,
+                    now,
+                    &self.store,
+                    |peer| keys.get(peer).map(|i| Self::id(*i)),
+                    &answering,
+                    &mut self.silenced_ids,
+                    |pseudonym, count| {
+                        booked.borrow_mut().push((*pseudonym, count));
+                        true
+                    },
+                    |_| {
+                        self.pings += 1;
+                        true
+                    },
+                )
+                .await;
+                self.booked.extend(booked.into_inner());
+                self.step.applied(&applied, now);
+                self.attempts.extend(
+                    applied
+                        .silenced
+                        .iter()
+                        .chain(&applied.refreshed)
+                        .chain(&applied.gave_up)
+                        .chain(applied.uncorroborated.iter().map(|(p, _)| p))
+                        .map(|p| (keys[p], self.elapsed)),
+                );
+                self.silenced_at
+                    .extend(applied.silenced.iter().map(|p| (keys[p], self.elapsed)));
+                self.gave_up_at
+                    .extend(applied.gave_up.iter().map(|p| (keys[p], self.elapsed)));
+                self.reinstated_at
+                    .extend(actions.iter().filter_map(|action| match action {
+                        SetAsideAction::Reinstate { peer, .. } => Some((keys[peer], self.elapsed)),
+                        _ => None,
+                    }));
+                self.uncorroborated
+                    .extend(applied.uncorroborated.iter().map(|(p, n)| (keys[p], *n)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_answering_peers_leave_out_the_peer_set_aside_waiting_ones_and_those_just_recovered()
+    -> anyhow::Result<()> {
+        // Peer 0 dies; 1 and 2 are healthy; 3 is silent for a while and answers again; 4 is silent for good.
+        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        net.stock(pseudonym, &[0, 1, 2], 1)?;
+        net.run(ms(500)).await;
+        net.acking[3] = false;
+        net.acking[4] = false;
+        net.run(secs(3)).await;
+        // 3 and 4 were judged silent at about 2.5 s, and are waiting: no SURB of theirs, nothing answers for them.
+        assert!(net.step.judge().is_silent(&net.key(3)) && net.step.judge().is_silent(&net.key(4)));
+        assert!(net.step.policy().is_some_and(|p| p.is_waiting(&net.key(3))));
+        let answering = net.step.answering_peers();
+        assert_eq!(
+            HashSet::from([net.key(0), net.key(1), net.key(2)]),
+            answering,
+            "the fresh peers, and not those waiting"
+        );
+
+        // Peer 0 dies: it is judged, set aside (1 and 2 vouch for the stock) and is out of the set at once.
+        net.acking[0] = false;
+        net.run(secs(6)).await;
+        assert_eq!(1, net.silenced_at.len());
+        assert_eq!(0, net.silenced_at[0].0);
+        assert_eq!(
+            HashSet::from([net.key(1), net.key(2)]),
+            net.step.answering_peers(),
+            "the set-aside peer is left out"
+        );
+
+        // Peer 3 comes back: it comes out of a silence, and counts again only `2 * silence_after` later.
+        net.acking[3] = true;
+        net.run(net.elapsed + ms(250)).await;
+        let came_back = net.elapsed;
+        let silence_after = ReturnRelayerSilenceConfig::default().silence_after;
+        assert!(net.step.judge().fresh_peers().any(|p| *p == net.key(3)));
+        assert!(!net.step.answering_peers().contains(&net.key(3)));
+        net.run(came_back + silence_after * 2 - ms(250)).await;
+        assert!(net.step.judge().fresh_peers().any(|p| *p == net.key(3)));
+        assert!(!net.step.answering_peers().contains(&net.key(3)));
+        net.run(came_back + silence_after * 2).await;
+        assert!(net.step.answering_peers().contains(&net.key(3)));
+        Ok(())
+    }
+
+    // ---- the outage: all first relayers silent, a peer that is no first relayer keeps answering ----
+
+    /// Four relayers (peers 0 to 3, key ids 1 to 4) share one ring; peer 4 (key id 5) holds no SURB of it and keeps
+    /// acknowledging. All four stop answering at once (the common outage), but traffic to them resumes 0, 1, 2 and
+    /// 3 s later, so that they are judged one after the other, 1 s apart. Returns the net at 12 s, after all four
+    /// were judged.
+    async fn outage() -> anyhow::Result<(Net, HoprPseudonym)> {
+        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        net.stock(pseudonym, &[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3], 1)?;
+        net.run(ms(500)).await;
+        for i in 0..4 {
+            net.acking[i] = false;
+            net.sending[i] = false;
+        }
+        for i in 0..4 {
+            net.sending[i] = true;
+            net.run(ms(500) + secs(i as u64 + 1)).await;
+        }
+        net.run(secs(12)).await;
+        Ok((net, pseudonym))
+    }
+
+    /// The relayers go silent one after the other (1 s apart) instead: the first is judged while the others still
+    /// answer, and that is a corroborated death, as the rule says. The ones judged later find nobody left.
+    #[tokio::test]
+    async fn relayers_that_go_silent_one_after_the_other_lose_only_the_first() -> anyhow::Result<()> {
+        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        net.stock(pseudonym, &[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3], 1)?;
+        net.run(ms(500)).await;
+        for i in 0..4 {
+            net.acking[i] = false;
+            net.run(ms(500) + secs(i as u64 + 1)).await;
+        }
+        net.run(secs(12)).await;
+        // Peers 1 and 2 may be corroborated too, by a relayer that is still answering at their verdict; the last
+        // relayer to go silent never is, and it is the one whose SURBs must be left.
+        assert_eq!(Some(0), net.silenced_at.first().map(|(i, _)| *i));
+        assert!(net.silenced_at.iter().all(|(i, _)| *i != 3), "{:?}", net.silenced_at);
+        assert!(net.step.policy().is_some_and(|p| p.is_waiting(&net.key(3))));
+        assert!(!net.store.is_relayer_silenced(&Net::id(3)));
+        // Per relayer, on the tiers and the held set: relayer 0 is held aside (not usable), the last relayer's SURBs
+        // are untouched, and nothing has been dropped yet.
+        let (shares, plain) = net.store.tier_lens(&pseudonym).context("ring")?;
+        let (held_shares, held_plain) = net.store.held_lens(&pseudonym).context("ring")?;
+        assert_eq!(12, shares + plain + held_shares + held_plain, "nothing is gone");
+        assert!(held_shares + held_plain >= 1, "relayer 0 is held aside");
+        let mut through_last = 0;
+        while let Some(found) = net.store.find_surb(SurbMatcher::Pseudonym(pseudonym)) {
+            through_last += usize::from(found.surb.first_relayer == Net::id(3));
+        }
+        assert_eq!(3, through_last, "the stock of the last relayer is kept");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_outage_of_every_first_relayer_marks_nothing_and_purges_nothing() -> anyhow::Result<()> {
+        let (net, pseudonym) = outage().await?;
+        for i in 0..4 {
+            assert!(net.step.judge().is_silent(&net.key(i)), "peer {i} is judged silent");
+            assert!(net.step.policy().is_some_and(|p| p.is_waiting(&net.key(i))));
+            assert!(!net.store.is_relayer_silenced(&Net::id(i)), "peer {i} is not refused");
+        }
+        assert!(net.silenced_at.is_empty());
+        assert_eq!(0, net.store.silenced_relayer_count());
+        assert_eq!(12, net.held(&pseudonym), "the ring keeps every SURB");
+        assert_eq!(0, net.pings, "no probe while waiting");
+        assert_eq!(
+            HashSet::from([0, 1, 2, 3]),
+            net.uncorroborated.iter().map(|(i, _)| *i).collect::<HashSet<_>>()
+        );
+        assert!(net.uncorroborated.iter().all(|(_, rings)| *rings == 1));
+        // The stock is whole and usable: nothing is refused at pop.
+        let mut popped = 0;
+        while net.store.find_surb(SurbMatcher::Pseudonym(pseudonym)).is_some() {
+            popped += 1;
+        }
+        assert_eq!(12, popped);
+        assert_eq!(0, net.store.take_discarded_surbs(&pseudonym).total());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn after_the_outage_all_four_answering_again_purges_nothing_and_ends_the_waiting() -> anyhow::Result<()> {
+        let (mut net, pseudonym) = outage().await?;
+        // They come back within one second of each other.
+        for i in 0..4 {
+            net.acking[i] = true;
+            net.run(net.elapsed + ms(250)).await;
+        }
+        net.run(secs(30)).await;
+        assert!(net.silenced_at.is_empty(), "{:?}", net.silenced_at);
+        assert_eq!(0, net.store.silenced_relayer_count());
+        assert_eq!(12, net.held(&pseudonym));
+        assert_eq!(
+            0,
+            net.step.policy().map_or(1, |p| p.set_aside_count()),
+            "waiting states gone"
+        );
+        assert_eq!(0, net.pings);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn after_the_outage_one_relayer_back_gets_the_others_purged_only_after_two_silence_afters()
+    -> anyhow::Result<()> {
+        let (mut net, pseudonym) = outage().await?;
+        net.acking[0] = true;
+        net.run(net.elapsed + ms(250)).await;
+        let back = net.elapsed;
+        let wait = ReturnRelayerSilenceConfig::default().silence_after * 2;
+        net.run(back + secs(60)).await;
+
+        assert!(!net.silenced_at.is_empty(), "set aside once the relayer vouches");
+        assert!(
+            net.silenced_at.iter().all(|(i, at)| *i != 0 && *at >= back + wait),
+            "not before 2 * silence_after: back at {back:?}, {:?}",
+            net.silenced_at
+        );
+        assert_eq!(
+            HashSet::from([1, 2, 3]),
+            net.silenced_at.iter().map(|(i, _)| *i).collect::<HashSet<_>>()
+        );
+        assert!(!net.store.is_relayer_silenced(&Net::id(0)));
+        assert_eq!(
+            3,
+            net.held(&pseudonym),
+            "the SURBs of the three are purged, those of the relayer kept"
+        );
+        // Nothing was refused before the purge: the stock was whole until then.
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_of_four_dead_while_three_answer_is_set_aside_and_purged_at_the_first_attempt() -> anyhow::Result<()> {
+        let mut net = Net::new(
+            5,
+            ReturnRelayerSilenceConfig {
+                hold: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let pseudonym = HoprPseudonym::random();
+        net.stock(pseudonym, &[0, 1, 2, 3, 0, 1, 2, 3], 1)?;
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(10)).await;
+        assert_eq!(1, net.silenced_at.len(), "{:?}", net.silenced_at);
+        assert_eq!(0, net.silenced_at[0].0);
+        assert!(net.uncorroborated.is_empty(), "never waited");
+        assert!(net.store.is_relayer_silenced(&Net::id(0)));
+        assert_eq!(6, net.held(&pseudonym));
+        Ok(())
+    }
+
+    // ---- witnesses, retries, refreshes ----
+
+    /// Five peers, SURBs through peers 0 to 3 (two each). 0 to 3 stop answering at 0.5 s (and keep
+    /// being sent to), peer 4, which holds none of the stock, at 3 s. Nobody is heard for a while, so the verdicts
+    /// lapse (the node is blind). Peers 0 and 4 answer again at 15 s, 1 to 3 at 18 s. Peers 0 and 4 have just come out
+    /// of a silence and vouch for nobody at 17.25 s, so nothing is purged then, nor later.
+    #[tokio::test]
+    async fn the_first_peers_to_answer_after_a_blind_outage_get_nobody_purged() -> anyhow::Result<()> {
+        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        net.stock(pseudonym, &[0, 1, 2, 3, 0, 1, 2, 3], 1)?;
+        net.run(ms(500)).await;
+        for i in 0..4 {
+            net.acking[i] = false;
+        }
+        net.run(secs(3)).await;
+        net.acking[4] = false;
+        net.run(secs(15)).await;
+        assert!(
+            net.silenced_at.is_empty(),
+            "nobody could vouch before: {:?}",
+            net.silenced_at
+        );
+        net.acking[0] = true;
+        net.acking[4] = true;
+        net.run(ms(17_250)).await;
+        assert!(net.silenced_at.is_empty(), "{:?}", net.silenced_at);
+        assert_eq!(8, net.held(&pseudonym));
+        for i in 1..4 {
+            net.acking[i] = true;
+        }
+        net.run(secs(40)).await;
+        assert!(net.silenced_at.is_empty(), "{:?}", net.silenced_at);
+        assert_eq!(0, net.store.silenced_relayer_count());
+        assert_eq!(8, net.held(&pseudonym), "the stock at the end");
+        Ok(())
+    }
+
+    /// A relayer that is sent too few packets for a verdict (fewer than `min_unacked` in its gap) and answers again
+    /// after a silence comes out of it all the same: it vouches for nobody for `2 * silence_after`, then does.
+    #[tokio::test]
+    async fn a_peer_that_never_had_a_verdict_and_comes_back_is_no_witness_for_two_silence_afters() -> anyhow::Result<()>
+    {
+        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        net.run(ms(500)).await;
+        // Peer 0 gets one packet that nobody acknowledges for 3 s, and nothing else.
+        net.acking[0] = false;
+        net.run(ms(750)).await;
+        net.sending[0] = false;
+        net.run(secs(4)).await;
+        assert!(
+            !net.step.judge().is_silent(&net.key(0)),
+            "too little traffic for a verdict"
+        );
+        assert!(!net.step.judge().witnesses().any(|p| *p == net.key(0)));
+        net.sending[0] = true;
+        net.acking[0] = true;
+        net.run(net.elapsed + ms(250)).await;
+        let back = net.elapsed;
+        let quiet = ReturnRelayerSilenceConfig::default().silence_after * 2;
+        assert!(net.step.judge().fresh_peers().any(|p| *p == net.key(0)));
+        assert!(!net.step.judge().witnesses().any(|p| *p == net.key(0)));
+        net.run(back + quiet - ms(250)).await;
+        assert!(!net.step.judge().witnesses().any(|p| *p == net.key(0)));
+        net.run(back + quiet).await;
+        assert!(net.step.judge().witnesses().any(|p| *p == net.key(0)));
+        Ok(())
+    }
+
+    /// A peer that was merely idle has no silence to come out of: it is a witness as soon as it is fresh.
+    #[tokio::test]
+    async fn an_idle_peer_is_a_witness_as_soon_as_it_is_fresh() -> anyhow::Result<()> {
+        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        net.run(ms(500)).await;
+        net.sending[0] = false;
+        net.acking[0] = false;
+        net.run(secs(10)).await;
+        assert!(
+            !net.step.judge().witnesses().any(|p| *p == net.key(0)),
+            "not fresh, nothing sent or acknowledged"
+        );
+        net.sending[0] = true;
+        net.acking[0] = true;
+        net.run(net.elapsed + ms(250)).await;
+        assert!(net.step.judge().witnesses().any(|p| *p == net.key(0)));
+        Ok(())
+    }
+
+    /// Waiting: a peer becomes a witness that was not one at the last attempt: the store is asked at once (not at the
+    /// next scheduled retry), and no relayer is asked twice within a second on that account.
+    #[tokio::test]
+    async fn a_new_witness_brings_the_next_attempt_forward_at_most_once_a_second() -> anyhow::Result<()> {
+        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        // Peers 0 and 1 hold the stock; 2, 3 and 4 hold none and answer.
+        net.stock(pseudonym, &[0, 1, 0, 1], 1)?;
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.acking[1] = false;
+        // Peer 2 goes silent too, and answers again at 20 s: from then on it, and later peer 3, are new witnesses.
+        net.acking[2] = false;
+        net.acking[3] = false;
+        net.run(secs(20)).await;
+        assert!(net.silenced_at.is_empty());
+        // Peers 1 (stock) comes back first, so peer 0 has a witness, in 4 s.
+        net.acking[1] = true;
+        net.acking[2] = true;
+        net.run(net.elapsed + ms(250)).await;
+        let back = net.elapsed;
+        net.acking[3] = true;
+        net.run(back + secs(10)).await;
+        let first = net.silenced_at.iter().find(|(i, _)| *i == 0).map(|(_, at)| *at);
+        assert_eq!(
+            Some(back + secs(4)),
+            first,
+            "set aside the very tick the witness appears"
+        );
+        let times: Vec<_> = net
+            .attempts
+            .iter()
+            .filter(|(i, _)| *i == 0)
+            .map(|(_, at)| *at)
+            .collect();
+        assert!(
+            times.windows(2).all(|w| w[1] - w[0] >= ms(1000)),
+            "at most one attempt a second: {times:?}"
+        );
+        Ok(())
+    }
+
+    /// Confirmed: the pass is repeated, and what became corroborated since is marked and purged and booked like the
+    /// first pass; here a ring B that held only the dead relayer's SURBs gets a witness's SURB.
+    #[tokio::test]
+    async fn the_repeated_pass_marks_a_ring_that_became_corroborated_and_books_what_it_purged() -> anyhow::Result<()> {
+        let mut net = Net::new(
+            3,
+            ReturnRelayerSilenceConfig {
+                hold: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let (a, b) = (HoprPseudonym::random(), HoprPseudonym::random());
+        net.stock(a, &[0, 1, 0, 1], 1)?;
+        net.stock(b, &[0, 0, 0], 10)?;
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(10)).await;
+        assert_eq!(vec![0], net.silenced_at.iter().map(|(i, _)| *i).collect::<Vec<_>>());
+        assert_eq!(2, net.held(&a));
+        assert_eq!(
+            3,
+            net.held(&b),
+            "B is not corroborated: it keeps and uses the relayer's SURBs"
+        );
+        let booked_before = net.booked.len();
+
+        // B's Session mints a SURB through the healthy relayer; the next pass purges B's SURBs of the dead one.
+        let filled_at = net.elapsed;
+        net.stock(b, &[1], 20)?;
+        net.run(filled_at + secs(11)).await;
+        assert_eq!(1, net.held(&b));
+        assert!(
+            net.booked[booked_before..].contains(&(b, 3)),
+            "booked: {:?}",
+            &net.booked[booked_before..]
+        );
+        assert_eq!(
+            1,
+            net.silenced_at.len(),
+            "still one set-aside; the rest were passes of it"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_confirmed_peer_is_due_for_a_pass_every_ten_seconds_and_at_once_when_asked() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+        assert!(
+            policy.refresh_due(t0 + secs(100)).is_empty(),
+            "not confirmed yet: nothing to refresh"
+        );
+        policy.silenced(&a, t0);
+        assert!(policy.refresh_due(t0 + ms(9999)).is_empty());
+        assert_eq!(vec![a], policy.refresh_due(t0 + secs(10)));
+        policy.refreshed(&a, t0 + secs(12));
+        assert!(policy.refresh_due(t0 + secs(21)).is_empty());
+        assert_eq!(vec![a], policy.refresh_due(t0 + secs(22)));
+        // Asked for at once.
+        policy.refreshed(&a, t0 + secs(30));
+        policy.retry_now(&a, t0 + secs(31));
+        assert_eq!(vec![a], policy.refresh_due(t0 + secs(31)));
+    }
+
+    #[test]
+    fn the_hold_is_given_up_exactly_hold_after_the_confirmation_and_not_with_the_hold_off() {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+        assert!(
+            policy.give_up_due(t0 + secs(100)).is_empty(),
+            "not confirmed: not held yet"
+        );
+        let confirmed = t0 + secs(2);
+        policy.silenced(&a, confirmed);
+        assert!(policy.give_up_due(confirmed + cfg.hold - ms(1)).is_empty());
+        assert_eq!(vec![a], policy.give_up_due(confirmed + cfg.hold));
+        policy.gave_up(&a);
+        assert!(policy.is_given_up(&a));
+        assert!(policy.give_up_due(confirmed + cfg.hold + secs(60)).is_empty(), "once");
+
+        let mut off = SetAsidePolicy::new(&ReturnRelayerSilenceConfig {
+            hold: Duration::ZERO,
+            ..cfg
+        });
+        off.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+        off.silenced(&a, t0);
+        assert!(
+            off.give_up_due(t0 + secs(1000)).is_empty(),
+            "with no hold there is nothing to give up"
+        );
+    }
+
+    #[test]
+    fn a_waiting_peer_asked_to_retry_is_asked_at_the_next_step() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+        policy.uncorroborated(&a, t0);
+        assert!(
+            policy
+                .step(t0 + ms(250), &[], |_| true, |_| false, |_| false)
+                .is_empty()
+        );
+        policy.retry_now(&a, t0 + ms(250));
+        assert_eq!(
+            vec![SetAsideAction::SetAside(a)],
+            policy.step(t0 + ms(250), &[], |_| true, |_| false, |_| false)
+        );
+    }
+
+    /// No stock at all is no waiting episode worth an info line and a count; stock that is not corroborated is, once,
+    /// also when the waiting lapses and starts again within `set_aside_max`.
+    #[test]
+    fn only_stock_that_is_not_corroborated_is_counted_once_per_episode_across_a_lapse() {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        let (mut step, t0, a) = (AckSilenceStep::new(cfg), Instant::now(), peer());
+        let wait = |step: &mut AckSilenceStep, at: Instant, stock: usize| {
+            let policy = step.policy.as_mut().expect("policy");
+            policy.step(at, &[silent(a)], |_| true, |_| false, |_| false);
+            step.applied(
+                &Applied {
+                    uncorroborated: vec![(a, stock)],
+                    ..Default::default()
+                },
+                at,
+            )
+        };
+        assert_eq!(0, wait(&mut step, t0, 0), "no SURB held through it: not counted");
+        assert_eq!(1, wait(&mut step, t0 + secs(1), 3), "stock appears: counted");
+        assert_eq!(0, wait(&mut step, t0 + secs(2), 3), "same episode");
+        // The verdict lapses, and comes again.
+        let policy = step.policy.as_mut().expect("policy");
+        policy.step(
+            t0 + secs(3),
+            &[lapsed(a, LapseReason::Blind)],
+            |_| false,
+            |_| false,
+            |_| false,
+        );
+        assert!(!policy.is_set_aside(&a));
+        assert_eq!(
+            0,
+            wait(&mut step, t0 + secs(5), 3),
+            "within set_aside_max of the first: counted once"
+        );
+        let later = t0 + cfg.set_aside_max + secs(2);
+        assert_eq!(1, wait(&mut step, later, 3), "a new episode much later counts again");
+    }
+
+    // ---- the extra attempt on a new witness, narrowed ----
+
+    /// The step driven by hand: peers are introduced one by one (so that each can become a witness for the first
+    /// time), and each tick sends 10 packets to, and has 10 acknowledged by, the peers asked to answer.
+    struct Manual {
+        step: AckSilenceStep,
+        start: Instant,
+        elapsed: Duration,
+        peers: Vec<(OffchainPublicKey, u64, u64)>,
+    }
+
+    impl Manual {
+        /// A step with `a`, the relayer, already set aside and waiting, its timer pushed out to 30 s; `stock` is what
+        /// the store said about it.
+        fn waiting(stock: usize) -> (Self, OffchainPublicKey) {
+            let a = peer();
+            let mut step = AckSilenceStep::new(ReturnRelayerSilenceConfig::default());
+            let t0 = Instant::now();
+            let policy = step.policy.as_mut().expect("policy");
+            policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+            // Six answers of the store leave the next retry 30 s away: the timer stays out of the way.
+            for _ in 0..5 {
+                policy.uncorroborated(&a, t0);
+            }
+            let mut manual = Self {
+                step,
+                start: t0,
+                elapsed: Duration::ZERO,
+                peers: Vec::new(),
+            };
+            manual.attempt(a, stock);
+            (manual, a)
+        }
+
+        fn attempt(&mut self, a: OffchainPublicKey, stock: usize) {
+            let now = self.start + self.elapsed;
+            self.step.applied(
+                &Applied {
+                    uncorroborated: vec![(a, stock)],
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+
+        fn introduce(&mut self) -> OffchainPublicKey {
+            let p = peer();
+            self.peers.push((p, 10, 10));
+            p
+        }
+
+        /// One tick of 250 ms in which the peers in `answering` answer; returns what the step asks.
+        fn tick(&mut self, answering: &[OffchainPublicKey]) -> Vec<SetAsideAction> {
+            self.elapsed += ms(250);
+            for (key, sent, acked) in self.peers.iter_mut().filter(|(key, ..)| answering.contains(key)) {
+                let _ = key;
+                *sent += 10;
+                *acked += 10;
+            }
+            self.step.tick(self.start + self.elapsed, self.peers.clone()).1
+        }
+
+        fn run(&mut self, secs_: u64, answering: &[OffchainPublicKey]) -> Vec<SetAsideAction> {
+            (0..secs_ * 4).flat_map(|_| self.tick(answering)).collect()
+        }
+    }
+
+    #[test]
+    fn a_witness_that_goes_and_comes_back_does_not_bring_a_second_extra_attempt() {
+        let (mut m, a) = Manual::waiting(3);
+        let c = m.introduce();
+        m.run(2, &[c]);
+        let b = m.introduce();
+        // `b` is introduced at the next tick and is fresh from the one after: a witness for the first time.
+        let first = m.run(2, &[c, b]);
+        assert!(first.contains(&SetAsideAction::SetAside(a)), "{first:?}");
+        m.attempt(a, 3);
+
+        // It goes quiet (idle, so not out of any silence), then answers again: a witness again, but not a new one.
+        m.run(3, &[c]);
+        let again = m.run(3, &[c, b]);
+        assert!(!again.contains(&SetAsideAction::SetAside(a)), "{again:?}");
+
+        // Another peer that becomes a witness for the first time does.
+        let d = m.introduce();
+        let third = m.run(2, &[c, b, d]);
+        assert!(third.contains(&SetAsideAction::SetAside(a)), "{third:?}");
+    }
+
+    #[test]
+    fn a_relayer_without_stock_is_retried_by_the_timer_only() {
+        let (mut m, a) = Manual::waiting(0);
+        let c = m.introduce();
+        m.run(2, &[c]);
+        let b = m.introduce();
+        let early = m.run(5, &[c, b]);
+        assert!(
+            !early.contains(&SetAsideAction::SetAside(a)),
+            "no extra attempt for a relayer with no SURB at all: {early:?}"
+        );
+        // The timer (30 s after the last answer of the store) still asks.
+        let later = m.run(30, &[c, b]);
+        assert!(later.contains(&SetAsideAction::SetAside(a)));
+    }
+
+    /// An episode that ended because the relayer answered is over: the next one is counted again, however soon.
+    #[test]
+    fn an_answer_ends_the_episode_for_the_count() {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        let (mut step, t0, a) = (AckSilenceStep::new(cfg), Instant::now(), peer());
+        let wait = |step: &mut AckSilenceStep, at: Instant| {
+            step.policy
+                .as_mut()
+                .expect("policy")
+                .step(at, &[silent(a)], |_| true, |_| false, |_| false);
+            step.applied(
+                &Applied {
+                    uncorroborated: vec![(a, 3)],
+                    ..Default::default()
+                },
+                at,
+            )
+        };
+        assert_eq!(1, wait(&mut step, t0));
+        // It answers at 30 s (first sight, then a rising acknowledged total).
+        step.tick(t0 + secs(30), [(a, 10, 10)]);
+        step.tick(t0 + secs(30) + ms(250), [(a, 20, 20)]);
+        assert!(step.judge().answered_now(&a));
+        assert!(!step.policy().expect("policy").is_set_aside(&a), "the waiting ended");
+        assert_eq!(1, wait(&mut step, t0 + secs(200)), "a new episode is counted again");
+    }
+
+    /// The per-ring rule at the node: Session A holds SURBs through R0 and a healthy relayer, Session B through R0 to
+    /// R3, and R0 to R3 all go silent. A's SURBs of R0 are purged and A refuses R0; B is not corroborated, so it keeps
+    /// every SURB and its pops still hand out R0's.
+    #[tokio::test]
+    async fn a_ring_nobody_vouches_for_keeps_using_the_silent_relayers_while_another_refuses_one() -> anyhow::Result<()>
+    {
+        // With the hold off (`hold = 0`): A refuses R0 at the verdict. (With the hold on it holds R0's SURBs, which
+        // a pop would use as a last resort once A's other SURBs are gone.)
+        let mut net = Net::new(
+            5,
+            ReturnRelayerSilenceConfig {
+                hold: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let (a, b) = (HoprPseudonym::random(), HoprPseudonym::random());
+        net.stock(a, &[0, 4, 0, 4], 1)?;
+        net.stock(b, &[0, 1, 2, 3, 0, 1, 2, 3], 10)?;
+        net.run(ms(500)).await;
+        for i in 0..4 {
+            net.acking[i] = false;
+        }
+        net.run(secs(12)).await;
+
+        assert!(net.store.is_relayer_silenced(&Net::id(0)), "R0 is set aside, in A");
+        assert_eq!(
+            Some((0, 2)),
+            net.store.tier_lens(&a),
+            "A lost its SURBs of R0 and keeps the healthy ones"
+        );
+        assert_eq!(8, net.held(&b), "B keeps every SURB");
+        assert!((1..4).all(|i| !net.store.is_relayer_silenced(&Net::id(i))));
+
+        // A refuses R0 from now on, B does not.
+        net.stock(a, &[0], 30)?;
+        let popped = |pseudonym| {
+            std::iter::from_fn(|| net.store.find_surb(SurbMatcher::Pseudonym(pseudonym)))
+                .map(|found| found.surb.first_relayer)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vec![Net::id(4); 2], popped(a), "A hands out no SURB through R0");
+        assert_eq!(1, net.store.take_discarded_surbs(&a).total());
+        let from_b = popped(b);
+        assert_eq!(8, from_b.len(), "B's pops hand out every SURB");
+        assert_eq!(2, from_b.iter().filter(|id| **id == Net::id(0)).count());
+        assert_eq!(0, net.store.take_discarded_surbs(&b).total());
+        Ok(())
+    }
+
+    /// The admission seam hands the Session layer the relayers the store marked the pseudonym's ring for, by key id and
+    /// with their `since`, and nothing for any other pseudonym (also while the relayer is set aside for it).
+    #[test]
+    fn the_admission_seam_reports_the_relayers_the_ring_is_marked_for_for_the_right_pseudonym() -> anyhow::Result<()> {
+        use hopr_transport_session::SurbAdmissionControl;
+
+        let (relayer, alive) = (HoprKeyIdent::from(7u32), HoprKeyIdent::from(8u32));
+        let (hit, other) = (HoprPseudonym::random(), HoprPseudonym::random());
+        let admission = crate::StoreSurbAdmission {
+            store: MemorySurbStore::default(),
+            round_trips: Default::default(),
+            sets_relayers_aside: true,
+        };
+        admission.store.admit(&hit, 100);
+        admission.store.admit(&other, 100);
+        admission.store.insert_surbs(
+            hit,
+            vec![([1u8; 8], surb_via(relayer, 2)?), ([2u8; 8], surb_via(alive, 2)?)],
+        );
+        // `other` holds SURBs through the relayer only: not corroborated, so its ring is not marked.
+        admission
+            .store
+            .insert_surbs(other, vec![([3u8; 8], surb_via(relayer, 2)?)]);
+        assert!(admission.set_aside_relayers(&hit).is_empty());
+
+        let before = std::time::Instant::now();
+        admission
+            .store
+            .set_aside_relayer(&relayer, &std::iter::once(alive).collect::<HashSet<_>>());
+        let told = admission.set_aside_relayers(&hit);
+        assert_eq!(1, told.len());
+        assert_eq!(7, told[0].key_id);
+        assert!(told[0].since >= before);
+        assert!(admission.set_aside_relayers(&other).is_empty(), "not marked: not named");
+
+        // A purge happened in the ring (a refuse pass): after the reinstatement the ring keeps naming the relayer, with
+        // the same instant, so that the Entry does not read the end of the notices as "the SURBs are back".
+        admission.store.unsilence_relayer(&relayer);
+        let still = admission.set_aside_relayers(&hit);
+        assert_eq!(1, still.len(), "given up and reinstated: still named");
+        assert_eq!(told[0].since, still[0].since);
+        // A hold that is taken back leaves no trace: the SURBs are back in service.
+        admission.store.insert_surbs(
+            hit,
+            vec![([4u8; 8], surb_via(relayer, 2)?), ([5u8; 8], surb_via(alive, 2)?)],
+        );
+        admission
+            .store
+            .hold_relayer_aside(&relayer, &std::iter::once(alive).collect::<HashSet<_>>());
+        assert_eq!(1, admission.set_aside_relayers(&hit).len());
+        admission.store.unsilence_relayer(&relayer);
+        assert!(
+            admission.set_aside_relayers(&hit).is_empty(),
+            "a hold that was taken back is no longer named"
+        );
+        assert!(
+            admission.sets_relayers_aside(),
+            "and the policy is what the node was configured with"
+        );
+        Ok(())
+    }
+
+    // ---- the hold ----
+
+    /// Over judge, policy and a real store: a relayer that is silent for 5 s and then answers again. The
+    /// Exit judges it silent, holds its SURBs, takes them back when it answers: nothing is purged, nothing is booked,
+    /// and the stock and the order of its pops are those of a store that never saw the stall.
+    #[tokio::test]
+    async fn a_relayer_silent_for_five_seconds_and_then_answering_costs_nothing_and_changes_no_order()
+    -> anyhow::Result<()> {
+        let mut net = Net::new(4, ReturnRelayerSilenceConfig::default());
+        let reference = MemorySurbStore::default();
+        let (p, q) = (HoprPseudonym::random(), HoprPseudonym::random());
+        let through: Vec<usize> = (0..60).map(|n| n % 3).collect();
+        for pseudonym in [p, q] {
+            Net::stock_mixed(&net.store, pseudonym, &through, 1)?;
+            Net::stock_mixed(&reference, pseudonym, &through, 1)?;
+        }
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(5)).await;
+        assert_eq!(
+            1,
+            net.silenced_at.len(),
+            "the relayer was held aside, once for both Sessions"
+        );
+        assert_eq!(
+            Some(20),
+            net.store.held_lens(&p).map(|(s, p)| s + p),
+            "20 SURBs held (shares and plain)"
+        );
+        net.acking[0] = true;
+        net.run(secs(20)).await;
+
+        assert!(net.booked.is_empty(), "nothing was booked: {:?}", net.booked);
+        assert!(net.gave_up_at.is_empty());
+        assert_eq!(0, net.store.silenced_relayer_count());
+        for pseudonym in [p, q] {
+            assert_eq!(Some((0, 0)), net.store.held_lens(&pseudonym), "everything is back");
+            assert_eq!(60, net.held(&pseudonym));
+            assert_eq!(0, net.store.take_discarded_surbs(&pseudonym).total());
+            assert_eq!(
+                pop_ids(&reference, pseudonym),
+                pop_ids(&net.store, pseudonym),
+                "the same order"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_relayer_that_does_not_answer_within_the_hold_is_given_up_and_booked_once() -> anyhow::Result<()> {
+        let hold = ReturnRelayerSilenceConfig::default().hold;
+        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        Net::stock_mixed(&net.store, pseudonym, &(0..30).map(|n| n % 3).collect::<Vec<_>>(), 1)?;
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(8)).await;
+        let confirmed = net
+            .silenced_at
+            .iter()
+            .find(|(i, _)| *i == 0)
+            .map(|(_, at)| *at)
+            .context("held")?;
+        assert_eq!(
+            10,
+            net.store.held_lens(&pseudonym).map(|(s, p)| s + p).unwrap_or(0),
+            "10 SURBs held"
+        );
+        assert!(net.booked.is_empty() && net.gave_up_at.is_empty());
+        assert_eq!(30, net.held(&pseudonym), "the level the Entry sees is whole");
+
+        net.run(confirmed + hold - ms(250)).await;
+        assert!(net.booked.is_empty(), "nothing booked until the hold is over");
+        net.run(confirmed + hold).await;
+        assert_eq!(
+            vec![(0, confirmed + hold)],
+            net.gave_up_at,
+            "given up exactly `hold` after the confirmation"
+        );
+        assert_eq!(vec![(pseudonym, 10)], net.booked, "booked once, for what it held");
+        assert_eq!(20, net.held(&pseudonym));
+        assert_eq!(Some((0, 0)), net.store.held_lens(&pseudonym));
+        net.run(confirmed + hold + secs(30)).await;
+        assert_eq!(
+            vec![(pseudonym, 10)],
+            net.booked,
+            "and not again by the refreshes that follow"
+        );
+        // What arrives through the relayer afterwards is refused at pop.
+        net.stock(pseudonym, &[0], 100)?;
+        assert_eq!(
+            0,
+            pop_ids(&net.store, pseudonym).iter().filter(|id| **id == 100).count()
+        );
+        Ok(())
+    }
+
+    /// With `hold = 0` the verdict purges at once: nothing is held, and there is no give-up.
+    #[tokio::test]
+    async fn with_the_hold_off_the_first_pass_purges_at_once() -> anyhow::Result<()> {
+        let mut net = Net::new(
+            3,
+            ReturnRelayerSilenceConfig {
+                hold: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let pseudonym = HoprPseudonym::random();
+        Net::stock_mixed(&net.store, pseudonym, &(0..30).map(|n| n % 3).collect::<Vec<_>>(), 1)?;
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(30)).await;
+        assert_eq!(vec![(pseudonym, 10)], net.booked);
+        assert_eq!(Some((0, 0)), net.store.held_lens(&pseudonym));
+        assert_eq!(20, net.held(&pseudonym));
+        assert!(net.gave_up_at.is_empty(), "no hold, no give-up");
+        Ok(())
+    }
+
+    /// The passes inside the hold hold, the ones after the give-up refuse: a ring that becomes corroborated during the
+    /// hold is held (not purged), and one that appears after the give-up is purged by the next pass directly.
+    #[tokio::test]
+    async fn refreshes_hold_inside_the_hold_and_refuse_after_the_give_up() -> anyhow::Result<()> {
+        let hold = Duration::from_secs(15);
+        let mut net = Net::new(
+            3,
+            ReturnRelayerSilenceConfig {
+                hold,
+                ..Default::default()
+            },
+        );
+        let (a, b, c) = (
+            HoprPseudonym::random(),
+            HoprPseudonym::random(),
+            HoprPseudonym::random(),
+        );
+        net.stock(a, &[0, 1, 0, 1], 1)?;
+        net.stock(b, &[0, 0], 10)?; // no witness yet
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(6)).await;
+        let confirmed = net.silenced_at[0].1;
+        assert_eq!(Some((0, 2)), net.store.held_lens(&a));
+        assert_eq!(
+            Some((0, 0)),
+            net.store.held_lens(&b),
+            "B is not corroborated: untouched"
+        );
+
+        // B gets a witness inside the hold: the next pass holds it, and books nothing.
+        net.stock(b, &[1], 20)?;
+        net.run(confirmed + secs(12)).await;
+        assert_eq!(Some((0, 2)), net.store.held_lens(&b), "held, inside the hold");
+        assert!(net.booked.is_empty());
+
+        // The hold is over: both are given up, booked once each.
+        net.run(confirmed + hold + ms(500)).await;
+        assert_eq!(Some((0, 0)), net.store.held_lens(&a));
+        assert_eq!(Some((0, 0)), net.store.held_lens(&b));
+        let mut booked = net.booked.clone();
+        booked.sort_by_key(|(_, n)| *n);
+        assert_eq!(2, booked.len());
+        assert!(booked.contains(&(a, 2)) && booked.contains(&(b, 2)), "{booked:?}");
+
+        // A Session that starts after the give-up: its ring is purged by the next pass directly.
+        net.stock(c, &[0, 0, 1], 40)?;
+        net.run(net.elapsed + secs(11)).await;
+        assert_eq!(Some((0, 0)), net.store.held_lens(&c), "not held: refused");
+        assert_eq!(1, net.held(&c));
+        assert!(net.booked.contains(&(c, 2)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_ring_that_nobody_vouches_for_at_the_give_up_stays_held_and_is_given_up_when_it_is_vouched_for()
+    -> anyhow::Result<()> {
+        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        let a = HoprPseudonym::random();
+        net.stock(a, &[0, 1, 0, 1], 1)?;
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(6)).await;
+        assert_eq!(Some((0, 2)), net.store.held_lens(&a));
+        let confirmed = net.silenced_at[0].1;
+        // The witness (peer 1) goes quiet before the give-up, and is back after it.
+        net.acking[1] = false;
+        net.run(confirmed + secs(14)).await;
+        assert_eq!(vec![(0, confirmed + secs(10))], net.gave_up_at);
+        assert_eq!(
+            Some((0, 2)),
+            net.store.held_lens(&a),
+            "nobody vouched for it: still held"
+        );
+        assert!(net.booked.is_empty());
+        net.acking[1] = true;
+        net.run(net.elapsed + secs(20)).await;
+        assert_eq!(Some((0, 0)), net.store.held_lens(&a));
+        assert_eq!(
+            vec![(a, 2)],
+            net.booked,
+            "given up when it became corroborated, booked once"
+        );
+        Ok(())
+    }
+
+    // ---- a relayer is taken back when it is a witness again ----
+
+    /// A stalling link: every datagram sent to the relayer in a 4 s window is held 3 s. The Exit judges
+    /// it silent and holds its SURBs; its first answer (3 s into the window) does not take it back, nor do the late
+    /// answers that follow (each acknowledges a datagram 3 s old); it is taken back at the first tick it is a witness
+    /// (its first answer plus `2 * silence_after`), before the hold is over. Nothing is purged or booked, and the stock
+    /// and its pop order are those of the reference store.
+    #[tokio::test]
+    async fn a_relayer_whose_link_holds_every_datagram_is_taken_back_at_its_first_answer_plus_two_silence_afters()
+    -> anyhow::Result<()> {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        let mut net = Net::new(4, cfg);
+        let reference = MemorySurbStore::default();
+        let (p, q) = (HoprPseudonym::random(), HoprPseudonym::random());
+        let through: Vec<usize> = (0..60).map(|n| n % 3).collect();
+        for pseudonym in [p, q] {
+            Net::stock_mixed(&net.store, pseudonym, &through, 1)?;
+            Net::stock_mixed(&reference, pseudonym, &through, 1)?;
+        }
+        net.stalls[0] = Some((ms(500), ms(4500), secs(3)));
+        net.run(secs(30)).await;
+
+        let confirmed = net
+            .silenced_at
+            .iter()
+            .find(|(i, _)| *i == 0)
+            .map(|(_, at)| *at)
+            .context("held")?;
+        let first_answer = ms(500) + secs(3);
+        let last_late_answer = ms(4500) + secs(3);
+        assert!(
+            confirmed < first_answer + secs(1),
+            "judged silent about when the first late answer comes"
+        );
+        let (_, back) = *net.reinstated_at.first().context("taken back")?;
+        assert_eq!(1, net.reinstated_at.len());
+        assert!(
+            back >= first_answer + secs(4) && back <= first_answer + secs(4) + ms(500) && back < confirmed + cfg.hold,
+            "taken back {back:?}: at the first answer ({first_answer:?}) plus 2 * silence_after, not at the first or \
+             at the late answers that follow it (until {last_late_answer:?}); before the give-up ({:?})",
+            confirmed + cfg.hold
+        );
+        assert!(net.gave_up_at.is_empty());
+        assert!(net.booked.is_empty(), "nothing booked: {:?}", net.booked);
+        for pseudonym in [p, q] {
+            assert_eq!(Some((0, 0)), net.store.held_lens(&pseudonym));
+            assert_eq!(60, net.held(&pseudonym));
+            assert_eq!(
+                pop_ids(&reference, pseudonym),
+                pop_ids(&net.store, pseudonym),
+                "the same order"
+            );
+        }
+        Ok(())
+    }
+
+    /// The limit of the rule, pinned: a relayer whose every datagram is held 3 s answers late all the time, with no gap
+    /// between its answers, so the judge sees nothing but a steady stream. It is judged silent only for the first
+    /// seconds, and is taken back by the witness rule (its first answer plus `2 * silence_after`) while its answers are
+    /// still late: the rule waits out the answers that were in flight, it does not measure how old an answer is.
+    #[tokio::test]
+    async fn a_relayer_answering_three_seconds_late_all_the_time_is_taken_back_while_its_answers_are_still_late()
+    -> anyhow::Result<()> {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        let mut net = Net::new(3, cfg);
+        let pseudonym = HoprPseudonym::random();
+        Net::stock_mixed(&net.store, pseudonym, &(0..30).map(|n| n % 3).collect::<Vec<_>>(), 1)?;
+        net.stalls[0] = Some((ms(500), secs(100), secs(3)));
+        net.run(secs(40)).await;
+        let confirmed = net
+            .silenced_at
+            .iter()
+            .find(|(i, _)| *i == 0)
+            .map(|(_, at)| *at)
+            .context("held")?;
+        let first_answer = ms(500) + secs(3);
+        let (_, back) = *net.reinstated_at.first().context("taken back")?;
+        assert!(
+            back >= first_answer + secs(4) && back <= first_answer + secs(4) + ms(500) && back < confirmed + cfg.hold,
+            "taken back at {back:?}, the first answer ({first_answer:?}) plus 2 * silence_after, while still late"
+        );
+        assert!(net.gave_up_at.is_empty());
+        assert!(net.booked.is_empty());
+        Ok(())
+    }
+
+    /// After a give-up the relayer is reinstated when it is a witness again, not at its first answer, and the ring
+    /// keeps naming it to the end of its window.
+    #[tokio::test]
+    async fn after_a_give_up_the_relayer_is_taken_back_when_it_is_a_witness_and_the_ring_names_it() -> anyhow::Result<()>
+    {
+        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        Net::stock_mixed(&net.store, pseudonym, &(0..30).map(|n| n % 3).collect::<Vec<_>>(), 1)?;
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(20)).await;
+        assert_eq!(1, net.gave_up_at.len());
+        assert!(net.reinstated_at.is_empty());
+        net.acking[0] = true;
+        net.run(secs(40)).await;
+        let (_, back) = *net.reinstated_at.first().context("reinstated")?;
+        assert!(
+            back >= secs(20) + secs(4),
+            "not at the first answer (20.25 s): {back:?}"
+        );
+        assert!(back <= secs(20) + secs(5), "and when it is a witness: {back:?}");
+        assert_eq!(
+            1,
+            net.store.set_aside_relayers(&pseudonym).len(),
+            "the ring still names the relayer it purged"
+        );
+        assert_eq!(0, net.store.silenced_relayer_count());
+        Ok(())
+    }
+
+    /// With `hold = 0` the verdict purges, and the relayer is reinstated by the same witness rule.
+    #[tokio::test]
+    async fn with_the_hold_off_the_verdict_purges_and_the_relayer_is_reinstated_when_it_is_a_witness()
+    -> anyhow::Result<()> {
+        let mut net = Net::new(
+            3,
+            ReturnRelayerSilenceConfig {
+                hold: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let pseudonym = HoprPseudonym::random();
+        Net::stock_mixed(&net.store, pseudonym, &(0..30).map(|n| n % 3).collect::<Vec<_>>(), 1)?;
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(8)).await;
+        assert_eq!(vec![(pseudonym, 10)], net.booked, "purged at the verdict");
+        net.acking[0] = true;
+        net.run(secs(30)).await;
+        let (_, back) = *net.reinstated_at.first().context("reinstated")?;
+        assert!(back >= secs(8) + secs(4) - ms(250), "not at the first answer: {back:?}");
+        assert_eq!(vec![(pseudonym, 10)], net.booked, "and nothing else was booked");
+        Ok(())
+    }
+
+    #[test]
+    fn the_probes_go_every_second_while_the_peer_is_held_and_after_an_answer_and_back_off_otherwise() {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        let probes = |policy: &mut SetAsidePolicy, from: Instant, secs_: u64, witness: bool| -> Vec<u64> {
+            let mut at = Vec::new();
+            for tick in 0..secs_ * 4 {
+                let now = from + ms(250 * tick);
+                let actions = policy.step(now, &[], |_| true, |_| false, |_| witness);
+                for action in actions {
+                    if let SetAsideAction::Probe(peer) = action {
+                        at.push((now - t0).as_millis() as u64);
+                        policy.probe_sent(&peer, now);
+                    }
+                }
+            }
+            at
+        };
+        policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+        policy.silenced(&a, t0);
+        // Held: a probe a second for the whole hold.
+        assert_eq!(
+            (1..10).map(|n| n * 1000).collect::<Vec<_>>(),
+            probes(&mut policy, t0, 10, false)[..9],
+            "every second while held"
+        );
+        // The hold is over: the back-off doubles from where it was (the fast probes did not move it).
+        policy.gave_up(&a);
+        let after = probes(&mut policy, t0 + secs(10), 30, false);
+        let gaps: Vec<_> = after.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(vec![4000, 8000, 16_000], gaps[..3], "doubling: {after:?}");
+        // An answer (not enough for a witness): every second for `2 * silence_after` and a second.
+        let t1 = t0 + secs(100);
+        policy.step(t1, &[], |_| true, |_| true, |_| false);
+        let fast = probes(&mut policy, t1, 6, false);
+        let quiet = cfg.silence_after * 2 + secs(1);
+        assert!(
+            fast.windows(2).take_while(|w| w[1] - w[0] <= 1000).count() as u64 >= quiet.as_secs() - 1,
+            "{fast:?}"
+        );
+        // After the unanswered run of fast probes the doubling goes on from the same back-off.
+        let later = probes(&mut policy, t1 + secs(6), 30, false);
+        let gaps: Vec<_> = later.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            gaps.iter().all(|g| *g >= 8000),
+            "back to the back-off, not to fast probes: {later:?}"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_peer_is_reinstated_at_the_first_tick_it_is_a_witness_not_at_its_answer() {
+        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
+        policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
+        policy.silenced(&a, t0);
+        // An answer, with an event, and not yet a witness: nothing.
+        let actions = policy.step(t0 + secs(3), &[answering(a)], |_| false, |_| true, |_| false);
+        assert!(actions.iter().all(|a| !matches!(a, SetAsideAction::Reinstate { .. })));
+        assert!(policy.is_set_aside(&a));
+        // A witness: reinstated, and the cooldown starts.
+        let actions = policy.step(t0 + secs(7), &[], |_| false, |_| false, |_| true);
+        assert_eq!(
+            1,
+            actions
+                .iter()
+                .filter(|a| matches!(a, SetAsideAction::Reinstate { .. }))
+                .count()
+        );
+        assert!(!policy.is_set_aside(&a));
+    }
+
+    // ---- the tests that run with the hold off above, with the hold on ----
+
+    /// The two-Session test with the hold on (the default): A holds R0's SURBs, which a pop would use only as a last
+    /// resort until the give-up, and refuses R0 after it; B is not corroborated and is untouched either way.
+    #[tokio::test]
+    async fn with_the_hold_on_a_ring_nobody_vouches_for_is_untouched_and_the_other_gives_up_the_relayer()
+    -> anyhow::Result<()> {
+        let hold = ReturnRelayerSilenceConfig::default().hold;
+        let build = || -> anyhow::Result<(Net, HoprPseudonym, HoprPseudonym)> {
+            let net = Net::new(5, ReturnRelayerSilenceConfig::default());
+            let (a, b) = (HoprPseudonym::random(), HoprPseudonym::random());
+            net.stock(a, &[0, 4, 0, 4], 1)?;
+            net.stock(b, &[0, 1, 2, 3, 0, 1, 2, 3], 10)?;
+            Ok((net, a, b))
+        };
+        let popped = |net: &Net, pseudonym| {
+            std::iter::from_fn(|| net.store.find_surb(SurbMatcher::Pseudonym(pseudonym)))
+                .map(|found| found.surb.first_relayer)
+                .collect::<Vec<_>>()
+        };
+
+        // Before the give-up: A pops its healthy relayer's SURBs first, R0's held ones only when nothing else is left.
+        let (mut net, a, b) = build()?;
+        net.run(ms(500)).await;
+        for i in 0..4 {
+            net.acking[i] = false;
+        }
+        net.run(secs(8)).await;
+        assert!(net.gave_up_at.is_empty());
+        assert_eq!(Some((0, 2)), net.store.held_lens(&a));
+        assert_eq!(vec![Net::id(4), Net::id(4), Net::id(0), Net::id(0)], popped(&net, a));
+        assert_eq!(8, popped(&net, b).len(), "B is untouched: every SURB");
+
+        // After the give-up: nothing through R0 comes out of A, what arrives later is refused, B is as it was.
+        let (mut net, a, b) = build()?;
+        net.run(ms(500)).await;
+        for i in 0..4 {
+            net.acking[i] = false;
+        }
+        let confirmed_by = secs(8);
+        net.run(confirmed_by).await;
+        let confirmed = net
+            .silenced_at
+            .iter()
+            .find(|(i, _)| *i == 0)
+            .map(|(_, at)| *at)
+            .context("held")?;
+        net.run(confirmed + hold + secs(1)).await;
+        assert_eq!(1, net.gave_up_at.iter().filter(|(i, _)| *i == 0).count());
+        assert!(
+            net.booked.contains(&(a, 2)),
+            "A's R0 SURBs were booked at the give-up: {:?}",
+            net.booked
+        );
+        net.stock(a, &[0], 30)?;
+        assert_eq!(
+            vec![Net::id(4), Net::id(4)],
+            popped(&net, a),
+            "A hands out no SURB through R0"
+        );
+        assert_eq!(8, popped(&net, b).len(), "B is unchanged");
+        assert!(!net.booked.iter().any(|(p, _)| *p == b));
+        Ok(())
+    }
+
+    /// One of four relayers dead with the hold on: held at the verdict (the ring keeps all 8), purged and booked at the
+    /// give-up: what the hold changes is when the purge is booked, not that it is.
+    #[tokio::test]
+    async fn with_the_hold_on_one_of_four_dead_is_held_at_the_first_attempt_and_purged_at_the_give_up()
+    -> anyhow::Result<()> {
+        let hold = ReturnRelayerSilenceConfig::default().hold;
+        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        net.stock(pseudonym, &[0, 1, 2, 3, 0, 1, 2, 3], 1)?;
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(6)).await;
+        assert_eq!(1, net.silenced_at.len(), "{:?}", net.silenced_at);
+        assert!(net.uncorroborated.is_empty(), "never waited");
+        assert_eq!(8, net.held(&pseudonym), "held, not purged");
+        assert!(net.booked.is_empty());
+        let confirmed = net.silenced_at[0].1;
+        net.run(confirmed + hold + secs(1)).await;
+        assert_eq!(vec![(pseudonym, 2)], net.booked, "booked once, at the give-up");
+        assert_eq!(6, net.held(&pseudonym));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn with_the_hold_on_a_ring_that_becomes_corroborated_is_purged_and_booked_by_the_give_up()
+    -> anyhow::Result<()> {
+        let hold = ReturnRelayerSilenceConfig::default().hold;
+        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        let (a, b) = (HoprPseudonym::random(), HoprPseudonym::random());
+        net.stock(a, &[0, 1, 0, 1], 1)?;
+        net.stock(b, &[0, 0, 0], 10)?;
+        net.run(ms(500)).await;
+        net.acking[0] = false;
+        net.run(secs(6)).await;
+        assert_eq!(vec![0], net.silenced_at.iter().map(|(i, _)| *i).collect::<Vec<_>>());
+        assert_eq!(4, net.held(&a), "held: all four are still in the ring");
+        assert_eq!(
+            3,
+            net.held(&b),
+            "B is not corroborated: it keeps and uses the relayer's SURBs"
+        );
+        assert!(net.booked.is_empty());
+        // B's Session mints a SURB through the healthy relayer.
+        net.stock(b, &[1], 20)?;
+        let confirmed = net.silenced_at[0].1;
+        net.run(confirmed + hold + secs(11)).await;
+        let mut booked = net.booked.clone();
+        booked.sort_by_key(|(_, n)| *n);
+        assert_eq!(vec![(a, 2), (b, 3)], booked, "both booked once, when the hold ended");
+        assert_eq!(2, net.held(&a));
+        assert_eq!(1, net.held(&b));
+        Ok(())
+    }
+
+    // ---- a link that drops what is sent (the totals keep the deficit) ----
+
+    /// A relayer whose link drops everything for 3 s under load: what is sent meanwhile is never acknowledged, the
+    /// totals keep the deficit for good, and it answers promptly again afterwards. It is held at the verdict, and
+    /// taken back at the first tick it is a witness (its first answer plus `2 * silence_after`), before the give-up;
+    /// nothing is purged or booked, and the stock and its pop order are the reference store's. `deficit` is how many
+    /// unacknowledged packets the peer carries from long before the silence.
+    async fn a_link_that_drops_everything_for_a_while(deficit: u64) -> anyhow::Result<()> {
+        let cfg = ReturnRelayerSilenceConfig::default();
+        let mut net = Net::new(4, cfg);
+        net.carry_deficit(0, deficit);
+        let reference = MemorySurbStore::default();
+        let (p, q) = (HoprPseudonym::random(), HoprPseudonym::random());
+        let through: Vec<usize> = (0..60).map(|n| n % 3).collect();
+        for pseudonym in [p, q] {
+            Net::stock_mixed(&net.store, pseudonym, &through, 1)?;
+            Net::stock_mixed(&reference, pseudonym, &through, 1)?;
+        }
+        net.drops[0] = Some((ms(1000), ms(4000)));
+        net.run(secs(30)).await;
+
+        let confirmed = net
+            .silenced_at
+            .iter()
+            .find(|(i, _)| *i == 0)
+            .map(|(_, at)| *at)
+            .context("held")?;
+        let first_answer = ms(4000);
+        let (_, back) = *net.reinstated_at.first().context("taken back")?;
+        assert_eq!(1, net.reinstated_at.len());
+        assert!(
+            back >= first_answer + secs(4) && back <= first_answer + secs(4) + ms(500),
+            "taken back at the first tick it is a witness ({:?}), not later: {back:?}",
+            first_answer + secs(4)
+        );
+        assert!(
+            back < confirmed + cfg.hold,
+            "before the give-up ({:?})",
+            confirmed + cfg.hold
+        );
+        assert!(net.gave_up_at.is_empty());
+        assert!(net.booked.is_empty(), "nothing booked: {:?}", net.booked);
+        for pseudonym in [p, q] {
+            assert_eq!(Some((0, 0)), net.store.held_lens(&pseudonym));
+            assert_eq!(60, net.held(&pseudonym));
+            assert_eq!(
+                pop_ids(&reference, pseudonym),
+                pop_ids(&net.store, pseudonym),
+                "the same order"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_relayer_whose_link_drops_everything_for_three_seconds_is_taken_back_at_its_first_witness_tick()
+    -> anyhow::Result<()> {
+        a_link_that_drops_everything_for_a_while(0).await
+    }
+
+    #[tokio::test]
+    async fn the_same_with_a_few_hundred_unacknowledged_packets_carried_from_long_before() -> anyhow::Result<()> {
+        a_link_that_drops_everything_for_a_while(400).await
+    }
+}

@@ -12769,7 +12769,7 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::{Capabilities, balancer::SurbBalancerConfig, types::SessionTarget};
+    use crate::{Capabilities, SetAsideRelayer, balancer::SurbBalancerConfig, types::SessionTarget};
 
     #[tokio::test]
     async fn deposit_observer_forwards_each_confirmation_for_its_cycle() -> anyhow::Result<()> {
@@ -14996,6 +14996,7 @@ mod tests {
                 &signal,
                 &mgr.sessions.get(&pseudonym).unwrap().surb_estimator,
                 &mgr.sessions.get(&pseudonym).unwrap().surb_mgmt,
+                false,
                 false
             ),
             "the rule and the control must agree on the recovery"
@@ -15114,17 +15115,18 @@ mod tests {
         Ok(())
     }
 
-    /// Only a Session with frames to lose gets a loss signal and a driver.
+    /// Only a Session with frames to lose gets a loss signal; every Session with a degraded period gets the driver.
     ///
     /// A raw Session (no `Capability::Segmentation`) has no frames, and its socket never takes a signal, so
-    /// one would be recorded into by nothing and read by a driver with nothing to see.
+    /// one would be recorded into by nothing. Its driver reads a signal nothing records into, and only
+    /// follows what the store says it discarded of this Session for a set-aside relayer.
     #[rstest]
     #[case::raw(Capabilities::empty(), false)]
     #[case::raw_without_rate_control(Capability::NoRateControl.into(), false)]
     #[case::segmented(Capability::Segmentation.into(), true)]
     #[case::segmented_without_rate_control(Capability::Segmentation | Capability::NoRateControl, true)]
     #[test_log::test(tokio::test)]
-    async fn only_a_segmented_exit_session_gets_a_loss_signal_and_driver(
+    async fn only_a_segmented_exit_session_gets_a_loss_signal(
         #[case] capabilities: Capabilities,
         #[case] expect_signal: bool,
     ) -> anyhow::Result<()> {
@@ -15141,12 +15143,218 @@ mod tests {
 
         let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
         assert_eq!(expect_signal, slot.exit_loss_signal.get().is_some());
-        assert_eq!(
-            expect_signal,
+        assert!(
             slot.abort_handles.lock().contains(&SessionHandles::SurbNotifyDegraded),
-            "the driver runs exactly when there is a signal for it to read"
+            "the driver runs for every Session with a degraded period, as it also follows the set-aside mark"
         );
         drop(slot);
+
+        assert!(mgr.close_session(&pseudonym));
+        Ok(())
+    }
+
+    /// The keep-alives among `originated`, decoded, in order.
+    fn keep_alives_of(originated: &[(DestinationRouting, ApplicationDataOut)]) -> Vec<KeepAliveMessage<SessionId>> {
+        originated
+            .iter()
+            .filter_map(|(_, data)| {
+                match HoprStartProtocol::decode(data.data.application_tag, &data.data.plain_text).ok()? {
+                    StartProtocol::KeepAlive(ka) => Some(ka),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// A SURB admission that answers `set_aside_relayers` from a table the test fills, per Session.
+    #[derive(Clone, Default)]
+    struct SetAsideAdmission {
+        records: Arc<parking_lot::Mutex<std::collections::HashMap<SessionId, Vec<SetAsideRelayer>>>>,
+        capable: Arc<AtomicBool>,
+    }
+
+    impl SurbAdmissionControl for SetAsideAdmission {
+        fn admit(&self, _pseudonym: &SessionId, _expected_surbs: usize) -> AdmissionToken {
+            AdmissionToken::from_raw(1)
+        }
+
+        fn retire(&self, _pseudonym: &SessionId, _token: AdmissionToken) {}
+
+        fn set_aside_relayers(&self, pseudonym: &SessionId) -> Vec<SetAsideRelayer> {
+            self.records.lock().get(pseudonym).cloned().unwrap_or_default()
+        }
+
+        fn sets_relayers_aside(&self) -> bool {
+            self.capable.load(Ordering::Relaxed)
+        }
+    }
+
+    /// An Exit Session names the relayers set aside that cost THIS Session SURBs, and reports at the degraded period
+    /// while one is inside its 45 s window, and not otherwise. The normal period is the real 15 s one:
+    ///
+    /// * the node sets relayers aside: its level reports carry the capability mark and name nobody;
+    /// * nothing named, or only some other Session's relayer: no notice, no degraded period;
+    /// * a relayer first named 1 s ago: the first notice leaves long before the next normal-period slot (15 s), the
+    ///   Session is degraded, level reports go between the notices and do not name anyone;
+    /// * the relayer reinstated (the record gone): back to the normal period, no notice;
+    /// * a relayer first named 41 s ago: degraded for the 4 s the window has left, then back;
+    /// * a stock at the keep-alive reserve: never degraded, whatever is named.
+    ///
+    /// A raw Session, which has no loss signal at all: what the store says is the only thing that can switch the
+    /// cadence here. The driver's poll, the rate limiter's chunk and the notice spacing run on the real clock (the
+    /// pure schedule is tested with explicit instants in `utils`), so the budgets here are the 1 s the design promises
+    /// plus 2 s of scheduler slack, and the degraded flag is sampled every 50 ms against a window of 4 s.
+    #[test_log::test(tokio::test)]
+    async fn an_exit_session_names_its_own_set_aside_relayers_for_their_window_only() -> anyhow::Result<()> {
+        let normal = Duration::from_secs(15);
+        let degraded = MIN_SURB_BUFFER_NOTIFICATION_PERIOD;
+        let (mgr, mut msg_rx, _new_session_rx, pseudonym) = exit_session_reporting_levels_with(
+            Capabilities::empty(),
+            64,
+            SessionManagerConfig {
+                surb_balance_notify_period: Some(normal),
+                surb_degraded_notify_period: Some(degraded),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let admission = SetAsideAdmission::default();
+        assert!(mgr.set_surb_admission(Arc::new(admission.clone())));
+        let (control, estimator, balancer) = {
+            let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+            (
+                slot.pix_fill
+                    .get()
+                    .cloned()
+                    .context("an Exit Session with a notification period steers a fill control")?,
+                slot.surb_estimator.clone(),
+                slot.surb_mgmt.clone(),
+            )
+        };
+
+        show_exit_its_entry(
+            &mgr,
+            pseudonym,
+            SimulatedEntry::Balancing {
+                target_notify: true,
+                surbs: ENTRY_SURBS,
+            },
+        )
+        .await?;
+        estimator
+            .produced
+            .fetch_add(10_000, std::sync::atomic::Ordering::Relaxed);
+        // The notification starts one normal period after the Session does; start it now instead of waiting 15 s.
+        admission.capable.store(true, Ordering::Relaxed);
+        control.start_notify();
+
+        let named = |key_id: u32, since_ago: Duration| SetAsideRelayer {
+            key_id,
+            since: Instant::now() - since_ago,
+        };
+        let notices = |keep_alives: &[KeepAliveMessage<SessionId>]| -> Vec<[u32; 2]> {
+            keep_alives.iter().filter_map(|ka| ka.set_aside_relayers()).collect()
+        };
+        let until = async |control: &Arc<PixFillControl>, degraded_wanted: bool, budget: Duration| {
+            timeout(budget, async {
+                while control.is_degraded() != degraded_wanted {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+        };
+
+        // Another Session's relayer says nothing about this one.
+        admission
+            .records
+            .lock()
+            .insert(HoprPseudonym::random(), vec![named(9, Duration::ZERO)]);
+        // (That no notice goes for a relayer that is not named for this Session, or after reinstatement or past the
+        // window, is checked on the stream itself, over slots that really happen, in
+        // `the_stream_alternates_notices_and_level_reports_and_stops_at_reinstatement`: in 3 s of this test's 15 s
+        // period there would usually be no slot to look at.)
+        assert!(
+            !control.is_degraded(),
+            "another Session's relayer does not speed this one up"
+        );
+
+        // A relayer named for this Session: the first notice leaves within a second of the naming plus slack, not at
+        // the next normal-period slot, and the Session is degraded from then on.
+        admission
+            .records
+            .lock()
+            .insert(pseudonym, vec![named(42, Duration::from_secs(1))]);
+        let mut seen = Vec::new();
+        timeout(Duration::from_secs(3), async {
+            while notices(&seen).is_empty() {
+                seen.extend(keep_alives_of(
+                    &originated_during(&mut msg_rx, Duration::from_millis(100)).await,
+                ));
+            }
+        })
+        .await
+        .context("the first notice must leave within a second of the relayer being named")?;
+        assert!(
+            control.is_degraded(),
+            "a relayer inside its window switches the Session to the degraded period"
+        );
+        seen.extend(keep_alives_of(
+            &originated_during(&mut msg_rx, Duration::from_secs(5)).await,
+        ));
+        assert!(
+            notices(&seen).iter().all(|pair| *pair == [42, 42]),
+            "notices naming the relayer: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .filter(|ka| ka.flags.contains(KeepAliveFlag::BalancerState))
+                .all(|ka| ka.set_aside_relayers().is_none() && ka.shows_set_aside_capability()),
+            "level reports name nobody, and carry the capability mark while the node sets relayers aside: {seen:?}"
+        );
+        assert!(
+            seen.len() > notices(&seen).len(),
+            "level reports go between the notices"
+        );
+        for pair in seen.windows(2) {
+            assert!(
+                pair[0].set_aside_relayers().is_none() || pair[1].set_aside_relayers().is_none(),
+                "two notices in a row: {seen:?}"
+            );
+        }
+
+        // Reinstated: the record is gone, and the notices stop with the cadence.
+        admission.records.lock().remove(&pseudonym);
+        until(&control, false, Duration::from_secs(10))
+            .await
+            .context("the Session must leave the degraded period once nothing is named")?;
+        let _in_flight = originated_during(&mut msg_rx, Duration::from_millis(1_500)).await;
+
+        // A window with 4 s left: degraded until it ends, and then not.
+        admission.records.lock().insert(
+            pseudonym,
+            vec![named(7, utils::SET_ASIDE_NOTICE_WINDOW - Duration::from_secs(4))],
+        );
+        until(&control, true, Duration::from_secs(3))
+            .await
+            .context("a window with time left must switch the Session to the degraded period")?;
+        until(&control, false, Duration::from_secs(10))
+            .await
+            .context("the Session must leave the degraded period when the window ends")?;
+        let _in_flight = originated_during(&mut msg_rx, Duration::from_millis(1_500)).await;
+
+        // At the keep-alive reserve nothing speeds the reports up, a fresh relayer or not.
+        let reserve = current_keep_alive_surb_reserve(&balancer);
+        let held = estimator.saturating_diff();
+        estimator
+            .consumed
+            .fetch_add(held.saturating_sub(reserve), std::sync::atomic::Ordering::Relaxed);
+        assert!(estimator.saturating_diff() <= reserve);
+        admission
+            .records
+            .lock()
+            .insert(pseudonym, vec![named(5, Duration::ZERO)]);
+        tokio::time::sleep(SURB_DEGRADED_POLL * 4).await;
+        assert!(!control.is_degraded(), "a stock at the reserve is not spent faster");
 
         assert!(mgr.close_session(&pseudonym));
         Ok(())
@@ -17483,7 +17691,7 @@ mod tests {
         state.note_counterparty_refills();
         estimator.produced.fetch_add(reserve + 1, Relaxed);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &state, false, false),
             "a whole forward path has nothing to report faster about"
         );
 
@@ -17495,7 +17703,7 @@ mod tests {
             ..Default::default()
         });
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &unread, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &unread, false, false),
             "an Entry that has not shown it refills has no reader for the report"
         );
 
@@ -17503,20 +17711,20 @@ mod tests {
         let at_reserve = AtomicSurbFlowEstimator::default();
         at_reserve.produced.fetch_add(reserve, Relaxed);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &at_reserve, &state, false),
+            !exit_forward_path_is_degraded(&signal, &at_reserve, &state, false, false),
             "at the reserve the normal period is what the Exit can afford"
         );
 
         // All three.
         assert!(
-            exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            exit_forward_path_is_degraded(&signal, &estimator, &state, false, false),
             "loss, a reader and a stock above the reserve is a degraded forward path"
         );
 
         // And the loss ages out of the hold, which is what returns the Session to its normal period.
         std::thread::sleep(SURB_DEGRADED_HOLD * 2);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &state, false, false),
             "a loss older than the hold is not a degraded forward path"
         );
     }
@@ -17544,7 +17752,7 @@ mod tests {
         let mut switch = DegradedSwitch::default();
         let mut degraded_at = |now: Instant| {
             let recently_stalled = switch.note_stall(signal.stalled_for(SURB_DEGRADED_STALL), now);
-            exit_forward_path_is_degraded(&signal, &estimator, &state, recently_stalled)
+            exit_forward_path_is_degraded(&signal, &estimator, &state, recently_stalled, false)
         };
 
         signal.segment_received(1);
@@ -23547,6 +23755,53 @@ mod tests {
             0,
             organic(other_session)?,
             "other sessions to the same destination are untouched"
+        );
+        Ok(())
+    }
+
+    /// SURBs the store drops for a set-aside relayer are booked as evicted in the Exit-side Session of their
+    /// pseudonym only, and the level the Session reports falls by exactly that.
+    #[test]
+    fn book_evicted_surbs_should_lower_the_level_of_the_return_session_only() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use hopr_api::types::internal::routing::SurbMatcher;
+
+        use crate::balancer::SurbFlowEstimator;
+
+        let mgr: TestManager = SessionManager::new(Default::default());
+        let [exit_session, entry_session, unknown] = [(); 3].map(|_| HoprPseudonym::random());
+        mgr.pre_populate_session(
+            exit_session,
+            DestinationRouting::Return(SurbMatcher::Pseudonym(exit_session)),
+        );
+        mgr.pre_populate_session(
+            entry_session,
+            DestinationRouting::Forward {
+                destination: Box::new(Address::from(&ChainKeypair::random()).into()),
+                pseudonym: Some(entry_session),
+                forward_options: RoutingOptions::Hops(1.try_into()?),
+                return_options: None,
+            },
+        );
+        let slot = mgr.sessions.get(&exit_session).context("slot must exist")?;
+        slot.surb_estimator
+            .produced
+            .store(100, std::sync::atomic::Ordering::Relaxed);
+        slot.surb_estimator
+            .consumed
+            .store(10, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(90, slot.surb_estimator.saturating_diff());
+
+        assert!(mgr.book_evicted_surbs(&exit_session, 25));
+        assert_eq!(
+            65,
+            slot.surb_estimator.saturating_diff(),
+            "the level falls by the purged count"
+        );
+        assert!(!mgr.book_evicted_surbs(&unknown, 5), "no session, nothing booked");
+        assert!(
+            !mgr.book_evicted_surbs(&entry_session, 5),
+            "an Entry-side session replies through no SURB"
         );
         Ok(())
     }
@@ -39353,5 +39608,83 @@ mod tests {
         assert_eq!(Some(10), mgr.last_challenges.get(&pseudonym));
         mgr.note_challenge(pseudonym, 12);
         assert_eq!(Some(12), mgr.last_challenges.get(&pseudonym));
+    }
+
+    // An Entry does not read set-aside notices or the capability mark. This pins what it does with them.
+
+    /// An Entry-side Session that receives a set-aside notice and a level report with the capability mark counts the
+    /// notice as a keep-alive and nothing else, and adopts the level of the report only.
+    #[test_log::test(tokio::test)]
+    async fn an_entry_session_takes_a_notice_as_a_keep_alive_and_a_marked_report_as_a_level_report()
+    -> anyhow::Result<()> {
+        let pseudonym = HoprPseudonym::random();
+        let session_id = pseudonym;
+        let mgr = SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(Default::default());
+        let (new_session_tx, _) = futures::channel::mpsc::channel(1024);
+        let (mock_sender, _) = futures::channel::mpsc::unbounded();
+        let _ahs = mgr.start(mock_sender, new_session_tx, None, None)?;
+        let (dummy_tx, _) = crossfire::mpsc::bounded_blocking_async::<ApplicationDataIn>(SESSION_FORWARD_CAPACITY);
+        let peer_address: Address = (&ChainKeypair::random()).into();
+        mgr.sessions.insert(
+            session_id,
+            SessionSlot {
+                session_tx: dummy_tx,
+                routing_opts: DestinationRouting::Forward {
+                    destination: Box::new(peer_address.into()),
+                    pseudonym: Some(pseudonym),
+                    forward_options: RoutingOptions::Hops(hopr_api::types::primitive::bounded::BoundedSize::MIN),
+                    return_options: RoutingOptions::Hops(hopr_api::types::primitive::bounded::BoundedSize::MIN).into(),
+                },
+                abort_handles: Default::default(),
+                surb_mgmt: Arc::new(BalancerStateValues::from(SurbBalancerConfig {
+                    target_surb_buffer_size: 1000,
+                    max_surbs_per_sec: 100,
+                    ..Default::default()
+                })),
+                surb_estimator: Default::default(),
+                current_ssa_state: Default::default(),
+                pix_supervisor: Default::default(),
+                pix_egress_gate: Default::default(),
+                pix_fill: Default::default(),
+                exit_loss_signal: Default::default(),
+                returned_packets: Default::default(),
+                cycle_budget: None,
+                admission_token: Default::default(),
+                raised_surb_target: Default::default(),
+                forward_receipts: None,
+                exit_resume: Default::default(),
+                instance: SlotInstance::new(0),
+                opening: None,
+            },
+        );
+        let state = || {
+            mgr.sessions
+                .get(&session_id)
+                .map(|slot| (slot.surb_mgmt.buffer_level(), slot.surb_mgmt.keep_alives_consumed()))
+        };
+        assert_eq!(Some((0, 0)), state());
+
+        // A notice (the flag without `BalancerState`) is a keep-alive that spent a SURB, and no level.
+        mgr.handle_keep_alive(pseudonym, KeepAliveMessage::set_aside_notice(session_id, 42, 43))
+            .await?;
+        assert_eq!(
+            Some((0, 1)),
+            state(),
+            "a notice is counted as a keep-alive and nothing else"
+        );
+
+        // A level report with the capability mark is a level report: its level is adopted, nothing else changes.
+        let marked = KeepAliveMessage::<SessionId> {
+            session_id,
+            flags: KeepAliveFlag::BalancerState | KeepAliveFlag::SettingRelayersAside,
+            additional_data: 10,
+        };
+        mgr.handle_keep_alive(pseudonym, marked).await?;
+        assert_eq!(
+            Some((10, 2)),
+            state(),
+            "a marked report is read for its level, and counted as a keep-alive"
+        );
+        Ok(())
     }
 }
