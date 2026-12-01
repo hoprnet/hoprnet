@@ -505,7 +505,8 @@ impl SurbRoundTripRegistry {
     /// Sets how long a dead verdict a counterparty that sends notices can cover is left alone for its notice (see
     /// `write_off`); zero, the default, is no wait. Attach it before cloning, as clones share what it sets.
     pub fn with_notice_wait(mut self, wait: Duration) -> Self {
-        self.notice_wait = wait;
+        // Bounded, so that `Instant + wait` cannot overflow.
+        self.notice_wait = wait.min(crate::config::MAX_RETURN_RELAYER_NOTICE_WAIT);
         self
     }
 
@@ -9249,6 +9250,23 @@ mod tests {
             assert!(registry.waiting_pairs.is_empty(), "{says:?}: no wait");
             assert_eq!(0, case.pending(50..56), "{says:?}: the wipe took the stock");
         }
+    }
+
+    /// O3a. The notice wait is bounded: `Duration::MAX` stores the maximum and a pass that waits does not overflow.
+    #[test]
+    fn an_unbounded_notice_wait_is_clamped_and_a_waiting_pass_does_not_panic() {
+        use crate::config::MAX_RETURN_RELAYER_NOTICE_WAIT;
+        let registry = SurbRoundTripRegistry::default().with_notice_wait(Duration::MAX);
+        assert_eq!(MAX_RETURN_RELAYER_NOTICE_WAIT, registry.notice_wait);
+
+        let case = TwoHop::with_wait(4, 0, 10, Some(Hop::FromReplier), Cover::Capable, Duration::MAX);
+        let before = Instant::now();
+        assert!(case.pass().is_empty(), "the pair waits");
+        let events = case.registry().take_pause_events();
+        assert!(
+            matches!(events.as_slice(), [PauseEvent::Pause { until, .. }] if *until <= before + MAX_RETURN_RELAYER_NOTICE_WAIT + Duration::from_secs(1)),
+            "{events:?}"
+        );
     }
 
     /// O3. As O1 with a counterparty that has shown the capability and a notice wait: nothing waits, no `Pause`; the
