@@ -159,6 +159,18 @@ lazy_static::lazy_static! {
             "SURB generation bumps after a dead relayer verdict",
         )
         .unwrap();
+    static ref METRIC_SURB_COVERED_WRITE_OFFS: hopr_api::types::telemetry::SimpleCounter =
+        hopr_api::types::telemetry::SimpleCounter::new(
+            "hopr_surb_covered_write_offs_total",
+            "Covered write-offs: (session, relayer) pairs of a dead relayer verdict that kept the session's SURB generation because the counterparty had set the relayer aside",
+        )
+        .unwrap();
+    static ref METRIC_SURB_COVER_WITHDRAWN: hopr_api::types::telemetry::SimpleCounter =
+        hopr_api::types::telemetry::SimpleCounter::new(
+            "hopr_surb_cover_withdrawn_total",
+            "Covers withdrawn: (session, relayer) pairs the Entry had covered by a notice, bumped after all because the counterparty took the relayer back and nothing came home through it",
+        )
+        .unwrap();
     static ref METRIC_SURB_PENDING_LOST: hopr_api::types::telemetry::SimpleCounter =
         hopr_api::types::telemetry::SimpleCounter::new(
             "hopr_surb_pending_lost_total",
@@ -660,7 +672,8 @@ where
         // worst case is twice it; see `SurbRoundTripRegistry::with_budget`.
         let surb_round_trips =
             protocol::surb_telemetry::SurbRoundTripRegistry::with_budget(cfg.packet.surb_store.pending_surb_max_bytes)
-                .with_forward_receipts(cfg.session.forward_receipts);
+                .with_forward_receipts(cfg.session.forward_receipts)
+                .with_notice_wait(cfg.return_relayer_silence.notice_wait);
         let forward_receipts = surb_round_trips.forward().cloned();
         let path_planner = PathPlanner::new(
             me_offchain,
@@ -1384,13 +1397,19 @@ where
         let surb_flush_graph = self.graph.clone();
         let surb_flush_interval = self.cfg.surb_flush_interval;
         let surb_flush_smgr = self.smgr.clone();
+        let surb_flush_chain = self.chain_api.clone();
         let surb_flush_planner = self.path_planner.clone();
         #[cfg(feature = "telemetry")]
         let surb_flush_store = self.path_planner.surb_store.clone();
         let latency_race_memory = self.cfg.latency_race_memory;
         let relayer_health_weight = self.cfg.relayer_health_weight;
+        let keep_generation_when_covered = self.cfg.return_relayer_silence.keep_generation_when_covered;
         #[cfg(all(feature = "telemetry", not(test)))]
         lazy_static::initialize(&METRIC_SURB_GENERATION_BUMPS);
+        #[cfg(all(feature = "telemetry", not(test)))]
+        lazy_static::initialize(&METRIC_SURB_COVERED_WRITE_OFFS);
+        #[cfg(all(feature = "telemetry", not(test)))]
+        lazy_static::initialize(&METRIC_SURB_COVER_WITHDRAWN);
         #[cfg(all(feature = "telemetry", not(test)))]
         lazy_static::initialize(&METRIC_SURB_PENDING_LOST);
         processes.insert(
@@ -1419,14 +1438,57 @@ where
                     protocol::surb_telemetry::flush_into(&surb_round_trips, &surb_flush_graph, now_ms);
                     // Relayer health lives in the graph, so path selection prunes the dead and weights
                     // the stalled natively.
+                    // A (session, relayer) pair the counterparty has said it set aside is not reached: it has
+                    // stopped spending the SURBs through that relayer already (`write_off`). Asked per relayer, by
+                    // the key id the counterparty names it with.
+                    let covered_smgr = surb_flush_smgr.clone();
+                    let covered_chain = surb_flush_chain.clone();
                     let reached = protocol::surb_telemetry::refresh_relayer_health(
                         &surb_round_trips,
                         &surb_flush_graph,
                         latency_race_memory,
                         relayer_health_weight,
+                        protocol::surb_telemetry::cover_predicate(keep_generation_when_covered, move |pseudonym, relayer| {
+                            use hopr_api::chain::KeyIdMapping;
+
+                            use protocol::surb_telemetry::Cover;
+                            use hopr_transport_session::SetAsideNaming;
+
+                            let naming = covered_chain
+                                .key_id_mapper_ref()
+                                .map_key_to_id(relayer)
+                                .map_or(SetAsideNaming::Unknown, |key_id| {
+                                    covered_smgr.counterparty_set_aside_naming(pseudonym, key_id.into())
+                                });
+                            match naming {
+                                SetAsideNaming::Named { first, last } => Cover::Named { first, last },
+                                SetAsideNaming::Ended { last } => Cover::Ended { last },
+                                SetAsideNaming::Unknown if covered_smgr.counterparty_shows_set_aside_capability(pseudonym) => {
+                                    Cover::Capable
+                                }
+                                SetAsideNaming::Unknown => Cover::Unknown,
+                            }
+                        }),
                         || surb_flush_planner.refresh_cached_paths(),
                     )
                     .await;
+                    #[cfg(all(feature = "telemetry", not(test)))]
+                    {
+                        METRIC_SURB_COVERED_WRITE_OFFS.increment_by(surb_round_trips.take_covered_write_offs());
+                        METRIC_SURB_COVER_WITHDRAWN.increment_by(surb_round_trips.take_covered_withdrawals());
+                    }
+                    // A session whose pair waits for a notice mints nothing meanwhile; the wipe below (a bump) ends the
+                    // pause, a notice that covers the pair ends it here.
+                    for event in surb_round_trips.take_pause_events() {
+                        match event {
+                            protocol::surb_telemetry::PauseEvent::Pause { session, until } => {
+                                surb_flush_smgr.pause_surb_production(&session, until);
+                            }
+                            protocol::surb_telemetry::PauseEvent::Resume { session } => {
+                                surb_flush_smgr.resume_surb_production(&session);
+                            }
+                        }
+                    }
 
                     // The counterparty sees only the first hop of the SURBs it holds, so it cannot tell
                     // which of them run through the dead relayer, and a FIFO store would spend them into
@@ -1437,20 +1499,17 @@ where
                     // `REFILL_PACING_SECS`) the paths can carry. The session is asked first: a session
                     // the manager no longer knows is only forgotten, its generation is not advanced
                     // (that would leave a stray entry in the store and log a bump for a closed session).
-                    for pseudonym in reached {
-                        if !surb_flush_smgr.on_counterparty_surbs_wiped(&pseudonym) {
-                            surb_round_trips.forget_session(&pseudonym);
-                            continue;
-                        }
-                        let generation = surb_flush_planner.surb_store.bump_generation(&pseudonym);
-                        #[cfg(all(feature = "telemetry", not(test)))]
-                        METRIC_SURB_GENERATION_BUMPS.increment();
-                        tracing::info!(
-                            %pseudonym,
-                            generation,
-                            "dead relayer verdict: SURB generation advanced, the counterparty drops its stock on the next push"
-                        );
-                    }
+                    protocol::surb_telemetry::advance_reached_sessions(
+                        reached,
+                        |pseudonym| surb_flush_smgr.on_counterparty_surbs_wiped(pseudonym),
+                        |pseudonym| {
+                            let generation = surb_flush_planner.surb_store.bump_generation(pseudonym);
+                            #[cfg(all(feature = "telemetry", not(test)))]
+                            METRIC_SURB_GENERATION_BUMPS.increment();
+                            generation
+                        },
+                        |pseudonym| surb_round_trips.forget_session(pseudonym),
+                    );
 
                     // The counterparty still counts SURBs through a dead relayer, so each session is
                     // told how many of those it holds, to replace them. Walks the pending map, so it

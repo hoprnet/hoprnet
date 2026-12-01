@@ -51,7 +51,7 @@ use crate::telemetry::{
 };
 use crate::{
     AdmissionToken, AgreedSsaQuota, Capabilities, Capability, ForwardReceiptSink, HoprSession, HoprSessionOutPixEvent,
-    IncomingSession, SESSION_MTU, SessionClientConfig, SessionId, SessionTarget, SurbAdmissionControl,
+    IncomingSession, SESSION_MTU, SessionClientConfig, SessionId, SessionTarget, SetAsideNaming, SurbAdmissionControl,
     SurbBalancerConfig,
     balancer::{
         AtomicSurbFlowEstimator, BalancerStateValues, MAX_WAIT_CHUNK, RateController, RateLimitSinkExt, SurbBalancer,
@@ -5135,7 +5135,7 @@ fn cap_organic_surbs(data: &mut ApplicationDataOut, max_surbs: usize, surb_mgmt:
     }
     // This packet is going out, which is what a silence is measured against.
     surb_mgmt.note_sent();
-    let cap = if max_surbs == 0 {
+    let cap = if max_surbs == 0 || surb_mgmt.production_paused() {
         0
     } else if surb_mgmt.organic_surbs_per_packet() > 0 {
         max_surbs
@@ -6062,6 +6062,58 @@ where
             )),
             refusal_replies,
         }
+    }
+
+    /// What the counterparty of the Entry-side Session `session` says about the relayer with key id `key_id`: named
+    /// now, its notices ended (when, and whether they ran to the end of their window), or nothing known. See
+    /// [`SetAsideNaming`].
+    pub fn counterparty_set_aside_naming(&self, session: &SessionId, key_id: u32) -> SetAsideNaming {
+        self.sessions.get(session).map_or(SetAsideNaming::Unknown, |slot| {
+            slot.surb_mgmt.counterparty_set_aside_naming(key_id)
+        })
+    }
+
+    /// Stops the Entry-side Session `session` from producing SURBs until `until`: it mints none, in data packets or by
+    /// keep-alive, whatever its level. Ends by itself at `until`, by
+    /// [`resume_surb_production`](Self::resume_surb_production), or when the counterparty's stock is wiped
+    /// ([`on_counterparty_surbs_wiped`](Self::on_counterparty_surbs_wiped)). A Session without rate control has
+    /// nothing to pause. `false` if there is no such Session.
+    pub fn pause_surb_production(&self, session: &SessionId, until: Instant) -> bool {
+        self.sessions
+            .get(session)
+            .map(|slot| slot.surb_mgmt.pause_production_until(until))
+            .is_some()
+    }
+
+    /// Ends a pause of production ([`pause_surb_production`](Self::pause_surb_production)) now. `false` if there is no
+    /// such Session.
+    pub fn resume_surb_production(&self, session: &SessionId) -> bool {
+        self.sessions
+            .get(session)
+            .map(|slot| slot.surb_mgmt.resume_production())
+            .is_some()
+    }
+
+    /// Whether the counterparty of the Entry-side Session `session` has shown the capability mark on a level report:
+    /// its node sets silent first return relayers aside and sends set-aside notices for them. Sticky for the Session.
+    /// `false` for an unknown Session and for an older Exit.
+    pub fn counterparty_shows_set_aside_capability(&self, session: &SessionId) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|slot| slot.surb_mgmt.counterparty_shows_set_aside_capability())
+    }
+
+    /// When the counterparty of the Entry-side Session `session` first named the relayer with key id `key_id` in its
+    /// current streak of set-aside notices (`KeepAliveFlag::SettingRelayersAside`), if its last notice naming it is at
+    /// most `SET_ASIDE_REPORT_FRESHNESS` old.
+    ///
+    /// The Exit says it has set that relayer aside and discarded this Session's SURBs through it as first relayer,
+    /// since that moment. `None` for an unknown Session, a relayer not named, a streak that went quiet, and an older
+    /// Exit, which never sends a notice.
+    pub fn counterparty_set_aside_since(&self, session: &SessionId, key_id: u32) -> Option<Instant> {
+        self.sessions
+            .get(session)
+            .and_then(|slot| slot.surb_mgmt.counterparty_set_aside_since(key_id))
     }
 
     /// Starts the instance with the given `msg_sender` `Sink`
@@ -11531,6 +11583,20 @@ where
             match &session_slot.routing_opts {
                 // Session is outgoing - keep-alive was received from the Exit
                 DestinationRouting::Forward { .. } => {
+                    // A set-aside notice: the relayers the Exit names, and nothing else (`set_aside_relayers` is `None`
+                    // beside a figure flag, whose figure owns the field). Counted as a keep-alive below, as it spent a
+                    // SURB.
+                    if msg.shows_set_aside_capability() {
+                        session_slot.surb_mgmt.note_set_aside_capability();
+                    }
+                    if let Some(named) = msg.set_aside_relayers() {
+                        session_slot.surb_mgmt.note_set_aside_notice_at(named, Instant::now());
+                        // One line per notice that arrives, for measuring the gaps between them.
+                        debug!(
+                            target: "hopr_transport_session::set_aside_notice",
+                            %session_id, first = named[0], second = named[1], "set-aside notice received"
+                        );
+                    }
                     if msg.flags.contains(KeepAliveFlag::BalancerState) && !session_slot.surb_mgmt.is_disabled() {
                         // Record the reported level and let it infer the counterparty's real store
                         // capacity from a plateau. Every report is fed in, including one that repeats

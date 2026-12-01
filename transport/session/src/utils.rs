@@ -283,8 +283,8 @@ impl std::fmt::Debug for SetAsideSource {
 ///
 /// It has to outlast the Entry's own verdict on the relayer, which comes 6 to 14 s after the Exit set the relayer aside
 /// when the Session is idle, and up to about 40 s in scenarios where the relayer stalls rather than dies. Under load
-/// the verdict often comes first, 1 to 7 s after the fault against 2 to 3 s for the Exit; an Entry that reads notices
-/// then waits for the notice instead. Nothing restarts it while
+/// the verdict often comes first, 1 to 7 s after the fault against 2 to 3 s for the Exit; the Entry then waits for the
+/// notice (`notice_wait`) instead. Nothing restarts it while
 /// the relayer stays set aside, the refusal of a probation probe included. Taking the relayer back inside the Exit's
 /// hold ends it at the next slot; after the hold the Exit has given the relayer up, and it names it to the end of the
 /// window also when the relayer answers again (and also with a hold of zero). While it runs the Session reports at the
@@ -314,7 +314,7 @@ pub(crate) fn set_aside_due_at(mut relayers: Vec<SetAsideRelayer>, now: Instant)
 /// [`report_sent`](Self::report_sent)): a slot the admission predicate drops leaves it as it was, so a dropped notice
 /// does not delay the next one.
 ///
-/// Each notice names two relayers, and an Entry that reads notices believes a notice for 5 s only. With
+/// Each notice names two relayers, and the Entry believes a notice for `SET_ASIDE_REPORT_FRESHNESS` (5 s) only. With
 /// one to four relayers due every one is named at least every 4 s, without a gap (two relayers: every 2 s). With more,
 /// the rotation names each of them less often than that (five relayers: every 4 to 6 s, six: every 6 s), and the Entry
 /// then treats the unnamed ones as unnamed: it waits for a notice or bumps, as it would without notices. That is
