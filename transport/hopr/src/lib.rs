@@ -232,6 +232,11 @@ struct StoreSurbAdmission {
     sets_relayers_aside: bool,
 }
 
+/// Whether the node acts on silence verdicts, and so marks its level reports with the capability bit.
+fn sets_relayers_aside(cfg: &config::ReturnRelayerSilenceConfig) -> bool {
+    cfg.enabled && cfg.set_aside
+}
+
 impl SurbAdmissionControl for StoreSurbAdmission {
     fn sets_relayers_aside(&self) -> bool {
         self.sets_relayers_aside
@@ -735,7 +740,7 @@ where
         let _ = smgr.set_surb_admission(Arc::new(StoreSurbAdmission {
             store: path_planner.surb_store.clone(),
             round_trips: surb_round_trips.clone(),
-            sets_relayers_aside: cfg.return_relayer_silence.enabled && cfg.return_relayer_silence.set_aside,
+            sets_relayers_aside: sets_relayers_aside(&cfg.return_relayer_silence),
         }));
 
         if let Some(forward) = surb_round_trips.forward() {
@@ -2490,6 +2495,25 @@ mod tests {
         #[case] expected: Option<Duration>,
     ) {
         assert_eq!(expected, surb_degraded_notify_period_override(raw, configured));
+    }
+
+    /// The capability bit in the Exit's level reports (and so the set-aside notices) follows the config: off by
+    /// default, and never without the detector.
+    #[test]
+    fn the_node_says_it_sets_relayers_aside_only_when_the_config_acts() {
+        use crate::config::ReturnRelayerSilenceConfig;
+
+        let cfg = ReturnRelayerSilenceConfig::default();
+        assert!(!super::sets_relayers_aside(&cfg), "off by default");
+        assert!(super::sets_relayers_aside(&ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..cfg
+        }));
+        assert!(!super::sets_relayers_aside(&ReturnRelayerSilenceConfig {
+            set_aside: true,
+            enabled: false,
+            ..cfg
+        }));
     }
 
     /// `advance_generation` starts a new SURB generation in the store, once per call.
