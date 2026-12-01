@@ -12,8 +12,11 @@
 //!
 //! Only *corroborated* time counts: at every ordinary tick after the arming tick, the interval since the previous tick
 //! is added to the gap's `charged` time if another peer is *fresh*, that is, had an answer observed at most `ack_grace`
-//! plus `tick` / 2 ago (the half tick absorbs timer jitter). `wall` is the time since the arming tick. With
-//! `silence_after` = T, `ack_grace` = G and `min_unacked` = N, a peer is judged silent at a tick when all hold:
+//! plus `tick` / 2 ago (the half tick absorbs timer jitter). An answer seen at a tick makes its peer fresh at
+//! that tick, so a peer that answers after a stale spell corroborates the whole interval in which its answer arrived,
+//! and no earlier one: up to [`LATE_TICK_FACTOR`] times `tick`, as a longer interval is a late tick, which charges
+//! nothing. `wall` is the time since the arming tick.
+//! With `silence_after` = T, `ack_grace` = G and `min_unacked` = N, a peer is judged silent at a tick when all hold:
 //!
 //! 1. its gap is armed and its charged time is at least T;
 //! 2. the gap is *loaded*: at least N packets were sent to it in the gap, at least G before now (`sent_in_gap`), and
@@ -1463,6 +1466,34 @@ mod tests {
                 }
             )]
         );
+    }
+
+    #[test]
+    fn an_answer_after_a_stale_spell_corroborates_the_one_interval_it_arrived_in() {
+        // A never answers; B answers until 1 s. A's gap arms at 500 ms and is charged while B is fresh
+        // (age <= 625 ms): up to 1.5 s, 1 s in all.
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[10, 10], &[false, true]);
+        sim.run(ms(2000), &[10, 10], &[false, false]);
+        assert_eq!(Some(ms(1000)), sim.judge.charged(&a));
+        // B, stale since 1.75 s, answers at 2.25 s: (2 s, 2.25 s] is charged, not the time since B went stale.
+        sim.run(ms(2250), &[10, 10], &[false, true]);
+        assert_eq!(Some(ms(1250)), sim.judge.charged(&a));
+
+        // The longest interval that is not late (3 ticks, 1.75 s to 2.5 s) is charged whole.
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[10, 10], &[false, true]);
+        sim.run(ms(1750), &[10, 10], &[false, false]);
+        sim.elapsed += ms(500);
+        let events = sim.run(ms(2500), &[10, 10], &[false, true]);
+        assert!(
+            !events
+                .iter()
+                .any(|(_, e)| matches!(e, AckSilenceEvent::TickLate { .. }))
+        );
+        assert_eq!(Some(ms(1750)), sim.judge.charged(&a));
     }
 
     #[test]
