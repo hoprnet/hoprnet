@@ -1347,9 +1347,8 @@ where
     }
 
     /// The function return-path resolution asks, after each attempt, how many SURBs the store discarded for a
-    /// pseudonym since it was last asked (see [`resolve_routing_stage_with_context`](super::resolve)). It is
-    /// the one place that wires the store's [`take_discarded_surbs`](SurbStore::take_discarded_surbs) to the
-    /// resolution stage, so the node and its tests cannot disagree about it.
+    /// pseudonym since it was last asked: wires [`take_discarded_surbs`](SurbStore::take_discarded_surbs) to the
+    /// resolution stage, for the node and its tests alike.
     pub(crate) fn discarded_surbs_taker(&self) -> impl Fn(&HoprPseudonym) -> u64 + Clone + use<Surb, R, S>
     where
         Surb: Clone,
@@ -3953,8 +3952,7 @@ mod tests {
         Ok(())
     }
 
-    /// A SURB assembled from its wire layout (which the parser does not validate): the store reads only the
-    /// first relayer and the chain length, so that is all the fixture sets.
+    /// A SURB assembled from its wire layout: the store reads only the first relayer and the chain length.
     fn surb_via(first_relayer: HoprKeyIdent, chain_length: u8) -> anyhow::Result<HoprSurb> {
         use hopr_crypto_packet::sphinx::prelude::SphinxHeaderSpec;
 
@@ -3972,10 +3970,9 @@ mod tests {
         Ok(surb)
     }
 
-    /// The production wiring, end to end: the real store behind the real planner, asked through the very
-    /// function the node hands to return-path resolution. Two pseudonyms, each with its own evictions counter
-    /// attached the way a Session attaches it, must each be booked exactly the SURBs the store discarded for
-    /// them, for a packet that finds a SURB and for one that starves.
+    /// The production wiring end to end: the real store behind the real planner, asked through the function the node
+    /// hands to resolution. Each of two pseudonyms must be booked exactly the SURBs the store discarded for it, for a
+    /// packet that finds a SURB and for one that starves.
     #[tokio::test]
     async fn resolution_should_book_each_pseudonyms_discards_on_its_own_counter() -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -4006,8 +4003,7 @@ mod tests {
 
         let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
         let (served, starved) = (HoprPseudonym::random(), HoprPseudonym::random());
-        // `served` holds two SURBs through the dead relayer ahead of a healthy one; `starved` holds three
-        // and nothing else.
+        // `served` holds two SURBs through the dead relayer ahead of a healthy one; `starved` three and nothing else.
         for (pseudonym, ids, healthy) in [(served, 1u8..=2, true), (starved, 11u8..=13, false)] {
             planner.surb_store.admit(&pseudonym, 100);
             let mut batch = ids
@@ -4020,7 +4016,7 @@ mod tests {
         }
         planner.surb_store.invalidate_relayer(&dead);
 
-        // Built the way `count_return_packet_surb` builds it: one refunds and one evictions counter per Session.
+        // Built as `count_return_packet_surb` builds it: one refunds and one evictions counter per Session.
         fn counters() -> (Arc<AtomicU64>, Arc<AtomicU64>) {
             (Arc::default(), Arc::default())
         }
@@ -4030,9 +4026,8 @@ mod tests {
             data.surb_refund = SurbRefund::to(refunds.clone()).and_book_evictions_to(evicted.clone());
             anyhow::Ok(data)
         };
-        // One lookup for `starved` ahead of the stream: it discards all three SURBs and leaves the tally
-        // untaken, so a store or taker that kept one tally for every pseudonym would hand them to `served`,
-        // which resolves first.
+        // A lookup for `starved` first discards all three of its SURBs and leaves the tally untaken: a shared tally
+        // would hand them to `served`.
         assert!(planner.surb_store.find_surb(SurbMatcher::Pseudonym(starved)).is_none());
         let input = futures::stream::iter(vec![
             (

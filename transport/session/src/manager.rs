@@ -2590,10 +2590,8 @@ impl SessionSlot {
 /// has already absorbed a count made while it was empty (see
 /// [`SurbFlowEstimator::estimate_surbs_refunded`]).
 ///
-/// The same handle carries the other half of the store's side of the level: SURBs the pop discards
-/// because their first relayer is no longer payable leave the store unannounced, and are booked as
-/// `evicted` like the ones an insert evicts, so the level the Exit reports does not stay above what it
-/// holds.
+/// The handle also books the SURBs a pop discards (first relayer no longer payable) as `evicted`, like insert
+/// evictions, so the level the Exit reports does not stay above what the store holds.
 fn count_return_packet_surb(estimator: &AtomicSurbFlowEstimator, mut data: ApplicationDataOut) -> ApplicationDataOut {
     estimator.consumed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     data.surb_refund = SurbRefund::to(estimator.refunded.clone()).and_book_evictions_to(estimator.evicted.clone());
@@ -13595,10 +13593,8 @@ mod tests {
         admission.retired(pseudonym)
     }
 
-    /// The SURBs the store discards while resolution looks for a return packet's SURB leave the Exit's
-    /// store without any packet reporting them. Resolution books them through the packet's handle, as
-    /// evicted in the estimator that counted the packet, so that the level the Exit reports follows the
-    /// store; and a packet that then starves still gives its own SURB back.
+    /// SURBs the store discards while resolution looks for a return packet's SURB are booked through its handle as
+    /// evicted in the estimator that counted it; a packet that then starves still gives its own SURB back.
     #[test]
     fn a_counted_return_packet_should_book_the_surbs_discarded_for_it_as_evicted() -> anyhow::Result<()> {
         use crate::balancer::SurbFlowEstimator;
