@@ -309,9 +309,9 @@ fn default_return_relayer_min_unacked() -> u32 {
 /// Default of [`ReturnRelayerSilenceConfig::hold`].
 pub const DEFAULT_RETURN_RELAYER_HOLD: Duration = Duration::from_secs(10);
 
-/// Upper bound of [`ReturnRelayerSilenceConfig::hold`]. An Entry that reads the notices cannot see the Exit's hold, so
-/// it treats a relayer that is still named this long after the first notice as given up for good, and the smaller the
-/// bound, the sooner a cover is final and the less a lost notice can do; no measurement supports a hold beyond 10 s.
+/// Upper bound of [`ReturnRelayerSilenceConfig::hold`]. An Entry reading the notices cannot see the Exit's hold and
+/// treats a relayer still named this long after the first notice as given up for good, so a smaller bound makes a cover
+/// final sooner.
 pub const MAX_RETURN_RELAYER_HOLD: Duration = Duration::from_secs(15);
 
 fn default_return_relayer_hold() -> Duration {
@@ -438,15 +438,14 @@ fn validate_return_relayer_silence_ordering(cfg: &ReturnRelayerSilenceConfig) ->
 ///
 /// A node that replies through SURBs can only tell that a return relayer has died by the lack of
 /// acknowledgments. The detector watches the per-peer totals of the protocol counters on every node
-/// role. With `set_aside` it acts on its verdicts at the replying node: it stops spending SURBs through a
-/// silent peer as a first return relayer, keeps the ones it holds aside for `hold` and drops them when the hold runs
-/// out, and takes the peer back once it is answering again.
-/// Without it, it only reports (shadow mode): it logs and counts its verdicts and acts on nothing.
+/// role. With `set_aside` it acts on its verdicts at the replying node: it stops spending SURBs through a silent peer
+/// as a first return relayer, keeps the ones it holds aside for `hold`, drops them when the hold runs out, and takes
+/// the peer back once it is answering again. Without it, it only reports (shadow mode): it logs and counts its verdicts
+/// and acts on nothing.
 ///
-/// An operational fact. A relayer that comes back after its SURBs were dropped stays set aside until a probe to it is
-/// acknowledged, which is up to `probe_backoff_max` away (25 s by default), and for twice `silence_after` from then;
-/// during that time the SURBs through it that reach the head of a ring are discarded, and the share a SURB carries
-/// goes with it.
+/// A relayer that comes back after its SURBs were dropped stays set aside until a probe to it is acknowledged (up to
+/// `probe_backoff_max` away, 25 s by default) and for twice `silence_after` from then; the SURBs through it that reach
+/// the head of a ring meanwhile are discarded, each with the PIX share it carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Validate, smart_default::SmartDefault)]
 #[cfg_attr(
     feature = "serde",
@@ -516,22 +515,19 @@ pub struct ReturnRelayerSilenceConfig {
     pub min_unacked: u32,
 
     /// Whether a peer judged silent is set aside as the first relayer of return paths (see
-    /// [`SurbStore::set_aside_relayer`](hopr_protocol_hopr::SurbStore::set_aside_relayer)).
-    ///
-    /// When false the detector stays in shadow mode: it logs and counts and acts on nothing. Defaults to true.
+    /// [`SurbStore::set_aside_relayer`](hopr_protocol_hopr::SurbStore::set_aside_relayer)). When false the detector
+    /// stays in shadow mode: it logs and counts and acts on nothing. Defaults to true.
     #[default(default_return_relayer_set_aside())]
     #[cfg_attr(feature = "serde", serde(default = "default_return_relayer_set_aside"))]
     pub set_aside: bool,
 
     /// How long after a relayer is set aside the first probe ping is queued to it.
     ///
-    /// A set-aside relayer is spent no SURBs, so it would never be seen answering again; the probe is a ping,
-    /// an ordinary zero-hop packet to it that carries no Session data and spends no SURB, and the relayer's
-    /// acknowledgments of it are what the judge counts: it reinstates the relayer once they make it a witness again
-    /// (see `hold`). While the relayer is held, and for `2 * silence_after` plus a second after an answer of it,
-    /// probes go out every second; otherwise every probe doubles the wait up to `probe_backoff_max`. A ping that
-    /// could not be sent is retried at the next tick and does not advance the schedule.
-    /// Between 100 ms and 10 min. Defaults to 2 s.
+    /// A set-aside relayer gets no SURB traffic, so it is pinged (a zero-hop packet that spends no SURB); its
+    /// acknowledgments are what the judge counts, and reinstate the relayer once they make it a witness again (see
+    /// `hold`). While the relayer is held, and for `2 * silence_after` plus a second after an answer of it, probes go
+    /// out every second; otherwise every probe doubles the wait up to `probe_backoff_max`. A ping that could not
+    /// be sent is retried at the next tick. Between 100 ms and 10 min. Defaults to 2 s.
     #[default(default_return_relayer_probe_backoff_initial())]
     #[validate(custom(function = "validate_return_relayer_probe_or_cooldown"))]
     #[cfg_attr(
@@ -543,10 +539,9 @@ pub struct ReturnRelayerSilenceConfig {
     /// The longest wait between two probes of a set-aside relayer.
     ///
     /// Not shorter than `probe_backoff_initial`, and with `set_aside` on, `2 * probe_backoff_max +
-    /// probe_backoff_initial` must not exceed the judge's idle retention, max(60 s, 3 * `silence_after`). A set-aside
-    /// peer is held by the judge and not dropped as idle, but the probes are also what keep its totals moving: this
-    /// margin lets one probe be skipped and the next still arrive before the retention would have run out. Defaults
-    /// to 25 s.
+    /// probe_backoff_initial` must not exceed the judge's idle retention, max(60 s, 3 * `silence_after`), so that,
+    /// with one probe skipped, the next still comes within the retention. Between 100 ms and 10 min. Defaults to
+    /// 25 s.
     #[default(default_return_relayer_probe_backoff_max())]
     #[validate(custom(function = "validate_return_relayer_probe_or_cooldown"))]
     #[cfg_attr(
@@ -557,13 +552,11 @@ pub struct ReturnRelayerSilenceConfig {
 
     /// How long a relayer stays set aside without answering before it is reinstated anyway.
     ///
-    /// A set-aside ends only when the peer is a witness again (its answers out of every silence for `2 *
-    /// silence_after`, see `hold`), or here: it bounds the state and the pinging for a peer that is gone for good.
-    /// If it is still dead and still gets traffic, the judge sets it aside again after a fresh silence. Every
-    /// expiry without an answer doubles the lifetime of that peer's next set-aside, up to eight times this value,
-    /// and an answer resets it (expiring un-silences, so SURBs that arrived meanwhile are spent into a peer that
-    /// may still be dead until it is judged again). Not shorter than `probe_backoff_max`, at most 24 h. Defaults
-    /// to 10 min.
+    /// Otherwise a set-aside ends only when the peer is a witness again (see `hold`); this bounds the state and the
+    /// pinging for a peer that is gone for good. If it is still dead and still gets traffic, the judge sets it aside
+    /// again. Every expiry without an answer doubles the lifetime of that peer's next set-aside, up to eight times
+    /// this value, and an answer resets it. Not shorter than `probe_backoff_max` and longer than `hold`, at most
+    /// 24 h. Defaults to 10 min.
     #[default(default_return_relayer_set_aside_max())]
     #[validate(custom(function = "validate_return_relayer_set_aside_max"))]
     #[cfg_attr(
@@ -574,12 +567,10 @@ pub struct ReturnRelayerSilenceConfig {
 
     /// How long after a relayer was reinstated because it answered, a new silence verdict on it is not acted on.
     ///
-    /// With the hold off (`hold` zero), a peer that proved alive and is judged silent again within the cooldown is
-    /// left alone until the cooldown has passed, and set aside then if it is still judged silent. It keeps a
-    /// flapping relayer from being purged at every verdict. With a hold the verdict purges nothing, so the cooldown
-    /// defers nothing: the relayer is set aside (held) at once, inside the cooldown as outside it, and a relayer
-    /// silent for the whole hold is given up inside the cooldown as outside it. Between 100 ms and 10 min. Defaults
-    /// to 30 s.
+    /// Applies only with the hold off (`hold` zero): a peer judged silent again within the cooldown is left alone
+    /// until it has passed, and set aside then if still judged silent, so a flapping relayer is not purged at
+    /// every verdict. With a hold the verdict purges nothing, so nothing is deferred. Between 100 ms and 10 min.
+    /// Defaults to 30 s.
     #[default(default_return_relayer_cooldown())]
     #[validate(custom(function = "validate_return_relayer_probe_or_cooldown"))]
     #[cfg_attr(
@@ -591,26 +582,20 @@ pub struct ReturnRelayerSilenceConfig {
     /// How long this node, as an Exit, keeps the SURBs of a relayer it has judged silent aside before it gives them
     /// up.
     ///
-    /// At the verdict the Exit stops *using* the relayer's SURBs (in the rings that another first relayer of the same
-    /// stock vouches for) but keeps them, unbooked, where the Session's level report still counts them. A relayer that
-    /// was only slow gets them back, at the places their arrival gives them, once the judge counts it as a witness
-    /// again: fresh, and out of its silence for `2 * silence_after` (a first answer after a silence says only that it
-    /// delivered something sent that long ago; the rule waits out the answers that were in flight during the silence,
-    /// it does not measure how old an answer is, so a link that delays every datagram by a steady time, which gives
-    /// answers without a gap, is taken back while its answers are still late). A purged share-bearing SURB is a PIX
-    /// share lost for good, a held one costs nothing. While it is held the relayer is probed every second.
+    /// At the verdict the Exit stops using the relayer's SURBs (in the rings that another first relayer of the same
+    /// stock vouches for) but keeps them, unbooked. The relayer is probed every second meanwhile, and taken back
+    /// with its SURBs once the judge counts it as a witness again: fresh, and out of its silence for `2 *
+    /// silence_after` (its first answer is not enough, as it may answer only what was sent before the silence).
     ///
-    /// When the hold runs out, counted from the moment the relayer was first set aside, whatever the relayer is doing,
-    /// the SURBs are purged and booked. A relayer that is taken back later than that is reinstated by the same rule
-    /// after the give-up, and its ring keeps naming it to the end of its notice window; with the default 10 s, a
-    /// silence of up to about 6 to 8 s costs nothing. A ring that stayed held because no other first relayer of
-    /// its stock answered at the give-up is given up when one does. The expiry of a set-aside (`set_aside_max`,
-    /// longer than the hold) returns what is still held to service, as it returns the relayer.
+    /// When the hold runs out, counted from the first set-aside and whatever the relayer is doing, the SURBs are
+    /// purged and booked (a purged share-bearing SURB is a PIX share lost for good). A relayer that answers later
+    /// is reinstated by the same rule, and its ring keeps naming it to the end of its notice window; at the
+    /// default, a silence of up to about 6 to 8 s costs nothing. A ring held because no other first relayer of its
+    /// stock answered at the give-up is given up when one does. The expiry of `set_aside_max` returns what is
+    /// still held to service.
     ///
-    /// `0` switches the hold off: the verdict purges at once. The rest is as with a hold: a purged relayer stays named
-    /// in the notices to the end of their window also when it is reinstated, and a relayer is taken back by the
-    /// witness rule (after it answered again for twice `silence_after`), not at its first answer. At most 15 s, and
-    /// shorter than `set_aside_max`. Defaults to 10 s.
+    /// `0` switches the hold off: the verdict purges at once. At most 15 s, and shorter than `set_aside_max`. Defaults
+    /// to 10 s.
     #[default(default_return_relayer_hold())]
     #[validate(custom(function = "validate_return_relayer_hold"))]
     #[cfg_attr(
@@ -679,8 +664,7 @@ pub struct HoprProtocolConfig {
     #[validate(nested)]
     #[cfg_attr(feature = "serde", serde(default))]
     pub path_planner: crate::path::PathPlannerConfig,
-    /// Detector for next hops that stop acknowledging, and the set-aside of silent first return relayers that acts on
-    /// its verdicts.
+    /// Detector for next hops that stop acknowledging, and the set-aside of silent first return relayers it drives.
     #[validate(nested)]
     #[cfg_attr(feature = "serde", serde(default))]
     pub return_relayer_silence: ReturnRelayerSilenceConfig,

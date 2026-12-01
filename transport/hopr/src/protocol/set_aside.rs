@@ -1,105 +1,75 @@
 //! Acting on the verdicts of the ack silence judge at the replying node.
 //!
-//! A relayer judged silent is *set aside* as the first hop of return paths: the SURB store drops the SURBs
-//! it holds through it and stops spending them (see `SurbStore::set_aside_relayer`), and the Sessions
-//! those SURBs belonged to are told they are gone.
+//! A relayer judged silent is *set aside* as the first hop of return paths: the Exit stops spending the SURBs it holds
+//! through it (`SurbStore::hold_relayer_aside`); when the SURBs are purged (`SurbStore::set_aside_relayer`) the
+//! Sessions they belonged to are told they are gone.
 //!
 //! # The hold
 //!
-//! At the verdict the Exit stops *using* the relayer's SURBs but keeps them: the first pass, and the repeats before
-//! `hold` (10 s by default; 0 switches the hold off, and the first pass purges as it used to) has passed since the
-//! confirmation, are *hold* passes (`SurbStore::hold_relayer_aside`). The SURBs through the relayer move to the
-//! ring's held set and stay in the level the Session reports, counted nowhere: a level report is an estimate that
-//! only ever loses SURBs (produced minus consumed minus evicted), so what is kept must not be booked. A relayer that
-//! was only slow and is a witness again within the hold (see below) is taken back (`SurbStore::unsilence_relayer`),
-//! and its SURBs return to the places their arrival gives them: nothing was lost. The SURBs older than what is left at
-//! the head of the ring come up first, a run as long as what the tiers spent during the hold, which is why a relayer is
-//! not taken back at its first answer (the run goes through a relayer that is answering again). When the hold
-//! runs out and the relayer is still set aside, `SetAsideAction::GiveUp` runs a *refuse* pass: the held SURBs, and
-//! what arrived since, are dropped and booked, once, and the passes after it refuse (a ring that appears or becomes
-//! corroborated later is purged directly; one that stayed held because nobody vouched for it at the give-up is given up
-//! when it is). The rule of the guard below applies to every pass.
+//! At the verdict the Exit keeps the relayer's SURBs but stops using them: the first pass, and the repeats before
+//! `hold` (10 s by default; 0 switches the hold off and the first pass purges) has passed since the confirmation, are
+//! *hold* passes. Held SURBs stay in the level the Session reports and are booked nowhere (a level report only ever
+//! loses SURBs, so what is kept must not be booked). A relayer that is a witness again within the hold (see below) is
+//! taken back (`SurbStore::unsilence_relayer`) and its SURBs return to the places their arrival gives them: nothing was
+//! lost.
+//!
+//! When the hold runs out with the relayer still set aside, `SetAsideAction::GiveUp` runs a *refuse* pass: the held
+//! SURBs and what arrived since are dropped and booked once as evicted (cause `silenced`), and later passes refuse. A
+//! ring that appears or becomes corroborated later is purged directly; one held because nobody vouched for it at the
+//! give-up is given up when somebody does. An expiry of `set_aside_max` returns what is still held to service.
 //!
 //! The log has one line per event: `return relayer held aside`, `return relayer taken back` (with `held_for_ms`),
-//! `return relayer given up`, and, with the hold off, `return relayer set aside`.
+//! `return relayer given up` and, with the hold off, `return relayer set aside`.
 //!
 //! # The common-mode guard
 //!
-//! Purging a relayer's SURBs only helps when healthy SURBs remain to be spent instead. When every first relayer of a
-//! stock is silent (an outage that all of them share), the purge gains nothing and costs the stock the Exit needs
-//! when the path returns. So a relayer is set aside in a ring only when another first return relayer of the same
-//! stock, a *witness*, is answering. The store checks it per ring, in the one pass that also does the purge, against
-//! the key ids of the peers `AckSilenceStep::answering_peers` names: the judge's witnesses
-//! (`AckSilenceJudge::witnesses`: fresh, and not just out of a silence of their own, so that a relayer that has only
-//! just come back does not get the others purged at the end of a common outage), less the peers set aside or
-//! waiting. The refusal is a mark of the ring, not of the node: a ring that is not corroborated keeps and uses the
-//! relayer's SURBs while others refuse them.
+//! Purging only helps when healthy SURBs remain to be spent instead; when every first relayer of a stock is silent, it
+//! costs the stock the Exit needs when the path returns. So a relayer is set aside in a ring only when another first
+//! return relayer of the same stock, a *witness*, is answering. The store checks this per ring, in the pass that also
+//! does the purge, against the key ids of `AckSilenceStep::answering_peers`: the judge's witnesses
+//! (`AckSilenceJudge::witnesses`: fresh, and not just out of a silence of their own) less the peers set aside or
+//! waiting. The mark is a property of the ring, not of the node (a ring that is not corroborated keeps using the
+//! relayer's SURBs while others refuse them), and is set at the end of the pass, so a relayer that
+//! is not corroborated is never refused, not even for a moment; the refusal starts after the pool's queue delay plus
+//! one pass.
 //!
-//! A relayer the store does not set aside in any ring for want of a witness is *waiting*, and is treated as any
-//! set-aside the store has not confirmed: nothing is refused, no probe ping goes out, no eviction is booked and no
-//! reinstatement follows. The store is asked again after 1 s, then after 2 s, 4 s and so on up to 30 s, and at the
+//! A relayer the store sets aside in no ring for want of a witness is *waiting*: nothing is refused, probed or booked
+//! and no reinstatement follows. The store is asked again after 1 s, then 2 s, 4 s and so on up to 30 s, and at the
 //! next step when a peer becomes a witness that was none at any earlier attempt of the episode (at most once a second;
-//! not for a relayer with no SURB at all, which only the timer asks again), for as long as the verdict stands. An
-//! answer, a lapsed verdict or `set_aside_max` (after which the peer is dropped and judged afresh) end the waiting. The
-//! waiting is counted and logged once at info per episode, if there is stock that is not corroborated; a relayer with
-//! no SURB at all is only logged at debug.
+//! not for a relayer with no SURB, which only the timer asks again), until an answer, a lapsed verdict or
+//! `set_aside_max` (after which the peer is judged afresh) ends the waiting. The waiting is counted and logged once at
+//! info per episode if there is stock that is not corroborated; a relayer with no SURB is only logged at debug.
 //!
-//! Once a ring is marked the relayer is confirmed, and the pass is repeated every `REFRESH_EVERY` (and at the same
-//! new-witness trigger), while somebody answers: it marks and purges the rings that have become corroborated since (a
-//! Session opened later, a ring whose other relayer came back) and books what it purged like the first pass. It never
-//! clears a mark (a witness must be fresh at the tick, and a healthy relayer that is sent few packets is fresh only
-//! part of the time): marks go with `unsilence_relayer`, at the relayer's reinstatement. Probing, reinstatement, the
-//! cooldown and `set_aside_max` do not depend on it.
+//! Once a ring is marked the relayer is *confirmed*, and the pass is repeated every `REFRESH_EVERY` (and on a new
+//! witness), whether or not somebody answers (a pass without a witness changes nothing): it marks and purges the rings
+//! that have become corroborated since and books them like the first pass. It never clears a mark; marks go with
+//! `unsilence_relayer`. A ring that is evicted and rebuilt for the same pseudonym, or folded into an admitted ring
+//! between the two halves of a pass, is unmarked until the next pass.
 //!
-//! The mark follows the store's pass instead of preceding the pool's queue, as it did before the guard: a relayer
-//! that is not corroborated must not be refused, not even for a moment. What it costs is that the refusal starts
-//! after the pool's queue delay plus one pass; SURBs through the relayer that come up meanwhile are spent, as they
-//! were before the verdict.
+//! The pass runs on the blocking pool behind a `catch_unwind`, which only has an effect where panics unwind (the test
+//! profile; a node aborts). A pass that panicked is asked for again at the next step.
 //!
-//! A set-aside ends in exactly two ways: the judge counts the peer as a witness again
-//! (`AckSilenceJudge::witnesses`: fresh, and out of its silence for `2 * silence_after`), or it expires after
-//! `set_aside_max` (doubled by every expiry the peer lets pass without answering, up to eight times, so that a peer
-//! that is gone for good costs ever fewer purge cycles).
-//! Nothing else the judge says about it counts. In particular a lapsed verdict (the node went blind, as an idle
-//! node does every few seconds, or the judge dropped the peer as idle) says nothing about the peer, and
-//! reinstating on it would send the next burst of replies through a dead relayer again, to purge them again.
+//! # Taking back, expiry, probes
 //!
-//! The first answer of a relayer after a silence does not end it: it says only that the relayer delivered something
-//! sent that long ago, and a link that delays every datagram answers late for as long as it delays, so that taking the
-//! relayer back at once sends every reply into it. (The answer only makes the probes fast, for as long as the judge
-//! needs.) An unconfirmed peer (waiting for corroboration or for a key id) is still dropped at its first answer.
+//! A set-aside ends in exactly two ways: the judge counts the peer as a witness again (`AckSilenceJudge::witnesses`:
+//! fresh, and out of its silence for `2 * silence_after`), or it expires after `set_aside_max` (doubled by every expiry
+//! without an answer, up to 8 x `set_aside_max`, so that a peer that is gone for good costs ever fewer purge cycles). A
+//! lapsed verdict (the node went blind, or the judge dropped the peer as idle) says nothing about a confirmed set-aside
+//! and ends nothing. The first answer after a silence does not end it either, since it may answer only what was sent
+//! before the silence; it only makes the probes fast. An unconfirmed peer (waiting for corroboration or a key id) is
+//! dropped at its first answer. After a give-up a returning relayer is reinstated by the same rule, `2 * silence_after`
+//! after its last late answer; the SURBs through it that reach the head of a ring meanwhile are discarded, and the ring
+//! keeps naming it to the end of its notice window.
 //!
-//! A set-aside relayer gets no SURB traffic, so it could never be seen answering again. It is pinged instead:
-//! the policy asks for a `Probe` when one is due, and a ping is an ordinary zero-hop
-//! packet to the peer as next hop, which spends no SURB and carries no Session data. The peer's
-//! acknowledgment of it is what the judge sees as an answer (`AckSilenceJudge::answered_now`); the ping's own
-//! result is only logged. The judge does not drop a set-aside peer as idle
-//! (`AckSilenceJudge::retain_peers`), so that no answer goes unseen.
+//! A set-aside relayer gets no SURB traffic, so it is pinged instead: the policy asks for a `Probe` when one is due,
+//! and a ping is an ordinary zero-hop packet to the peer, which spends no SURB. The peer's acknowledgment is what the
+//! judge sees as an answer (`AckSilenceJudge::answered_now`); the ping's own result is only logged. The judge does not
+//! drop a set-aside peer as idle (`AckSilenceJudge::retain_peers`). The clocks of a set-aside (probes and lifetime)
+//! start when the store is told to refuse the relayer; one that is never confirmed is dropped after `set_aside_max`.
 //!
-//! Operational facts. A relayer whose link was cut and is back stays set aside until its answers have made it a
-//! witness: `2 * silence_after` after the last late one, for which the probes go every second. After the give-up that
-//! is also when its ring stops refusing it (the ring keeps naming it to the end of its notice window); the SURBs
-//! through it that reach the head of a ring meanwhile are discarded, and the share a SURB carries with them. A hold
-//! that ends by the expiry of `set_aside_max` (the hold is always shorter) or whose ring stayed held because no other
-//! relayer of its stock answered at the give-up returns its SURBs to service although the relayer never answered; the
-//! second is given up by the first pass that finds a witness. The clocks of a set-aside (the probe schedule and its
-//! lifetime) start when the store is told to refuse the relayer, which can be later than the verdict if its key id
-//! cannot be resolved yet; a set-aside that is never confirmed is dropped after `set_aside_max`.
-//!
-//! A ring that is evicted and rebuilt for the same pseudonym, or that is folded into an admitted ring between the two
-//! halves of a pass (the quarantine pass and the admitted pass), is unmarked until the next pass, at most
-//! `REFRESH_EVERY` away (sooner on a new witness): the SURBs through the relayer are used there meanwhile.
-//!
-//! The pass runs on the blocking pool behind a `catch_unwind`. The guard only has an effect where panics unwind:
-//! the workspace sets `panic = "abort"` for the `dev`, `candidate` and `release` profiles, so in a node a panic in the
-//! pass aborts the process, and since all state is in memory nothing stale survives the restart. The guard is kept,
-//! at no cost, for the profiles that do unwind (the test profile); a pass that panicked is asked for again at the
-//! next step.
-//!
-//! The pieces are kept apart so that each can be tested alone: `SetAsidePolicy` is pure and turns judge
-//! events into `SetAsideAction`s with the time passed in, `AckSilenceStep` is the judge and the policy
-//! driven together one tick at a time, and `apply_actions` does the only I/O, on a store and two lookups
-//! it is handed.
+//! The pieces are kept apart so that each can be tested alone: `SetAsidePolicy` is pure and turns judge events into
+//! `SetAsideAction`s with the time passed in, `AckSilenceStep` drives the judge and the policy together one tick at a
+//! time, and `apply_actions` does the only I/O, on a store and two lookups it is handed.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -139,59 +109,42 @@ pub enum SetAsideAction {
         /// How long the peer was set aside.
         set_aside_for: Duration,
     },
-    /// A set-aside that the store was never told about ended without being in force: the policy has dropped it, and
-    /// nothing is to be done but to have the judge judge the peer afresh. (No store call, no reinstatement.)
+    /// A set-aside the store was never told about ended without being in force: the policy dropped it, and the judge is
+    /// to judge the peer afresh. No store call, no reinstatement.
     Dropped(OffchainPublicKey),
-    /// The pass of the store is due again for a peer it refuses ([`SetAsidePolicy::refresh_due`]: every
-    /// [`REFRESH_EVERY`] while it stays set aside, and when a new witness appears): rings that became corroborated
-    /// since are marked and purged. Asked again at every step
-    /// until the caller has done it ([`SetAsidePolicy::refreshed`]). Probes, reinstatement, the cooldown and
-    /// `set_aside_max` do not depend on it.
+    /// The store's pass is due again for a peer it refuses ([`SetAsidePolicy::refresh_due`]): rings that became
+    /// corroborated since are marked and purged. Asked at every step until done ([`SetAsidePolicy::refreshed`]).
     Refresh(OffchainPublicKey),
-    /// The hold of the peer's SURBs is over ([`SetAsidePolicy::give_up_due`]): run a refuse pass, which drops what the
-    /// rings hold aside for it and what arrived since, and book it. From then on the passes for the peer refuse.
-    /// Asked again at every step until the caller has done it ([`SetAsidePolicy::gave_up`]).
+    /// The hold is over ([`SetAsidePolicy::give_up_due`]): run a refuse pass that drops and books what the rings hold
+    /// aside for the peer and what arrived since. Asked at every step until done ([`SetAsidePolicy::gave_up`]).
     GiveUp(OffchainPublicKey),
     /// A probe of the set-aside peer is due: send it a ping, and tell the policy it went
     /// ([`SetAsidePolicy::probe_sent`]). Asked again at every step until it has.
     Probe(OffchainPublicKey),
-    /// The peer was judged silent inside the cooldown of its last reinstatement, with the hold off, and is left alone
-    /// for now. Informative: nothing is to be done.
+    /// The peer was judged silent inside the cooldown of its last reinstatement, with the hold off: left alone for now.
     SilentInsideCooldown(OffchainPublicKey),
 }
 
-/// Turns judge events into [`SetAsideAction`]s and holds the cooldown and the probe schedule. Pure: no I/O,
-/// time comes in.
+/// Turns judge events into [`SetAsideAction`]s and holds the cooldown and the probe schedule. Pure: no I/O, time comes
+/// in.
 ///
-/// * `BecameSilent` sets the peer aside, unless the hold is off (`hold` zero, where a set-aside purges at the verdict)
-///   and it was reinstated because it answered less than `cooldown` ago. A peer that proved alive and goes silent again
-///   that soon is then deferred, and set aside at the first step after the cooldown if the judge still holds it silent
-///   then, without a new `BecameSilent`, which the judge emits only once per verdict. A deferral ends with the verdict:
-///   an answer or a lapse drops it. With a hold the cooldown defers nothing: the verdict purges nothing, the peer is
-///   held, probed every second, taken back by the witness rule or given up at the end of the hold, inside the cooldown
-///   as outside it.
-/// * A *confirmed* set-aside peer (the store refuses or holds its SURBs) is reinstated when the judge counts it as a
-///   witness again (`is_witness`: fresh, and not out of a silence of at least `silence_after` within the last `2 *
-///   silence_after`), which starts the cooldown; or when it has been set aside for `set_aside_max`, which does not. Its
-///   first answer does not reinstate it: a first answer after a silence says only that the relayer delivered something
-///   sent that long ago (answers that were in flight during the silence), and spending its SURBs at once sends every
-///   reply into the link that is still delivering late. The rule waits out those answers; it does not measure how old
-///   an answer is. An *unconfirmed* peer (waiting for corroboration or a key id) is dropped at its first answer. Only a
-///   reinstatement starts a cooldown: an answer from a peer that was merely deferred must not push the end of its
-///   cooldown out, or a relayer that answers once in a while would never be set aside.
-/// * `VerdictLapsed` changes nothing for a set-aside peer, it stays set aside and keeps being probed.
-/// * A set-aside peer is probed: while it is held (the hold is on and not given up) the first probe is due
-///   [`FAST_PROBE_EVERY`] after it was set aside and every [`FAST_PROBE_EVERY`] after; likewise for `2 * silence_after`
-///   plus a second after any answer of a confirmed peer, so that it can be fresh when the judge would count it as a
-///   witness; otherwise the first probe is due `probe_backoff_initial` after it was set aside, and every probe sent
-///   doubles the wait up to `probe_backoff_max` (fast probes leave the back-off where it was). A probe counts as sent
-///   once the ping request is queued in the node's ping channel (neither the ping nor its result is waited for). One
-///   the caller could not queue leaves the schedule alone and is asked again at the next step. Probes are due only once
-///   the store refuses the peer. The schedule is dropped with the peer's reinstatement, and a later set-aside starts a
-///   fresh one.
-/// * A set-aside whose lifetime (`set_aside_max`, doubled by every expiry without an answer up to eight times, reset by
-///   an answer) is over ends without a cooldown. The doubling of a peer that is not set aside again within twice the
-///   lifetime that followed is forgotten.
+/// * `BecameSilent` sets the peer aside. With the hold off (`hold` zero, so a set-aside purges at the verdict), a peer
+///   reinstated because it answered less than `cooldown` ago is deferred instead, and set aside at the first step after
+///   the cooldown if the judge still holds it silent; an answer or a lapse of the verdict drops the deferral. With a
+///   hold the cooldown defers nothing.
+/// * A *confirmed* peer (the store refuses or holds its SURBs) is reinstated when the judge counts it as a witness
+///   again (`is_witness`: fresh, and out of its silence for `2 * silence_after`), which starts the cooldown, or when it
+///   has been set aside for `set_aside_max`, which does not. Its first answer does not reinstate it: it may answer only
+///   what was sent before the silence. An *unconfirmed* peer (waiting for corroboration or a key id) is dropped at its
+///   first answer. An answer from a merely deferred peer does not push the cooldown out.
+/// * `VerdictLapsed` changes nothing for a confirmed set-aside peer: it stays set aside and is probed.
+/// * A confirmed peer is probed every [`FAST_PROBE_EVERY`] while it is held (hold on, not given up) and for `2 *
+///   silence_after` plus a second after an answer; otherwise the first probe is due `probe_backoff_initial` after
+///   confirmation and each probe sent doubles the wait up to `probe_backoff_max` (fast probes leave it where it was). A
+///   probe counts as sent once the ping is queued; one that could not be queued is asked again at the next step.
+/// * A set-aside whose lifetime (`set_aside_max`, doubled by every expiry without an answer, up to 8 x `set_aside_max`,
+///   reset by an answer) is over ends without a cooldown. The doubling is forgotten for a peer not set aside again
+///   within twice the lifetime that followed.
 #[derive(Debug)]
 pub struct SetAsidePolicy {
     cooldown: Duration,
@@ -218,9 +171,8 @@ pub struct SetAsidePolicy {
 struct SetAside {
     /// When the policy set the peer aside.
     since: Instant,
-    /// When the store was told to refuse the peer's SURBs ([`SetAsidePolicy::silenced`]). Until then the
-    /// action is asked for again at every step: the peer may have had no key id yet. The lifetime and the probe
-    /// schedule run from here, not from `since`: a set-aside is not in force before the store refuses the peer.
+    /// When the store was told to refuse the peer's SURBs ([`SetAsidePolicy::silenced`]); until then the action is
+    /// asked for at every step. The lifetime and the probe schedule run from here.
     confirmed_at: Option<Instant>,
     /// How long this set-aside lasts without an answer, from `confirmed_at`.
     lifetime: Duration,
@@ -228,9 +180,8 @@ struct SetAside {
     next_probe: Instant,
     /// The wait after the next probe that is sent.
     backoff: Duration,
-    /// When the store is asked again, while the peer is waiting for corroboration (see
-    /// [`SetAsidePolicy::uncorroborated`]); until then no action is asked for. Otherwise the action is asked for at
-    /// every step until the store has refused the peer.
+    /// When the store is asked again while the peer is waiting for corroboration ([`SetAsidePolicy::uncorroborated`]);
+    /// otherwise the action is asked for at every step until the store has refused the peer.
     retry_at: Instant,
     /// The wait after the next retry.
     retry_backoff: Duration,
@@ -277,9 +228,8 @@ const UNCORROBORATED_RETRY_INITIAL: Duration = Duration::from_secs(1);
 /// The longest wait between two such retries.
 const UNCORROBORATED_RETRY_MAX: Duration = Duration::from_secs(30);
 
-/// The wait between probes while a relayer is held (and not given up yet), and after it answered, for as long as the
-/// judge needs to count it as a witness again: during a hold nothing else is sent to the peer, and it can be fresh
-/// (an answer within the fresh window) only if it is probed.
+/// The wait between probes while a relayer is held, and after it answered until the judge counts it as a witness: it
+/// can be fresh only if probed.
 pub const FAST_PROBE_EVERY: Duration = Duration::from_secs(1);
 
 /// How often the pass of the store is repeated while a relayer stays set aside.
@@ -334,9 +284,8 @@ impl SetAsidePolicy {
             .insert(peer, SetAside::new(now, self.probe_backoff_initial, lifetime));
     }
 
-    /// Records that the store now refuses the SURBs of `peer`, as of `now`. The lifetime of the set-aside and its
-    /// probe schedule start here: the first probe is due `probe_backoff_initial` after this, however late it is
-    /// relative to the verdict. Only the first confirmation counts.
+    /// Records that the store now refuses the SURBs of `peer`, as of `now`; its lifetime and probe schedule start here.
+    /// Only the first confirmation counts.
     pub fn silenced(&mut self, peer: &OffchainPublicKey, now: Instant) {
         let initial = self.probe_backoff_initial;
         let held = !self.hold.is_zero();
@@ -358,8 +307,8 @@ impl SetAsidePolicy {
             .collect()
     }
 
-    /// The confirmed peers whose hold is over at `now` (`hold` after their confirmation) and that are not given up yet.
-    /// None when the hold is off (zero): the first pass was a refuse pass.
+    /// The confirmed peers whose hold is over at `now` (`hold` after confirmation) and that are not given up yet; none
+    /// with the hold off.
     pub fn give_up_due(&self, now: Instant) -> Vec<OffchainPublicKey> {
         if self.hold.is_zero() {
             return Vec::new();
@@ -395,8 +344,8 @@ impl SetAsidePolicy {
         }
     }
 
-    /// Has the store asked at the next step: a waiting peer is asked now instead of at its next retry, a confirmed one
-    /// gets its pass repeated. For when a new witness appears; the caller rate limits it.
+    /// Has the store asked at the next step: a waiting peer now instead of at its next retry, a confirmed one gets its
+    /// pass repeated. For a new witness; the caller rate limits it.
     pub fn retry_now(&mut self, peer: &OffchainPublicKey, now: Instant) {
         if let Some(state) = self.set_aside.get_mut(peer) {
             if state.confirmed_at.is_some() {
@@ -407,11 +356,9 @@ impl SetAsidePolicy {
         }
     }
 
-    /// Records that the store did not set `peer` aside because no other first relayer of its stock is answering: the
-    /// peer is *waiting*, nothing is refused, no probe is due and no eviction booked, as for any set-aside the store
-    /// has not confirmed. The store is asked again after 1 s, then after twice the wait, up to 30 s, for as long as
-    /// the verdict stands: an answer, a lapsed verdict or `set_aside_max` end the waiting. Returns whether this
-    /// starts a waiting episode (for the log and the metric, once per episode).
+    /// Records that the store did not set `peer` aside, no other first relayer of its stock answering: the peer is
+    /// *waiting* (nothing refused, probed or booked). The store is asked again after 1 s, doubling up to 30 s, until an
+    /// answer, a lapsed verdict or `set_aside_max`. Returns whether this starts a waiting episode (logged once).
     pub fn uncorroborated(&mut self, peer: &OffchainPublicKey, now: Instant) -> bool {
         let Some(state) = self.set_aside.get_mut(peer) else {
             return false;
@@ -436,11 +383,9 @@ impl SetAsidePolicy {
         let SetAside {
             since, confirmed_at, ..
         } = self.set_aside.remove(peer)?;
-        // A peer the store never refused was not set aside in any way that counts: there is nothing to reinstate,
-        // and no cooldown to start.
+        // A peer the store never refused has nothing to reinstate and starts no cooldown.
         confirmed_at?;
         self.answered.insert(*peer, now);
-        // A peer that answers starts from the base lifetime again.
         self.escalation.remove(peer);
         Some(SetAsideAction::Reinstate {
             peer: *peer,
@@ -463,18 +408,17 @@ impl SetAsidePolicy {
         }
     }
 
-    /// Whether the peer is probed every [`FAST_PROBE_EVERY`]: while it is held and not given up, and for the time the
-    /// judge needs to count it as a witness after an answer of it.
+    /// Whether the peer is probed every [`FAST_PROBE_EVERY`]: while held and not given up, and after an answer until it
+    /// can be a witness.
     fn probes_fast(state: &SetAside, hold_on: bool, now: Instant) -> bool {
         (hold_on && !state.given_up) || state.fast_until.is_some_and(|until| now < until)
     }
 
     /// Processes the events of one tick, and returns what to do.
     ///
-    /// `is_silent` tells whether the judge still holds a verdict on a peer; it decides about the peers whose
-    /// cooldown ended at this step. `answered_now` tells whether the judge saw the peer answer at this tick,
-    /// verdict or not; `is_witness` whether it counts the peer as a witness at this tick
-    /// ([`AckSilenceJudge::witnesses`]), which is what reinstates a confirmed set-aside peer.
+    /// `is_silent` tells whether the judge still holds a verdict on a peer (it decides about deferred peers whose
+    /// cooldown ended); `answered_now` whether it saw the peer answer at this tick; `is_witness` whether it counts the
+    /// peer as a witness ([`AckSilenceJudge::witnesses`]), which reinstates a confirmed peer.
     pub fn step(
         &mut self,
         now: Instant,
@@ -490,8 +434,7 @@ impl SetAsidePolicy {
                     if self.set_aside.contains_key(peer) {
                         continue;
                     }
-                    // With a hold the verdict purges nothing, so a flapping relayer costs nothing by being held again:
-                    // the cooldown defers only where a set-aside purges at the verdict (the hold is off).
+                    // With a hold the verdict purges nothing, so the cooldown defers only with the hold off.
                     if self.hold.is_zero() && self.in_cooldown(peer, now) {
                         self.deferred.insert(*peer);
                         actions.push(SetAsideAction::SilentInsideCooldown(*peer));
@@ -502,7 +445,6 @@ impl SetAsidePolicy {
                 }
                 AckSilenceEvent::AnsweringAgain { peer, .. } => {
                     self.deferred.remove(peer);
-                    // An answer drops a peer that was never confirmed; a confirmed one waits to be a witness.
                     if self
                         .set_aside
                         .get(peer)
@@ -511,8 +453,8 @@ impl SetAsidePolicy {
                         actions.extend(self.reinstate_answered(peer, now));
                     }
                 }
-                // The verdict is gone, and so is what a deferral waited for, and what a peer that was not set aside yet
-                // waited for (corroboration, a key id). A set-aside peer the store refuses stays so.
+                // The verdict is gone, and with it what a deferral or an unconfirmed peer waited for. A set-aside peer
+                // the store refuses stays so.
                 AckSilenceEvent::VerdictLapsed { peer, .. } => {
                     self.deferred.remove(peer);
                     if self
@@ -527,9 +469,8 @@ impl SetAsidePolicy {
             }
         }
 
-        // An answer seen with no verdict standing, which `AnsweringAgain` does not cover, drops a peer that was not
-        // confirmed. A confirmed peer is reinstated when it is a witness; an answer that is not enough only makes
-        // the probes fast for as long as the judge needs.
+        // An answer with no verdict standing drops an unconfirmed peer; a confirmed one only makes the probes fast
+        // until it is a witness.
         let answered = self
             .set_aside
             .iter()
@@ -558,8 +499,7 @@ impl SetAsidePolicy {
             actions.extend(self.reinstate_answered(&peer, now));
         }
 
-        // A set-aside the store was never told about, for `set_aside_max` (no key id all that time), is dropped
-        // silently: no escalation, no reinstatement.
+        // An unconfirmed set-aside older than `set_aside_max` is dropped silently: no escalation, no reinstatement.
         let unconfirmed = self
             .set_aside
             .iter()
@@ -590,8 +530,7 @@ impl SetAsidePolicy {
                 ..
             }) = self.set_aside.remove(&peer)
             {
-                // Expiring un-silences, so the SURBs that arrived meanwhile are spent into a peer that may still be
-                // dead until it is judged again: the next set-aside lasts twice as long.
+                // Expiring un-silences while the peer may still be dead: the next set-aside lasts twice as long.
                 self.escalation.insert(
                     peer,
                     Escalation {
@@ -636,8 +575,6 @@ impl SetAsidePolicy {
             }
         }
 
-        // Probes that are due, for the peers the store refuses. The schedule moves only when the caller reports the
-        // ping sent.
         actions.extend(
             self.set_aside
                 .iter()
@@ -664,12 +601,12 @@ pub struct AckSilenceStep {
     judge: AckSilenceJudge,
     policy: Option<SetAsidePolicy>,
     set_aside_max: Duration,
-    /// What the store was asked about each peer set aside or waiting in the current episode: a witness that was none
-    /// at any earlier attempt of the episode is a reason to try again at once. Dropped with the episode, so bounded by
-    /// the peers the policy holds, each with at most the witnesses there are.
+    /// What the store was asked about each peer set aside or waiting in the episode: a witness that was none at any
+    /// earlier attempt is a reason to try again at once. Dropped with the episode, so bounded by the peers the policy
+    /// holds.
     attempted: HashMap<OffchainPublicKey, Attempts>,
-    /// When a waiting episode of a peer with stock was last counted and logged at info, kept for `set_aside_max`: an
-    /// episode that lapses and starts again within it counts once.
+    /// When a waiting episode was last counted and logged, kept for `set_aside_max` so that an episode that restarts
+    /// within it counts once.
     counted: HashMap<OffchainPublicKey, Instant>,
 }
 
@@ -695,12 +632,8 @@ impl AckSilenceStep {
         }
     }
 
-    /// The peers whose answers vouch for a stock when another first relayer of it is set aside, at the tick just
-    /// fed: the judge's witnesses ([`AckSilenceJudge::witnesses`]: fresh, and not just out of a silence), without the
-    /// peers that are set aside or waiting for corroboration (the policy holds them), which includes the one being set
-    /// aside.
-    ///
-    /// Empty when the detector does not act.
+    /// The peers whose answers vouch for a stock at the tick just fed: the judge's witnesses
+    /// ([`AckSilenceJudge::witnesses`]) less the peers set aside or waiting. Empty when the detector does not act.
     pub fn answering_peers(&self) -> HashSet<OffchainPublicKey> {
         let Some(policy) = self.policy.as_ref() else {
             return HashSet::new();
@@ -733,8 +666,8 @@ impl AckSilenceStep {
         }
         let events = self.judge.observe(now, totals);
         if let Some(policy) = self.policy.as_mut() {
-            // A peer that has become a witness since the last attempt for a relayer is a reason to try that relayer
-            // again at once (at most once a second per relayer): it may corroborate rings that were not.
+            // A peer that became a witness since the last attempt is a reason to try again at once (at most once a
+            // second per relayer).
             let witnesses = self
                 .judge
                 .witnesses()
@@ -754,8 +687,7 @@ impl AckSilenceStep {
         let mut actions = match self.policy.as_mut() {
             Some(policy) => {
                 let judge = &self.judge;
-                // Whose SURBs are spent again is decided by the same test that decides whose word counts for purging
-                // others: fresh, and not just out of a silence (see `AckSilenceJudge::witnesses`).
+                // The same test decides whose SURBs are spent again and whose word counts for purging others.
                 let witnesses = judge.witnesses().copied().collect::<HashSet<_>>();
                 policy.step(
                     now,
@@ -767,10 +699,8 @@ impl AckSilenceStep {
             }
             None => Vec::new(),
         };
-        // Repeated whether or not somebody answers: a pass that finds no witness changes nothing (it never clears a
-        // mark), so a blind node costs one scan of the rings every 10 s and no more.
+        // Repeated whether or not somebody answers: a pass without a witness changes nothing.
         if let Some(policy) = self.policy.as_ref() {
-            // The hold of a peer that is over is given up by a refuse pass, which does what a refresh would.
             let give_up = policy.give_up_due(now);
             actions.extend(
                 policy
@@ -781,12 +711,12 @@ impl AckSilenceStep {
             );
             actions.extend(give_up.into_iter().map(SetAsideAction::GiveUp));
         }
-        // A waiting episode that ended with an answer is over for good: the next one is counted again. One that ended
-        // with a lapse, a drop or a re-judge stays counted for `set_aside_max`.
+        // An episode that ended with an answer is over: the next is counted again. After a lapse, a drop or a re-judge
+        // it stays counted for `set_aside_max`.
         let judge = &self.judge;
         self.counted.retain(|peer, _| !judge.answered_now(peer));
-        // A peer that expired, or whose set-aside was dropped unconfirmed, is judged afresh: if it is dead and
-        // still gets traffic, a new silence follows. A verdict left standing would never be emitted again.
+        // A peer that expired or was dropped unconfirmed is judged afresh; a verdict left standing would never be
+        // emitted again.
         for action in &actions {
             match action {
                 SetAsideAction::Reinstate {
@@ -801,13 +731,8 @@ impl AckSilenceStep {
         (events, actions)
     }
 
-    /// Reports what [`apply_actions`] did, so that the schedule moves on: the probe pings that went out at `now`
-    /// (a ping counts as sent once it is queued in the ping channel, whether or not it was ever answered), the peers
-    /// the store now refuses, those it did not set aside for want of a witness, and those whose pass it repeated.
-    ///
-    /// Returns how many peers with stock began waiting for corroboration (counted, and logged once at info, per
-    /// waiting episode; an episode that lapses and starts again within `set_aside_max` of the last counted one is not
-    /// counted again). A peer with no SURB at all is only logged, at debug.
+    /// Reports what [`apply_actions`] did so that the schedule moves on. Returns how many peers with stock began
+    /// waiting for corroboration (counted and logged once per episode).
     pub fn applied(&mut self, applied: &Applied, now: Instant) -> usize {
         let witnesses = self.answering_peers();
         let Some(policy) = self.policy.as_mut() else {
@@ -875,14 +800,13 @@ impl AckSilenceStep {
 /// How often the missing key id of a peer is logged while it stays missing.
 const UNRESOLVED_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
-/// What [`apply_actions`] remembers between calls: the key id each peer was silenced by in the store, which is what
-/// its reinstatement un-silences by, and when the missing key id of a peer was last logged.
+/// What [`apply_actions`] remembers between calls: the key id each peer was silenced by (a reinstatement un-silences by
+/// it), and when a missing key id was last logged.
 #[derive(Debug, Default)]
 pub struct SilencedIds {
     ids: HashMap<OffchainPublicKey, HoprKeyIdent>,
     unresolved_logged: HashMap<OffchainPublicKey, Instant>,
-    /// Whether the first pass of a set-aside holds the SURBs (`hold` is not zero) instead of dropping them. The
-    /// default is a store that drops them at once.
+    /// Whether the first pass of a set-aside holds the SURBs (`hold` is not zero) instead of dropping them.
     hold: bool,
     /// The peers whose hold was given up: their passes refuse.
     given_up: HashSet<OffchainPublicKey>,
@@ -957,15 +881,9 @@ enum Offloaded {
 }
 
 /// Runs the store's pass for `relayer` on the blocking pool ([`SurbStore::hold_relayer_aside`] or
-/// [`SurbStore::set_aside_relayer`], by `stance`): one pass over the rings.
+/// [`SurbStore::set_aside_relayer`], by `stance`).
 ///
-/// `spawn_blocking` hands a panic of the task on to whoever awaits it, so the await is guarded with `catch_unwind`.
-/// That guard only has an effect where panics unwind: the workspace sets `panic = "abort"` for the `dev`,
-/// `candidate` and `release` profiles, and in a node built with any of them a panic in the pass aborts the process
-/// (all of the store's state is in memory, so nothing stale outlives it). The guard costs nothing and is kept for the
-/// profiles that unwind, the test profile among them, where it keeps the detector task alive. A pass that is
-/// cancelled (the task is dropped on shutdown) is simply lost, and so is its booking, which is acceptable at
-/// shutdown.
+/// The `catch_unwind` guard on the await only has an effect where panics unwind (tests); a node aborts.
 async fn offload_set_aside<S: SurbStore + Send + 'static>(
     store: S,
     relayer: HoprKeyIdent,
@@ -997,11 +915,9 @@ fn run_pass<S: SurbStore>(
     }
 }
 
-/// The store's pass for a set-aside: offloaded, and inline if the pool refuses it. `None` if it panicked and the
-/// panic was caught (see [`offload_set_aside`]: only where panics unwind): nothing was booked. The rings the pass had
-/// visited before the panic have lost their SURBs through the relayer without a booking (a refuse pass) or have them
-/// held (a hold pass), and are marked, so with a refuse pass the Session levels of their pseudonyms over-state the
-/// stock by that many SURBs. The policy asks again at the next step, and the pass does what is left.
+/// The store's pass for a set-aside: offloaded, and inline if the pool refuses it. `None` if it panicked and the panic
+/// was caught (see [`offload_set_aside`]): nothing was booked, though rings it visited may be purged or held, and
+/// marked, already; the policy asks again at the next step.
 async fn set_aside_pass<S, Fut>(
     store: &S,
     relayer: HoprKeyIdent,
@@ -1016,7 +932,6 @@ where
 {
     match offload(store.clone(), answering.clone(), stance).await {
         Offloaded::Done(outcome) => Some(outcome),
-        // A full pool refuses the task before it runs; waiting for a tick would only delay the pass.
         Offloaded::Refused(error) => {
             tracing::debug!(target: LOG_TARGET, %peer, %error, "blocking pool full, setting aside inline");
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1058,7 +973,7 @@ async fn unsilence<S: SurbStore + Clone + Send + 'static>(
 }
 
 /// How often the sweep of stale marks of the store is due: as often as a set-aside pass is repeated, so that a mark a
-/// race left behind lives for one refresh interval at most.
+/// race left behind lives one refresh interval at most.
 pub const SWEEP_EVERY: Duration = REFRESH_EVERY;
 
 /// Runs the store's sweep of stale marks ([`SurbStore::clear_stale_marks`]) on the blocking pool, and logs what it
@@ -1139,28 +1054,18 @@ fn sum_held(held: &[(HoprPseudonym, hopr_protocol_hopr::DiscardedSurbs)]) -> (us
         })
 }
 
-/// Applies the actions to the SURB store and the Sessions, and returns what was done.
+/// Applies the actions to the SURB store and the Sessions, and returns what was done ([`Applied`]).
 ///
-/// `key_to_id` maps a peer to the identifier its SURBs carry as their first relayer. A peer it does not know yet is
-/// left for the next step, which the policy asks again for ([`SetAsidePolicy`] re-emits `SetAside` until told it was
-/// silenced), so that a mapping that appears late still gets the peer silenced. `answering` holds the peers whose
-/// answers vouch for a stock ([`AckSilenceStep::answering_peers`]), mapped to key ids the same way. `silenced_ids`
-/// holds the identifier of each peer silenced in the store, and is what a reinstatement un-silences by: looking the
-/// key up again could fail after it had succeeded, and leave the store silenced for good. `ping` sends a probe ping
-/// to a peer and says whether it went out. `book_evicted` books `count` SURBs, which the store dropped, as evicted
-/// in the Session of the pseudonym, and says whether there was one (a pseudonym with no Session is skipped).
+/// `key_to_id` maps a peer to the identifier its SURBs carry as first relayer (a peer it does not know is left for the
+/// next step); `answering` holds the peers whose answers vouch for a stock, mapped the same way; `silenced_ids` the
+/// identifier each peer was silenced by, which a reinstatement un-silences by; `ping` sends a probe ping and says
+/// whether it went out; `book_evicted` books dropped SURBs as evicted in the pseudonym's Session and says whether there
+/// was one.
 ///
-/// A set-aside is one call of the store, which walks every ring and so runs on the blocking pool and not on the task's
-/// runtime worker. With the hold on ([`SilencedIds::with_hold`]) the first pass and the repeats before the hold is
-/// over are *hold* passes ([`SurbStore::hold_relayer_aside`]): the SURBs through the relayer stay in the rings, unused
-/// and **unbooked**, since the Session's level report cannot be corrected downwards; they are booked when they are
-/// dropped, by the *refuse* pass of [`SetAsideAction::GiveUp`] and the passes after it. An answer inside the hold takes
-/// the relayer back ([`SetAsideAction::Reinstate`]) and the SURBs go back to the places their arrival gives them.
-/// The store marks a ring, and so stops spending the relayer's SURBs there, only at the end of the pass, and only if
-/// the ring is corroborated (holds a SURB through an answering relayer too): a relayer that nobody corroborates must
-/// not be refused, not even for a moment, since it gains nothing and costs the stock. The price is that the refusal
-/// starts after the pool's queue delay plus one pass; the SURBs through the relayer that come up meanwhile are spent
-/// as before the verdict.
+/// A set-aside is one pass over every ring, on the blocking pool. With the hold on, the passes before the give-up
+/// *hold* the SURBs, unused and **unbooked**; [`SetAsideAction::GiveUp`] runs the *refuse* pass that drops and books
+/// them, and [`SetAsideAction::Reinstate`] returns held SURBs to service. A ring is marked, and the relayer refused
+/// there, only at the end of the pass and only if the ring is corroborated.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_actions<S: SurbStore + Clone + Send + 'static>(
     actions: &[SetAsideAction],
@@ -1287,7 +1192,6 @@ where
                     offload(store, relayer, ids, stance)
                 })
                 .await;
-                // A pass that panicked is asked for again at the next step.
                 let Some(outcome) = outcome else { continue };
                 if giving_up {
                     applied.gave_up.push(*peer);
@@ -1421,11 +1325,8 @@ where
     applied
 }
 
-/// Sends probe pings without waiting for them: the request goes into the node's manual ping channel with
-/// `try_send`, and the answers are collected on later ticks.
-///
-/// What the ping returns is of no use to the verdict, the peer's acknowledgment is, so a result is only logged,
-/// at debug.
+/// Sends probe pings without waiting for them: the request goes into the node's manual ping channel with `try_send`,
+/// and the results are collected on later ticks and only logged, at debug (the peer's acknowledgment is what counts).
 pub struct ProbePinger {
     tx: HeartbeatSendPingTx,
     /// How long an unanswered request is kept before it is forgotten.
@@ -1623,7 +1524,6 @@ mod tests {
     fn an_answer_seen_without_a_standing_verdict_reinstates_and_starts_the_cooldown() {
         let (mut policy, t0, a) = (policy_hold_off(), Instant::now(), peer());
         step(&mut policy, t0, &[silent(a)], true, false);
-        // The verdict lapsed (blind node); the peer is still set aside, and then it answers.
         assert!(
             without_probes(step(
                 &mut policy,
@@ -1639,7 +1539,6 @@ mod tests {
             vec![reinstated(a, ReinstateReason::Answered, ms(3000))],
             without_probes(step(&mut policy, t0 + ms(3000), &[], false, true))
         );
-        // The cooldown runs from the answer: a silence 10 s later is deferred.
         assert_eq!(
             vec![SetAsideAction::SilentInsideCooldown(a)],
             step(&mut policy, t0 + ms(13_000), &[silent(a)], true, false)
@@ -1663,7 +1562,6 @@ mod tests {
             "probe at 2 s, no reinstatement"
         );
         assert!(policy.is_set_aside(&a));
-        // The next probe is 4 s after, whatever the judge says in between.
         assert!(step_sending(&mut policy, t0 + ms(5999), &[], false, false).is_empty());
         assert_eq!(
             vec![SetAsideAction::Probe(a)],
@@ -1704,7 +1602,6 @@ mod tests {
             "no probe in the step that expires it"
         );
         assert!(step_sending(&mut policy, t0 + max + ms(60_000), &[], false, false).is_empty());
-        // No cooldown: if the judge says it is silent again, it is set aside at once.
         assert_eq!(
             vec![SetAsideAction::SetAside(a)],
             step(&mut policy, t0 + max + ms(61_000), &[silent(a)], true, false)
@@ -1728,16 +1625,13 @@ mod tests {
         step(&mut policy, t0, &[silent(a)], true, false);
         step(&mut policy, t0 + ms(2000), &[answering(a)], false, true);
 
-        // Silent again 10 s after the answer: inside the cooldown.
         assert_eq!(
             vec![SetAsideAction::SilentInsideCooldown(a)],
             step(&mut policy, t0 + ms(12_000), &[silent(a)], true, false)
         );
         assert!(!policy.is_set_aside(&a));
 
-        // Still inside it, still silent: nothing.
         assert!(step(&mut policy, t0 + ms(31_000), &[], true, false).is_empty());
-        // The cooldown ends 30 s after the answer: set aside without a new BecameSilent.
         assert_eq!(
             vec![SetAsideAction::SetAside(a)],
             step(&mut policy, t0 + ms(32_000), &[], true, false)
@@ -1759,25 +1653,21 @@ mod tests {
             vec![SetAsideAction::SetAside(a)],
             step(&mut policy, at(0.0), &[silent(a)], true, false)
         );
-        // t5: it answers a probe and is reinstated; the cooldown runs to t35.
         assert_eq!(
             vec![reinstated(a, ReinstateReason::Answered, Duration::from_secs(5))],
             step(&mut policy, at(5.0), &[answering(a)], false, true)
         );
-        // t7.5: silent again, deferred.
         assert_eq!(
             vec![SetAsideAction::SilentInsideCooldown(a)],
             step(&mut policy, at(7.5), &[silent(a)], true, false)
         );
         // t25: one ack lifts the verdict: the deferral goes, the cooldown does not restart.
         assert!(step(&mut policy, at(25.0), &[answering(a)], false, true).is_empty());
-        // t27.5: silent again, deferred again (still inside the first cooldown).
         assert_eq!(
             vec![SetAsideAction::SilentInsideCooldown(a)],
             step(&mut policy, at(27.5), &[silent(a)], true, false)
         );
         assert!(step(&mut policy, at(34.75), &[], true, false).is_empty());
-        // t35: the first cooldown is over and the judge still holds it silent.
         assert_eq!(
             vec![SetAsideAction::SetAside(a)],
             step(&mut policy, at(35.0), &[], true, false)
@@ -1800,7 +1690,6 @@ mod tests {
         assert!(step(&mut policy, t0 + ms(40_000), &[], true, false).is_empty());
         assert!(!policy.is_set_aside(&a));
 
-        // And one the judge no longer holds at the end of the cooldown, with no event to say so.
         let b = peer();
         step(&mut policy, t0 + ms(41_000), &[silent(b)], true, false);
         step(&mut policy, t0 + ms(42_000), &[answering(b)], false, true);
@@ -1919,8 +1808,6 @@ mod tests {
         );
     }
 
-    // ---- the wiring from judge events to the store, the pings and the Session level ----
-
     use hopr_api::chain::HoprKeyIdent;
     use hopr_protocol_hopr::SurbStore;
 
@@ -2036,7 +1923,6 @@ mod tests {
                 ping_rx,
                 pings: Vec::new(),
                 drain_pings,
-                // The World has no hold. The hold has its own tests below (`Net`).
                 step: AckSilenceStep::new(ReturnRelayerSilenceConfig {
                     hold: Duration::ZERO,
                     ..cfg
@@ -2056,7 +1942,6 @@ mod tests {
                 lapses: Vec::new(),
                 surb_seq: 0,
             };
-            // Stock for the dead relayer to be set aside from: two SURBs through it and two through the healthy one.
             world.fill(HoprPseudonym::random(), 2, 2).expect("fixture");
             world
         }
@@ -2096,8 +1981,8 @@ mod tests {
             Ok(())
         }
 
-        /// One tick. Applies the actions with the booking the Session manager does, and the ping sink of the
-        /// node: a ping that goes out is one more packet sent to the peer, seen at the next tick.
+        /// One tick, applying the actions with the booking of the Session manager and the node's ping sink (a ping is
+        /// one more packet sent to the peer, seen at the next tick).
         async fn tick(&mut self, traffic: Traffic) -> (Vec<AckSilenceEvent>, Vec<SetAsideAction>) {
             self.elapsed += ms(250);
             if traffic.alive {
@@ -2131,7 +2016,6 @@ mod tests {
             self.step.applied(&applied, now);
             self.probes_sent += applied.probed.len();
             self.pinger.poll(now);
-            // The pings are packets sent to the peer.
             for peer in &applied.probed {
                 let i = self.totals.iter().position(|(p, ..)| p == peer).expect("a known peer");
                 self.totals[i].1 += 1;
@@ -2155,8 +2039,8 @@ mod tests {
             (events, actions)
         }
 
-        /// Ticks with `traffic` until the peer is reinstated (at most 40 s of them); returns how many ticks it took and
-        /// the actions of the tick that did it.
+        /// Ticks with `traffic` until the peer is reinstated (at most 40 s); returns the ticks taken and the actions of
+        /// the last.
         async fn tick_until_reinstated(&mut self, traffic: Traffic) -> anyhow::Result<(usize, Vec<SetAsideAction>)> {
             for n in 1..=160 {
                 let (_, actions) = self.tick(traffic).await;
@@ -2205,10 +2089,7 @@ mod tests {
         );
         world.fill(a, 5, 3)?;
         world.fill(b, 2, 0)?;
-        // A pseudonym the store holds SURBs for and no Session knows.
         world.store.admit(&unknown, 100);
-        // It holds a SURB through the healthy relayer as well, so that the purge of the dead one is corroborated
-        // there, and the booking finds no Session to book it against.
         world.store.insert_surbs(
             unknown,
             vec![
@@ -2220,7 +2101,7 @@ mod tests {
         world.run_until_set_aside().await?;
         assert!(world.store.is_relayer_silenced(&world.dead_id()));
         assert_eq!(3, world.held(&a));
-        // The ring of `b` holds SURBs through the dead relayer only: nobody there answers, so it is not purged.
+        // `b` has no witness, so it is not purged.
         assert_eq!(2, world.held(&b));
         assert_eq!(
             world.held(&a),
@@ -2228,11 +2109,9 @@ mod tests {
             "the level the Session reports is what the store holds"
         );
         assert_eq!(world.held(&b), world.level(&b));
-        // The purge is booked once: the tally holds nothing for the pops to book again.
         assert_eq!(0, world.store.take_discarded_surbs(&a).total());
         assert_eq!(0, world.store.take_discarded_surbs(&b).total());
 
-        // A SURB arriving later is refused at pop and booked through the tally.
         let (dead, alive) = (world.dead_id(), world.alive_id());
         world.store.insert_surbs(
             a,
@@ -2273,8 +2152,6 @@ mod tests {
         world.run_until_set_aside().await?;
         world.store.invalidate_relayer(&dead_id);
 
-        // Its answers are prompt from here on: it is reinstated when the judge counts it as a witness, not at the
-        // first.
         let answering = Traffic {
             dead_acks: 1,
             ..SET_ASIDE
@@ -2303,10 +2180,8 @@ mod tests {
         Ok(())
     }
 
-    /// The ping's own acknowledgment is the only signal: after the set-aside nothing is sent to the peer but the
-    /// probe. The acknowledgment of that one packet does not reinstate the peer by itself (a first answer after a
-    /// silence says only that it delivered something sent that long ago): it reinstates it once the judge counts it as
-    /// a witness, `2 * silence_after` later.
+    /// The ping's acknowledgment is the only signal after the set-aside, and does not reinstate the peer by itself:
+    /// that takes the judge counting the peer as a witness, `2 * silence_after` later.
     #[tokio::test]
     async fn a_set_aside_peer_is_pinged_and_is_reinstated_when_its_answers_make_it_a_witness_not_at_the_first()
     -> anyhow::Result<()> {
@@ -2315,7 +2190,6 @@ mod tests {
         world.run_until_set_aside().await?;
         let sent_when_set_aside = world.totals[0].1;
 
-        // 2 s of 250 ms ticks: no ping until the first back-off is over.
         for _ in 0..7 {
             world.tick(SET_ASIDE).await;
             assert!(world.pings.is_empty());
@@ -2330,10 +2204,8 @@ mod tests {
         assert!(world.store.is_relayer_silenced(&dead_id));
         assert_eq!(1, world.pinger.pending());
 
-        // The ping is seen as sent; nobody acknowledges it yet.
         world.tick(SET_ASIDE).await;
         assert!(world.reinstates.is_empty() && world.store.is_relayer_silenced(&dead_id));
-        // The peer acknowledges exactly that one packet: seen, and not enough.
         let answering = Traffic {
             dead_acks: 1000,
             ..SET_ASIDE
@@ -2342,7 +2214,6 @@ mod tests {
         assert!(world.step.judge().answered_now(&dead));
         assert!(!actions.iter().any(|a| matches!(a, SetAsideAction::Reinstate { .. })));
         assert!(world.store.is_relayer_silenced(&dead_id));
-        // From then on it answers promptly (probes every second for as long as it takes): reinstated `4 s` after.
         let (ticks, actions) = world.tick_until_reinstated(answering).await?;
         assert_eq!(
             1,
@@ -2372,7 +2243,6 @@ mod tests {
         let booked = world.estimators[&pseudonym].evicted.load(Ordering::Relaxed);
         assert_eq!(6, booked);
 
-        // The node goes idle: nobody is heard for the silence time, the verdict lapses.
         for _ in 0..24 {
             world.tick(IDLE).await;
         }
@@ -2382,9 +2252,6 @@ mod tests {
         assert!(world.step.policy().is_some_and(|p| p.is_set_aside(&dead)));
         assert!(world.pings.len() >= 2, "the pings go on: {:?}", world.pings.len());
 
-        // Traffic to the others resumes. The relayer stays set aside once; the pass the store repeats as soon as a
-        // witness is back (the one-second rule of the new-witness retry) purges the SURB through it that arrived
-        // meanwhile and books it, so it is not left to be refused and booked at pop.
         world.store.insert_surbs(
             pseudonym,
             vec![
@@ -2403,7 +2270,6 @@ mod tests {
             world.estimators[&pseudonym].evicted.load(Ordering::Relaxed),
             "the SURB that arrived is purged and booked once, by the repeated pass"
         );
-        // Three SURBs through the other relayer are left; the dead relayer's is gone.
         for _ in 0..3 {
             let found = world
                 .store
@@ -2421,7 +2287,6 @@ mod tests {
             "nothing to book at pop"
         );
 
-        // Its answers to the pings reinstate it once it is a witness.
         let (_, actions) = world
             .tick_until_reinstated(Traffic {
                 dead_acks: 1,
@@ -2439,8 +2304,8 @@ mod tests {
         Ok(())
     }
 
-    /// With no probe able to go out the peer's totals stand still for longer than the idle retention. The judge
-    /// does not drop a set-aside peer, so a late answer is still seen at the tick it arrives.
+    /// With no probe able to go out the peer's totals stand still longer than the idle retention; the judge does not
+    /// drop a set-aside peer, so a late answer is still seen.
     #[tokio::test]
     async fn a_set_aside_peer_is_not_dropped_as_idle_and_its_late_answer_is_seen() -> anyhow::Result<()> {
         // A channel of one that nobody empties: the first ping fills it, the later ones cannot be sent.
@@ -2464,7 +2329,6 @@ mod tests {
         );
         assert!(world.step.policy().is_some_and(|p| p.is_set_aside(&dead)));
 
-        // Now the channel is emptied: the probe that was asked for at every tick goes out at the very next.
         assert!(world.ping_rx.try_recv().is_ok());
         let before = world.totals[0].1;
         world.tick(IDLE).await;
@@ -2474,8 +2338,6 @@ mod tests {
             "the retry is not delayed by the failed attempts"
         );
 
-        // Its answer, arriving alone after 100 s, is noticed on the spot (and makes the probes fast); the peer is
-        // reinstated once its answers have made it a witness.
         let answering = Traffic { dead_acks: 1, ..IDLE };
         world.tick(answering).await;
         assert!(world.step.judge().answered_now(&dead));
@@ -2511,8 +2373,7 @@ mod tests {
         assert!(!world.store.is_relayer_silenced(&dead_id));
         assert!(world.step.policy().is_some_and(|p| !p.is_set_aside(&dead)));
 
-        // Still dead, and it gets traffic again: a fresh silence sets it aside once more (the first one purged the
-        // stock through it, and a relayer with no stock is not set aside, so some arrives).
+        // A relayer with no stock is not set aside, hence the new stock.
         world.fill(HoprPseudonym::random(), 2, 2)?;
         let mut set_aside_again = false;
         for _ in 0..40 {
@@ -2567,8 +2428,6 @@ mod tests {
         );
     }
 
-    // ---- the escalation of expiries ----
-
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
     }
@@ -2591,7 +2450,6 @@ mod tests {
                 vec![reinstated(a, ReinstateReason::Expired, secs(lifetime))],
                 without_probes(step(&mut policy, at + secs(lifetime), &[], false, false))
             );
-            // Still dead, and judged again a second later.
             at = at + secs(lifetime) + secs(1);
             assert_eq!(
                 vec![SetAsideAction::SetAside(a)],
@@ -2611,7 +2469,6 @@ mod tests {
             vec![reinstated(a, ReinstateReason::Answered, secs(10))],
             without_probes(step(&mut policy, t1 + secs(10), &[answering(a)], false, true))
         );
-        // Past the cooldown it is set aside again, for the base lifetime.
         let t2 = t1 + secs(100);
         assert_eq!(
             vec![SetAsideAction::SetAside(a)],
@@ -2624,8 +2481,8 @@ mod tests {
         );
     }
 
-    /// The escalation of a peer that was not set aside again within twice its lifetime after an expiry is forgotten:
-    /// the memory is bounded by the peers that keep coming back.
+    /// The escalation of a peer not set aside again within twice its lifetime after an expiry is forgotten, which
+    /// bounds the memory.
     #[test]
     fn the_escalation_of_a_peer_that_does_not_come_back_is_forgotten() {
         let (mut policy, t0, a) = (policy(), Instant::now(), peer());
@@ -2699,7 +2556,6 @@ mod tests {
             policy.step(t1 + ms(2000), &[], |_| true, |_| false, |_| false),
             "exactly the first back-off after the confirmation"
         );
-        // A second confirmation changes nothing.
         policy.silenced(&a, t1 + secs(100));
         // The lifetime is measured from the confirmation: not expired 600 s after the verdict ...
         assert!(without_probes(policy.step(t0 + secs(600), &[], |_| true, |_| false, |_| false)).is_empty());
@@ -2727,7 +2583,6 @@ mod tests {
         );
         assert!(!policy.is_set_aside(&a));
         assert!(policy.escalation.is_empty(), "no escalation");
-        // No cooldown either: judged silent again, it is set aside at once, for the base lifetime.
         assert_eq!(
             vec![SetAsideAction::SetAside(a)],
             policy.step(t0 + secs(601), &[silent(a)], |_| true, |_| false, |_| false)
@@ -2746,7 +2601,6 @@ mod tests {
         );
         assert!(!policy.is_set_aside(&a));
         assert!(policy.escalation.is_empty());
-        // No cooldown: the next verdict sets it aside at once.
         assert_eq!(
             vec![SetAsideAction::SetAside(a)],
             policy.step(t0 + secs(6), &[silent(a)], |_| true, |_| false, |_| false)
@@ -2767,12 +2621,9 @@ mod tests {
         }
         assert!(ids.should_log_unresolved(&a, t0 + secs(60)));
         assert!(!ids.should_log_unresolved(&a, t0 + secs(60) + ms(250)));
-        // Peers not asked about for two intervals are forgotten.
         assert!(ids.should_log_unresolved(&a, t0 + secs(300)));
         assert_eq!(1, ids.unresolved_logged.len());
     }
-
-    // ---- the task: key ids, panics, the blocking pool ----
 
     /// A store whose set-aside pass panics.
     #[cfg(panic = "unwind")]
@@ -2821,10 +2672,9 @@ mod tests {
         }
     }
 
-    /// Where panics unwind (the test profile; `dev`, `candidate` and `release` abort instead, so this is no claim about
-    /// a node), a panic in the pass does not reach the caller: nothing is booked, and the relayer is not marked (the
-    /// mark is the last thing the pass does). The policy keeps asking at every step. It is compiled only where panics
-    /// unwind, because the nightly test job builds the tests with `-Z panic-abort-tests`.
+    /// Where panics unwind (the test profile), a panic in the pass does not reach the caller: nothing is booked, the
+    /// relayer is not marked and the policy keeps asking. Compiled only there (`-Z panic-abort-tests` in the
+    /// nightly job).
     #[cfg(panic = "unwind")]
     #[tokio::test]
     async fn a_pass_that_unwinds_is_caught_and_leaves_the_relayer_unmarked_and_asked_for_again() {
@@ -2846,7 +2696,6 @@ mod tests {
         assert!(!store.0.is_relayer_silenced(&relayer));
         assert_eq!(None, ids.get(&a));
 
-        // The policy, told nothing, asks again at the next step.
         let (mut policy, t0) = (policy(), Instant::now());
         assert_eq!(
             vec![SetAsideAction::SetAside(a)],
@@ -2897,8 +2746,8 @@ mod tests {
         Ok(())
     }
 
-    /// The pool refusing the task (`QueueFull`, which `HOPR_CPU_TASK_QUEUE_LIMIT` sets up process-wide and cannot be
-    /// provoked from one test) is stood in for by an offload that refuses: the purge then runs inline, and is booked.
+    /// A pool that refuses the task (`QueueFull`, not provokable from one test) is stood in for by a refusing offload:
+    /// the purge runs inline and is booked.
     #[tokio::test]
     async fn a_refusing_pool_gets_the_purge_run_inline() -> anyhow::Result<()> {
         let (a, relayer, pseudonym) = (peer(), HoprKeyIdent::from(7u32), HoprPseudonym::random());
@@ -2935,9 +2784,8 @@ mod tests {
         Ok(())
     }
 
-    /// No key id when the peer is judged silent: it stays set aside in the policy, which asks again at every tick,
-    /// and it is silenced once the mapping appears, with the purge booked then. Its reinstatement un-silences by
-    /// the id taken at that time, though the mapping is gone by then.
+    /// No key id at the verdict: the peer stays set aside and is asked again every tick; once the mapping appears it is
+    /// silenced and booked. Its reinstatement un-silences by the id taken then, though the mapping is gone.
     #[tokio::test]
     async fn a_relayer_without_a_key_id_is_silenced_when_the_mapping_appears_and_reinstated_by_the_carried_id()
     -> anyhow::Result<()> {
@@ -2954,7 +2802,6 @@ mod tests {
             }
         }
         assert!(world.step.policy().is_some_and(|p| p.is_set_aside(&dead)));
-        // Asked again for many ticks, the store is not told, nothing is purged or probed.
         for _ in 0..16 {
             world.tick(SET_ASIDE).await;
         }
@@ -2968,7 +2815,6 @@ mod tests {
         assert_eq!(1, world.set_asides);
         assert_eq!(2, world.level(&pseudonym), "the purge of 5 is booked now");
 
-        // The mapping is gone when the peer answers; the store is un-silenced all the same.
         world.mapping.clear();
         world
             .tick_until_reinstated(Traffic {
@@ -3003,7 +2849,6 @@ mod tests {
             }
         }
         let first = first.context("the peer was judged silent")?;
-        // Still sent to, and dead, the whole time: the verdict stands, the store is never told.
         let mut dropped_at = None;
         for _ in 0..200 {
             let (_, actions) = world.tick(WHILE_DEAD).await;
@@ -3021,7 +2866,6 @@ mod tests {
         assert!(world.reinstates.is_empty() && world.set_asides == 0);
         assert!(!world.step.judge().is_silent(&dead), "the judge forgot the verdict");
 
-        // Judged afresh, it is set aside again (after the 2.5 s the judge takes with a fresh gap).
         let mut again = false;
         for _ in 0..40 {
             world.tick(WHILE_DEAD).await;
@@ -3075,10 +2919,9 @@ mod tests {
         Ok(())
     }
 
-    /// A relayer whose link stalls for 4 s out of every 5: from `5k + 1` s to `5k + 5` s no acknowledgment comes
-    /// through, those of the packets sent meanwhile are held, and all of them arrive when the link is back, for the
-    /// one second until the next stall. It gets 7 packets per second (2, 2, 2, 1 in a second's four ticks) whether
-    /// or not it is set aside, and a probe ping is such a packet as well. The other peer is healthy.
+    /// A relayer whose link stalls 4 s out of every 5: acknowledgments of what was sent meanwhile arrive in a burst
+    /// when the link is back. It gets 7 packets per second, set aside or not (each probe is one more such packet). The
+    /// other peer is healthy.
     struct Flapping {
         /// Packets sent and not acknowledged yet.
         waiting: u64,
@@ -3109,17 +2952,13 @@ mod tests {
                     dead_acks: acks,
                 })
                 .await;
-            // A probe is one more packet that waits like the others, or is acknowledged with the next ones.
             self.waiting += (world.probes_sent - probes_before) as u64;
             result
         }
     }
 
-    /// A relayer that stalls 4 s in 5 is set aside once, purged once, and stays set aside: its answers come in
-    /// bursts when the link is back, each of them ending a silence, and it is never out of its silence for the
-    /// `2 * silence_after` that make it a witness. (Before the rule that a relayer is taken back when it is a witness,
-    /// its first burst reinstated it, and the cooldown then counted purges per period.) The verdicts the judge goes
-    /// on giving change nothing.
+    /// A relayer that stalls 4 s in 5 is set aside and purged once and stays so: each burst of answers ends a silence,
+    /// so it is never out of its silence for the `2 * silence_after` of a witness.
     #[tokio::test]
     async fn a_relayer_that_stalls_four_seconds_in_five_is_set_aside_once_and_stays_set_aside() -> anyhow::Result<()> {
         let mut world = World::new(ReturnRelayerSilenceConfig::default());
@@ -3140,8 +2979,6 @@ mod tests {
         );
         Ok(())
     }
-
-    // ---- the common-mode guard ----
 
     /// Waiting for corroboration: the store is asked again after 1 s, then 2, 4, 8, 16 and 30 s, and a retry that
     /// is not due asks for nothing. No probe, no reinstatement and no eviction booking meanwhile.
@@ -3198,7 +3035,6 @@ mod tests {
         policy.uncorroborated(&a, t0);
         policy.uncorroborated(&b, t0);
 
-        // `a` answers, `b`'s verdict lapses (the node went blind).
         let actions = policy.step(
             t0 + ms(500),
             &[answering(a), lapsed(b, LapseReason::Blind)],
@@ -3209,7 +3045,6 @@ mod tests {
         assert!(actions.is_empty(), "nothing to reinstate, nothing to ask: {actions:?}");
         assert!(!policy.is_set_aside(&a) && !policy.is_set_aside(&b));
         assert_eq!(0, policy.set_aside_count());
-        // The next verdict starts a new episode, with no cooldown in the way.
         assert_eq!(
             vec![SetAsideAction::SetAside(a)],
             policy.step(t0 + secs(5), &[silent(a)], |_| true, |_| false, |_| false)
@@ -3227,7 +3062,6 @@ mod tests {
             step(&mut policy, t0 + ms(12_000), &[silent(a)], true, false)
         );
         assert!(!policy.is_set_aside(&a), "deferred, and not waiting either");
-        // The cooldown ends 30 s after the answer: the set-aside is asked for, and may then wait.
         let end = t0 + ms(2000) + COOLDOWN;
         assert_eq!(
             vec![SetAsideAction::SetAside(a)],
@@ -3320,8 +3154,6 @@ mod tests {
         assert!(!policy.is_set_aside(&a));
         assert!(policy.escalation.is_empty(), "no escalation, no reinstatement");
     }
-
-    // ---- the task: who answers ----
 
     /// A network of peers on explicit instants, with a judge and a policy, a real store and the application of the
     /// actions as the node's task does it.
@@ -3454,14 +3286,10 @@ mod tests {
                             self.deficit[i] += 10;
                         }
                     }
-                    // A peer that answers again acknowledges what was held for it as well (the link was stalled, the
-                    // packets were not lost): its answers after a stall come with that backlog.
                     if let Some((from, to, hold)) = self.stalls[i] {
                         let before = self.sent_log[i].last().map_or(0, |(_, _, total)| *total);
                         self.sent_log[i].push((self.elapsed, *sent - before, *sent));
                         if self.acking[i] {
-                            // What has been delivered by now, counted: a datagram after the stall overtakes the held
-                            // ones.
                             let delivered: u64 = self.sent_log[i]
                                 .iter()
                                 .filter(|(at, ..)| {
@@ -3535,7 +3363,6 @@ mod tests {
         net.acking[3] = false;
         net.acking[4] = false;
         net.run(secs(3)).await;
-        // 3 and 4 were judged silent at about 2.5 s, and are waiting: no SURB of theirs, nothing answers for them.
         assert!(net.step.judge().is_silent(&net.key(3)) && net.step.judge().is_silent(&net.key(4)));
         assert!(net.step.policy().is_some_and(|p| p.is_waiting(&net.key(3))));
         let answering = net.step.answering_peers();
@@ -3545,7 +3372,6 @@ mod tests {
             "the fresh peers, and not those waiting"
         );
 
-        // Peer 0 dies: it is judged, set aside (1 and 2 vouch for the stock) and is out of the set at once.
         net.acking[0] = false;
         net.run(secs(6)).await;
         assert_eq!(1, net.silenced_at.len());
@@ -3556,7 +3382,6 @@ mod tests {
             "the set-aside peer is left out"
         );
 
-        // Peer 3 comes back: it comes out of a silence, and counts again only `2 * silence_after` later.
         net.acking[3] = true;
         net.run(net.elapsed + ms(250)).await;
         let came_back = net.elapsed;
@@ -3571,12 +3396,9 @@ mod tests {
         Ok(())
     }
 
-    // ---- the outage: all first relayers silent, a peer that is no first relayer keeps answering ----
-
-    /// Four relayers (peers 0 to 3, key ids 1 to 4) share one ring; peer 4 (key id 5) holds no SURB of it and keeps
-    /// acknowledging. All four stop answering at once (the common outage), but traffic to them resumes 0, 1, 2 and
-    /// 3 s later, so that they are judged one after the other, 1 s apart. Returns the net at 12 s, after all four
-    /// were judged.
+    /// Four relayers (peers 0 to 3) share one ring; peer 4 holds none of it and keeps acknowledging. All four stop
+    /// answering at once, but traffic to them resumes 0, 1, 2 and 3 s later, so they are judged 1 s apart. Returns
+    /// the net at 12 s.
     async fn outage() -> anyhow::Result<(Net, HoprPseudonym)> {
         let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
         let pseudonym = HoprPseudonym::random();
@@ -3607,14 +3429,11 @@ mod tests {
             net.run(ms(500) + secs(i as u64 + 1)).await;
         }
         net.run(secs(12)).await;
-        // Peers 1 and 2 may be corroborated too, by a relayer that is still answering at their verdict; the last
-        // relayer to go silent never is, and it is the one whose SURBs must be left.
+        // The last relayer to go silent is never corroborated.
         assert_eq!(Some(0), net.silenced_at.first().map(|(i, _)| *i));
         assert!(net.silenced_at.iter().all(|(i, _)| *i != 3), "{:?}", net.silenced_at);
         assert!(net.step.policy().is_some_and(|p| p.is_waiting(&net.key(3))));
         assert!(!net.store.is_relayer_silenced(&Net::id(3)));
-        // Per relayer, on the tiers and the held set: relayer 0 is held aside (not usable), the last relayer's SURBs
-        // are untouched, and nothing has been dropped yet.
         let (shares, plain) = net.store.tier_lens(&pseudonym).context("ring")?;
         let (held_shares, held_plain) = net.store.held_lens(&pseudonym).context("ring")?;
         assert_eq!(12, shares + plain + held_shares + held_plain, "nothing is gone");
@@ -3644,7 +3463,6 @@ mod tests {
             net.uncorroborated.iter().map(|(i, _)| *i).collect::<HashSet<_>>()
         );
         assert!(net.uncorroborated.iter().all(|(_, rings)| *rings == 1));
-        // The stock is whole and usable: nothing is refused at pop.
         let mut popped = 0;
         while net.store.find_surb(SurbMatcher::Pseudonym(pseudonym)).is_some() {
             popped += 1;
@@ -3657,7 +3475,6 @@ mod tests {
     #[tokio::test]
     async fn after_the_outage_all_four_answering_again_purges_nothing_and_ends_the_waiting() -> anyhow::Result<()> {
         let (mut net, pseudonym) = outage().await?;
-        // They come back within one second of each other.
         for i in 0..4 {
             net.acking[i] = true;
             net.run(net.elapsed + ms(250)).await;
@@ -3701,7 +3518,6 @@ mod tests {
             net.held(&pseudonym),
             "the SURBs of the three are purged, those of the relayer kept"
         );
-        // Nothing was refused before the purge: the stock was whole until then.
         Ok(())
     }
 
@@ -3727,12 +3543,9 @@ mod tests {
         Ok(())
     }
 
-    // ---- witnesses, retries, refreshes ----
-
-    /// Five peers, SURBs through peers 0 to 3 (two each). 0 to 3 stop answering at 0.5 s (and keep
-    /// being sent to), peer 4, which holds none of the stock, at 3 s. Nobody is heard for a while, so the verdicts
-    /// lapse (the node is blind). Peers 0 and 4 answer again at 15 s, 1 to 3 at 18 s. Peers 0 and 4 have just come out
-    /// of a silence and vouch for nobody at 17.25 s, so nothing is purged then, nor later.
+    /// Five peers, two SURBs each through peers 0 to 3. Peers 0 to 3 stop answering at 0.5 s, peer 4 (no stock) at 3 s;
+    /// the verdicts lapse (blind node). Peers 0 and 4 answer again at 15 s, 1 to 3 at 18 s: 0 and 4 have just come out
+    /// of a silence and vouch for nobody at 17.25 s, so nothing is purged then or later.
     #[tokio::test]
     async fn the_first_peers_to_answer_after_a_blind_outage_get_nobody_purged() -> anyhow::Result<()> {
         let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
@@ -3772,7 +3585,6 @@ mod tests {
     {
         let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
         net.run(ms(500)).await;
-        // Peer 0 gets one packet that nobody acknowledges for 3 s, and nothing else.
         net.acking[0] = false;
         net.run(ms(750)).await;
         net.sending[0] = false;
@@ -3821,7 +3633,6 @@ mod tests {
     async fn a_new_witness_brings_the_next_attempt_forward_at_most_once_a_second() -> anyhow::Result<()> {
         let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
         let pseudonym = HoprPseudonym::random();
-        // Peers 0 and 1 hold the stock; 2, 3 and 4 hold none and answer.
         net.stock(pseudonym, &[0, 1, 0, 1], 1)?;
         net.run(ms(500)).await;
         net.acking[0] = false;
@@ -3831,7 +3642,6 @@ mod tests {
         net.acking[3] = false;
         net.run(secs(20)).await;
         assert!(net.silenced_at.is_empty());
-        // Peers 1 (stock) comes back first, so peer 0 has a witness, in 4 s.
         net.acking[1] = true;
         net.acking[2] = true;
         net.run(net.elapsed + ms(250)).await;
@@ -3883,7 +3693,6 @@ mod tests {
         );
         let booked_before = net.booked.len();
 
-        // B's Session mints a SURB through the healthy relayer; the next pass purges B's SURBs of the dead one.
         let filled_at = net.elapsed;
         net.stock(b, &[1], 20)?;
         net.run(filled_at + secs(11)).await;
@@ -3915,7 +3724,6 @@ mod tests {
         policy.refreshed(&a, t0 + secs(12));
         assert!(policy.refresh_due(t0 + secs(21)).is_empty());
         assert_eq!(vec![a], policy.refresh_due(t0 + secs(22)));
-        // Asked for at once.
         policy.refreshed(&a, t0 + secs(30));
         policy.retry_now(&a, t0 + secs(31));
         assert_eq!(vec![a], policy.refresh_due(t0 + secs(31)));
@@ -3987,7 +3795,6 @@ mod tests {
         assert_eq!(0, wait(&mut step, t0, 0), "no SURB held through it: not counted");
         assert_eq!(1, wait(&mut step, t0 + secs(1), 3), "stock appears: counted");
         assert_eq!(0, wait(&mut step, t0 + secs(2), 3), "same episode");
-        // The verdict lapses, and comes again.
         let policy = step.policy.as_mut().expect("policy");
         policy.step(
             t0 + secs(3),
@@ -4005,8 +3812,6 @@ mod tests {
         let later = t0 + cfg.set_aside_max + secs(2);
         assert_eq!(1, wait(&mut step, later, 3), "a new episode much later counts again");
     }
-
-    // ---- the extra attempt on a new witness, narrowed ----
 
     /// The step driven by hand: peers are introduced one by one (so that each can become a witness for the first
     /// time), and each tick sends 10 packets to, and has 10 acknowledged by, the peers asked to answer.
@@ -4026,7 +3831,6 @@ mod tests {
             let t0 = Instant::now();
             let policy = step.policy.as_mut().expect("policy");
             policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
-            // Six answers of the store leave the next retry 30 s away: the timer stays out of the way.
             for _ in 0..5 {
                 policy.uncorroborated(&a, t0);
             }
@@ -4084,12 +3888,10 @@ mod tests {
         assert!(first.contains(&SetAsideAction::SetAside(a)), "{first:?}");
         m.attempt(a, 3);
 
-        // It goes quiet (idle, so not out of any silence), then answers again: a witness again, but not a new one.
         m.run(3, &[c]);
         let again = m.run(3, &[c, b]);
         assert!(!again.contains(&SetAsideAction::SetAside(a)), "{again:?}");
 
-        // Another peer that becomes a witness for the first time does.
         let d = m.introduce();
         let third = m.run(2, &[c, b, d]);
         assert!(third.contains(&SetAsideAction::SetAside(a)), "{third:?}");
@@ -4106,7 +3908,6 @@ mod tests {
             !early.contains(&SetAsideAction::SetAside(a)),
             "no extra attempt for a relayer with no SURB at all: {early:?}"
         );
-        // The timer (30 s after the last answer of the store) still asks.
         let later = m.run(30, &[c, b]);
         assert!(later.contains(&SetAsideAction::SetAside(a)));
     }
@@ -4130,7 +3931,6 @@ mod tests {
             )
         };
         assert_eq!(1, wait(&mut step, t0));
-        // It answers at 30 s (first sight, then a rising acknowledged total).
         step.tick(t0 + secs(30), [(a, 10, 10)]);
         step.tick(t0 + secs(30) + ms(250), [(a, 20, 20)]);
         assert!(step.judge().answered_now(&a));
@@ -4138,14 +3938,13 @@ mod tests {
         assert_eq!(1, wait(&mut step, t0 + secs(200)), "a new episode is counted again");
     }
 
-    /// The per-ring rule at the node: Session A holds SURBs through R0 and a healthy relayer, Session B through R0 to
-    /// R3, and R0 to R3 all go silent. A's SURBs of R0 are purged and A refuses R0; B is not corroborated, so it keeps
-    /// every SURB and its pops still hand out R0's.
+    /// The per-ring rule: Session A holds SURBs through R0 and a healthy relayer, B through R0 to R3 only, and R0 to R3
+    /// all go silent. A purges R0's SURBs and refuses R0; B is not corroborated, keeps every SURB and still pops
+    /// R0's.
     #[tokio::test]
     async fn a_ring_nobody_vouches_for_keeps_using_the_silent_relayers_while_another_refuses_one() -> anyhow::Result<()>
     {
-        // With the hold off (`hold = 0`): A refuses R0 at the verdict. (With the hold on it holds R0's SURBs, which
-        // a pop would use as a last resort once A's other SURBs are gone.)
+        // Hold off: A refuses R0 at the verdict (with the hold on a pop would use R0's held SURBs as a last resort).
         let mut net = Net::new(
             5,
             ReturnRelayerSilenceConfig {
@@ -4171,7 +3970,6 @@ mod tests {
         assert_eq!(8, net.held(&b), "B keeps every SURB");
         assert!((1..4).all(|i| !net.store.is_relayer_silenced(&Net::id(i))));
 
-        // A refuses R0 from now on, B does not.
         net.stock(a, &[0], 30)?;
         let popped = |pseudonym| {
             std::iter::from_fn(|| net.store.find_surb(SurbMatcher::Pseudonym(pseudonym)))
@@ -4206,7 +4004,6 @@ mod tests {
             hit,
             vec![([1u8; 8], surb_via(relayer, 2)?), ([2u8; 8], surb_via(alive, 2)?)],
         );
-        // `other` holds SURBs through the relayer only: not corroborated, so its ring is not marked.
         admission
             .store
             .insert_surbs(other, vec![([3u8; 8], surb_via(relayer, 2)?)]);
@@ -4228,7 +4025,6 @@ mod tests {
         let still = admission.set_aside_relayers(&hit);
         assert_eq!(1, still.len(), "given up and reinstated: still named");
         assert_eq!(told[0].since, still[0].since);
-        // A hold that is taken back leaves no trace: the SURBs are back in service.
         admission.store.insert_surbs(
             hit,
             vec![([4u8; 8], surb_via(relayer, 2)?), ([5u8; 8], surb_via(alive, 2)?)],
@@ -4249,11 +4045,8 @@ mod tests {
         Ok(())
     }
 
-    // ---- the hold ----
-
-    /// Over judge, policy and a real store: a relayer that is silent for 5 s and then answers again. The
-    /// Exit judges it silent, holds its SURBs, takes them back when it answers: nothing is purged, nothing is booked,
-    /// and the stock and the order of its pops are those of a store that never saw the stall.
+    /// A relayer silent for 5 s that then answers again: the Exit holds its SURBs and takes them back; nothing is
+    /// purged or booked, and the stock and pop order are those of a store that never saw the stall.
     #[tokio::test]
     async fn a_relayer_silent_for_five_seconds_and_then_answering_costs_nothing_and_changes_no_order()
     -> anyhow::Result<()> {
@@ -4337,7 +4130,6 @@ mod tests {
             net.booked,
             "and not again by the refreshes that follow"
         );
-        // What arrives through the relayer afterwards is refused at pop.
         net.stock(pseudonym, &[0], 100)?;
         assert_eq!(
             0,
@@ -4398,13 +4190,11 @@ mod tests {
             "B is not corroborated: untouched"
         );
 
-        // B gets a witness inside the hold: the next pass holds it, and books nothing.
         net.stock(b, &[1], 20)?;
         net.run(confirmed + secs(12)).await;
         assert_eq!(Some((0, 2)), net.store.held_lens(&b), "held, inside the hold");
         assert!(net.booked.is_empty());
 
-        // The hold is over: both are given up, booked once each.
         net.run(confirmed + hold + ms(500)).await;
         assert_eq!(Some((0, 0)), net.store.held_lens(&a));
         assert_eq!(Some((0, 0)), net.store.held_lens(&b));
@@ -4413,7 +4203,6 @@ mod tests {
         assert_eq!(2, booked.len());
         assert!(booked.contains(&(a, 2)) && booked.contains(&(b, 2)), "{booked:?}");
 
-        // A Session that starts after the give-up: its ring is purged by the next pass directly.
         net.stock(c, &[0, 0, 1], 40)?;
         net.run(net.elapsed + secs(11)).await;
         assert_eq!(Some((0, 0)), net.store.held_lens(&c), "not held: refused");
@@ -4433,7 +4222,6 @@ mod tests {
         net.run(secs(6)).await;
         assert_eq!(Some((0, 2)), net.store.held_lens(&a));
         let confirmed = net.silenced_at[0].1;
-        // The witness (peer 1) goes quiet before the give-up, and is back after it.
         net.acking[1] = false;
         net.run(confirmed + secs(14)).await;
         assert_eq!(vec![(0, confirmed + secs(10))], net.gave_up_at);
@@ -4454,13 +4242,9 @@ mod tests {
         Ok(())
     }
 
-    // ---- a relayer is taken back when it is a witness again ----
-
-    /// A stalling link: every datagram sent to the relayer in a 4 s window is held 3 s. The Exit judges
-    /// it silent and holds its SURBs; its first answer (3 s into the window) does not take it back, nor do the late
-    /// answers that follow (each acknowledges a datagram 3 s old); it is taken back at the first tick it is a witness
-    /// (its first answer plus `2 * silence_after`), before the hold is over. Nothing is purged or booked, and the stock
-    /// and its pop order are those of the reference store.
+    /// A stalling link: every datagram sent in a 4 s window is held 3 s. Neither the relayer's first answer nor the
+    /// late ones that follow take it back; it is taken back at the first tick it is a witness, before the hold is
+    /// over. Nothing is purged or booked.
     #[tokio::test]
     async fn a_relayer_whose_link_holds_every_datagram_is_taken_back_at_its_first_answer_plus_two_silence_afters()
     -> anyhow::Result<()> {
@@ -4510,10 +4294,8 @@ mod tests {
         Ok(())
     }
 
-    /// The limit of the rule, pinned: a relayer whose every datagram is held 3 s answers late all the time, with no gap
-    /// between its answers, so the judge sees nothing but a steady stream. It is judged silent only for the first
-    /// seconds, and is taken back by the witness rule (its first answer plus `2 * silence_after`) while its answers are
-    /// still late: the rule waits out the answers that were in flight, it does not measure how old an answer is.
+    /// The limit of the rule: a relayer whose every datagram is held 3 s answers late all the time, with no gap. It is
+    /// taken back by the witness rule while its answers are still late: the rule does not measure an answer's age.
     #[tokio::test]
     async fn a_relayer_answering_three_seconds_late_all_the_time_is_taken_back_while_its_answers_are_still_late()
     -> anyhow::Result<()> {
@@ -4626,7 +4408,6 @@ mod tests {
         let after = probes(&mut policy, t0 + secs(10), 30, false);
         let gaps: Vec<_> = after.windows(2).map(|w| w[1] - w[0]).collect();
         assert_eq!(vec![4000, 8000, 16_000], gaps[..3], "doubling: {after:?}");
-        // An answer (not enough for a witness): every second for `2 * silence_after` and a second.
         let t1 = t0 + secs(100);
         policy.step(t1, &[], |_| true, |_| true, |_| false);
         let fast = probes(&mut policy, t1, 6, false);
@@ -4635,7 +4416,6 @@ mod tests {
             fast.windows(2).take_while(|w| w[1] - w[0] <= 1000).count() as u64 >= quiet.as_secs() - 1,
             "{fast:?}"
         );
-        // After the unanswered run of fast probes the doubling goes on from the same back-off.
         let later = probes(&mut policy, t1 + secs(6), 30, false);
         let gaps: Vec<_> = later.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(
@@ -4649,11 +4429,9 @@ mod tests {
         let (mut policy, t0, a) = (policy(), Instant::now(), peer());
         policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
         policy.silenced(&a, t0);
-        // An answer, with an event, and not yet a witness: nothing.
         let actions = policy.step(t0 + secs(3), &[answering(a)], |_| false, |_| true, |_| false);
         assert!(actions.iter().all(|a| !matches!(a, SetAsideAction::Reinstate { .. })));
         assert!(policy.is_set_aside(&a));
-        // A witness: reinstated, and the cooldown starts.
         let actions = policy.step(t0 + secs(7), &[], |_| false, |_| false, |_| true);
         assert_eq!(
             1,
@@ -4664,8 +4442,6 @@ mod tests {
         );
         assert!(!policy.is_set_aside(&a));
     }
-
-    // ---- the tests that run with the hold off above, with the hold on ----
 
     /// The two-Session test with the hold on (the default): A holds R0's SURBs, which a pop would use only as a last
     /// resort until the give-up, and refuses R0 after it; B is not corroborated and is untouched either way.
@@ -4698,7 +4474,6 @@ mod tests {
         assert_eq!(vec![Net::id(4), Net::id(4), Net::id(0), Net::id(0)], popped(&net, a));
         assert_eq!(8, popped(&net, b).len(), "B is untouched: every SURB");
 
-        // After the give-up: nothing through R0 comes out of A, what arrives later is refused, B is as it was.
         let (mut net, a, b) = build()?;
         net.run(ms(500)).await;
         for i in 0..4 {
@@ -4772,7 +4547,6 @@ mod tests {
             "B is not corroborated: it keeps and uses the relayer's SURBs"
         );
         assert!(net.booked.is_empty());
-        // B's Session mints a SURB through the healthy relayer.
         net.stock(b, &[1], 20)?;
         let confirmed = net.silenced_at[0].1;
         net.run(confirmed + hold + secs(11)).await;
@@ -4784,13 +4558,10 @@ mod tests {
         Ok(())
     }
 
-    // ---- a link that drops what is sent (the totals keep the deficit) ----
-
-    /// A relayer whose link drops everything for 3 s under load: what is sent meanwhile is never acknowledged, the
-    /// totals keep the deficit for good, and it answers promptly again afterwards. It is held at the verdict, and
-    /// taken back at the first tick it is a witness (its first answer plus `2 * silence_after`), before the give-up;
-    /// nothing is purged or booked, and the stock and its pop order are the reference store's. `deficit` is how many
-    /// unacknowledged packets the peer carries from long before the silence.
+    /// A relayer whose link drops everything for 3 s under load: what is sent meanwhile is never acknowledged (the
+    /// totals keep the deficit), and it answers promptly again after. It is held, then taken back at the first tick
+    /// it is a witness, before the give-up; nothing is purged or booked, and the stock and pop order are the
+    /// reference store's. `deficit` is the unacknowledged packets the peer carries from before the silence.
     async fn a_link_that_drops_everything_for_a_while(deficit: u64) -> anyhow::Result<()> {
         let cfg = ReturnRelayerSilenceConfig::default();
         let mut net = Net::new(4, cfg);

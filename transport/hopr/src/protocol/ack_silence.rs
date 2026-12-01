@@ -86,30 +86,25 @@
 //! # Witnesses
 //!
 //! The node sets a relayer aside only where another first return relayer of the same stock is answering (see
-//! `super::set_aside`), and who counts as answering is decided here (`AckSilenceJudge::witnesses`): a peer that is
-//! fresh at the last tick and has not come out of a silence in the last `2 * silence_after`. A peer comes out of a
-//! silence when an answer ends a stretch of at least `silence_after` in which packets were sent to it and none
-//! acknowledged; the stretch is followed from the first unanswered packet on, through blind and late ticks (which
-//! restart the gaps), and needs neither a verdict nor `min_unacked` packets. So the first peers to answer after a
-//! common outage vouch for nobody until the others have had time to follow. A peer that was merely idle has no stretch
-//! to end and counts as soon as it is fresh.
+//! `super::set_aside`). Who counts as answering is decided here (`AckSilenceJudge::witnesses`): a peer that is fresh at
+//! the last tick and has not come out of a silence in the last `2 * silence_after`. A peer comes out of a silence when
+//! an answer ends a stretch of at least `silence_after` in which packets were sent to it and none acknowledged; the
+//! stretch is followed from the first unanswered packet, through blind and late ticks, and needs neither a verdict nor
+//! `min_unacked` packets. So the first peers to answer after a common outage vouch for nobody until the others have had
+//! time to follow. A peer that was merely idle counts as soon as it is fresh.
 //!
-//! The same test decides when a relayer that was set aside is spent into again: it is taken back when it is a witness
-//! again. A first answer after a silence says only that the relayer delivered something sent that long ago (answers
-//! that were in flight during the silence), so the rule waits out `2 * silence_after` after the last answer that
-//! ended a silence. The limit: it waits out the answers that were in flight, it does not measure how old an answer is.
-//! The judge sees no age in the totals (every packet lost for good leaves the acknowledged total behind the sent one
-//! for ever), and a link that delays every datagram by a steady time gives answers without a gap, which it cannot tell
-//! from a healthy one; such a relayer is not judged silent in the first place, and if it was before the delay became
-//! steady it is taken back by this rule while its answers are still late.
+//! The same test decides when a set-aside relayer is taken back. A first answer after a silence only says that the
+//! relayer delivered something sent long ago, so the rule waits out `2 * silence_after` after the last answer that
+//! ended a silence. It does not measure how old an answer is: a link that delays every datagram by a steady time gives
+//! answers without a gap, which the judge cannot tell from a healthy one, so such a relayer is taken back while its
+//! answers are still late.
 //!
-//! A relayer that was sent nothing during an outage has no packet waiting, nothing late to acknowledge, and is a
-//! witness at its first answer. This is harmless on the assumption that every neighbour is sent probe traffic that
-//! counts in the judge's totals (a ping to a neighbour is acknowledged and counted, as the test of `3cf78dc4e0` pins),
-//! so that within an outage of a few seconds each first relayer has packets outstanding.
+//! A relayer that was sent nothing during an outage has no packet waiting and is a witness at its first answer. This is
+//! harmless if every neighbour is sent probe traffic that counts in the totals, so that within an outage of a few
+//! seconds each first relayer has packets outstanding.
 //!
-//! The limit of this guard: silences that begin more than about `silence_after` minus the fresh window apart are not
-//! a common outage for it. The earlier relayer is judged while the later ones still answer, and is set aside.
+//! Limit: silences that begin more than about `silence_after` minus the fresh window apart are not a common outage for
+//! this guard: the earlier relayer is judged while the later ones still answer, and is set aside.
 //!
 //! # Memory
 //!
@@ -369,9 +364,9 @@ struct PeerState {
     /// holds (see the module doc).
     late_send: Option<Instant>,
     silent_since: Option<Instant>,
-    /// Since when packets sent to the peer have gone unacknowledged: the tick at which the total rose with nothing
-    /// waiting, cleared by every answer. Unlike the gap it is not restarted by a blind or late tick, nor does it need
-    /// `min_unacked` packets or a verdict: it is what tells that an answer ends a silence.
+    /// Since when packets sent to the peer have gone unacknowledged: set when the total rises with nothing waiting,
+    /// cleared by every answer. Unlike the gap it survives blind and late ticks and needs neither `min_unacked`
+    /// packets nor a verdict: it is what tells that an answer ends a silence.
     unacked_since: Option<Instant>,
     /// When an answer last ended a silence of at least `silence_after` (see `unacked_since`).
     out_of_silence: Option<Instant>,
@@ -537,9 +532,8 @@ impl AckSilenceJudge {
         self.cfg.ack_grace + self.cfg.tick / 2
     }
 
-    /// The peers that are fresh at the tick last observed: an answer seen at that tick, or at most `ack_grace` plus
-    /// half a tick before it. The notion the judge's own corroboration uses (see the module doc), at the same
-    /// instant; empty before the first tick and at a tick that was blind (nobody is fresh then).
+    /// The peers that are fresh at the tick last observed: an answer seen then, or at most `ack_grace` plus half a tick
+    /// before it (the notion of corroboration in the module doc). Empty before the first tick and at a blind tick.
     pub fn fresh_peers(&self) -> impl Iterator<Item = &OffchainPublicKey> {
         let (now, window) = (self.last_tick, self.fresh_window());
         self.peers
@@ -549,15 +543,10 @@ impl AckSilenceJudge {
     }
 
     /// The peers whose answers can vouch for a stock of SURBs when another relayer of it is set aside: the
-    /// [fresh](Self::fresh_peers) ones that have not come out of a silence lately. A peer is *out of a silence* when
-    /// an answer ended a stretch of at least `silence_after` with packets sent to it and none acknowledged (a verdict
-    /// is not needed, nor `min_unacked` packets), and stays out for `2 * silence_after`. This keeps the first peers to
-    /// answer after a common outage (whose verdicts lapsed while the node was blind, or never came) from getting the
-    /// ones that have not answered yet purged. A peer that was merely idle (nothing sent to it, so no stretch to end)
-    /// counts as soon as it is fresh.
-    ///
-    /// The limit: silences that begin more than about `silence_after` minus the fresh window apart are not a common
-    /// outage for this guard. The earlier relayer is judged while the later ones still answer, and is set aside.
+    /// [fresh](Self::fresh_peers) ones that have not come out of a silence in the last `2 * silence_after`, that is,
+    /// whose answer did not end a stretch of at least `silence_after` with packets sent and none acknowledged (a
+    /// verdict and `min_unacked` are not needed). A peer that was merely idle counts as soon as it is fresh. See
+    /// the module doc, "Witnesses".
     pub fn witnesses(&self) -> impl Iterator<Item = &OffchainPublicKey> {
         let (now, quiet) = (self.last_tick, self.cfg.silence_after.saturating_mul(2));
         self.fresh_peers().filter(move |peer| {
