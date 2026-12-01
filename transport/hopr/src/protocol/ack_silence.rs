@@ -6,9 +6,9 @@
 //! # Rule
 //!
 //! A peer's *gap* is the stretch during which a packet sent to it waits for an answer. After every observed answer and
-//! every restart (first sight, blind tick, late tick) the gap is *unarmed* and the sent total is recorded; it *arms* at
-//! the first tick at which the sent total exceeds the recorded one, so a gap starts at the first unanswered packet.
-//! Idle time before that charges nothing and emits nothing. Answers are seen at tick resolution.
+//! every restart (first sight, blind tick, late tick, totals that go down) the gap is *unarmed* and the sent total is
+//! recorded; it *arms* at the first tick at which the sent total exceeds the recorded one, so a gap starts at the first
+//! unanswered packet. Idle time before that charges nothing and emits nothing. Answers are seen at tick resolution.
 //!
 //! Only *corroborated* time counts: at every ordinary tick after the arming tick, the interval since the previous tick
 //! is added to the gap's `charged` time if another peer is *fresh*, that is, had an answer observed at most `ack_grace`
@@ -625,6 +625,15 @@ impl AckSilenceJudge {
 }
 
 fn ingest(cfg: &ReturnRelayerSilenceConfig, state: &mut PeerState, now: Instant, sent: u64, acked: u64) {
+    // Totals that went down start over: the old samples and gap say nothing about the new counts.
+    if sent < state.last_totals.0 || acked < state.last_totals.1 {
+        state.last_totals = (sent, acked);
+        state.last_activity = now;
+        state.acked_now = false;
+        state.history = VecDeque::from([Sample { at: now, sent }]);
+        state.restart_gap(now, true);
+        return;
+    }
     if (sent, acked) != state.last_totals {
         state.last_activity = now;
     }
@@ -1429,6 +1438,30 @@ mod tests {
                 (ms(7000), AckSilenceEvent::TickLate { interval: ms(1000) }),
                 (ms(7000), AckSilenceEvent::SeesAgain { blind_for: ms(2000) }),
             ]
+        );
+    }
+
+    #[test]
+    fn totals_that_start_over_are_a_new_baseline() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(2250), &[10, 10], &[false, true]); // A has 1.75 s charged; its verdict is due at 2.5 s
+        sim.peers[0].1 = 0; // A's counters start over: 10 at 2.5 s
+        let events = sim.run(ms(5000), &[10, 10], &[false, true]);
+        // Re-armed at 2.75 s from the new baseline, judged T later.
+        assert_eq!(
+            silent_verdicts(&events),
+            vec![(
+                ms(4750),
+                &AckSilenceEvent::BecameSilent {
+                    peer: a,
+                    sent_in_gap: 70,
+                    gap: ms(2000),
+                    wall: ms(2000),
+                    censored: true,
+                    last_ack_age: None,
+                }
+            )]
         );
     }
 
