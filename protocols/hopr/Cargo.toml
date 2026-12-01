@@ -83,6 +83,10 @@ harness = false
 name = "codec_bench"
 harness = false
 
+[[bench]]
+name = "surb_store_bench"
+harness = false
+
 [package.metadata.cargo-machete]
 ignored = ["humantime-serde"]
 
