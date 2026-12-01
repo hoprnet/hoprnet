@@ -1240,7 +1240,9 @@ where
         // full error for the whole window, and when the window ends it would answer a level at or past
         // the target with the ceiling. The refill stops by itself the moment the target is reached. The
         // controller's bounds are not touched.
-        let refill_cap = self.state.pace_refill(dt);
+        // While production is paused the window does not run down: the refill it paces has not started.
+        let paused = self.state.production_paused();
+        let refill_cap = self.state.pace_refill(if paused { Duration::ZERO } else { dt });
         let output = match refill_cap {
             Some(cap) => {
                 if usable >= self.controller.bounds().target() {
@@ -1260,23 +1262,27 @@ where
                         "refill pacing is over, the controller restarts from the current level"
                     );
                 }
-                let output = self.controller.next_control_output(usable);
-                if self.state.take_correction_cap() {
-                    // A report just lowered the believed level. What the controller sees as a deficit
-                    // is a correction of the estimate, not SURBs the counterparty is missing, and the
-                    // tick is held to the pacing rate so that it does not answer with a burst.
-                    let capped = output.min(self.state.pacing_cap());
-                    tracing::debug!(output, capped, "holding the output after a level correction");
-                    capped
+                if paused {
+                    // The controller would integrate the deficit the pause makes, and answer its end with a burst.
+                    0
                 } else {
-                    output
+                    let output = self.controller.next_control_output(usable);
+                    if self.state.take_correction_cap() {
+                        // A report just lowered the believed level. What the controller sees as a deficit
+                        // is a correction of the estimate, not SURBs the counterparty is missing, and the
+                        // tick is held to the pacing rate so that it does not answer with a burst.
+                        let capped = output.min(self.state.pacing_cap());
+                        tracing::debug!(output, capped, "holding the output after a level correction");
+                        capped
+                    } else {
+                        output
+                    }
                 }
             }
         };
         self.was_pacing = refill_cap.is_some();
-        // A pause of production holds the output at nothing, whatever the controller commanded: its window of pacing
-        // runs on, and the controller goes on seeing the level.
-        let output = if self.state.production_paused() { 0 } else { output };
+        // A pause of production holds the output at nothing, also inside a pacing window.
+        let output = if paused { 0 } else { output };
         tracing::trace!(output, "next balancer control output for session");
 
         // Both ends run this same loop -- the Entry with the PID driving production, the Exit with
@@ -2853,6 +2859,73 @@ mod tests {
         assert!(
             first_free < cfg.max_surbs_per_sec,
             "a level at 80 % of the target is not met with the ceiling: {first_free}"
+        );
+    }
+
+    /// The controller does not run while production is paused: the level it sees sinking is the pause's doing, so the
+    /// first tick after the pause answers it with the controller's state from before, not with a burst.
+    #[test_log::test]
+    fn the_first_tick_after_a_pause_should_not_answer_with_a_wound_up_controller() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let cfg = paced_refill_config();
+        let (mut balancer, estimator, state, output) = balancer_with_feedback(cfg);
+        let step = Duration::from_millis(100);
+        // 130 SURBs a second are spent, and the output is fed back as production.
+        let run = |balancer: &mut TestBalancer, ticks: u32| {
+            for _ in 0..ticks {
+                let minted = output.load(Relaxed) / 10;
+                estimator.produced.fetch_add(minted, Relaxed);
+                estimator.consumed.fetch_add(13, Relaxed);
+                tick_for(balancer, step);
+            }
+        };
+
+        state.observe_reported_level(cfg.target_surb_buffer_size);
+        run(&mut balancer, 20);
+
+        state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        run(&mut balancer, 30);
+        assert_eq!(0, output.load(Relaxed), "paused: nothing is commanded");
+
+        state.resume_production();
+        run(&mut balancer, 1);
+        let first = output.load(Relaxed);
+        assert!(first <= 1_500, "the controller wound up during the pause: {first}");
+    }
+
+    /// The refill pacing window does not run down while production is paused: what the pause cut short is paced after
+    /// it, not answered with the ceiling by a fresh controller.
+    #[test_log::test]
+    fn a_pause_inside_the_pacing_window_should_not_use_the_window_up() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let cfg = paced_refill_config();
+        let (mut balancer, estimator, state, output) = balancer_with_feedback(cfg);
+        let step = Duration::from_millis(100);
+        let run = |balancer: &mut TestBalancer, ticks: u32| {
+            let mut peak = 0;
+            for _ in 0..ticks {
+                estimator.produced.fetch_add(output.load(Relaxed) / 10, Relaxed);
+                estimator.consumed.fetch_add(13, Relaxed);
+                tick_for(balancer, step);
+                peak = peak.max(output.load(Relaxed));
+            }
+            peak
+        };
+
+        state.observe_reported_level(cfg.target_surb_buffer_size);
+        run(&mut balancer, 20);
+        state.on_counterparty_wiped();
+        run(&mut balancer, 10);
+
+        state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        run(&mut balancer, 30);
+        state.resume_production();
+        let peak = run(&mut balancer, 60);
+        assert!(
+            peak < cfg.max_surbs_per_sec,
+            "the refill after the pause was answered with the ceiling: {peak}"
         );
     }
 
