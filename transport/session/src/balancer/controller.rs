@@ -251,12 +251,13 @@ struct SetAsideStreak {
 
 /// How long a set-aside notice is believed, counted from when it arrived: 5 s.
 ///
-/// The Exit sends a notice every other slot (every 2 s at the degraded period of 1 s), so one lost notice leaves a 4 s
-/// gap and the streak goes on; two leave 6 s and end it. A relayer is named every two periods (every four with three or
-/// four relayers due), so the gaps exceed this above a degraded period of 2.5 s (1.25 s with three or four relayers)
-/// and the streak breaks between notices. It is also how long the Entry goes on treating a relayer as named after the
-/// Exit stopped naming it: SURBs that reached the Exit after its purge may then be spent once it takes the relayer
-/// back, which is what the lease check of a streak that ended early is for (see [`SetAsideNaming`]).
+/// The Exit sends a notice every other slot (every 2 s at the degraded period of 1 s), so with one or two relayers due
+/// one lost notice leaves a 4 s gap and the streak goes on; two leave 6 s and end it. A relayer is named every two
+/// periods (every four with three or four relayers due, where one lost notice ends the streak), so the gaps exceed
+/// this above a degraded period of 2.5 s (1.25 s with three or four relayers) and the streak breaks between notices. It
+/// is also how long the Entry goes on treating a relayer as named after the Exit stopped naming it: SURBs that reached
+/// the Exit after its purge may then be spent once it takes the relayer back, which is what the lease check of a streak
+/// that ended early is for (see [`SetAsideNaming`]).
 pub const SET_ASIDE_REPORT_FRESHNESS: Duration = Duration::from_secs(5);
 
 /// How long a relayer's notices must have been absent before the Entry reads it as the Exit having stopped naming it:

@@ -307,9 +307,8 @@ fn default_return_relayer_min_unacked() -> u32 {
 /// Default of [`ReturnRelayerSilenceConfig::hold`].
 pub const DEFAULT_RETURN_RELAYER_HOLD: Duration = Duration::from_secs(10);
 
-/// Upper bound of [`ReturnRelayerSilenceConfig::hold`]. The Entry cannot see the Exit's hold, so it treats a relayer
-/// still named this long after the first notice as given up for good: the smaller the bound, the sooner a cover is
-/// final.
+/// Upper bound of [`ReturnRelayerSilenceConfig::hold`]. The Entry cannot see the Exit's hold and treats a relayer still
+/// named this long after the first notice as given up for good, so a smaller bound makes a cover final sooner.
 pub const MAX_RETURN_RELAYER_HOLD: Duration = Duration::from_secs(15);
 
 fn default_return_relayer_hold() -> Duration {

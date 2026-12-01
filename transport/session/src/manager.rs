@@ -15561,7 +15561,7 @@ mod tests {
     }
 
     /// The manager pauses a Session's production, resumes it, and a wipe of the counterparty's stock ends it; the
-    /// naming query tells named, ended (early or complete) and unknown.
+    /// naming query tells a named relayer from an unknown one.
     #[test_log::test(tokio::test)]
     async fn the_manager_pauses_resumes_and_wipes_a_sessions_production_and_tells_the_naming() -> anyhow::Result<()> {
         let pseudonym = HoprPseudonym::random();
