@@ -16,6 +16,12 @@ use hopr_api::types::crypto::types::OffchainPublicKey;
 ///
 /// Next to the counters that every flush swaps to zero, it keeps totals that never reset, so a
 /// second reader (the ack-silence judge) can follow a peer without disturbing the flush.
+///
+/// The two count "sent" at different points. For a packet this node originates, the flush counter
+/// (read by the path planner) counts it when it is encoded. The total (read by the judge) counts it
+/// only once the send queue took it, so a packet the queue drops after its timeout does not count
+/// against the peer's silence. "The send queue" is the mixer's input: a packet that the stream layer
+/// drops below it (a peer's full channel, a stalled or failed stream) still counts as sent.
 #[derive(Debug, Default)]
 pub struct PeerProtocolCounters {
     messages_sent: AtomicU64,
@@ -25,10 +31,25 @@ pub struct PeerProtocolCounters {
 }
 
 impl PeerProtocolCounters {
-    /// Record that a message was sent to this peer.
+    /// Record that a message was sent to this peer, in both the flush counter and the total: for a
+    /// packet that the send queue already took (a forwarded one).
     #[inline]
     pub fn record_message_sent(&self) {
+        self.record_message_encoded();
+        self.record_message_taken();
+    }
+
+    /// Record a message for this peer in the flush counter only, when it is encoded and not yet
+    /// handed to the send queue.
+    #[inline]
+    pub fn record_message_encoded(&self) {
         self.messages_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record in the total only that the send queue took a message for this peer. Pairs with
+    /// [`Self::record_message_encoded`].
+    #[inline]
+    pub fn record_message_taken(&self) {
         self.total_sent.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -47,7 +68,8 @@ impl PeerProtocolCounters {
     }
 
     /// Cumulative `(sent, acknowledged)` counts since creation; unlike [`Self::take`] a read leaves
-    /// them untouched.
+    /// them untouched. "Sent" is a packet the send queue (the mixer's input) took, not one that was only encoded; a
+    /// packet dropped below the mixer still counts.
     ///
     /// The two loads are independent, like the swaps in [`Self::take`].
     pub fn totals(&self) -> (u64, u64) {
@@ -186,6 +208,26 @@ mod tests {
 
         assert_eq!(sent, 0);
         assert_eq!(received, 0);
+    }
+
+    #[test]
+    fn encoded_message_should_raise_only_the_flush_counter() {
+        let counters = PeerProtocolCounters::default();
+
+        counters.record_message_encoded();
+
+        assert_eq!(counters.totals(), (0, 0));
+        assert_eq!(counters.take_sent(), 1);
+    }
+
+    #[test]
+    fn taken_message_should_raise_only_the_total() {
+        let counters = PeerProtocolCounters::default();
+
+        counters.record_message_taken();
+
+        assert_eq!(counters.take_sent(), 0);
+        assert_eq!(counters.totals(), (1, 0));
     }
 
     #[test]
