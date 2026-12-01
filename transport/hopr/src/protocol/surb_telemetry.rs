@@ -250,7 +250,8 @@ struct CoverLease {
     /// When the death this lease covers began (`RelayerHealth::known_dead_since`): a lease belongs to that one death.
     death: Instant,
     /// The lease is decided: the replies settled it, the streak ran to its end, or it was given up. It is not looked
-    /// at any more, and the pair stays covered (and in `bumped`) for the rest of the death.
+    /// at any more, and the pair stays covered (and in `bumped`) for the rest of the death, or until the session's
+    /// generation advances.
     settled: bool,
 }
 
@@ -359,7 +360,7 @@ pub struct SurbRoundTripRegistry {
     bumped: Arc<DashMap<(HoprPseudonym, OffchainPublicKey), Instant>>,
     /// The pairs in `bumped` handled without advancing the SURB generation because the counterparty had the relayer
     /// set aside (see `write_off`). Kept while the relayer is known dead since the same instant as at the cover
-    /// (one death, `CoverLease::death`).
+    /// (one death, `CoverLease::death`), and until the session's generation advances (its stock is gone).
     covered_pairs: Arc<DashMap<(HoprPseudonym, OffchainPublicKey), CoverLease>>,
     /// The pairs in `bumped` whose mark a cover made: asked about again at a new death (see `pairs_covered_now`). A
     /// subset of `bumped`; dropped with the mark, a withdrawn lease, a bump of the session and the session.
@@ -814,7 +815,11 @@ impl SurbRoundTripRegistry {
         let health = &self.relayer_health;
         // A cover the counterparty took back and nothing comes home through is withdrawn: this pass bumps the session.
         let mut reached: Vec<HoprPseudonym> = self.check_leases(covered, Instant::now());
-        let (mut covered_now, waiting_now) = self.pairs_covered_now(&stock, covered);
+        let (mut covered_now, mut waiting_now) = self.pairs_covered_now(&stock, covered);
+        // A session this pass advances loses its whole stock: no cover for it, and its waiting pairs are settled by the
+        // advance.
+        covered_now.retain(|(session, _), _| !reached.contains(session));
+        waiting_now.retain(|(session, _)| !reached.contains(session));
         // Handled as soon as found covered, though no SURB of it may be left to move: a later pass must not take the
         // pair for a new verdict. The confirmation is read again right before the mark: a relayer revived since
         // the snapshot is not handled. The relayer's share of each session's stock, for the lease: its pending
@@ -995,6 +1000,9 @@ impl SurbRoundTripRegistry {
                 .collect();
             // Its whole stock is taken: every mark of the session is a bump's from now on.
             self.cover_marks.retain(|(session, _)| !reached.contains(session));
+            // Its leases go with the stock they covered: a withdrawal must not advance it a second time.
+            self.covered_pairs.retain(|(session, _), _| !reached.contains(session));
+            self.prune_covered_ids();
             for pseudonym in &reached {
                 for relayer in &known_dead {
                     self.bumped.entry((*pseudonym, *relayer)).or_insert(now);
@@ -1354,6 +1362,10 @@ impl SurbRoundTripRegistry {
     pub fn write_off_pending(&self, pseudonym: &HoprPseudonym, minted_before: Instant) {
         let _walk = self.write_off_walk.lock();
         self.write_off_pending_where(|candidate, minted_at| candidate == pseudonym && minted_at < minted_before);
+        // The advance takes the stock the covers were for: a withdrawal must not advance the session again.
+        self.cover_marks.retain(|(session, _)| session != pseudonym);
+        self.covered_pairs.retain(|(session, _), _| session != pseudonym);
+        self.prune_covered_ids();
         // The advance makes the counterparty drop its stock, probes included: the relayers waiting on one are
         // probed again.
         self.relayer_health.probes_wiped();
@@ -9754,7 +9766,7 @@ mod tests {
     }
 
     /// A9. No cover flag is left after a bump of the session (also for its other relayer's pair), after the mark ages
-    /// out, and after `forget_session`.
+    /// out, after `forget_session`, and after `write_off_pending`.
     #[test]
     fn no_cover_flag_outlives_its_mark_or_a_bump_of_the_session() -> anyhow::Result<()> {
         let pair = |case: &Again| (*SESSION, case.dead);
@@ -9775,6 +9787,7 @@ mod tests {
             case.registry.cover_marks.is_empty(),
             "every mark of the session is a bump's now"
         );
+        assert!(case.registry.covered_pairs.is_empty(), "and its leases are gone");
         assert!(case.registry.bumped.contains_key(&pair(&case)), "the mark itself stays");
 
         let case = Again::new(TwoHop::named(), Duration::ZERO);
@@ -9790,7 +9803,71 @@ mod tests {
         assert!(case.registry.cover_marks.contains(&pair(&case)));
         case.registry.forget_session(&SESSION);
         assert!(case.registry.cover_marks.is_empty());
+
+        let case = Again::new(TwoHop::named(), Duration::ZERO);
+        case.registry
+            .write_off_pending(&SESSION, Instant::now() + Duration::from_secs(1));
+        assert!(case.registry.cover_marks.is_empty() && case.registry.covered_pairs.is_empty());
         Ok(())
+    }
+
+    /// A9b. A lease that outlives an advance of its session must not withdraw into a second one: the death is
+    /// charged once.
+    #[test]
+    fn a_withdrawal_after_an_advance_of_the_session_does_not_advance_it_again() -> anyhow::Result<()> {
+        let case = Again::new(TwoHop::named(), Duration::ZERO);
+        case.edit(|lease| {
+            lease.settled = false;
+            lease.others = 100;
+        });
+        case.registry.prune_covered_ids();
+        case.say(
+            case.dead,
+            Cover::Ended {
+                last: ago(Duration::from_secs(1))?,
+            },
+        );
+        let other = key();
+        case.registry
+            .pending
+            .insert(surb_id(80), pending_through(&[other, case.alive]));
+        judge_dead(&case.registry.relayer_health(), other);
+        case.say(other, Cover::Unknown);
+        assert_eq!(vec![*SESSION], case.pass(), "the other relayer bumps the session");
+        assert!(case.lease().is_none(), "the advance took the lease");
+
+        case.say(
+            case.dead,
+            Cover::Ended {
+                last: ago(Duration::from_secs(10))?,
+            },
+        );
+        assert!(case.pass().is_empty(), "no second advance");
+        assert_eq!(0, case.registry.take_covered_withdrawals());
+        Ok(())
+    }
+
+    /// A9c. A session the pass advances gets no cover for another of its pairs in the same pass.
+    #[test]
+    fn a_session_advanced_by_a_withdrawal_gets_no_cover_in_the_same_pass() {
+        let case = Again::new(TwoHop::named(), Duration::ZERO);
+        case.edit(|lease| {
+            lease.settled = false;
+            lease.last_named = Instant::now() - Duration::from_secs(20);
+            lease.others = 100;
+        });
+        case.registry.prune_covered_ids();
+        case.say(case.dead, Cover::Unknown);
+        let second = key();
+        case.registry
+            .pending
+            .insert(surb_id(80), pending_through(&[second, case.alive]));
+        judge_dead(&case.registry.relayer_health(), second);
+        case.say(second, TwoHop::named());
+        assert_eq!(vec![*SESSION], case.pass(), "the withdrawal advances the session");
+        assert!(case.registry.covered_pairs.is_empty(), "no lease for the second pair");
+        assert!(case.registry.cover_marks.is_empty(), "no mark");
+        assert_eq!(0, case.registry.take_covered_write_offs(), "no cover counted");
     }
 
     /// A covered pair whose lease stands (the same death) is not asked again when a late stock SURB of that death turns
