@@ -47,13 +47,14 @@
 //!
 //! # Witnesses
 //!
-//! The node sets a relayer aside only where another first return relayer of the same stock is answering (see
-//! [`super::set_aside`]). Who counts as answering is decided here ([`AckSilenceJudge::witnesses`]): a peer that is
-//! fresh at the last tick and has not come out of a silence in the last `2 * silence_after`. A peer comes out of a
-//! silence when an answer ends a stretch of at least `silence_after` in which packets were sent to it and none
-//! acknowledged; the stretch is followed from the first unanswered packet, through blind and late ticks, and needs
-//! neither a verdict nor `min_unacked` packets. So the first peers to answer after a common outage vouch for nobody
-//! until the others have had time to follow. A peer that was merely idle counts as soon as it is fresh.
+//! With `set_aside` on (it is off by default) the node sets a relayer aside only where another first return relayer of
+//! the same stock is answering (see [`super::set_aside`]). Who counts as answering is decided here
+//! ([`AckSilenceJudge::witnesses`]): a peer that is fresh at the last tick and has not come out of a silence in the
+//! last `2 * silence_after`. A peer comes out of a silence when an answer ends a stretch of at least `silence_after` in
+//! which packets were sent to it and none acknowledged; the stretch is followed from the first unanswered packet,
+//! through blind and late ticks, and needs neither a verdict nor `min_unacked` packets. So the first peers to answer
+//! after a common outage vouch for nobody until the others have had time to follow. A peer that was merely idle counts
+//! as soon as it is fresh.
 //!
 //! The same test decides when a set-aside relayer is taken back. A first answer after a silence only says that the
 //! relayer delivered something sent long ago, so the rule waits out `2 * silence_after` after the last answer that

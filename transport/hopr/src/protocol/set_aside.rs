@@ -4,6 +4,9 @@
 //! it for last (`SurbStore::hold_relayer_aside`); when the SURBs are purged (`SurbStore::set_aside_relayer`) the
 //! Sessions they belonged to are told they are gone.
 //!
+//! This is off by default (`ReturnRelayerSilenceConfig::set_aside`): the judge then runs in shadow mode, nothing here
+//! acts, and the node does not tell its Entry that it sets relayers aside.
+//!
 //! # The hold
 //!
 //! At the verdict the Exit keeps the relayer's SURBs and spends them last, only when a ring has nothing else: the first
@@ -1526,12 +1529,16 @@ mod tests {
     const COOLDOWN: Duration = Duration::from_secs(30);
 
     fn policy() -> SetAsidePolicy {
-        SetAsidePolicy::new(&ReturnRelayerSilenceConfig::default())
+        SetAsidePolicy::new(&ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        })
     }
 
     /// A policy with the hold off: probes follow the doubling back-off from the first (the hold probes every second).
     fn policy_hold_off() -> SetAsidePolicy {
         SetAsidePolicy::new(&ReturnRelayerSilenceConfig {
+            set_aside: true,
             hold: Duration::ZERO,
             ..Default::default()
         })
@@ -2168,7 +2175,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_silent_relayer_is_purged_and_booked_and_the_level_matches_the_store() -> anyhow::Result<()> {
-        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let mut world = World::new(ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        });
         let (a, b, unknown) = (
             HoprPseudonym::random(),
             HoprPseudonym::random(),
@@ -2219,7 +2229,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_session_level_falls_by_exactly_the_purged_count() -> anyhow::Result<()> {
-        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let mut world = World::new(ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        });
         let pseudonym = HoprPseudonym::random();
         world.fill(pseudonym, 7, 4)?;
         assert_eq!(11, world.level(&pseudonym));
@@ -2234,7 +2247,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_answering_relayer_is_reinstated_and_stays_unusable_while_its_channel_is_closed() -> anyhow::Result<()> {
-        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let mut world = World::new(ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        });
         let dead_id = world.dead_id();
         world.run_until_set_aside().await?;
         world.store.invalidate_relayer(&dead_id);
@@ -2272,7 +2288,10 @@ mod tests {
     #[tokio::test]
     async fn a_set_aside_peer_is_pinged_and_is_reinstated_when_its_answers_make_it_a_witness_not_at_the_first()
     -> anyhow::Result<()> {
-        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let mut world = World::new(ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        });
         let (dead, dead_id) = (world.dead(), world.dead_id());
         world.run_until_set_aside().await?;
         let sent_when_set_aside = world.totals[0].1;
@@ -2322,7 +2341,10 @@ mod tests {
     /// An idle node goes blind every few seconds. The verdict lapses; the set-aside does not, and the pings go on.
     #[tokio::test]
     async fn a_blind_node_keeps_the_relayer_set_aside_and_the_purge_is_booked_once() -> anyhow::Result<()> {
-        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let mut world = World::new(ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        });
         let (dead, dead_id) = (world.dead(), world.dead_id());
         let pseudonym = HoprPseudonym::random();
         world.fill(pseudonym, 6, 2)?;
@@ -2396,7 +2418,14 @@ mod tests {
     #[tokio::test]
     async fn a_set_aside_peer_is_not_dropped_as_idle_and_its_late_answer_is_seen() -> anyhow::Result<()> {
         // A channel of one that nobody empties: the first ping fills it, the later ones cannot be sent.
-        let mut world = World::with_ping_channel(ReturnRelayerSilenceConfig::default(), 1, false);
+        let mut world = World::with_ping_channel(
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+            1,
+            false,
+        );
         let (dead, dead_id) = (world.dead(), world.dead_id());
         world.run_until_set_aside().await?;
 
@@ -2444,6 +2473,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_set_aside_is_reinstated_and_the_peer_is_judged_afresh() -> anyhow::Result<()> {
         let cfg = ReturnRelayerSilenceConfig {
+            set_aside: true,
             set_aside_max: Duration::from_secs(20),
             ..Default::default()
         };
@@ -3116,7 +3146,10 @@ mod tests {
     #[tokio::test]
     async fn a_relayer_without_a_key_id_is_silenced_when_the_mapping_appears_and_reinstated_by_the_carried_id()
     -> anyhow::Result<()> {
-        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let mut world = World::new(ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        });
         let (dead, dead_id) = (world.dead(), world.dead_id());
         let pseudonym = HoprPseudonym::random();
         world.fill(pseudonym, 5, 2)?;
@@ -3161,6 +3194,7 @@ mod tests {
     async fn a_set_aside_without_a_key_id_for_its_whole_life_is_dropped_and_the_peer_judged_afresh()
     -> anyhow::Result<()> {
         let cfg = ReturnRelayerSilenceConfig {
+            set_aside: true,
             set_aside_max: Duration::from_secs(30),
             ..Default::default()
         };
@@ -3206,7 +3240,10 @@ mod tests {
     /// `answered_now`, with no `AnsweringAgain` to go with it.
     #[tokio::test]
     async fn a_ping_acknowledged_after_the_verdict_lapsed_reinstates_through_answered_now() -> anyhow::Result<()> {
-        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let mut world = World::new(ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        });
         let (dead, dead_id) = (world.dead(), world.dead_id());
         world.run_until_set_aside().await?;
         for _ in 0..16 {
@@ -3288,7 +3325,10 @@ mod tests {
     /// so it is never out of its silence for the `2 * silence_after` of a witness.
     #[tokio::test]
     async fn a_relayer_that_stalls_four_seconds_in_five_is_set_aside_once_and_stays_set_aside() -> anyhow::Result<()> {
-        let mut world = World::new(ReturnRelayerSilenceConfig::default());
+        let mut world = World::new(ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        });
         let pseudonym = HoprPseudonym::random();
         world.fill(pseudonym, 50, 5)?;
         let mut flapping = Flapping::new();
@@ -3683,7 +3723,13 @@ mod tests {
     async fn the_answering_peers_leave_out_the_peer_set_aside_waiting_ones_and_those_just_recovered()
     -> anyhow::Result<()> {
         // Peer 0 dies; 1 and 2 are healthy; 3 is silent for a while and answers again; 4 is silent for good.
-        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            5,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let pseudonym = HoprPseudonym::random();
         net.stock(pseudonym, &[0, 1, 2], 1)?;
         net.run(ms(500)).await;
@@ -3727,7 +3773,13 @@ mod tests {
     /// answering at once, but traffic to them resumes 0, 1, 2 and 3 s later, so they are judged 1 s apart. Returns
     /// the net at 12 s.
     async fn outage() -> anyhow::Result<(Net, HoprPseudonym)> {
-        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            5,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let pseudonym = HoprPseudonym::random();
         net.stock(pseudonym, &[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3], 1)?;
         net.run(ms(500)).await;
@@ -3747,7 +3799,13 @@ mod tests {
     /// answer, and that is a corroborated death, as the rule says. The ones judged later find nobody left.
     #[tokio::test]
     async fn relayers_that_go_silent_one_after_the_other_lose_only_the_first() -> anyhow::Result<()> {
-        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            5,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let pseudonym = HoprPseudonym::random();
         net.stock(pseudonym, &[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3], 1)?;
         net.run(ms(500)).await;
@@ -3853,6 +3911,7 @@ mod tests {
         let mut net = Net::new(
             5,
             ReturnRelayerSilenceConfig {
+                set_aside: true,
                 hold: Duration::ZERO,
                 ..Default::default()
             },
@@ -3875,7 +3934,13 @@ mod tests {
     /// of a silence and vouch for nobody at 17.25 s, so nothing is purged then or later.
     #[tokio::test]
     async fn the_first_peers_to_answer_after_a_blind_outage_get_nobody_purged() -> anyhow::Result<()> {
-        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            5,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let pseudonym = HoprPseudonym::random();
         net.stock(pseudonym, &[0, 1, 2, 3, 0, 1, 2, 3], 1)?;
         net.run(ms(500)).await;
@@ -3910,7 +3975,13 @@ mod tests {
     #[tokio::test]
     async fn a_peer_that_never_had_a_verdict_and_comes_back_is_no_witness_for_two_silence_afters() -> anyhow::Result<()>
     {
-        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            3,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         net.run(ms(500)).await;
         net.acking[0] = false;
         net.run(ms(750)).await;
@@ -3938,7 +4009,13 @@ mod tests {
     /// A peer that was merely idle has no silence to come out of: it is a witness as soon as it is fresh.
     #[tokio::test]
     async fn an_idle_peer_is_a_witness_as_soon_as_it_is_fresh() -> anyhow::Result<()> {
-        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            3,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         net.run(ms(500)).await;
         net.sending[0] = false;
         net.acking[0] = false;
@@ -3958,7 +4035,13 @@ mod tests {
     /// next scheduled retry), and no relayer is asked twice within a second on that account.
     #[tokio::test]
     async fn a_new_witness_brings_the_next_attempt_forward_at_most_once_a_second() -> anyhow::Result<()> {
-        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            5,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let pseudonym = HoprPseudonym::random();
         net.stock(pseudonym, &[0, 1, 0, 1], 1)?;
         net.run(ms(500)).await;
@@ -4001,6 +4084,7 @@ mod tests {
         let mut net = Net::new(
             3,
             ReturnRelayerSilenceConfig {
+                set_aside: true,
                 hold: Duration::ZERO,
                 ..Default::default()
             },
@@ -4058,7 +4142,10 @@ mod tests {
 
     #[test]
     fn the_hold_is_given_up_exactly_hold_after_the_confirmation_and_not_with_the_hold_off() {
-        let cfg = ReturnRelayerSilenceConfig::default();
+        let cfg = ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        };
         let (mut policy, t0, a) = (policy(), Instant::now(), peer());
         policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
         assert!(
@@ -4074,6 +4161,7 @@ mod tests {
         assert!(policy.give_up_due(confirmed + cfg.hold + secs(60)).is_empty(), "once");
 
         let mut off = SetAsidePolicy::new(&ReturnRelayerSilenceConfig {
+            set_aside: true,
             hold: Duration::ZERO,
             ..cfg
         });
@@ -4106,7 +4194,10 @@ mod tests {
     /// also when the waiting lapses and starts again within `set_aside_max`.
     #[test]
     fn only_stock_that_is_not_corroborated_is_counted_once_per_episode_across_a_lapse() {
-        let cfg = ReturnRelayerSilenceConfig::default();
+        let cfg = ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        };
         let (mut step, t0, a) = (AckSilenceStep::new(cfg), Instant::now(), peer());
         let wait = |step: &mut AckSilenceStep, at: Instant, stock: usize| {
             let policy = step.policy.as_mut().expect("policy");
@@ -4154,7 +4245,10 @@ mod tests {
         /// the store said about it.
         fn waiting(stock: usize) -> (Self, OffchainPublicKey) {
             let a = peer();
-            let mut step = AckSilenceStep::new(ReturnRelayerSilenceConfig::default());
+            let mut step = AckSilenceStep::new(ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            });
             let t0 = Instant::now();
             let policy = step.policy.as_mut().expect("policy");
             policy.step(t0, &[silent(a)], |_| true, |_| false, |_| false);
@@ -4242,7 +4336,10 @@ mod tests {
     /// An episode that ended because the relayer answered is over: the next one is counted again, however soon.
     #[test]
     fn an_answer_ends_the_episode_for_the_count() {
-        let cfg = ReturnRelayerSilenceConfig::default();
+        let cfg = ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        };
         let (mut step, t0, a) = (AckSilenceStep::new(cfg), Instant::now(), peer());
         let wait = |step: &mut AckSilenceStep, at: Instant| {
             step.policy
@@ -4275,6 +4372,7 @@ mod tests {
         let mut net = Net::new(
             5,
             ReturnRelayerSilenceConfig {
+                set_aside: true,
                 hold: Duration::ZERO,
                 ..Default::default()
             },
@@ -4377,7 +4475,13 @@ mod tests {
     #[tokio::test]
     async fn a_relayer_silent_for_five_seconds_and_then_answering_costs_nothing_and_changes_no_order()
     -> anyhow::Result<()> {
-        let mut net = Net::new(4, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            4,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let reference = MemorySurbStore::default();
         let (p, q) = (HoprPseudonym::random(), HoprPseudonym::random());
         let through: Vec<usize> = (0..60).map(|n| n % 3).collect();
@@ -4420,7 +4524,13 @@ mod tests {
     #[tokio::test]
     async fn a_relayer_that_does_not_answer_within_the_hold_is_given_up_and_booked_once() -> anyhow::Result<()> {
         let hold = ReturnRelayerSilenceConfig::default().hold;
-        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            3,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let pseudonym = HoprPseudonym::random();
         Net::stock_mixed(&net.store, pseudonym, &(0..30).map(|n| n % 3).collect::<Vec<_>>(), 1)?;
         net.run(ms(500)).await;
@@ -4471,6 +4581,7 @@ mod tests {
         let mut net = Net::new(
             3,
             ReturnRelayerSilenceConfig {
+                set_aside: true,
                 hold: Duration::ZERO,
                 ..Default::default()
             },
@@ -4495,6 +4606,7 @@ mod tests {
         let mut net = Net::new(
             3,
             ReturnRelayerSilenceConfig {
+                set_aside: true,
                 hold,
                 ..Default::default()
             },
@@ -4541,7 +4653,13 @@ mod tests {
     #[tokio::test]
     async fn a_ring_that_nobody_vouches_for_at_the_give_up_stays_held_and_is_given_up_when_it_is_vouched_for()
     -> anyhow::Result<()> {
-        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            3,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let a = HoprPseudonym::random();
         net.stock(a, &[0, 1, 0, 1], 1)?;
         net.run(ms(500)).await;
@@ -4575,7 +4693,10 @@ mod tests {
     #[tokio::test]
     async fn a_relayer_whose_link_holds_every_datagram_is_taken_back_at_its_first_answer_plus_two_silence_afters()
     -> anyhow::Result<()> {
-        let cfg = ReturnRelayerSilenceConfig::default();
+        let cfg = ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        };
         let mut net = Net::new(4, cfg);
         let reference = MemorySurbStore::default();
         let (p, q) = (HoprPseudonym::random(), HoprPseudonym::random());
@@ -4626,7 +4747,10 @@ mod tests {
     #[tokio::test]
     async fn a_relayer_answering_three_seconds_late_all_the_time_is_taken_back_while_its_answers_are_still_late()
     -> anyhow::Result<()> {
-        let cfg = ReturnRelayerSilenceConfig::default();
+        let cfg = ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        };
         let mut net = Net::new(3, cfg);
         let pseudonym = HoprPseudonym::random();
         Net::stock_mixed(&net.store, pseudonym, &(0..30).map(|n| n % 3).collect::<Vec<_>>(), 1)?;
@@ -4654,7 +4778,13 @@ mod tests {
     #[tokio::test]
     async fn after_a_give_up_the_relayer_is_taken_back_when_it_is_a_witness_and_the_ring_names_it() -> anyhow::Result<()>
     {
-        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            3,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let pseudonym = HoprPseudonym::random();
         Net::stock_mixed(&net.store, pseudonym, &(0..30).map(|n| n % 3).collect::<Vec<_>>(), 1)?;
         net.run(ms(500)).await;
@@ -4686,6 +4816,7 @@ mod tests {
         let mut net = Net::new(
             3,
             ReturnRelayerSilenceConfig {
+                set_aside: true,
                 hold: Duration::ZERO,
                 ..Default::default()
             },
@@ -4706,7 +4837,10 @@ mod tests {
 
     #[test]
     fn the_probes_go_every_second_while_the_peer_is_held_and_after_an_answer_and_back_off_otherwise() {
-        let cfg = ReturnRelayerSilenceConfig::default();
+        let cfg = ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        };
         let (mut policy, t0, a) = (policy(), Instant::now(), peer());
         let probes = |policy: &mut SetAsidePolicy, from: Instant, secs_: u64, witness: bool| -> Vec<u64> {
             let mut at = Vec::new();
@@ -4777,7 +4911,13 @@ mod tests {
     -> anyhow::Result<()> {
         let hold = ReturnRelayerSilenceConfig::default().hold;
         let build = || -> anyhow::Result<(Net, HoprPseudonym, HoprPseudonym)> {
-            let net = Net::new(5, ReturnRelayerSilenceConfig::default());
+            let net = Net::new(
+                5,
+                ReturnRelayerSilenceConfig {
+                    set_aside: true,
+                    ..Default::default()
+                },
+            );
             let (a, b) = (HoprPseudonym::random(), HoprPseudonym::random());
             net.stock(a, &[0, 4, 0, 4], 1)?;
             net.stock(b, &[0, 1, 2, 3, 0, 1, 2, 3], 10)?;
@@ -4838,7 +4978,13 @@ mod tests {
     async fn with_the_hold_on_one_of_four_dead_is_held_at_the_first_attempt_and_purged_at_the_give_up()
     -> anyhow::Result<()> {
         let hold = ReturnRelayerSilenceConfig::default().hold;
-        let mut net = Net::new(5, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            5,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let pseudonym = HoprPseudonym::random();
         net.stock(pseudonym, &[0, 1, 2, 3, 0, 1, 2, 3], 1)?;
         net.run(ms(500)).await;
@@ -4859,7 +5005,13 @@ mod tests {
     async fn with_the_hold_on_a_ring_that_becomes_corroborated_is_purged_and_booked_by_the_give_up()
     -> anyhow::Result<()> {
         let hold = ReturnRelayerSilenceConfig::default().hold;
-        let mut net = Net::new(3, ReturnRelayerSilenceConfig::default());
+        let mut net = Net::new(
+            3,
+            ReturnRelayerSilenceConfig {
+                set_aside: true,
+                ..Default::default()
+            },
+        );
         let (a, b) = (HoprPseudonym::random(), HoprPseudonym::random());
         net.stock(a, &[0, 1, 0, 1], 1)?;
         net.stock(b, &[0, 0, 0], 10)?;
@@ -4890,7 +5042,10 @@ mod tests {
     /// it is a witness, before the give-up; nothing is purged or booked, and the stock and pop order are the
     /// reference store's. `deficit` is the unacknowledged packets the peer carries from before the silence.
     async fn a_link_that_drops_everything_for_a_while(deficit: u64) -> anyhow::Result<()> {
-        let cfg = ReturnRelayerSilenceConfig::default();
+        let cfg = ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        };
         let mut net = Net::new(4, cfg);
         net.carry_deficit(0, deficit);
         let reference = MemorySurbStore::default();
