@@ -60,14 +60,11 @@ async fn ping_should_succeed_for_all_visible_nodes(cluster: &ClusterGuard) -> an
 #[timeout(TEST_GLOBAL_TIMEOUT)]
 /// Pings to a neighbour are counted as sent, and the neighbour's acknowledgements of them are counted.
 ///
-/// The ack-silence detector judges a set-aside relayer by its cumulative `(sent, acked)` totals, as it
-/// judges every peer, and a set-aside relayer only receives pings. So a ping must count as sent to the
-/// neighbour and its acknowledgement must count as received from it.
+/// The ack-silence detector judges a set-aside relayer by its cumulative `(sent, acked)` totals, and a set-aside
+/// relayer only receives pings.
 ///
-/// `N` is large on purpose: node A also sends B pongs (replies to B's own background probes, every
-/// few seconds in this fixture), which B acknowledges too, so a rise of one or two acknowledgements
-/// would not prove that PING packets are acknowledged. A rise of at least `N` while only `N` pings
-/// were sent on purpose does.
+/// `N` is large on purpose: node A also sends B pongs, which B acknowledges too, so a rise of one or two
+/// acknowledgements would not prove that pings are acknowledged; a rise of at least `N` does.
 async fn pings_to_a_neighbour_are_counted_as_sent_and_their_acknowledgements_are_counted(
     cluster: &ClusterGuard,
 ) -> anyhow::Result<()> {
