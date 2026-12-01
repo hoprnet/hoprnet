@@ -61,6 +61,11 @@
 //! after its last late answer; the SURBs through it that reach the head of a ring meanwhile are discarded, and the ring
 //! keeps naming it to the end of its notice window.
 //!
+//! A relayer judged silent again within `cooldown` of its take-back is one that answers probes and drops what it
+//! relays. With the hold on, its first pass purges, as with the hold off, and only the expiry ends that set-aside: its
+//! answers neither reinstate it nor make its probes fast. The expiry restarts the window, so a verdict shortly after it
+//! is purged at once again, for twice as long.
+//!
 //! A set-aside relayer gets no SURB traffic, so it is pinged instead: the policy asks for a `Probe` when one is due,
 //! and a ping is an ordinary zero-hop packet to the peer, which spends no SURB. The peer's acknowledgment is what the
 //! judge sees as an answer (`AckSilenceJudge::answered_now`); the ping's own result is only logged. The judge does not
@@ -105,6 +110,11 @@ pub enum SetAsideAction {
     /// As [`SetAside`](Self::SetAside), for a peer the store called uncorroborated and is asked again: one pass of the
     /// repeated kind, limited like a refresh.
     Retry(OffchainPublicKey),
+    /// As [`SetAside`](Self::SetAside), but the first pass refuses and purges, as with the hold off: the peer was
+    /// judged silent again inside the cooldown of its take-back.
+    SetAsideAtOnce(OffchainPublicKey),
+    /// As [`Retry`](Self::Retry), for a peer whose first pass purges ([`SetAsideAtOnce`](Self::SetAsideAtOnce)).
+    RetryAtOnce(OffchainPublicKey),
     /// Spend SURBs through the peer again.
     Reinstate {
         peer: OffchainPublicKey,
@@ -134,12 +144,15 @@ pub enum SetAsideAction {
 /// * `BecameSilent` sets the peer aside. With the hold off (`hold` zero, so a set-aside purges at the verdict), a peer
 ///   reinstated because it answered less than `cooldown` ago is deferred instead, and set aside at the first step after
 ///   the cooldown if the judge still holds it silent; an answer or a lapse of the verdict drops the deferral. With a
-///   hold the cooldown defers nothing.
+///   hold the cooldown defers nothing, but a verdict inside the cooldown of a take-back (or of the expiry of such a
+///   set-aside) is purged by its first pass, and only the expiry ends that set-aside: a relayer that answers probes and
+///   drops what it relays.
 /// * A *confirmed* peer (the store refuses or holds its SURBs) is reinstated when the judge counts it as a witness
 ///   again (`is_witness`: fresh, and out of its silence for `2 * silence_after`), which starts the cooldown, or when it
-///   has been set aside for `set_aside_max`, which does not. Its first answer does not reinstate it: it may answer only
-///   what was sent before the silence. An *unconfirmed* peer (waiting for corroboration or a key id) is dropped at its
-///   first answer. An answer from a merely deferred peer does not push the cooldown out.
+///   has been set aside for `set_aside_max`, which does not (unless it was purged at once: see above). Its first answer
+///   does not reinstate it: it may answer only what was sent before the silence. An *unconfirmed* peer (waiting for
+///   corroboration or a key id) is dropped at its first answer. An answer from a merely deferred peer does not push the
+///   cooldown out.
 /// * `VerdictLapsed` changes nothing for a confirmed set-aside peer: it stays set aside and is probed.
 /// * A confirmed peer is probed every [`FAST_PROBE_EVERY`] while it is held (hold on, not given up) and for `2 *
 ///   silence_after` plus a second after an answer; otherwise the first probe is due `probe_backoff_initial` after
@@ -163,7 +176,8 @@ pub struct SetAsidePolicy {
     /// Peers whose last set-aside expired without an answer, and what the next lasts. Forgotten once the peer was
     /// not set aside again within twice that lifetime after the expiry.
     escalation: HashMap<OffchainPublicKey, Escalation>,
-    /// When peers were last reinstated by an answer; kept for `cooldown`. Read only with the hold off.
+    /// When peers were last reinstated by an answer, or a no-hold set-aside of them expired; kept for `cooldown`. With
+    /// the hold off it defers a verdict; with it on, a verdict inside it is purged at once.
     answered: HashMap<OffchainPublicKey, Instant>,
     /// Peers judged silent inside their cooldown, waiting for it to end.
     deferred: HashSet<OffchainPublicKey>,
@@ -197,6 +211,9 @@ struct SetAside {
     /// Until when probes go out every [`FAST_PROBE_EVERY`]: after an answer of the peer, for the time it takes the
     /// judge to count it as a witness again.
     fast_until: Option<Instant>,
+    /// The peer was judged silent again inside the cooldown of its take-back, or of the expiry of such a set-aside:
+    /// the first pass purges, and only the expiry ends the set-aside, never an answer.
+    no_hold: bool,
 }
 
 impl SetAside {
@@ -213,6 +230,7 @@ impl SetAside {
             next_refresh: now,
             given_up: false,
             fast_until: None,
+            no_hold: false,
         }
     }
 }
@@ -281,10 +299,11 @@ impl SetAsidePolicy {
             .is_some_and(|at| now.saturating_duration_since(*at) < self.cooldown)
     }
 
-    fn set_aside_now(&mut self, peer: OffchainPublicKey, now: Instant) {
+    fn set_aside_now(&mut self, peer: OffchainPublicKey, now: Instant, no_hold: bool) {
         let lifetime = self.escalation.get(&peer).map_or(self.set_aside_max, |e| e.lifetime);
-        self.set_aside
-            .insert(peer, SetAside::new(now, self.probe_backoff_initial, lifetime));
+        let mut state = SetAside::new(now, self.probe_backoff_initial, lifetime);
+        state.no_hold = no_hold;
+        self.set_aside.insert(peer, state);
     }
 
     /// Records that the store now refuses the SURBs of `peer`, as of `now`; its lifetime and probe schedule start here.
@@ -296,7 +315,14 @@ impl SetAsidePolicy {
             && state.confirmed_at.is_none()
         {
             state.confirmed_at = Some(now);
-            state.next_probe = now + if held { FAST_PROBE_EVERY } else { initial };
+            // The first pass of a no-hold set-aside purged: nothing is held, so nothing is given up later.
+            state.given_up = state.no_hold;
+            state.next_probe = now
+                + if held && !state.no_hold {
+                    FAST_PROBE_EVERY
+                } else {
+                    initial
+                };
             state.next_refresh = now + REFRESH_EVERY;
         }
     }
@@ -437,13 +463,20 @@ impl SetAsidePolicy {
                     if self.set_aside.contains_key(peer) {
                         continue;
                     }
-                    // With a hold the verdict purges nothing, so the cooldown defers only with the hold off.
-                    if self.hold.is_zero() && self.in_cooldown(peer, now) {
+                    // With the hold off the cooldown defers the set-aside. With it on, a verdict inside the cooldown of
+                    // a take-back skips the hold: a relayer that answers probes and drops what it
+                    // relays would cycle.
+                    let in_cooldown = self.in_cooldown(peer, now);
+                    if self.hold.is_zero() && in_cooldown {
                         self.deferred.insert(*peer);
                         actions.push(SetAsideAction::SilentInsideCooldown(*peer));
                     } else {
-                        self.set_aside_now(*peer, now);
-                        actions.push(SetAsideAction::SetAside(*peer));
+                        self.set_aside_now(*peer, now, in_cooldown);
+                        actions.push(if in_cooldown {
+                            SetAsideAction::SetAsideAtOnce(*peer)
+                        } else {
+                            SetAsideAction::SetAside(*peer)
+                        });
                     }
                 }
                 AckSilenceEvent::AnsweringAgain { peer, .. } => {
@@ -486,6 +519,9 @@ impl SetAsidePolicy {
                 actions.extend(self.reinstate_answered(&peer, now));
             } else if let Some(state) = self.set_aside.get_mut(&peer) {
                 let fast_before = Self::probes_fast(state, hold_on, now);
+                if state.no_hold {
+                    continue;
+                }
                 state.fast_until = Some(now + quiet + FAST_PROBE_EVERY);
                 if !fast_before {
                     state.next_probe = state.next_probe.min(now + FAST_PROBE_EVERY);
@@ -495,7 +531,7 @@ impl SetAsidePolicy {
         let witnesses = self
             .set_aside
             .iter()
-            .filter(|(peer, state)| state.confirmed_at.is_some() && is_witness(peer))
+            .filter(|(peer, state)| state.confirmed_at.is_some() && !state.no_hold && is_witness(peer))
             .map(|(peer, _)| *peer)
             .collect::<Vec<_>>();
         for peer in witnesses {
@@ -530,9 +566,14 @@ impl SetAsidePolicy {
             if let Some(SetAside {
                 confirmed_at: Some(since),
                 lifetime,
+                no_hold,
                 ..
             }) = self.set_aside.remove(&peer)
             {
+                // Back inside the window: a verdict shortly after is purged at once again, with the escalated lifetime.
+                if no_hold {
+                    self.answered.insert(peer, now);
+                }
                 // Expiring un-silences while the peer may still be dead: the next set-aside lasts twice as long.
                 self.escalation.insert(
                     peer,
@@ -562,7 +603,7 @@ impl SetAsidePolicy {
         for peer in due {
             self.deferred.remove(&peer);
             if is_silent(&peer) && !self.set_aside.contains_key(&peer) {
-                self.set_aside_now(peer, now);
+                self.set_aside_now(peer, now, false);
                 actions.push(SetAsideAction::SetAside(peer));
             }
         }
@@ -573,11 +614,13 @@ impl SetAsidePolicy {
             if state.confirmed_at.is_none()
                 && now >= state.retry_at
                 && !actions.contains(&SetAsideAction::SetAside(*peer))
+                && !actions.contains(&SetAsideAction::SetAsideAtOnce(*peer))
             {
-                actions.push(if state.waiting {
-                    SetAsideAction::Retry(*peer)
-                } else {
-                    SetAsideAction::SetAside(*peer)
+                actions.push(match (state.waiting, state.no_hold) {
+                    (true, true) => SetAsideAction::RetryAtOnce(*peer),
+                    (true, false) => SetAsideAction::Retry(*peer),
+                    (false, true) => SetAsideAction::SetAsideAtOnce(*peer),
+                    (false, false) => SetAsideAction::SetAside(*peer),
                 });
             }
         }
@@ -1126,7 +1169,10 @@ where
     let mut passes = 0;
     for action in actions {
         match action {
-            SetAsideAction::SetAside(peer) | SetAsideAction::Retry(peer) => {
+            SetAsideAction::SetAside(peer)
+            | SetAsideAction::SetAsideAtOnce(peer)
+            | SetAsideAction::Retry(peer)
+            | SetAsideAction::RetryAtOnce(peer) => {
                 let Some(relayer) = silenced_ids.get(peer).copied().or_else(|| key_to_id(peer)) else {
                     // Asked again at every tick until the mapping appears: said once, then once a minute.
                     if silenced_ids.should_log_unresolved(peer, now) {
@@ -1135,14 +1181,22 @@ where
                     continue;
                 };
                 silenced_ids.unresolved_logged.remove(peer);
-                if matches!(action, SetAsideAction::Retry(_)) {
+                if matches!(action, SetAsideAction::Retry(_) | SetAsideAction::RetryAtOnce(_)) {
                     if passes > 0 {
                         continue;
                     }
                     passes += 1;
                 }
+                let at_once = matches!(
+                    action,
+                    SetAsideAction::SetAsideAtOnce(_) | SetAsideAction::RetryAtOnce(_)
+                );
                 let answering_ids = answering_key_ids(answering, peer, relayer, &key_to_id);
-                let stance = silenced_ids.stance_of(peer);
+                let stance = if at_once {
+                    SetAsideStance::Refuse
+                } else {
+                    silenced_ids.stance_of(peer)
+                };
                 let outcome = set_aside_pass(
                     store,
                     relayer,
@@ -1165,6 +1219,10 @@ where
                     }
                     None => continue,
                 };
+                if at_once {
+                    // Nothing is held: the later passes refuse too.
+                    silenced_ids.given_up.insert(*peer);
+                }
                 silenced_ids.ids.insert(*peer, relayer);
                 applied.silenced.push(*peer);
                 let (sessions, shares, plain) = book_purged(purged, &book_evicted);
@@ -1490,7 +1548,11 @@ mod tests {
     ) -> Vec<SetAsideAction> {
         let actions = policy.step(now, events, |_| silent, |_| answered, |_| answered);
         for action in &actions {
-            if let SetAsideAction::SetAside(peer) = action {
+            if let SetAsideAction::SetAside(peer)
+            | SetAsideAction::SetAsideAtOnce(peer)
+            | SetAsideAction::Retry(peer)
+            | SetAsideAction::RetryAtOnce(peer) = action
+            {
                 policy.silenced(peer, now);
             }
         }
@@ -2914,6 +2976,103 @@ mod tests {
         assert_eq!(2, passes.load(Ordering::Relaxed));
     }
 
+    type Recorded<T> = std::sync::Mutex<Vec<T>>;
+
+    /// `apply_actions_with` on a real store with the real passes, recording each pass's stance and each booking. `a`
+    /// maps to `dead`, anything else to `alive`; `b` is the answering peer.
+    async fn run_recording(
+        actions: &[SetAsideAction],
+        ids: &mut SilencedIds,
+        store: &MemorySurbStore,
+        (a, b): (OffchainPublicKey, OffchainPublicKey),
+        (dead, alive): (HoprKeyIdent, HoprKeyIdent),
+        (stances, booked): (&Recorded<SetAsideStance>, &Recorded<(HoprPseudonym, u64)>),
+    ) -> Applied {
+        apply_actions_with(
+            actions,
+            Instant::now(),
+            store,
+            |p| Some(if *p == a { dead } else { alive }),
+            &HashSet::from([b]),
+            ids,
+            |pseudonym, count| {
+                booked.lock().expect("lock").push((*pseudonym, count));
+                true
+            },
+            &mut |_| false,
+            |store: MemorySurbStore, relayer, answering, stance| {
+                stances.lock().expect("lock").push(stance);
+                async move {
+                    Offloaded::Done(match stance {
+                        SetAsideStance::Hold => store.hold_relayer_aside(&relayer, &answering),
+                        SetAsideStance::Refuse => store.set_aside_relayer(&relayer, &answering),
+                    })
+                }
+            },
+        )
+        .await
+    }
+
+    /// A peer purged at once is passed to the store as a refuse pass even with the hold on: nothing is held, the purge
+    /// is booked, and the later passes for it refuse too.
+    #[tokio::test]
+    async fn a_set_aside_at_once_refuses_on_its_first_pass_and_its_refreshes_refuse_too() -> anyhow::Result<()> {
+        let (a, b) = (peer(), peer());
+        let (dead, alive) = (HoprKeyIdent::from(7u32), HoprKeyIdent::from(8u32));
+        let (first, second) = (HoprPseudonym::random(), HoprPseudonym::random());
+        let store = MemorySurbStore::default();
+        store.admit(&first, 100);
+        store.insert_surbs(
+            first,
+            vec![
+                ([1u8; 8], surb_via(dead, 2)?),
+                ([2u8; 8], surb_via(dead, 2)?),
+                ([3u8; 8], surb_via(alive, 2)?),
+            ],
+        );
+        let stances = std::sync::Mutex::new(Vec::new());
+        let booked = std::sync::Mutex::new(Vec::new());
+        let mut ids = SilencedIds::with_hold(true);
+        let applied = run_recording(
+            &[SetAsideAction::SetAsideAtOnce(a)],
+            &mut ids,
+            &store,
+            (a, b),
+            (dead, alive),
+            (&stances, &booked),
+        )
+        .await;
+        assert_eq!(vec![a], applied.silenced);
+        assert_eq!(vec![SetAsideStance::Refuse], *stances.lock().expect("lock"));
+        assert_eq!(vec![(first, 2)], *booked.lock().expect("lock"), "the purge is booked");
+        assert_eq!(Some((0, 0)), store.held_lens(&first), "nothing is held");
+        assert!(store.is_relayer_silenced(&dead));
+        assert!(ids.given_up.contains(&a));
+
+        // A ring that became corroborated since is refused and booked by the refresh.
+        store.admit(&second, 100);
+        store.insert_surbs(
+            second,
+            vec![([4u8; 8], surb_via(dead, 2)?), ([5u8; 8], surb_via(alive, 2)?)],
+        );
+        run_recording(
+            &[SetAsideAction::Refresh(a)],
+            &mut ids,
+            &store,
+            (a, b),
+            (dead, alive),
+            (&stances, &booked),
+        )
+        .await;
+        assert_eq!(
+            vec![SetAsideStance::Refuse, SetAsideStance::Refuse],
+            *stances.lock().expect("lock")
+        );
+        assert_eq!(Some((0, 0)), store.held_lens(&second));
+        assert_eq!(vec![(first, 2), (second, 1)], *booked.lock().expect("lock"));
+        Ok(())
+    }
+
     /// A pool that refuses the task (`QueueFull`, not provokable from one test) is stood in for by a refusing offload:
     /// the purge runs inline and is booked.
     #[tokio::test]
@@ -3238,67 +3397,67 @@ mod tests {
         assert!(policy.uncorroborated(&a, end));
     }
 
-    /// With the hold on, a peer reinstated as a witness and judged silent 10 s later (inside the cooldown) is set aside
-    /// at once: nothing is deferred. Taken back when it is a witness again.
+    /// With the hold on, a relayer that answers probes but drops what it relays is held and taken back once; judged
+    /// silent again inside the cooldown of the take-back it is purged by its first pass, answers do not reinstate it,
+    /// and only the expiry does. A verdict shortly after the expiry is purged at once again, for twice as long.
     #[test]
-    fn with_the_hold_on_the_cooldown_does_not_defer_the_set_aside_and_a_witness_takes_it_back() {
+    fn a_relayer_judged_silent_again_inside_the_cooldown_of_its_take_back_is_given_up_and_stays_out_until_expiry() {
+        let max = ReturnRelayerSilenceConfig::default().set_aside_max;
         let (mut policy, t0, a) = (policy(), Instant::now(), peer());
-        step(&mut policy, t0, &[silent(a)], true, false);
-        assert_eq!(
-            vec![reinstated(a, ReinstateReason::Answered, ms(2000))],
-            without_probes(step(&mut policy, t0 + ms(2000), &[answering(a)], false, true)),
-            "reinstated as a witness: the cooldown starts"
-        );
-        assert!(policy.in_cooldown(&a, t0 + ms(12_000)));
-
         assert_eq!(
             vec![SetAsideAction::SetAside(a)],
-            step(&mut policy, t0 + ms(12_000), &[silent(a)], true, false),
-            "set aside at once, inside the cooldown"
+            step(&mut policy, t0, &[silent(a)], true, false),
+            "the first verdict holds"
         );
-        assert!(policy.is_set_aside(&a));
-        assert!(policy.deferred.is_empty(), "nothing is deferred");
-
+        assert!(policy.give_up_due(t0).is_empty());
         assert_eq!(
-            vec![reinstated(a, ReinstateReason::Answered, ms(3000))],
-            without_probes(step(&mut policy, t0 + ms(15_000), &[], false, true)),
+            vec![reinstated(a, ReinstateReason::Answered, ms(5250))],
+            without_probes(step(&mut policy, t0 + ms(5250), &[], false, true)),
             "taken back by the witness rule"
         );
-        assert!(!policy.is_set_aside(&a));
-    }
 
-    /// With the hold on, a peer set aside inside the cooldown that stays silent is given up at `confirmed + hold`,
-    /// inside the cooldown as outside it, and is not set aside a second time when the cooldown ends.
-    #[test]
-    fn with_the_hold_on_a_peer_set_aside_inside_the_cooldown_is_given_up_at_confirmed_plus_hold() {
-        let hold = ReturnRelayerSilenceConfig::default().hold;
-        let (mut policy, t0, a) = (policy(), Instant::now(), peer());
-        step(&mut policy, t0, &[silent(a)], true, false);
-        step(&mut policy, t0 + ms(2000), &[answering(a)], false, true);
-        let confirmed = t0 + ms(12_000);
+        let second = t0 + ms(7500);
+        assert!(policy.in_cooldown(&a, second));
         assert_eq!(
-            vec![SetAsideAction::SetAside(a)],
-            step(&mut policy, confirmed, &[silent(a)], true, false)
+            vec![SetAsideAction::SetAsideAtOnce(a)],
+            step(&mut policy, second, &[silent(a)], true, false),
+            "the second verdict purges by its first pass"
         );
-        assert!(hold < COOLDOWN - ms(10_000), "the give-up falls inside the cooldown");
+        assert!(policy.is_given_up(&a), "nothing is held, so nothing is given up later");
+        assert!(policy.give_up_due(second + max).is_empty());
+        assert!(policy.deferred.is_empty(), "nothing is deferred");
 
-        assert!(policy.give_up_due(confirmed + hold - ms(1)).is_empty());
-        assert_eq!(
-            vec![a],
-            policy.give_up_due(confirmed + hold),
-            "given up at confirmed + hold"
-        );
-        policy.gave_up(&a);
-        assert!(policy.is_given_up(&a));
-
-        let end = t0 + ms(2000) + COOLDOWN;
-        assert!(
-            without_probes(step(&mut policy, end, &[], true, false))
-                .iter()
-                .all(|action| *action != SetAsideAction::SetAside(a)),
-            "the end of the cooldown sets nothing aside again"
-        );
+        // It answers every probe from now on, and the judge still holds the verdict; the witness rule does not take it
+        // back, its end of the cooldown sets nothing aside again, and its answers do not make the probes fast.
+        let mut now = second;
+        while now + ms(250) < second + max {
+            now += ms(250);
+            let actions = without_probes(step(&mut policy, now, &[], true, true));
+            assert!(
+                actions.iter().all(|action| !matches!(
+                    action,
+                    SetAsideAction::Reinstate { .. } | SetAsideAction::SetAside(_) | SetAsideAction::SetAsideAtOnce(_)
+                )),
+                "at {now:?}: {actions:?}"
+            );
+        }
         assert!(policy.deferred.is_empty());
+        assert!(policy.set_aside[&a].fast_until.is_none());
+        let expired = second + max;
+        assert_eq!(
+            vec![reinstated(a, ReinstateReason::Expired, max)],
+            without_probes(step(&mut policy, expired, &[], false, true)),
+            "only the expiry ends it"
+        );
+
+        // Shortly after the expiry it is purged at once again, and the lifetime has doubled.
+        let third = expired + ms(2000);
+        assert_eq!(
+            vec![SetAsideAction::SetAsideAtOnce(a)],
+            step(&mut policy, third, &[silent(a)], true, false)
+        );
+        assert!(policy.is_given_up(&a));
+        assert_eq!(2 * max, policy.set_aside[&a].lifetime);
     }
 
     #[test]
