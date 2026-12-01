@@ -259,7 +259,8 @@ struct CoverLease {
 /// [`take_pause_events`](SurbRoundTripRegistry::take_pause_events)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseEvent {
-    /// The session produces no SURBs until the instant: one of its pairs waits for a notice.
+    /// The session produces no SURBs (but for distress and a silence) until the instant: one of its pairs waits for a
+    /// notice.
     Pause { session: HoprPseudonym, until: Instant },
     /// A pair of the session was covered after waiting, and none else waits: it produces again.
     Resume { session: HoprPseudonym },
@@ -1118,8 +1119,9 @@ impl SurbRoundTripRegistry {
                             %relayer,
                             "dead relayer verdict: waiting for the counterparty's set-aside notice"
                         );
-                        // The session mints nothing while its pair waits (what is minted meanwhile is wiped if the wait
-                        // ends in a bump); the last pair of the session settled ends the pause.
+                        // The session mints only for distress and a silence while its pair waits (what is minted
+                        // meanwhile is wiped if the wait ends in a bump); the last pair of the
+                        // session settled ends the pause.
                         self.pause_events.lock().push(PauseEvent::Pause {
                             session: *pseudonym,
                             until: first_ready + self.notice_wait,
@@ -1451,8 +1453,8 @@ impl SurbRoundTripRegistry {
     }
 
     /// The changes of sessions' production the last passes asked for, oldest first. The transport applies them: `Pause`
-    /// stops the session's SURB production until the instant, `Resume` ends the pause; a wipe of the session's stock
-    /// ends it too, without an event.
+    /// pauses the session's SURB production (see `pause_production_until`) until the instant, `Resume` ends the pause;
+    /// a wipe of the session's stock ends it too, without an event.
     pub fn take_pause_events(&self) -> Vec<PauseEvent> {
         std::mem::take(&mut *self.pause_events.lock())
     }

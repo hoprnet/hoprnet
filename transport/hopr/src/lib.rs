@@ -1476,8 +1476,8 @@ where
                         METRIC_SURB_COVERED_WRITE_OFFS.increment_by(surb_round_trips.take_covered_write_offs());
                         METRIC_SURB_COVER_WITHDRAWN.increment_by(surb_round_trips.take_covered_withdrawals());
                     }
-                    // A session whose pair waits for a notice mints nothing meanwhile; a wipe (a bump) or a
-                    // covering notice ends it.
+                    // A session whose pair waits for a notice mints only for distress and a silence meanwhile; a wipe (a
+                    // bump) or a covering notice ends it.
                     for event in surb_round_trips.take_pause_events() {
                         match event {
                             protocol::surb_telemetry::PauseEvent::Pause { session, until } => {

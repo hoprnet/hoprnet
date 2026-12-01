@@ -177,7 +177,8 @@ pub struct BalancerStateValues {
     /// pre-wipe level; [`observe_reported_level`](Self::observe_reported_level) drops such a report
     /// while the refill is paced.)
     counterparty_wiped: AtomicBool,
-    /// Entry-side: until when the Session produces no SURBs at all, in the unit of [`last_heard`](Self::last_heard),
+    /// Entry-side: until when the Session produces no SURBs but the distress and silence ones, in the unit of
+    /// [`last_heard`](Self::last_heard),
     /// or `0` when it is not paused. See [`pause_production_until`](Self::pause_production_until).
     production_paused_until: AtomicU64,
     /// Paces the refill after a wipe: the rate in SURBs per second in the high 32 bits and the
@@ -565,16 +566,16 @@ impl BalancerStateValues {
             return 1;
         }
 
-        // Paused: nothing is produced, distress or not (see `pause_production_until`).
-        if self.production_paused() {
-            return 0;
-        }
-
         if self
             .counterparty_in_surb_distress
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             return 1;
+        }
+
+        // Paused: nothing more is produced (see `pause_production_until`).
+        if self.production_paused() {
+            return 0;
         }
 
         // Stop at the counterparty's real capacity when it is known to be smaller than the target:
@@ -892,8 +893,9 @@ impl BalancerStateValues {
             .store((cap << 32) | (REFILL_PACING_SECS * 1000), Relaxed);
     }
 
-    /// Makes the Session produce no SURBs at all, in data packets and by keep-alive, until `until`, whatever the level
-    /// is: for the Entry's wait for a notice, during which a wipe may still come. It ends at `until`, or sooner by
+    /// Makes the Session produce no SURBs by keep-alive, and in data packets only what a counterparty in distress gets
+    /// as usual (below its target) and the one SURB of a silence, until `until`, whatever the level is: for the Entry's
+    /// wait for a notice, during which a wipe may still come. It ends at `until`, or sooner by
     /// [`resume_production`](Self::resume_production) or [`on_counterparty_wiped`](Self::on_counterparty_wiped). A
     /// second call keeps the later instant. A Session without rate control (a disabled balancer) has nothing to pause.
     pub fn pause_production_until(&self, until: std::time::Instant) {
@@ -908,7 +910,7 @@ impl BalancerStateValues {
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Whether the Session produces no SURBs now (see [`pause_production_until`](Self::pause_production_until)).
+    /// Whether the Session's production is paused now (see [`pause_production_until`](Self::pause_production_until)).
     pub fn production_paused(&self) -> bool {
         self.production_paused_at(std::time::Instant::now())
     }
@@ -1641,9 +1643,9 @@ mod tests {
         assert_eq!(0, gate_state(100, 200).organic_surbs_per_packet());
     }
 
-    /// Paused production: no SURB in data packets, also far below the target and in distress; it expires by itself,
-    /// a resume or a wipe ends it, a second pause keeps the later instant, and a Session without rate control has
-    /// nothing to pause.
+    /// Paused production: no SURB in data packets, also far below the target, but as usual in distress; it
+    /// expires by itself, a resume or a wipe ends it, a second pause keeps the later instant, and a Session without
+    /// rate control has nothing to pause.
     #[test]
     fn a_paused_session_produces_nothing_until_it_expires_is_resumed_or_wiped() {
         let state = gate_state(100, 0);
@@ -1662,7 +1664,7 @@ mod tests {
             "paused: nothing, level far below target"
         );
         state.observe_counterparty_signals(PacketSignal::OutOfSurbs.into());
-        assert_eq!(0, state.organic_surbs_per_packet(), "also in distress");
+        assert_eq!(1, state.organic_surbs_per_packet(), "but in distress, as usual");
         assert!(state.production_paused_at(now + Duration::from_secs(10) - Duration::from_millis(10)));
         assert!(
             !state.production_paused_at(now + Duration::from_secs(10) + Duration::from_millis(10)),
@@ -1674,8 +1676,9 @@ mod tests {
         assert!(state.production_paused_at(now + Duration::from_secs(8)));
 
         state.resume_production();
-        assert!(!state.production_paused());
-        assert_eq!(1, state.organic_surbs_per_packet(), "a resume ends it");
+        assert!(!state.production_paused(), "a resume ends it");
+        state.observe_counterparty_signals(Default::default());
+        assert_eq!(1, state.organic_surbs_per_packet(), "below the target again");
 
         state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
         assert!(state.production_paused());
@@ -1690,6 +1693,17 @@ mod tests {
         disabled.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
         assert!(!disabled.production_paused(), "no rate control: nothing to pause");
         assert_eq!(1, disabled.organic_surbs_per_packet());
+    }
+
+    /// A pause beats the level, not the counterparty's distress: paused and in distress gives what distress gives,
+    /// paused without distress none.
+    #[test]
+    fn a_pause_gives_way_to_distress_only() {
+        let state = gate_state(100, 0);
+        state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        assert_eq!(0, state.organic_surbs_per_packet(), "paused, no distress");
+        state.observe_counterparty_signals(PacketSignal::SurbDistress.into());
+        assert_eq!(1, state.organic_surbs_per_packet(), "paused, in distress");
     }
 
     /// The balancer commands no SURBs while production is paused, with the level far below the target, and goes on

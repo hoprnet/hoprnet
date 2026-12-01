@@ -619,10 +619,10 @@ pub struct ReturnRelayerSilenceConfig {
     /// long, counted from the flush that first found it ready, because the Entry's verdict can come before the Exit
     /// has set the relayer aside. A notice naming the relayer meanwhile makes it a covered write-off; after the
     /// wait it is a generation advance as before. The wait costs the replies the counterparty spends into the
-    /// relayer meanwhile. The Session mints no SURBs while a pair of it waits (a Session without rate control has
-    /// nothing to pause). A relayer revived inside the wait and dead again within the cooldown (two minutes) bumps
-    /// without a new wait (a pair that was covered before waits anew at each death). `0` switches the wait off. At
-    /// most 10 s. Defaults to 3 s.
+    /// relayer meanwhile. The Session mints no SURBs while a pair of it waits, except for a counterparty in distress
+    /// and a silence (a Session without rate control has nothing to pause). A relayer revived inside the wait and dead
+    /// again within the cooldown (two minutes) bumps without a new wait (a pair that was covered before waits anew
+    /// at each death). `0` switches the wait off. At most 10 s. Defaults to 3 s.
     #[default(default_return_relayer_notice_wait())]
     #[validate(custom(function = "validate_return_relayer_notice_wait"))]
     #[cfg_attr(

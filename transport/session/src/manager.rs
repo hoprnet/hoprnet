@@ -5129,7 +5129,7 @@ fn cap_organic_surbs(data: &mut ApplicationDataOut, max_surbs: usize, surb_mgmt:
     }
     // This packet is going out, which is what a silence is measured against.
     surb_mgmt.note_sent();
-    let cap = if max_surbs == 0 || surb_mgmt.production_paused() {
+    let cap = if max_surbs == 0 {
         0
     } else if surb_mgmt.organic_surbs_per_packet() > 0 {
         max_surbs
@@ -6066,7 +6066,8 @@ where
         })
     }
 
-    /// Stops the Entry-side Session `session` from producing SURBs until `until`, in data packets and by keep-alive.
+    /// Stops the Entry-side Session `session` from producing SURBs until `until`, by keep-alive and in data packets,
+    /// where only a counterparty in distress and a silence still get them (`pause_production_until` of its state).
     /// Ends by itself at `until`, by [`resume_surb_production`](Self::resume_surb_production), or when the
     /// counterparty's stock is wiped ([`on_counterparty_surbs_wiped`](Self::on_counterparty_surbs_wiped)). A
     /// Session without rate control has nothing to pause. `false` if there is no such Session.
@@ -13420,6 +13421,35 @@ mod tests {
 
         assert_eq!(Some(1), data.packet_info.map(|i| i.max_surbs_in_packet));
         assert_eq!(1, data.estimate_surbs_with_msg());
+        Ok(())
+    }
+
+    /// A paused Session gives a data packet no SURB, except in distress (what fits, as when not paused) and in a
+    /// silence it must sustain (one).
+    #[test]
+    fn cap_organic_surbs_should_let_distress_and_a_silence_through_a_pause() -> anyhow::Result<()> {
+        let paused = |state: BalancerStateValues| {
+            state.pause_production_until(Instant::now() + Duration::from_secs(60));
+            state
+        };
+        let capped = |state: &BalancerStateValues| -> anyhow::Result<Option<usize>> {
+            let mut data = small_outgoing_packet()?;
+            cap_organic_surbs(&mut data, 3, state);
+            Ok(data.packet_info.map(|i| i.max_surbs_in_packet))
+        };
+
+        let state = paused(gate_state(100, 10));
+        assert_eq!(Some(0), capped(&state)?, "paused, below the target, neither");
+
+        state.observe_counterparty_signals(PacketSignal::SurbDistress.into());
+        assert_eq!(Some(3), capped(&state)?, "paused, in distress");
+
+        let state = paused(
+            gate_state(100, 200)
+                .last_heard_ago(Duration::from_secs(4))
+                .sending_since_ago(Duration::from_millis(3_500)),
+        );
+        assert_eq!(Some(1), capped(&state)?, "paused, in a silence");
         Ok(())
     }
 
