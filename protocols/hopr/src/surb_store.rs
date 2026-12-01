@@ -610,7 +610,7 @@ lazy_static::lazy_static! {
     .unwrap();
     static ref METRIC_SURB_STORE_SILENCED_RELAYERS: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
         "hopr_surb_store_silenced_relayers",
-        "Return relayers currently set aside because they stopped acknowledging: stored SURBs through them are held aside during the hold (config `hold`) and dropped after it, and no new ones are spent",
+        "Return relayers currently set aside because they stopped acknowledging: stored SURBs through them are held aside during the hold (config `hold`) and spent last, and dropped after it; once given up, no new ones are spent",
     )
     .unwrap();
 }
@@ -729,8 +729,8 @@ enum SurbVerdict {
 /// and the sweep of stale marks do, or the end of the ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RelayerStance {
-    /// The ring keeps the relayer's SURBs aside, unused and unbooked, from `since` (the instant of the marking pass).
-    /// SURBs that arrive through the relayer join them.
+    /// The ring keeps the relayer's SURBs aside, spent only when the tiers are empty, and unbooked, from `since` (the
+    /// instant of the marking pass). SURBs that arrive through the relayer join them.
     Hold { since: Instant },
     /// The ring was purged of the relayer's SURBs and refuses the ones that arrive later. `since` is the instant of the
     /// marking pass, kept when a hold becomes a refusal.
@@ -2727,7 +2727,7 @@ impl<S> GenerationalBuffer<S> {
     /// newcomer is turned away instead — a return path is not worth a share nothing can replace — and
     /// [`MadeRoom::Refused`] says so: there is no room for it, and the caller must not insert it.
     ///
-    /// Within a class the oldest *held* SURB goes before the oldest one in the tiers, as it cannot be spent anyway.
+    /// Within a class the oldest *held* SURB goes before the oldest one in the tiers, as it is spent last.
     ///
     /// What happened is returned rather than just whether there is room, because the cost differs: a
     /// share-less SURB is only a lost return path, a share-bearing one is a share nothing can replace.
@@ -3254,8 +3254,8 @@ impl<S> SurbRingBuffer<S> {
 
     /// Adds the marks of `marks` for which `keep` holds to the ring's own (the ring they came from is promoted into
     /// this one). For every relayer the ring then holds, its own tier SURBs through it move to the held set under
-    /// the same lock, as a hold pass does (nothing is booked), so that none of them is spent before the next pass (the
-    /// Hold mark says they are not spent here).
+    /// the same lock, as a hold pass does (nothing is booked), so that none of them is spent while the tiers hold
+    /// anything (the Hold mark says they are spent last).
     fn merge_marks(
         &self,
         marks: &RingMarks,

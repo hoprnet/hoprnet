@@ -1,17 +1,17 @@
 //! Acting on the verdicts of the ack silence judge at the replying node.
 //!
-//! A relayer judged silent is *set aside* as the first hop of return paths: the Exit stops spending the SURBs it holds
-//! through it (`SurbStore::hold_relayer_aside`); when the SURBs are purged (`SurbStore::set_aside_relayer`) the
+//! A relayer judged silent is *set aside* as the first hop of return paths: the Exit keeps the SURBs it holds through
+//! it for last (`SurbStore::hold_relayer_aside`); when the SURBs are purged (`SurbStore::set_aside_relayer`) the
 //! Sessions they belonged to are told they are gone.
 //!
 //! # The hold
 //!
-//! At the verdict the Exit keeps the relayer's SURBs but stops using them: the first pass, and the repeats before
-//! `hold` (10 s by default; 0 switches the hold off and the first pass purges) has passed since the confirmation, are
-//! *hold* passes. Held SURBs stay in the level the Session reports and are booked nowhere (a level report only ever
-//! loses SURBs, so what is kept must not be booked). A relayer that is a witness again within the hold (see below) is
-//! taken back (`SurbStore::unsilence_relayer`) and its SURBs return to the places their arrival gives them: nothing was
-//! lost.
+//! At the verdict the Exit keeps the relayer's SURBs and spends them last, only when a ring has nothing else: the first
+//! pass, and the repeats before `hold` (10 s by default; 0 switches the hold off and the first pass purges) has passed
+//! since the confirmation, are *hold* passes. Held SURBs stay in the level the Session reports and are booked nowhere
+//! (a level report only ever loses SURBs, so what is kept must not be booked). A relayer that is a witness again within
+//! the hold (see below) is taken back (`SurbStore::unsilence_relayer`) and its SURBs return to the places their arrival
+//! gives them: nothing was lost.
 //!
 //! When the hold runs out with the relayer still set aside, `SetAsideAction::GiveUp` runs a *refuse* pass: the held
 //! SURBs and what arrived since are dropped and booked once as evicted (cause `silenced`), and later passes refuse. A
@@ -105,7 +105,7 @@ pub enum ReinstateReason {
 /// What the policy asks the node to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetAsideAction {
-    /// Stop spending SURBs through the peer and drop the ones held.
+    /// Hold the SURBs through the peer: spent last, and dropped when the hold runs out.
     SetAside(OffchainPublicKey),
     /// As [`SetAside`](Self::SetAside), for a peer the store called uncorroborated and is asked again: one pass of the
     /// repeated kind, limited like a refresh.
@@ -1113,9 +1113,9 @@ fn sum_held(held: &[(HoprPseudonym, hopr_protocol_hopr::DiscardedSurbs)]) -> (us
 /// was one.
 ///
 /// A set-aside is one pass over every ring, on the blocking pool. With the hold on, the passes before the give-up
-/// *hold* the SURBs, unused and **unbooked**; [`SetAsideAction::GiveUp`] runs the *refuse* pass that drops and books
-/// them, and [`SetAsideAction::Reinstate`] returns held SURBs to service. A ring is marked, and the relayer refused
-/// there, only at the end of the pass and only if the ring is corroborated.
+/// *hold* the SURBs, spent last and **unbooked**; [`SetAsideAction::GiveUp`] runs the *refuse* pass that drops and
+/// books them, and [`SetAsideAction::Reinstate`] returns held SURBs to service. A ring is marked, and the relayer
+/// refused there, only at the end of the pass and only if the ring is corroborated.
 ///
 /// The first pass of a verdict ([`SetAsideAction::SetAside`]) always runs, so that the peer is confirmed in the tick of
 /// its verdict. Of the repeated passes ([`SetAsideAction::Refresh`], [`SetAsideAction::GiveUp`] and
