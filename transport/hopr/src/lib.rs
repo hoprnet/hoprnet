@@ -167,6 +167,22 @@ lazy_static::lazy_static! {
         .unwrap();
 }
 
+#[cfg(all(feature = "telemetry", not(test)))]
+lazy_static::lazy_static! {
+    static ref METRIC_ACK_SILENCE_VERDICTS: hopr_api::types::telemetry::SimpleCounter =
+        hopr_api::types::telemetry::SimpleCounter::new(
+            "hopr_ack_silence_verdicts_total",
+            "Silence verdicts: next hops judged silent, that is unacknowledging despite traffic while others acknowledge; a peer judged silent again counts again (they are only observed, not acted on)",
+        )
+        .unwrap();
+    static ref METRIC_ACK_SILENT_PEERS: hopr_api::types::telemetry::SimpleGauge =
+        hopr_api::types::telemetry::SimpleGauge::new(
+            "hopr_ack_silence_silent_peers",
+            "Next hops currently judged silent (they are only observed, not acted on)",
+        )
+        .unwrap();
+}
+
 /// Fraction of the SURB ring buffer a Session's balancer target may occupy.
 ///
 /// The remainder is headroom for balancer overshoot. The target used to be the ring buffer capacity
@@ -297,6 +313,8 @@ pub enum HoprTransportProcess {
     CounterFlush,
     /// Periodically reports SURB round-trip counts into the network graph.
     SurbFlush,
+    #[strum(to_string = "ack silence detector (shadow)")]
+    AckSilence,
     #[strum(to_string = "mixer→wire forwarder")]
     MixerForwarder,
     #[cfg(feature = "capture")]
@@ -1448,6 +1466,40 @@ where
         let (manual_ping_tx, manual_ping_rx_raw) =
             crossfire::mpsc::bounded_async::<(OffchainPublicKey, PingQueryReplier)>(manual_ping_channel_capacity);
         let manual_ping_rx = manual_ping_rx_raw.into_stream();
+
+        // -- ack silence detector (shadow mode: logs and counts, acts on nothing)
+        if self.cfg.return_relayer_silence.enabled {
+            let silence_cfg = self.cfg.return_relayer_silence;
+            let silence_counters = self.counters.clone();
+            #[cfg(all(feature = "telemetry", not(test)))]
+            {
+                lazy_static::initialize(&METRIC_ACK_SILENCE_VERDICTS);
+                lazy_static::initialize(&METRIC_ACK_SILENT_PEERS);
+            }
+            processes.insert(
+                HoprTransportProcess::AckSilence,
+                hopr_utils::spawn_as_abortable!(async move {
+                    use protocol::ack_silence::AckSilenceJudge;
+
+                    let mut judge = AckSilenceJudge::new(silence_cfg);
+                    let mut ticks =
+                        futures_time::stream::interval(futures_time::time::Duration::from(silence_cfg.tick));
+                    while ticks.next().await.is_some() {
+                        let now = std::time::Instant::now();
+                        let events = judge.observe(now, silence_counters.totals_snapshot());
+                        for event in events {
+                            #[cfg(all(feature = "telemetry", not(test)))]
+                            if matches!(event, protocol::ack_silence::AckSilenceEvent::BecameSilent { .. }) {
+                                METRIC_ACK_SILENCE_VERDICTS.increment();
+                            }
+                            protocol::ack_silence::log_event(&event, false);
+                        }
+                        #[cfg(all(feature = "telemetry", not(test)))]
+                        METRIC_ACK_SILENT_PEERS.set(judge.silent_count() as f64);
+                    }
+                }),
+            );
+        }
 
         let probe =
             Probe::new(self.cfg.probe, self.probing_tag_allocator.clone()).with_control(self.probe_control.clone());
