@@ -1438,9 +1438,8 @@ where
                     protocol::surb_telemetry::flush_into(&surb_round_trips, &surb_flush_graph, now_ms);
                     // Relayer health lives in the graph, so path selection prunes the dead and weights
                     // the stalled natively.
-                    // A (session, relayer) pair the counterparty has said it set aside is not reached: it has
-                    // stopped spending the SURBs through that relayer already (`write_off`). Asked per relayer, by
-                    // the key id the counterparty names it with.
+                    // A (session, relayer) pair the counterparty has said it set aside is not reached
+                    // (`write_off`). Asked per relayer, by the key id the counterparty names it with.
                     let covered_smgr = surb_flush_smgr.clone();
                     let covered_chain = surb_flush_chain.clone();
                     let reached = protocol::surb_telemetry::refresh_relayer_health(
@@ -1477,8 +1476,8 @@ where
                         METRIC_SURB_COVERED_WRITE_OFFS.increment_by(surb_round_trips.take_covered_write_offs());
                         METRIC_SURB_COVER_WITHDRAWN.increment_by(surb_round_trips.take_covered_withdrawals());
                     }
-                    // A session whose pair waits for a notice mints nothing meanwhile; the wipe below (a bump) ends the
-                    // pause, a notice that covers the pair ends it here.
+                    // A session whose pair waits for a notice mints nothing meanwhile; a wipe (a bump) or a
+                    // covering notice ends it.
                     for event in surb_round_trips.take_pause_events() {
                         match event {
                             protocol::surb_telemetry::PauseEvent::Pause { session, until } => {

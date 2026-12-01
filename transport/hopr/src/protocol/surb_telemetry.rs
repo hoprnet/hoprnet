@@ -207,58 +207,47 @@ type SessionRelayer = (HoprPseudonym, OffchainPublicKey);
 /// What a session's counterparty says about a relayer the Entry judges dead (see `SurbRoundTripRegistry::write_off`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cover {
-    /// It has set exactly this relayer aside, and said so lately: `first` is the first notice of the streak, `last` the
-    /// latest one (up to the freshness old).
+    /// It has set exactly this relayer aside, and said so within the freshness: `first` is the first notice of the
+    /// streak, `last` the latest.
     Named { first: Instant, last: Instant },
-    /// Its notices that named the relayer stopped: none within the freshness. `last` is the instant of the last one.
-    /// A streak also breaks on lost notices, so this alone does not say the Exit took the relayer back: the lease
-    /// judges that (see `check_leases`).
+    /// Its notices naming the relayer stopped (none within the freshness); `last` is the last one. A streak also breaks
+    /// on lost notices, so the lease judges whether this is a take-back (see `check_leases`).
     Ended { last: Instant },
-    /// It has said nothing about this relayer, but has shown that it sends notices for the relayers it sets aside: one
-    /// may be on its way.
+    /// It has said nothing about this relayer, but has shown that it sends notices: one may be on its way.
     Capable,
     /// It has said nothing and sends no notices.
     Unknown,
 }
 
-/// The longest the Exit holds a silent relayer's SURBs aside before it gives the relayer up (purges them): the cap of
-/// its `hold`. A relayer it still names more than that after the lease's onset (see `LEASE_FINAL_AFTER`) was given
-/// up, not taken back.
+/// The cap of the Exit's `hold`: the longest it keeps a silent relayer's SURBs aside before it purges them.
 const HOLD_MAX: Duration = crate::config::MAX_RETURN_RELAYER_HOLD;
 
 /// How long after the lease's onset the relayer must still be named for the cover to be final: `HOLD_MAX` plus one
-/// notice spacing. The onset is the first notice, which follows the start of the hold by up to a slot, and a relayer
-/// the Exit takes back in the last moment of its hold has a last notice at the start of the hold plus `HOLD_MAX` (and
-/// transit): without the spacing, jitter alone could make that read as given up.
+/// notice spacing, so that jitter on a take-back at the end of the hold is not read as given up.
 const LEASE_FINAL_AFTER: Duration = Duration::from_secs(HOLD_MAX.as_secs() + SET_ASIDE_NOTICE_SPACING.as_secs());
 
 /// What a covered (session, relayer) pair keeps, to be looked at again: the cover is a lease (see `write_off`).
 #[derive(Debug, Clone)]
 struct CoverLease {
-    /// When the counterparty first named the relayer in the set-aside the pair was covered on. A streak that comes
-    /// back after the lease saw the notices absent for longer than `SET_ASIDE_ABSENCE_DELAY`, with the lease
-    /// undecided, is a new set-aside and moves it.
+    /// When the counterparty first named the relayer in the set-aside the pair was covered on. A streak named again
+    /// after `absent` is a new set-aside and moves it.
     onset: Instant,
-    /// The latest instant the relayer is known to have been named: the last notice of the streak a pass found it named
-    /// in (not the pass instant: the record says named for the freshness after the last notice), or of an ended
-    /// streak. Starts at the last notice the covering pass found.
+    /// The latest instant the relayer is known to have been named: the last notice of the streak (not the pass
+    /// instant), or of an ended streak. Starts at the last notice the covering pass found.
     last_named: Instant,
     /// A pass found the notices absent for longer than `SET_ASIDE_ABSENCE_DELAY` while the lease was undecided: a
     /// streak that is named again after it is a new set-aside.
     absent: bool,
-    /// The pair's SURBs the cover moved, and the session's pending SURBs when it was covered: the relayer's share of
-    /// the session's stock, which says how many replies through it were due.
+    /// The pair's SURBs the cover moved, and the session's pending SURBs at the cover: the relayer's share of its
+    /// stock.
     through: u64,
     stock: u64,
-    /// When the last reply came home on a SURB of the session whose first relayer is this relayer (a covered SURB or
-    /// a later one).
+    /// When the last reply came home on a SURB of the session whose first relayer is this relayer.
     last_home: Option<Instant>,
-    /// Replies on the session's other SURBs since the pair was covered, and as of the last pass that found the
-    /// streak named: what came home after the streak's last notice is the difference.
+    /// Replies on the session's other SURBs since the cover, and as of the last pass that found the streak named.
     others: u64,
     others_mark: u64,
-    /// When the death of the relayer this lease covers began (`RelayerHealth::known_dead_since` at the cover). A lease
-    /// belongs to that one death: once the relayer is revived, and judged dead again, it is a new death.
+    /// When the death this lease covers began (`RelayerHealth::known_dead_since`): a lease belongs to that one death.
     death: Instant,
     /// The lease is decided: the replies settled it, the streak ran to its end, or it was given up. It is not looked
     /// at any more, and the pair stays covered (and in `bumped`) for the rest of the death.
@@ -286,26 +275,19 @@ struct NamedPair {
     again: bool,
 }
 
-/// How many replies through its relayer a covered pair is owed before the replies on the session's other SURBs say it
-/// was wrong to cover it: at least [`LEASE_MIN_OTHERS`], and four replies through the relayer at its share of the
-/// stock when it was covered.
+/// Replies through its relayer (at its share of the stock when covered) a covered pair is owed before replies on the
+/// session's other SURBs can withdraw the cover: four, and at least [`LEASE_MIN_OTHERS`] others.
 const LEASE_DUE_THROUGH: u64 = 4;
 /// The fewest replies on a session's other SURBs that can withdraw a cover.
 const LEASE_MIN_OTHERS: u64 = 8;
 
-/// How long before the moment the counterparty set a relayer aside a SURB can have been minted and still be among the
-/// ones it purged: a mixing delay, 2 s. A SURB minted later than that before the onset may have reached the
-/// counterparty after the purge, and is then held until it comes up and is refused.
+/// How long before the onset a SURB can have been minted and still be among the ones the counterparty purged: a mixing
+/// delay, 2 s. A later one may have reached it after the purge and is held until it comes up and is refused.
 ///
-/// What the Entry's accounting of a covered pair cannot know:
-/// * During the Exit's hold the covered SURBs minted before the onset are still in the Exit's reported level: it keeps
-///   them aside, books nothing, and books them only when it gives the relayer up (purges them after its hold). The
-///   Entry treats them as gone at once, so it overestimates its usable stock by that relayer's part for at most the
-///   hold. After the Exit takes the relayer back they really are there again, spent in their old places.
-/// * The onset is the instant of the first notice. When the driver does not degrade the Session's period (the stock at
-///   or below the keep-alive reserve, no announced target, no refilling Entry, a degraded period not below the normal
-///   one, or the idle backoff) the first notice is up to a normal period (15 s) late, and the onset with it: SURBs
-///   minted in that time before the Exit's purge count as minted after the onset and are counted as written off.
+/// The accounting cannot know that the covered SURBs stay in the Exit's reported level for its hold (the usable stock
+/// is overestimated by the relayer's part for at most the hold), nor that a late first notice (up to a normal period,
+/// 15 s, when the period is not degraded) moves the onset late, so SURBs minted in that time before the purge count as
+/// written off.
 const COVER_ONSET_SLACK: Duration = Duration::from_secs(2);
 
 /// Expected/observed counts for one pair of legs, accumulated between flushes.
@@ -375,34 +357,28 @@ pub struct SurbRoundTripRegistry {
     /// dead, and for `REBUMP_COOLDOWN` after it is not, so a pair advanced in this death stays
     /// advanced, and a quick re-death after a revival is not advanced again either.
     bumped: Arc<DashMap<(HoprPseudonym, OffchainPublicKey), Instant>>,
-    /// The (session, relayer) pairs in `bumped` that were handled without advancing the SURB generation, because
-    /// the counterparty had the dead relayer set aside (a covered write-off, see `write_off`). Kept while the
-    /// relayer is known dead since the same instant as at the cover (one death) and dropped as soon as it is not: a
-    /// verdict reached again after a revival is not known to be covered, and is asked about again (`cover_marks`).
+    /// The pairs in `bumped` handled without advancing the SURB generation because the counterparty had the relayer
+    /// set aside (see `write_off`). Kept while the relayer is known dead since the same instant as at the cover
+    /// (one death, `CoverLease::death`).
     covered_pairs: Arc<DashMap<(HoprPseudonym, OffchainPublicKey), CoverLease>>,
-    /// The pairs in `bumped` whose mark a cover made (and no bump of the session since): after the lease is gone with
-    /// the death it covered, such a pair is asked about again at a new death, see `pairs_covered_now`. Always a
-    /// subset of `bumped`: dropped with the mark, when the lease is withdrawn, when the session's generation is
-    /// advanced (a bump takes its whole stock, so every mark of the session is a bump's from then on) and with the
-    /// session.
+    /// The pairs in `bumped` whose mark a cover made: asked about again at a new death (see `pairs_covered_now`). A
+    /// subset of `bumped`; dropped with the mark, a withdrawn lease, a bump of the session and the session.
     cover_marks: Arc<DashSet<SessionRelayer>>,
-    /// The SURBs a cover moved out of `pending` (so that `written_off_legs` keeps their leg) and the session of each,
-    /// so that their replies stay attributable: a reply on one is a reply through the relayer, for the session's
-    /// lease. Removed with the reply, and when no pair of its session is covered any more; bounded by the covered
-    /// stock. Empty, and no work on the reply path, while no lease is undecided (`unsettled_leases`).
+    /// The SURBs a cover moved out of `pending`, with their session, so that a reply on one counts as a reply through
+    /// the relayer for the lease. Removed with the reply or when no pair of its session is covered; bounded by the
+    /// covered stock. Empty, with no work on the reply path, while no lease is undecided.
     covered_ids: Arc<DashMap<HoprSurbId, HoprPseudonym>>,
-    /// How many leases are undecided (not settled): the one load the reply path makes while none is. A settled lease
-    /// stays in `covered_pairs` for as long as its relayer is known dead, and costs the reply path nothing.
+    /// How many leases are undecided: the one load the reply path makes while none is.
     unsettled_leases: Arc<AtomicUsize>,
-    /// The relayers of each session's undecided leases, so that a reply looks only at its own session's.
+    /// The relayers of each session's undecided leases.
     leases_of: Arc<DashMap<HoprPseudonym, Vec<OffchainPublicKey>>>,
     /// Covers withdrawn since the last [`take_covered_withdrawals`](Self::take_covered_withdrawals), for the metric.
     covered_withdrawals: Arc<AtomicU64>,
     /// What the transport has to do to sessions' production, in order; see [`PauseEvent`].
     pause_events: Arc<parking_lot::Mutex<Vec<PauseEvent>>>,
-    /// The (session, relayer) pairs of a verdict left alone while the Entry waits for the counterparty's notice, with
-    /// the flush that first found each ready (see [`notice_wait`](Self::notice_wait)). Dropped when the pair is
-    /// handled one way or the other, and when it is no longer found ready (the relayer was revived).
+    /// The pairs of a verdict left alone while the Entry waits for the counterparty's notice, with the flush that
+    /// first found each ready. Dropped when the pair is handled, and once its relayer is not known dead and
+    /// `REBUMP_COOLDOWN` has passed.
     waiting_pairs: Arc<DashMap<(HoprPseudonym, OffchainPublicKey), Instant>>,
     /// How long a verdict is left alone for a notice; zero is no wait. See
     /// [`with_notice_wait`](Self::with_notice_wait).
@@ -525,9 +501,8 @@ impl SurbRoundTripRegistry {
         }
     }
 
-    /// Sets how long a dead verdict on a relayer the counterparty has not named is left alone, when the counterparty
-    /// has shown it sends notices and the verdict is one the counterparty can cover (see `write_off`). Zero, the
-    /// default, is no wait. Attach it before cloning this registry, as the clones share what it sets.
+    /// Sets how long a dead verdict a counterparty that sends notices can cover is left alone for its notice (see
+    /// `write_off`); zero, the default, is no wait. Attach it before cloning, as clones share what it sets.
     pub fn with_notice_wait(mut self, wait: Duration) -> Self {
         self.notice_wait = wait;
         self
@@ -676,16 +651,13 @@ impl SurbRoundTripRegistry {
         self.written_off.retain(|_, session| !session.is_empty());
         // A mark stays while its relayer is known dead, its time moved on by every such pass, so that
         // `REBUMP_COOLDOWN` runs from the revival however long the death lasted.
-        // A cover is the counterparty's, as of the verdict: once the relayer is revived its lease is gone, and a
-        // verdict reached again is asked about again (the pair stays in `cover_marks`) or, if that finds no notice,
-        // written off as inside the cooldown.
-        // A lease belongs to the death it covered: a relayer revived and judged dead again between two passes starts a
-        // new death, and the lease of the old one is gone with it.
+        // A lease is gone once its relayer is revived or dead anew; a verdict reached again is asked about again (the
+        // pair stays in `cover_marks`) or, if that finds no notice, written off as inside the cooldown.
         self.covered_pairs
             .retain(|(_, relayer), lease| health.known_dead_since(relayer) == Some(lease.death));
         self.prune_covered_ids();
-        // A wait is kept past a revival for `REBUMP_COOLDOWN`, as `bumped` is: a relayer that flaps must not start its
-        // wait over each time it dies again.
+        // A wait is kept for `REBUMP_COOLDOWN` from the flush that first found the pair ready, also past a revival: a
+        // flapping relayer does not restart it.
         self.waiting_pairs.retain(|(_, relayer), first_ready| {
             health.is_known_dead(relayer) || first_ready.elapsed() < REBUMP_COOLDOWN
         });
@@ -806,84 +778,47 @@ impl SurbRoundTripRegistry {
     ///
     /// # Covered write-off
     ///
-    /// What the counterparty (the Exit) does with a silent relayer, and what its notices (`KeepAliveFlag::
-    /// SettingRelayersAside`) say: it keeps the SURBs through the relayer aside for a hold, using none and booking
-    /// none, and names the relayer to the Session from the start of the hold. If the relayer answers within the
-    /// hold the Exit takes it back at once, the naming stops, and the kept SURBs are spent again in their old
-    /// places. If it does not, the Exit gives it up when the hold ends (purges the SURBs and books them as evicted)
-    /// and goes on naming it to the end of the 45 s window, also if the relayer answers again later.
+    /// The counterparty (the Exit) sets a silent relayer's SURBs aside for a hold and names the relayer in set-aside
+    /// notices (`KeepAliveFlag::SettingRelayersAside`): it takes the relayer back inside the hold once it is answering
+    /// again, or purges the SURBs when the hold ends and names the relayer to the end of the 45 s window.
     ///
-    /// A (session, relayer) pair whose counterparty names exactly that relayer (`covered`, see `pairs_covered_now`) is
-    /// covered: it is not reported, and the session's SURB generation is kept, because what the counterparty holds
-    /// through the relayer is out of use and the healthy rest of its stock is worth keeping. The counterparty can cover
-    /// a verdict in one case only: the relayer is first on every stock SURB of the session through it. Those are the
-    /// SURBs the counterparty sets aside; with the relayer deeper on any one of them, the rest of the stock through it
-    /// is still spent into the void, and the verdict is a bump as ever, whatever hop it is about.
+    /// A pair whose counterparty names exactly that relayer (`covered`, see `pairs_covered_now`) is covered: not
+    /// reported, and the session's SURB generation is kept. That needs the relayer first on every stock SURB of the
+    /// session through it, whatever hop the verdict is about; deeper on any one, the verdict is a bump: the
+    /// counterparty sets aside only the SURBs with the relayer first, so the deeper stock would stay in use until used
+    /// up (a first-hop verdict does not show that the deeper hop is healthy).
     ///
-    /// The hop the verdict is about plays no part in this. A verdict about the first hop (the hop from the replier)
-    /// does not show that the relayer's deeper hop is healthy: a relayer that is slow on all its links answers late
-    /// over its deeper hop, and the counterparty's own hold makes the replies with the relayer first the only ones
-    /// unanswered. The counterparty sets aside only the SURBs with the relayer first, so the stock with it deeper
-    /// would stay in use until it is used up. Measured on a cluster with a three-hop Session and such a relayer:
-    /// the 6 of 26 runs that kept the generation on this verdict recovered in a median 14.7 s and failed the gate in
-    /// 3 of the 6, against 4.7 s and none of 20 for the runs that bumped.
+    /// A covered pair for which a later pass finds a stock SURB with the relayer deeper is not asked again: it is
+    /// marked in `bumped` and the SURB is counted as written-off stock. A pair marked by a cover (`cover_marks`)
+    /// whose lease went with its death is asked again at a new death inside `REBUMP_COOLDOWN`, like a first
+    /// verdict: named, it is covered again with a new lease; capable but not named, it waits once per death;
+    /// otherwise it is written off, counted as inside the cooldown, and bumps nothing; with the relayer deeper on
+    /// some stock SURB the generation advances. A pair marked by a bump (a withdrawn lease included) keeps the
+    /// cooldown in full.
     ///
-    /// A covered pair for which a later pass finds a stock SURB with the relayer deeper (minted before the death, so it
-    /// was not in the first pass's stock, or not yet pending) is not asked again: the pair is marked in `bumped`, so
-    /// the SURB is counted like any written-off stock and bumps nothing. This is the one case in which a session keeps
-    /// its generation with the relayer deeper on a stock SURB: it concerns the few SURBs a pass missed, in the death
-    /// the cover was made for, not the stock. Found at a new death, deeper stock makes the session bump (see below).
+    /// Of the covered pair's SURBs, those minted a mixing delay or more before `onset` (`COVER_ONSET_SLACK`) move to
+    /// `written_off_legs` without being added to `written_off`, since the reported level leaves them out (or will, once
+    /// the Exit's hold ends; see `COVER_ONSET_SLACK`). Later ones and probes minted after the verdict are counted as
+    /// ever; no probe is wiped.
     ///
-    /// A pair marked by a cover (`cover_marks`) whose lease is gone with its death (the relayer was revived, and is
-    /// confirmed dead anew inside `REBUMP_COOLDOWN`) is asked about again, as a first verdict is (only if the relayer
-    /// is first on every stock SURB of the session through it). Named, it is covered again: a new lease, the mark
-    /// renewed, the accounting of a first cover. Capable but not named, with a notice wait, it waits as a first
-    /// verdict does, once per death. Where the wait ran out, or the counterparty says nothing, it is written off and
-    /// counted as inside the cooldown ever since, and does not bump: it says nothing about its session, so it does
-    /// not make the session's other pairs bump. One that holds the relayer deeper than first on some stock SURB is a
-    /// first verdict that does not qualify: the session's generation advances, with everything a bump does. The
-    /// cooldown spaces wipes, and a pair that was only ever covered has had none; the counterparty sets aside only
-    /// the SURBs with the relayer first, so the deeper ones would stay in use until used up. A pair marked by a bump
-    /// (also a withdrawn lease, which is one) keeps the cooldown in full.
-    ///
-    /// Of the covered pair's SURBs, those minted a mixing delay or more before `onset` move to `written_off_legs` (a
-    /// late reply on one still proves its relayers alive) and are not added to `written_off`: the level the
-    /// counterparty reports already leaves them out (or will, when its hold ends), and counting them would take them
-    /// off the balancer's usable level twice. Those minted later reached the counterparty after the purge, which holds
-    /// them until they come up and are refused, so they are counted like any written-off stock (`COVER_ONSET_SLACK`
-    /// says what else the accounting cannot know). The pair is marked in `bumped` (and `covered_pairs`), so it is
-    /// handled once like a bump. SURBs minted through the relayer after the verdict, its probes, are written off and
-    /// counted as ever, and no probe is wiped (`probes_wiped` is not called). A probe with the relayer first is refused
-    /// by the counterparty while it is set aside, so it never comes home and `PROBE_WAIT` puts the relayer back to
-    /// dead; once the counterparty reinstates the relayer, a probe it takes comes home and revives it.
-    ///
-    /// **The cover is a lease.** Notices that stop early mean the counterparty took the relayer back inside its hold
-    /// (which it does only once the relayer has answered again for twice its silence threshold), and the SURBs the
-    /// Entry treated as gone are spent again: see `check_leases` for what the Entry does then. In short: a cover is
-    /// final once the relayer was still named `LEASE_FINAL_AFTER` (the cap of the Exit's hold plus one notice spacing)
-    /// after its onset, whatever the notices do afterwards (a lost notice can break a streak, and never undoes a
-    /// final cover); a reply through the relayer after the last notice settles it at once; only notices absent for
-    /// 9 s (the freshness plus two spacings) allow a withdrawal, which then takes replies on the session's other
-    /// SURBs, enough of them and none through the relayer, and bumps the session once; a quiet session is waited
-    /// for. The Entry believes a notice for `SET_ASIDE_REPORT_FRESHNESS` (5 s) after it arrived, so a verdict
-    /// reached in that time after the counterparty stopped naming the relayer is still covered, and the lease is
-    /// what looks at it again.
+    /// **The cover is a lease** (see `check_leases`): final once the relayer was still named `LEASE_FINAL_AFTER` after
+    /// its onset; settled at once by a reply through the relayer after the last notice; withdrawn (the session
+    /// bumped once) only after notices absent for 9 s, with enough replies on the session's other SURBs and none
+    /// through the relayer. A notice is believed for `SET_ASIDE_REPORT_FRESHNESS` (5 s), so a verdict in that time
+    /// after the naming stopped is still covered.
     pub(crate) fn write_off(
         &self,
         stock: Vec<StockThroughDead>,
         covered: &dyn Fn(&HoprPseudonym, &OffchainPublicKey) -> Cover,
     ) -> Vec<HoprPseudonym> {
         let health = &self.relayer_health;
-        // A cover the counterparty took back and nothing comes home through is withdrawn: the session is bumped by this
-        // pass, as if the verdict had just reached it.
+        // A cover the counterparty took back and nothing comes home through is withdrawn: this pass bumps the session.
         let mut reached: Vec<HoprPseudonym> = self.check_leases(covered, Instant::now());
         let (mut covered_now, waiting_now) = self.pairs_covered_now(&stock, covered);
-        // Handled as soon as it is found covered, though no SURB of it may be left to move: the pair must not be taken
-        // for a new verdict by a later pass in which the counterparty no longer names the relayer. The confirmation is
-        // read once more right before the mark is made: a reply that revived the relayer since the snapshot took the
-        // verdict away, and a revived relayer's pair is not handled (it is not known dead, so nothing marks it).
-        // The relayer's share of each session's stock, for the lease: the session's pending SURBs now, before the cover
-        // moves any.
+        // Handled as soon as found covered, though no SURB of it may be left to move: a later pass must not take the
+        // pair for a new verdict. The confirmation is read again right before the mark: a relayer revived since
+        // the snapshot is not handled. The relayer's share of each session's stock, for the lease: its pending
+        // SURBs now, before the cover moves any.
         let mut stock_of: HashMap<HoprPseudonym, u64> = HashMap::new();
         if !covered_now.is_empty() {
             self.pending.for_each(|_, pending| {
@@ -893,8 +828,7 @@ impl SurbRoundTripRegistry {
             });
         }
         let mut through_of: HashMap<(HoprPseudonym, OffchainPublicKey), u64> = HashMap::new();
-        // Only what the cover moves counts as through the relayer: the SURBs with it first (a covered pair has no
-        // other in its first pass).
+        // Only what the cover moves counts as through the relayer: the SURBs with it first.
         for item in stock
             .iter()
             .filter(|item| is_first_on(&item.return_relayers, &item.dead))
@@ -950,30 +884,13 @@ impl SurbRoundTripRegistry {
                 // Revived since the snapshot was taken, or being revived now: nothing to write off.
                 _ => continue,
             };
-            // A covered pair (see `pairs_covered_now`): the counterparty has set the relayer aside, so the SURBs
-            // it holds through it as first relayer are gone from its stock already, and its reported level
-            // already leaves them out. A probe is not stock and is written off below, as ever.
-            //
-            // The session's balancer level at three moments, with `usable = level - written_off count`:
-            // - Just after: the purged SURBs are not added to `written_off`, so `usable` is what it was. The `level` is
-            //   the Exit's last report (a second old at the degraded period). It leaves the purged SURBs out only once
-            //   the Exit has given the relayer up, at the end of its hold; during the hold they are still in the level,
-            //   and the Entry overestimates its usable stock by that relayer's part for at most the hold. The SURBs
-            //   minted since the onset are counted, because the Exit still holds them.
-            // - When the Exit's next report arrives: the level is re-adopted from it, again without the purged SURBs,
-            //   so nothing was subtracted twice and nothing is missing.
-            // - When the relayer comes back: the Exit reinstates it and accepts SURBs through it again. Nothing was
-            //   written off for the purged ones, so nothing is left to clear; new SURBs through it are minted as
-            //   through any relayer, and the probe that revives it is counted and cleared as ever.
-            //
-            // What the Exit purged is what it held before it set the relayer aside, at `onset`: a SURB minted a mixing
-            // delay (`COVER_ONSET_SLACK`) or more before it is gone with the purge and booked by the Exit; one minted
-            // later is held until it comes up and is refused, so it is counted like any written-off stock.
-            // SURBs with the relayer deeper than first are not what the Exit set aside. The first pass covers a pair
-            // only if the relayer is first on all of them, so one found in a later pass is counted.
-            // A pair left alone while the counterparty's notice is awaited: its SURBs stay pending, to be offered again
-            // by the next flush (`dead_stock` walks the whole pending map every tick while a relayer is known dead),
-            // and nothing is written off, counted or reported for it.
+            // A covered pair (see `pairs_covered_now`): the SURBs the counterparty holds through the relayer as first
+            // relayer are gone from its stock, and from its reported level once its hold ends, so those minted a mixing
+            // delay (`COVER_ONSET_SLACK`) or more before `onset` are not added to `written_off` (counting them would
+            // take them off `usable = level - written_off count` twice). Later ones are held by the Exit until they
+            // come up and are refused, so they are counted, and so is a SURB with the relayer deeper than first found
+            // in a later pass. A pair left alone while the notice is awaited keeps its SURBs pending for the next
+            // flush; nothing is written off, counted or reported for it.
             if minted_at < since && waiting_now.contains(&(pseudonym, dead)) {
                 continue;
             }
@@ -992,8 +909,8 @@ impl SurbRoundTripRegistry {
                     .checked_sub(COVER_ONSET_SLACK)
                     .is_none_or(|purged_before| minted_at < purged_before)
             {
-                // Out of `pending`, its leg kept for a late reply, and not counted in `written_off`: the balancer's
-                // usable level would lose it a second time. See the three moments noted above.
+                // Out of `pending`, its leg kept for a late reply, and not counted in `written_off` (see the accounting
+                // above).
                 self.remember_written_off(id, return_relayers, minted_at);
                 if self.pending.remove(&id).is_none() {
                     self.written_off_legs.remove(&id);
@@ -1094,37 +1011,28 @@ impl SurbRoundTripRegistry {
         reached
     }
 
-    /// Whether a pair already marked in `bumped` is asked about again: a cover made the mark, and the lease of that
-    /// cover is gone because the death it covered ended (see `age_write_offs`). A pair marked by a bump, and one whose
-    /// cover stands, is not.
+    /// Whether a pair already marked in `bumped` is asked about again: a cover made the mark, and its lease is gone
+    /// because the death it covered ended (see `age_write_offs`).
     fn asked_again(&self, pair: &SessionRelayer) -> bool {
         self.cover_marks.contains(pair) && !self.covered_pairs.contains_key(pair)
     }
 
-    /// The (session, relayer) pairs of `stock` that a dead verdict would reach (for the first time, or asked again)
-    /// and that the counterparty has covered, so that the session's SURB generation is kept (a covered write-off),
-    /// each with the moment the counterparty first named the relayer in its current streak and the last notice of it;
-    /// and the pairs left alone this pass while a notice is awaited.
+    /// The (session, relayer) pairs of `stock` that a dead verdict would reach (for the first time, or asked again) and
+    /// that the counterparty has covered, each with the first and the last notice of its streak; and the pairs left
+    /// alone this pass while a notice is awaited.
     ///
-    /// A pair marked in `bumped` is skipped unless it is asked again (see `asked_again`). Such a pair is a first
-    /// verdict in what is asked and waited for, with two differences. One that holds the relayer deeper on some
-    /// stock SURB does not qualify and makes the session bump (its marks are dropped here, so the write-off loop
-    /// reports it). One that is first on all its stock but neither named nor waiting (the wait ran out, or the
-    /// counterparty says nothing) is left out of the result and of the session's decision: it bumps nothing, and is
-    /// counted as inside the cooldown. Its wait starts anew at every death.
+    /// A pair is asked about only when the relayer is first on every stock SURB of the session written off for it,
+    /// whatever hop the verdict is about (see `write_off`); it qualifies when `covered` names THAT relayer. A
+    /// session is covered in this pass only if every pair a verdict reaches for it qualifies or waits.
     ///
-    /// A pair is asked about only when the relayer is first on every stock SURB of the session written off for it
-    /// (those are the SURBs the counterparty sets aside; with the relayer deeper on any of them the rest of the stock
-    /// through it is still spent into the void and only a new SURB generation clears it). The hop the verdict is about
-    /// plays no part (see `write_off`). It qualifies when `covered` names THAT relayer (the
-    /// counterparty has said it set exactly that relayer aside, not just some relayer). A session is covered in this
-    /// pass only if all the pairs a verdict reaches for it qualify or wait, so that no other relayer needs a bump
-    /// for it.
+    /// A pair marked in `bumped` is skipped unless asked again (see `asked_again`): one then holding the relayer deeper
+    /// on some stock SURB makes the session bump (its marks are dropped here), and one neither named nor waiting is
+    /// left out of the result and of the session's decision, and counted as inside the cooldown.
     ///
-    /// A pair that is not named, whose counterparty has shown it sends notices, and that is asked about as above, waits
-    /// for [`notice_wait`](Self::notice_wait) from the flush that first found it ready: it is neither covered nor
-    /// bumped, and its SURBs stay pending. A notice arriving meanwhile covers it; the wait running out bumps the
-    /// session as ever (an asked-again pair is counted instead, see above). Anything else is a bump as ever.
+    /// A pair not named, whose counterparty has shown it sends notices, waits for [`notice_wait`](Self::notice_wait)
+    /// from the flush that first found it ready (an asked-again pair anew at every death): neither covered nor
+    /// bumped, its SURBs stay pending. A notice meanwhile covers it; when the wait runs out the session bumps (an
+    /// asked-again pair is counted instead).
     fn pairs_covered_now(
         &self,
         stock: &[StockThroughDead],
@@ -1142,8 +1050,7 @@ impl SurbRoundTripRegistry {
                 _ => continue,
             };
             let pair = (item.pseudonym, item.dead);
-            // A probe, or a pair already handled: not what this pass reports. A pair marked by a cover whose lease
-            // is gone is asked about again (see `asked_again`).
+            // A probe, or a pair already handled (an asked-again pair is not): not what this pass reports.
             if item.minted_at >= since || (self.bumped.contains_key(&pair) && !self.asked_again(&pair)) {
                 continue;
             }
@@ -1158,9 +1065,8 @@ impl SurbRoundTripRegistry {
         for ((pseudonym, relayer), all_first) in &reached {
             let pair = (*pseudonym, *relayer);
             let again = self.asked_again(&pair);
-            // An asked-again pair that holds the relayer deeper on some stock SURB is a first verdict that does not
-            // qualify: the Session's generation advances. `REBUMP_COOLDOWN` spaces wipes, and a pair that was only ever
-            // covered has had none. Its marks go first, or the write-off loop would read "already bumped for" and
+            // An asked-again pair that holds the relayer deeper on some stock SURB does not qualify: the generation
+            // advances. Its marks go first, or the write-off loop would read "already bumped for" and
             // report nothing.
             if again && !*all_first {
                 self.cover_marks.remove(&pair);
@@ -1178,9 +1084,8 @@ impl SurbRoundTripRegistry {
                     true
                 }
                 Cover::Capable | Cover::Ended { .. } if !self.notice_wait.is_zero() => {
-                    // An asked-again pair waits once per death: an entry left by an earlier death (a run-out leaves it,
-                    // nothing bumps) is no wait of this one. A first verdict's entry is kept past a revival: its wait
-                    // ends in a bump.
+                    // An asked-again pair waits once per death: an entry left by an earlier death is no wait of this
+                    // one. A first verdict's entry is kept past a revival: its wait ends in a bump.
                     if again {
                         let since = health.known_dead_since(relayer);
                         let stale = self
@@ -1204,9 +1109,8 @@ impl SurbRoundTripRegistry {
                             %relayer,
                             "dead relayer verdict: waiting for the counterparty's set-aside notice"
                         );
-                        // The session mints nothing while its pair waits: what is minted meanwhile is wiped with the
-                        // rest if the wait ends in a bump. Until the wait runs out; the last pair of the session that
-                        // is settled ends it.
+                        // The session mints nothing while its pair waits (what is minted meanwhile is wiped if the wait
+                        // ends in a bump); the last pair of the session settled ends the pause.
                         self.pause_events.lock().push(PauseEvent::Pause {
                             session: *pseudonym,
                             until: first_ready + self.notice_wait,
@@ -1226,22 +1130,19 @@ impl SurbRoundTripRegistry {
                 }
                 Cover::Capable | Cover::Ended { .. } | Cover::Unknown => false,
             };
-            // A pair asked again that is neither named nor waiting is counted as ever, and says nothing about its
-            // session: it is already marked, so it bumps nothing, and must not make the session's other pairs bump.
+            // An asked-again pair that is neither named nor waiting is counted as ever and says nothing about its
+            // session: it is already marked, so it bumps nothing, and must not make the session's other
+            // pairs bump.
             if again && !ok {
                 continue;
             }
             sessions.entry(*pseudonym).and_modify(|all| *all &= ok).or_insert(ok);
         }
-        // A named pair is handled: its wait is over. A bumped pair's is dropped where it is marked; one whose relayer
-        // was revived keeps its first-ready instant for `REBUMP_COOLDOWN` (see `age_write_offs`).
+        // A named pair's wait is over (a bumped pair's is dropped where it is marked).
         for pair in named.keys() {
-            // Covered after waiting: the session produces again, unless another pair of it still waits (a bump
-            // ends the pause with the wipe).
-            //
-            // Another pair of the session holds the resume back only while its wait is still running: its relayer
-            // confirmed dead and `notice_wait` not yet over. An entry kept past a revival for `REBUMP_COOLDOWN` is
-            // no wait.
+            // Covered after waiting: the session produces again (a bump ends the pause with the wipe), unless another
+            // pair of it still waits: its relayer confirmed dead and `notice_wait` not yet over. An entry
+            // kept past a revival is no wait.
             if self.waiting_pairs.remove(pair).is_some()
                 && !self.waiting_pairs.iter().any(|other| {
                     other.key().0 == pair.0
@@ -1259,8 +1160,8 @@ impl SurbRoundTripRegistry {
     }
 
     /// Rebuilds what the reply path reads from the covered pairs: the undecided leases (their count and the relayers of
-    /// each session), and drops the attribution of covered SURBs of sessions that have none. Cheap, and run when a
-    /// lease is made, decided or dropped.
+    /// each session), and drops the attribution of covered SURBs of sessions that have none. Run when a lease is
+    /// made, decided or dropped.
     fn prune_covered_ids(&self) {
         let mut by_session: HashMap<HoprPseudonym, Vec<OffchainPublicKey>> = HashMap::new();
         for entry in self.covered_pairs.iter() {
@@ -1281,9 +1182,9 @@ impl SurbRoundTripRegistry {
         self.unsettled_leases.store(count, Ordering::Relaxed);
     }
 
-    /// A reply came home on a SURB of `pseudonym` whose first relayer is `first` (if it has one): through that relayer
-    /// for the session's undecided lease of it, and one more of the session's other replies for its other undecided
-    /// leases. Nothing but a load while no lease is undecided, and only the session's own leases are looked at.
+    /// A reply came home on a SURB of `pseudonym` whose first relayer is `first`: through that relayer for the
+    /// session's undecided lease of it, one more of the session's other replies for its other undecided leases.
+    /// Only a load while no lease is undecided.
     fn note_reply_for_covers(&self, pseudonym: &HoprPseudonym, first: Option<&OffchainPublicKey>) {
         if self.unsettled_leases.load(Ordering::Relaxed) == 0 {
             return;
@@ -1307,50 +1208,28 @@ impl SurbRoundTripRegistry {
     }
 
     /// Looks again at every undecided covered pair whose relayer is still confirmed dead, at the start of a pass, at
-    /// `now`, and returns the sessions whose cover is withdrawn (the pass bumps them through the normal path, once).
+    /// `now`, and returns the sessions whose cover is withdrawn (the pass bumps them through the normal path,
+    /// once).
     ///
-    /// The cover is a lease the counterparty's notices keep, and a lease is decided on what the Entry knows of the
-    /// relayer's naming, which a lost or sparse notice can make look like an end:
-    /// * **Final** once the relayer was still named `LEASE_FINAL_AFTER` (the cap of the Exit's hold plus one notice
-    ///   spacing) after the lease's own onset: a relayer the Exit still names then was given up (its SURBs purged), and
-    ///   whatever the notices do afterwards is no early end. This is judged on the lease's onset and the latest instant
-    ///   the relayer is known to have been named (the last notice, whether the record still says named or the streak
-    ///   ended), never on the pass instant or the current streak's first notice.
-    /// * A reply through the relayer after the last notice **settles** the pair at once: the Exit took the relayer back
-    ///   and it delivers this session's stock. The verdict is not touched: a confirmed verdict is lifted only by a
-    ///   probe, not by the replies on SURBs minted before it (`RelayerHealth::is_fresh_for`), so the relayer stays dead
-    ///   here for up to a probe wait after a brief stall although it delivers, and "ended early and still dead" is no
-    ///   reason to bump.
-    /// * A **withdrawal** is decided only once the notices have been absent for `SET_ASIDE_ABSENCE_DELAY` (the
-    ///   freshness plus two spacings, 9 s) after the last one, so that up to three lost notices in a row decide
-    ///   nothing. Then the replies on the session's other SURBs since the pass that last found the relayer named
-    ///   decide: once enough came home that four through the relayer were due at its share of the session's stock
-    ///   (never fewer than eight) and none came through it, the counterparty spends its SURBs and they do not arrive:
-    ///   the cover is withdrawn and the session bumped once. (The snapshot is taken at the last pass that found the
-    ///   relayer named, up to the freshness after its last notice, so replies of those seconds are not counted: the
-    ///   relayer gets that much of a head start, the safe side.) A quiet session is waited for, and the lease is given
-    ///   up without a bump once `WRITE_OFF_HORIZON` has passed since the last notice.
-    /// * A streak that is named again after the lease saw the notices absent for longer than that delay, with the lease
-    ///   still undecided (a quiet session), is a new set-aside: the onset moves to the new streak's first notice and
-    ///   the snapshot of other replies is taken anew. One that resumes within the delay is the same set-aside (lost
-    ///   notices) and moves nothing.
-    /// * No record (nothing known): as ended, with the last instant the lease itself saw the relayer named (at the
-    ///   start, the last notice the covering pass found).
+    /// The cover is a lease, decided on what the Entry knows of the naming, which lost or sparse notices can make look
+    /// like an end:
+    /// * **Final** once the relayer was still named `LEASE_FINAL_AFTER` after the lease's onset (the Exit gave it up);
+    ///   later notices change nothing. Judged on the onset and the last notice, never on the pass instant or the
+    ///   current streak's first notice.
+    /// * A reply through the relayer after the last notice **settles** the pair at once. The verdict is not touched
+    ///   (only a probe lifts a confirmed verdict, `RelayerHealth::is_fresh_for`).
+    /// * A **withdrawal** needs the notices absent for `SET_ASIDE_ABSENCE_DELAY` (9 s) after the last one, and then
+    ///   enough replies on the session's other SURBs since the pass that last found the relayer named (four through the
+    ///   relayer due at its share of the stock, at least eight) with none through it. A quiet session is waited for;
+    ///   the lease is given up without a bump once `WRITE_OFF_HORIZON` has passed since the last notice.
+    /// * A streak named again after the notices were absent longer than that delay, the lease undecided, is a new
+    ///   set-aside: the onset moves and the snapshot of other replies is retaken. Resumed within the delay, it moves
+    ///   nothing.
+    /// * No record: as ended, from the last instant the lease saw the relayer named.
     ///
-    /// What this does not close: a relayer given up, answering again, and set aside again inside the same 45 s window
-    /// with no break in the notices is one streak: the onset stays at the first set-aside's first notice, the cover is
-    /// final from the first `LEASE_FINAL_AFTER`, and a take-back in the second hold is not looked at (the same holds
-    /// for any cover whose streak began `LEASE_FINAL_AFTER` or more before it). Nor does the 9 s absence rule close
-    /// every early end: an absence of 9 s or more inside the first `LEASE_FINAL_AFTER` after the onset (four lost
-    /// notices or more in a row, a sparse stream, an evicted record) still withdraws, with traffic, though the Exit
-    /// may have purged; and a quiet session whose streak returns late can stay undecided past the window.
-    ///
-    /// The Exit's cooldown does not defer a hold, so that one streak is reached in two more ways: a relayer taken
-    /// back and set aside again within the absence delay (9 s), or given up, taken back and set aside again inside the
-    /// 45 s notice window, is one streak for the Entry. The lease is then final 17 s after the FIRST onset and a later
-    /// take-back is not looked at. A cover made again (an asked-again pair) inside such a streak gets the old onset,
-    /// so its new stock, minted after it, is all counted (not the accounting of a first cover), and its lease is final
-    /// at the next pass.
+    /// A streak that never breaks keeps its first onset: the cover is final from the first `LEASE_FINAL_AFTER`, a
+    /// take-back after that is not looked at, and a cover made again inside it gets the old onset (its new stock,
+    /// minted after it, is all counted) and is final at the next pass.
     fn check_leases(
         &self,
         covered: &dyn Fn(&HoprPseudonym, &OffchainPublicKey) -> Cover,
@@ -1360,8 +1239,8 @@ impl SurbRoundTripRegistry {
             return Vec::new();
         }
         let health = &self.relayer_health;
-        // What to look at, collected before anything is asked: the counterparty is queried (session manager, key
-        // mapper) with no lock of the map held.
+        // What to look at, collected before anything is asked: the counterparty is queried with no lock of the map
+        // held.
         let pairs: Vec<(HoprPseudonym, OffchainPublicKey)> = self
             .covered_pairs
             .iter()
@@ -1411,8 +1290,7 @@ impl SurbRoundTripRegistry {
                     }
                     last
                 }
-                // Nothing known (the record was dropped, or the counterparty never showed it names relayers): treated
-                // as ended, from the last moment the lease saw the relayer named, or the cover.
+                // Nothing known: treated as ended, from the last moment the lease saw the relayer named.
                 Cover::Capable | Cover::Unknown => lease.last_named,
             };
             if lease.last_home.is_some_and(|home| home > last) {
@@ -1559,9 +1437,9 @@ impl SurbRoundTripRegistry {
         self.covered_withdrawals.swap(0, Ordering::Relaxed)
     }
 
-    /// The changes of sessions' production the last passes asked for, oldest first. The transport applies them:
-    /// `Pause` stops the session's SURB production until the instant, `Resume` ends the pause; a wipe of the session's
-    /// stock ends it without being asked.
+    /// The changes of sessions' production the last passes asked for, oldest first. The transport applies them: `Pause`
+    /// stops the session's SURB production until the instant, `Resume` ends the pause; a wipe of the session's stock
+    /// ends it too, without an event.
     pub fn take_pause_events(&self) -> Vec<PauseEvent> {
         std::mem::take(&mut *self.pause_events.lock())
     }
@@ -3022,10 +2900,9 @@ where
         })
 }
 
-/// What decides whether a session's dead verdict on a relayer is covered: the switch is on and the counterparty `says`,
-/// for that relayer, since when it has set it aside, or at least that it sends notices (see
-/// `SurbRoundTripRegistry::write_off`). With the switch off nothing is covered and nothing is waited for, so every
-/// verdict advances the generation as it did before the counterparty could say so.
+/// Decides whether a session's dead verdict on a relayer is covered: with the switch on, what the counterparty `says`
+/// for that relayer (since when it set it aside, or that it sends notices); with it off, `Cover::Unknown`, so nothing
+/// is covered or waited for and every verdict advances the generation.
 pub(crate) fn cover_predicate(
     enabled: bool,
     says: impl Fn(&HoprPseudonym, &OffchainPublicKey) -> Cover,
@@ -3041,10 +2918,8 @@ pub(crate) fn cover_predicate(
 
 /// Advances the SURB generation of each session a dead verdict `reached`: the session's balancer is told its
 /// counterparty's stock is gone (`on_wiped`, `false` for a session the manager no longer knows, which is then only
-/// forgotten) and the store's generation is advanced (`bump`, returning the new one).
-///
-/// A session the verdict was covered for is not in `reached` (see `SurbRoundTripRegistry::write_off`), so neither
-/// call is made for it.
+/// forgotten) and the store's generation is advanced (`bump`, returning the new one). A covered session is not in
+/// `reached` (see `SurbRoundTripRegistry::write_off`), so neither call is made for it.
 pub(crate) fn advance_reached_sessions(
     reached: Vec<HoprPseudonym>,
     mut on_wiped: impl FnMut(&HoprPseudonym) -> bool,
@@ -8207,9 +8082,8 @@ mod tests {
         pending_to(relayers, None, 0)
     }
 
-    /// A black hole whose SURBs are all first on their legs, which the counterparty names: no session is reached, only
-    /// the relayer's SURBs leave `pending` (their legs kept), nothing is counted as written off (they were minted well
-    /// before the onset), the pair is handled once, and no probe is wiped.
+    /// A black hole whose SURBs are all first and named: no session reached, the SURBs leave `pending` uncounted, the
+    /// pair is handled once, no probe wiped.
     #[test]
     fn a_named_black_hole_with_the_relayer_first_everywhere_keeps_the_generation() {
         let registry = SurbRoundTripRegistry::default();
@@ -8265,8 +8139,7 @@ mod tests {
         assert_eq!(0, registry.take_covered_write_offs());
     }
 
-    /// Round 1, major: the Exit named A, the Entry judges B. B was never purged, so B's session is bumped as before; A,
-    /// which it did name, is covered.
+    /// The Exit named A, the Entry judges B (never purged): B's session is bumped as before; A is covered.
     #[test]
     fn a_relayer_the_counterparty_did_not_name_is_bumped_for() {
         let registry = SurbRoundTripRegistry::default();
@@ -8408,9 +8281,8 @@ mod tests {
         assert_eq!(vec![*SESSION], write_off_with_cover(&registry, off));
     }
 
-    /// Of the covered SURBs, those minted well before the onset are the ones the Exit purged and booked: not counted.
-    /// Those minted within a mixing delay of it, or after, the Exit still holds until they come up: counted as any
-    /// written-off stock, and still not a reason to bump.
+    /// Covered SURBs minted well before the onset are not counted; those within a mixing delay of it or after are, and
+    /// are no reason to bump.
     #[test]
     fn the_covered_surbs_are_counted_only_from_a_mixing_delay_before_the_onset() -> anyhow::Result<()> {
         let registry = SurbRoundTripRegistry::default();
@@ -8439,8 +8311,8 @@ mod tests {
         Ok(())
     }
 
-    /// A SURB minted through the relayer after the verdict is a probe, written off and counted as ever, in a covered
-    /// session too, and it reports nothing.
+    /// A SURB minted through the relayer after the verdict is a probe: written off and counted as ever, reports
+    /// nothing.
     #[test]
     fn a_probe_after_a_covered_verdict_is_written_off_as_before() -> anyhow::Result<()> {
         let registry = SurbRoundTripRegistry::default();
@@ -8501,10 +8373,8 @@ mod tests {
         assert!(registry.pending.contains_key(&surb_id(1)), "and nothing is written off");
     }
 
-    /// After a covered write-off the relayer is revived by a reply and dies again: inside the cooldown, with a
-    /// counterparty that names nothing, the verdict is written off but reports nothing and is not covered (a
-    /// counterparty that names it covers it again, see the asked-again tests); outside it, it is a new verdict,
-    /// covered again.
+    /// After a covered write-off the relayer is revived and dies again: inside the cooldown with nothing named it is
+    /// written off, not reported, not covered; outside it, a new verdict, covered again.
     #[test]
     fn a_covered_pair_revived_and_judged_again_follows_the_cooldown() -> anyhow::Result<()> {
         let (graph, _me, _peers) = graph_with(0);
@@ -8567,10 +8437,8 @@ mod tests {
 
     // -- the cover is a lease
 
-    /// A pair covered by a notice, to be looked at again: `through` SURBs through `dead` (all first, minted well before
-    /// the onset, so purged by the counterparty) and `others` SURBs through `alive`, one session. Time is explicit: the
-    /// lease is covered at `t0` with its onset there, and a pass is run `at(secs, says)` after it, with what the
-    /// counterparty says then.
+    /// A pair covered at `t0` by a notice: `through` SURBs through `dead` (first, minted well before the onset),
+    /// `others` through `alive`; a pass runs `at(secs, says)` after it.
     struct Lease {
         recorder: SurbTelemetryCodec<()>,
         dead: OffchainPublicKey,
@@ -8684,10 +8552,8 @@ mod tests {
         }
     }
 
-    /// Notices every 2 s from 0 to 44 s, two of them lost a little before the cover is final
-    /// (the ones at 22 and 24 s with a cap of 30 s), every pass finding plenty of replies on other SURBs and none
-    /// through the relayer (the Exit purged it). The cover is never withdrawn: it became final when the relayer was
-    /// still named `LEASE_FINAL_AFTER` after the lease's onset.
+    /// Notices every 2 s to 44 s, two lost a little before the cover is final (8 and 10 s), plenty of other replies and
+    /// none through the relayer: never withdrawn, final at `LEASE_FINAL_AFTER`.
     #[test]
     fn two_lost_notices_in_a_window_never_withdraw_a_cover_that_became_final() -> anyhow::Result<()> {
         let lease = Lease::new(4, 28)?;
@@ -8728,10 +8594,8 @@ mod tests {
         Ok(())
     }
 
-    /// "Named" is the last notice, not the pass: the record says named for the freshness after the last notice, so a
-    /// take-back late in the hold (its notices stopped at `LEASE_FINAL_AFTER - 5 s`) is still seen named by a pass at
-    /// `LEASE_FINAL_AFTER`, and that is no proof the relayer was named `LEASE_FINAL_AFTER` after the onset. The cover
-    /// is not final then; once the streak has ended, the evidence decides.
+    /// "Named" is the last notice, not the pass: a take-back late in the hold is still seen named at
+    /// `LEASE_FINAL_AFTER`, which is no proof of a give-up; not final, the evidence decides once the streak ended.
     #[test]
     fn a_relayer_still_read_as_named_after_its_last_notice_is_not_final_at_the_caps_pass() -> anyhow::Result<()> {
         let lease = Lease::new(4, 28)?;
@@ -8747,7 +8611,6 @@ mod tests {
             "named by the record at the cap"
         );
         assert!(!lease.settled(), "but its last notice was before the cap: not final");
-        // The streak has ended; the session's other replies come home and none through the relayer.
         lease.others_replied(1_000);
         assert_eq!(
             vec![*SESSION],
@@ -8772,10 +8635,8 @@ mod tests {
         Ok(())
     }
 
-    /// A relayer the Exit takes back in the last moment of its hold has its last notice at the start of the hold
-    /// plus `HOLD_MAX`, and the onset is the first notice, a slot after that start: with jitter the two differ by
-    /// `HOLD_MAX` or a little more. That is no give-up: the cover is final only one notice spacing later. The
-    /// mirror: a last notice a spacing after the cap is final.
+    /// A take-back at the end of the hold has its last notice about `HOLD_MAX` after the onset: not final until one
+    /// notice spacing later; a last notice a spacing after the cap is final.
     #[test]
     fn a_take_back_at_the_holds_cap_is_not_final_and_one_spacing_later_is() -> anyhow::Result<()> {
         let cap = HOLD_MAX.as_secs();
@@ -8931,9 +8792,8 @@ mod tests {
         Ok(())
     }
 
-    /// Replies on the session's other SURBs while the relayer is still named do not count towards a withdrawal after
-    /// the streak ends: the snapshot taken at the last pass that found it named leaves them out. (It under-counts by up
-    /// to the freshness, which is the safe side.)
+    /// Replies on other SURBs while the relayer is still named do not count towards a withdrawal: the snapshot at the
+    /// last pass that found it named leaves them out.
     #[test]
     fn replies_while_the_relayer_is_named_do_not_count_after_the_streak_ends() -> anyhow::Result<()> {
         let lease = Lease::new(4, 12)?;
@@ -8953,9 +8813,8 @@ mod tests {
         Ok(())
     }
 
-    /// A quiet session: the notices stop and nothing comes home at all: no bump, still undecided; a streak that is
-    /// named again after the absence is a new set-aside (the onset moves) and is decided as usual when it ends; and
-    /// a lease nothing came home on is given up without a bump after `WRITE_OFF_HORIZON`.
+    /// A quiet session: no bump, undecided; a streak named again after the absence is a new set-aside; given up without
+    /// a bump after `WRITE_OFF_HORIZON`.
     #[test]
     fn a_quiet_session_is_waited_for_a_new_streak_is_a_new_set_aside_and_the_lease_is_given_up_after_the_horizon()
     -> anyhow::Result<()> {
@@ -9014,8 +8873,7 @@ mod tests {
         Ok(())
     }
 
-    /// No record at all: treated as ended, from the last moment the lease itself saw the relayer named (at the start,
-    /// its last notice).
+    /// No record at all: treated as ended, from the last moment the lease saw the relayer named.
     #[test]
     fn a_dropped_record_is_taken_for_an_end_from_the_last_time_the_lease_saw_the_relayer_named() -> anyhow::Result<()> {
         for says in [Cover::Capable, Cover::Unknown] {
@@ -9073,9 +8931,8 @@ mod tests {
         Ok(())
     }
 
-    /// The covered SURBs' replies stay attributable: a covered SURB's reply is found in `covered_ids` and leaves it,
-    /// and no pair covered means the reply path touches nothing. Once the last lease is decided the reply path
-    /// costs one load again, and a reply for another session touches no lease.
+    /// A covered SURB's reply is found in `covered_ids` and leaves it; no covered pair means the reply path touches
+    /// nothing, and another session's reply touches no lease.
     #[test]
     fn covered_replies_are_attributed_and_cost_nothing_unless_a_lease_is_undecided() -> anyhow::Result<()> {
         let (graph, _me, _peers) = graph_with(0);
@@ -9099,7 +8956,6 @@ mod tests {
         assert_eq!(3, lease.registry().covered_ids.len(), "a reply consumes its entry");
         assert!(lease.read(|l| l.last_home.is_some()));
 
-        // A reply of another session touches no lease of this one.
         let other = HoprPseudonym::random();
         lease.registry().pending.insert(
             surb_id(200),
@@ -9115,7 +8971,6 @@ mod tests {
             "the other session's reply counted for nobody"
         );
 
-        // Decided: the count goes to zero and the covered SURBs' attribution goes with it.
         assert!(lease.pass_named(5, 0).is_empty());
         lease.edit(|l| l.last_home = Some(lease.at(8)));
         assert!(lease.pass(8, lease.ended(6)).is_empty());
@@ -9181,7 +9036,6 @@ mod tests {
             registry.take_pause_events().is_empty(),
             "another pair of the session still waits"
         );
-        // The second is named too: nothing waits any more.
         assert!(write_off_with_cover(&registry, says(vec![first, second])).is_empty());
         assert_eq!(
             vec![PauseEvent::Resume { session: *SESSION }],
@@ -9189,10 +9043,8 @@ mod tests {
         );
     }
 
-    /// The Resume of a session is held back by another pair of it only while that pair's wait is still running: its
-    /// relayer confirmed dead and `notice_wait` not yet over. An entry kept past a revival (for `REBUMP_COOLDOWN`) or
-    /// one whose wait is over (its stock gone from the pass) is no wait, and a pair named next to it resumes the
-    /// session.
+    /// Another pair holds the Resume back only while its wait is running; an entry kept past a revival or already run
+    /// out is no wait.
     #[test]
     fn only_a_wait_still_running_holds_back_the_resume_of_a_named_pair() -> anyhow::Result<()> {
         enum Other {
@@ -9237,7 +9089,6 @@ mod tests {
                     );
                 }
                 Other::WaitOver => {
-                    // Its wait ran out while nothing of its stock was in the pass.
                     registry.pending.remove(&surb_id(2));
                     registry
                         .waiting_pairs
@@ -9282,9 +9133,9 @@ mod tests {
 
     // -- two-hop return paths: the relayer first on some stock SURBs and deeper on others
 
-    /// A two-hop stock of one session: `first` SURBs with the relayer first (`[dead, alive]`, seeds from 1), `deeper`
-    /// with it second (`[alive, dead]`, seeds from 50) and `others` through `alive` alone (seeds from 100), the verdict
-    /// on the relayer standing and, if given, about one hop (`over`). `says` is what the counterparty says about it.
+    /// A two-hop stock of one session: `first` SURBs with the relayer first (seeds from 1), `deeper` with it second
+    /// (from 50), `others` through `alive` alone (from 100); `says` is what the counterparty says, `over` the hop the
+    /// verdict is about.
     struct TwoHop {
         recorder: SurbTelemetryCodec<()>,
         dead: OffchainPublicKey,
@@ -9353,9 +9204,8 @@ mod tests {
         }
     }
 
-    /// O1. The verdict is about the first hop (also: the relayer as a whole, the hop from a relayer), the counterparty
-    /// names the relayer, and the session holds it first on 4 stock SURBs and deeper on 6: the session is reached and
-    /// bumped, with its whole stock. No lease, no covered write-off, no wait, no pause event.
+    /// O1. A verdict on a relayer the counterparty names, first on 4 stock SURBs and deeper on 6: the session is bumped
+    /// with its whole stock; no lease, covered write-off, wait or pause.
     #[test]
     fn a_verdict_about_any_hop_bumps_when_the_relayer_is_deeper_on_some_stock() {
         for over in [Some(Hop::FromReplier), Some(Hop::FromRelayer), None] {
@@ -9496,11 +9346,8 @@ mod tests {
         assert_eq!(vec![*SESSION], case.pass());
     }
 
-    /// Through `write_off` (the `Lease` fixture overwrites `last_named` after the
-    /// cover): the hold at its cap, the last notice at the onset plus `HOLD_MAX`, the covering pass 19 s after the
-    /// onset while the record still says named (it believes a notice for 5 s). The lease starts at the last notice, not
-    /// at the pass: the next lease pass must not make the cover final, for the relayer was named for `HOLD_MAX` only,
-    /// less than `LEASE_FINAL_AFTER`.
+    /// Through `write_off`: the last notice at the onset plus `HOLD_MAX`, the covering pass 19 s after the onset. The
+    /// lease starts at the last notice, not the pass, so the next pass must not make it final.
     #[test]
     fn a_lease_starts_at_the_last_notice_and_not_at_the_covering_pass() -> anyhow::Result<()> {
         let registry = SurbRoundTripRegistry::default();
@@ -9541,9 +9388,8 @@ mod tests {
 
     // -- a pair whose last verdict was covered is asked again at a new death
 
-    /// A session whose pair (`dead`, first on its stock) had a first verdict: covered by a notice (the lease then
-    /// settles), or bumped. The relayer is then revived and judged dead again (`revive`, `die_again`) with new stock
-    /// through it, inside `REBUMP_COOLDOWN`, and a pass is run with what `says` has for each relayer.
+    /// A pair (`dead`, first on its stock) had a first verdict, covered or bumped; the relayer is revived and dead
+    /// again with new stock inside `REBUMP_COOLDOWN`; a pass runs with what `says` has.
     struct Again {
         registry: SurbRoundTripRegistry,
         dead: OffchainPublicKey,
@@ -9694,10 +9540,8 @@ mod tests {
         }
     }
 
-    /// A1. The cluster case: cover, the lease settles, the relayer is revived (the lease goes, the mark stays), it is
-    /// confirmed dead again inside the cooldown with new stock through it and the counterparty names it: covered
-    /// again. No session reached, nothing counted for the pair, a new lease, the SURBs in the written-off legs, one
-    /// more covered write-off.
+    /// A1. Cover, settled lease, revival, dead again inside the cooldown with new stock, named: covered again with a
+    /// new lease, nothing counted, no session reached.
     #[test]
     fn a_pair_covered_before_is_covered_again_at_a_new_death() {
         let case = Again::new(TwoHop::named(), Duration::ZERO);
@@ -9758,9 +9602,8 @@ mod tests {
         assert_eq!(0, case.counted());
     }
 
-    /// A3. As A2, the wait runs out: the counted write-off of today (the stock through the relayer), no session
-    /// reached, no second `Pause`; and a second pair of the same session that is named in the same pass is still
-    /// covered: the asked-again pair is neutral.
+    /// A3. As A2, the wait runs out: the stock is counted, no session reached, no second `Pause`; a second named pair
+    /// of the session is still covered.
     #[test]
     fn a_pair_covered_before_whose_wait_ran_out_is_counted_and_bumps_nothing() -> anyhow::Result<()> {
         let wait = Duration::from_secs(3);
@@ -9916,7 +9759,6 @@ mod tests {
     fn no_cover_flag_outlives_its_mark_or_a_bump_of_the_session() -> anyhow::Result<()> {
         let pair = |case: &Again| (*SESSION, case.dead);
 
-        // A bump of the session for its other relayer's pair.
         let case = Again::new(TwoHop::named(), Duration::ZERO);
         let other = key();
         case.registry
@@ -9935,7 +9777,6 @@ mod tests {
         );
         assert!(case.registry.bumped.contains_key(&pair(&case)), "the mark itself stays");
 
-        // The mark ages out.
         let case = Again::new(TwoHop::named(), Duration::ZERO);
         case.revive();
         assert!(case.registry.cover_marks.contains(&pair(&case)));
@@ -9945,7 +9786,6 @@ mod tests {
         case.registry.age_write_offs();
         assert!(case.registry.bumped.is_empty() && case.registry.cover_marks.is_empty());
 
-        // The session is forgotten.
         let case = Again::new(TwoHop::named(), Duration::ZERO);
         assert!(case.registry.cover_marks.contains(&pair(&case)));
         case.registry.forget_session(&SESSION);
@@ -9977,9 +9817,8 @@ mod tests {
         Ok(())
     }
 
-    /// A10. An asked-again pair whose new stock holds the relayer deeper than first on one SURB is a first verdict that
-    /// does not qualify: not asked, no wait, no pause, and the session is reached (its whole stock written off), the
-    /// cover flag is gone, and a second pair of the session that is named in the same pass does not keep its cover.
+    /// A10. An asked-again pair with the relayer deeper on one new SURB does not qualify: no ask, wait or pause, the
+    /// session is reached and a second named pair loses its cover.
     #[test]
     fn an_asked_again_pair_with_deeper_stock_bumps_the_session() {
         // Alone, and with a second pair of the session that is named in the same pass.
@@ -10025,9 +9864,8 @@ mod tests {
         }
     }
 
-    /// R1-B. An asked-again pair waits once per death: the entry a run-out leaves is no wait of the next death. A
-    /// third death waits (one `Pause`), and a notice inside the wait covers it (one `Resume`); within one death a pass
-    /// after the run-out pushes no second `Pause`.
+    /// R1-B. An asked-again pair waits once per death; a third death waits (one `Pause`) and a notice covers it (one
+    /// `Resume`); a pass after the run-out pushes no second `Pause`.
     #[test]
     fn an_asked_again_pair_waits_once_per_death() -> anyhow::Result<()> {
         let wait = Duration::from_secs(3);
@@ -10048,7 +9886,6 @@ mod tests {
             "no second Pause within the death"
         );
 
-        // The third death.
         case.revive();
         assert!(
             case.registry.waiting_pairs.contains_key(&(*SESSION, case.dead)),
@@ -10099,7 +9936,6 @@ mod tests {
         assert!(registry.written_off.is_empty() && registry.bumped.is_empty());
         assert!(registry.waiting_pairs.contains_key(&(*SESSION, dead)));
 
-        // The next flush offers the same stock again: nothing was lost from its input.
         assert!(write_off_with_cover(&registry, capable).is_empty());
         assert_eq!(2, registry.pending.len());
         assert_eq!(1, registry.waiting_pairs.len());
@@ -10150,13 +9986,11 @@ mod tests {
         let capable = |_: &HoprPseudonym, _: &OffchainPublicKey| Cover::Capable;
         let [dead, alive] = [(); 2].map(|_| key());
 
-        // The counterparty never showed the mark.
         let registry = registry_waiting(THE_WAIT);
         registry.pending.insert(surb_id(1), pending_through(&[dead]));
         judge_dead(&registry.relayer_health(), dead);
         assert_eq!(vec![*SESSION], write_off_with_cover(&registry, |_, _| Cover::Unknown));
 
-        // The relayer is not first on all the stock.
         let registry = registry_waiting(THE_WAIT);
         registry.pending.insert(surb_id(1), pending_through(&[dead]));
         registry.pending.insert(surb_id(2), pending_through(&[alive, dead]));
@@ -10164,7 +9998,6 @@ mod tests {
         assert_eq!(vec![*SESSION], write_off_with_cover(&registry, capable));
         assert!(registry.waiting_pairs.is_empty());
 
-        // The wait is switched off.
         let registry = registry_waiting(Duration::ZERO);
         registry.pending.insert(surb_id(1), pending_through(&[dead]));
         judge_dead(&registry.relayer_health(), dead);
@@ -10172,9 +10005,8 @@ mod tests {
         assert!(registry.waiting_pairs.is_empty());
     }
 
-    /// A relayer revived during the wait is not written off; its wait is kept for `REBUMP_COOLDOWN`, as its mark in
-    /// `bumped` would be, so that a relayer that flaps does not start the wait over each time it dies again: dead,
-    /// waiting from t0, revived, dead again at t0 + 2 s, bumped at t0 + `notice_wait` and not later.
+    /// A relayer revived during the wait is not written off; its wait is kept for `REBUMP_COOLDOWN`: dead, waiting from
+    /// t0, revived, dead again at t0 + 2 s, bumped at t0 + `notice_wait`.
     #[test]
     fn a_revival_during_the_wait_does_not_restart_the_wait() -> anyhow::Result<()> {
         let registry = registry_waiting(THE_WAIT);

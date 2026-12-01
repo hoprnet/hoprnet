@@ -310,8 +310,8 @@ fn default_return_relayer_min_unacked() -> u32 {
 pub const DEFAULT_RETURN_RELAYER_HOLD: Duration = Duration::from_secs(10);
 
 /// Upper bound of [`ReturnRelayerSilenceConfig::hold`]. The Entry cannot see the Exit's hold, so it treats a relayer
-/// that is still named this long after the first notice as given up for good, and the smaller the bound, the sooner a
-/// cover is final and the less a lost notice can do; no measurement supports a hold beyond 10 s.
+/// still named this long after the first notice as given up for good: the smaller the bound, the sooner a cover is
+/// final.
 pub const MAX_RETURN_RELAYER_HOLD: Duration = Duration::from_secs(15);
 
 fn default_return_relayer_hold() -> Duration {
@@ -609,43 +609,28 @@ pub struct ReturnRelayerSilenceConfig {
     /// Whether this node, as an Entry, keeps a Session's SURB generation when its counterparty says it has the dead
     /// relayer covered.
     ///
-    /// The counterparty (the Exit) keeps a silent first return relayer's SURBs aside for a hold instead of using them,
-    /// and names the relayer in set-aside notices (`KeepAliveFlag::SettingRelayersAside`, every other slot of the
-    /// Session's keep-alive stream, every 2 s at the degraded period of 1 s) to the Sessions whose ring it marked for
-    /// the relayer. It takes the relayer back inside the hold only once the relayer has answered again and its silence
-    /// ended at least twice the silence threshold ago (4 s by default), not at its first answer, and then the naming
-    /// stops; if the hold runs out first, it purges the SURBs and names the relayer to the end of the 45 s window,
-    /// also when the relayer answers later (and also with a hold of zero).
+    /// The counterparty (the Exit) sets a silent first return relayer's SURBs aside and names the relayer in set-aside
+    /// notices (`KeepAliveFlag::SettingRelayersAside`, every 2 s at the degraded period of 1 s) to the Sessions it
+    /// marked. A verdict on a named relayer skips the generation advance only when the relayer is first on every
+    /// stock SURB of the Session through it; the Entry then writes off just those SURBs. A Session that also holds
+    /// the relayer deeper on a return path advances its generation as before, whatever hop the verdict is about.
     ///
-    /// A verdict on a relayer the counterparty names skips the SURB generation advance only when the relayer is first
-    /// on every stock SURB of the Session through it: the counterparty is not spending the SURBs it set aside, and
-    /// advancing the generation would drop the healthy rest of its stock as well. A Session that also holds the
-    /// relayer deeper on a return path (two hops and more) advances its generation as before, whatever hop the
-    /// verdict is about: the counterparty sets aside only the SURBs with the relayer first, and the stock with it
-    /// deeper would stay in use until it is used up (a verdict about the first hop does not show that the deeper
-    /// hop is healthy). The cover is a lease: a cover is final once the relayer was still named the hold's cap
-    /// (`MAX_RETURN_RELAYER_HOLD`) plus one notice spacing (2 s) after it began, whatever the notices do afterwards,
-    /// because a lost notice can break a streak and never undoes it. If the notices stop earlier (the counterparty
-    /// took the relayer back), replies that come home through the relayer settle the cover at once, and replies on
-    /// the Session's other SURBs with none through the relayer withdraw it, but only once the notices have been
-    /// absent for 9 s (`hopr_surb_cover_withdrawn_total`): the generation is then advanced after all. The Entry
-    /// believes a notice for 5 s after it arrived, so a degraded period above 2 s, or more than four relayers set
-    /// aside at once, leaves gaps in what is named, and the verdicts then are not covered.
+    /// The cover is a lease: it is final once the relayer was still named `MAX_RETURN_RELAYER_HOLD` plus one notice
+    /// spacing (2 s) after it began. If the notices stop earlier, replies home through the relayer settle the cover at
+    /// once, and replies on the Session's other SURBs with none through the relayer withdraw it once the notices have
+    /// been absent for 9 s (`hopr_surb_cover_withdrawn_total`): the generation is then advanced after all. A notice is
+    /// believed for 5 s and a relayer is named every two periods (every four with three or four relayers due), so a
+    /// degraded period above 2.5 s (1.25 s with three or four relayers), or more than four relayers set aside at once,
+    /// can leave verdicts uncovered.
     ///
-    /// What keeping the generation costs is time to the stop. The replies the counterparty spends into the dead
-    /// relayer end at its own silence verdict, 2.1 to 2.4 s after the relayer died when it is under steady traffic
-    /// (`silence_after` and the judge's tick), where the generation advance ended them at this node's verdict and its
-    /// confirmation, 1.4 to 2.4 s after the death. Measured in the PIX relay-loss scenarios over one-hop return paths
-    /// (130 replies a second, half of them through the relayer): with this node's verdict 0.9 s after the death a
-    /// Session loses about 155 replies where the advance lost about 130, and with the verdict at 1.9 s about 220 where
-    /// the advance lost about 250. The PIX cycle the death falls into recovers 5 to 8 s later, with as many shares
-    /// minted by then as with the advance: an advance drops the stock and refills it several times faster than replies
-    /// spend it, which carries the cycle through that many shares at once. A Session that advances its generation as
-    /// before (it holds the relayer deeper somewhere) loses what it lost before.
+    /// Cost: the Exit keeps spending into the dead relayer until its own silence verdict, 2.1 to 2.4 s after the
+    /// death, where the generation advance stopped that at this node's verdict, 1.4 to 2.4 s after it. In a PIX
+    /// Session over one-hop return paths that costs about 25 more lost replies (99.56 % against 99.62 % arrival),
+    /// and the PIX cycle recovers 5 to 8 s later.
     ///
-    /// When false, every verdict advances the generation as before, and `notice_wait` is not waited either. It acts on
-    /// this node's own verdicts, so it does not need `set_aside` or `enabled` here, and the counterparty sends its
-    /// notices whatever this says. Defaults to true.
+    /// When false, every verdict advances the generation as before and `notice_wait` is not waited. It acts on this
+    /// node's own verdicts, so it needs neither `set_aside` nor `enabled` here, and the counterparty sends its
+    /// notices regardless. Defaults to true.
     #[default(default_return_relayer_keep_generation_when_covered())]
     #[cfg_attr(
         feature = "serde",
@@ -656,19 +641,15 @@ pub struct ReturnRelayerSilenceConfig {
     /// How long this node, as an Entry, waits for a set-aside notice before it gives up a Session's stock for a dead
     /// relayer.
     ///
-    /// Under load the Entry's own verdict on a dead return relayer can come before the Exit has set it aside (1 to 7 s
-    /// after the fault, against 2.3 to 3.2 s for the Exit), and a verdict acted on at once would advance the SURB
-    /// generation and drop the stock the notice would have covered. For a counterparty that has shown it sends notices
-    /// (the capability mark on its level reports), a verdict a notice can cover (the relayer is first on every stock
-    /// SURB of the Session through it) is therefore left alone for this long, counted from the flush that first found
-    /// it ready. A notice that names the relayer meanwhile makes it a covered write-off; after the wait it is a
-    /// generation advance as before. The relayer is out of every path from the verdict on, so nothing new is minted
-    /// through it meanwhile, and the Session mints no SURBs at all while a pair of it waits (a bump at the end of the
-    /// wait wipes what was minted by then; nothing is lost that was not minted). What the wait costs is the replies
-    /// the counterparty spends into the relayer meanwhile, from the stock it holds. A Session without rate control
-    /// has nothing to pause. A relayer revived inside the wait and dead again within the cooldown (two minutes)
-    /// bumps without a new wait: the wait started at the first flush that found the pair ready (a pair that was
-    /// covered before waits anew at each death). `0` switches the wait off. At most 10 s. Defaults to 3 s.
+    /// For a counterparty that has shown it sends notices (the capability mark on its level reports), a verdict a
+    /// notice can cover (the relayer is first on every stock SURB of the Session through it) is left alone for this
+    /// long, counted from the flush that first found it ready, because the Entry's verdict can come before the Exit
+    /// has set the relayer aside. A notice naming the relayer meanwhile makes it a covered write-off; after the
+    /// wait it is a generation advance as before. The wait costs the replies the counterparty spends into the
+    /// relayer meanwhile. The Session mints no SURBs while a pair of it waits (a Session without rate control has
+    /// nothing to pause). A relayer revived inside the wait and dead again within the cooldown (two minutes) bumps
+    /// without a new wait (a pair that was covered before waits anew at each death). `0` switches the wait off. At
+    /// most 10 s. Defaults to 3 s.
     #[default(default_return_relayer_notice_wait())]
     #[validate(custom(function = "validate_return_relayer_notice_wait"))]
     #[cfg_attr(

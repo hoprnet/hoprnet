@@ -6065,19 +6065,17 @@ where
     }
 
     /// What the counterparty of the Entry-side Session `session` says about the relayer with key id `key_id`: named
-    /// now, its notices ended (when, and whether they ran to the end of their window), or nothing known. See
-    /// [`SetAsideNaming`].
+    /// now, its notices ended (and when), or nothing known. See [`SetAsideNaming`].
     pub fn counterparty_set_aside_naming(&self, session: &SessionId, key_id: u32) -> SetAsideNaming {
         self.sessions.get(session).map_or(SetAsideNaming::Unknown, |slot| {
             slot.surb_mgmt.counterparty_set_aside_naming(key_id)
         })
     }
 
-    /// Stops the Entry-side Session `session` from producing SURBs until `until`: it mints none, in data packets or by
-    /// keep-alive, whatever its level. Ends by itself at `until`, by
-    /// [`resume_surb_production`](Self::resume_surb_production), or when the counterparty's stock is wiped
-    /// ([`on_counterparty_surbs_wiped`](Self::on_counterparty_surbs_wiped)). A Session without rate control has
-    /// nothing to pause. `false` if there is no such Session.
+    /// Stops the Entry-side Session `session` from producing SURBs until `until`, in data packets and by keep-alive.
+    /// Ends by itself at `until`, by [`resume_surb_production`](Self::resume_surb_production), or when the
+    /// counterparty's stock is wiped ([`on_counterparty_surbs_wiped`](Self::on_counterparty_surbs_wiped)). A
+    /// Session without rate control has nothing to pause. `false` if there is no such Session.
     pub fn pause_surb_production(&self, session: &SessionId, until: Instant) -> bool {
         self.sessions
             .get(session)
@@ -6094,9 +6092,8 @@ where
             .is_some()
     }
 
-    /// Whether the counterparty of the Entry-side Session `session` has shown the capability mark on a level report:
-    /// its node sets silent first return relayers aside and sends set-aside notices for them. Sticky for the Session.
-    /// `false` for an unknown Session and for an older Exit.
+    /// Whether the counterparty of the Entry-side Session `session` has shown the capability mark on a level report (it
+    /// sends set-aside notices). Sticky for the Session. `false` for an unknown Session and for an older Exit.
     pub fn counterparty_shows_set_aside_capability(&self, session: &SessionId) -> bool {
         self.sessions
             .get(session)
@@ -6104,12 +6101,9 @@ where
     }
 
     /// When the counterparty of the Entry-side Session `session` first named the relayer with key id `key_id` in its
-    /// current streak of set-aside notices (`KeepAliveFlag::SettingRelayersAside`), if its last notice naming it is at
-    /// most `SET_ASIDE_REPORT_FRESHNESS` old.
-    ///
-    /// The Exit says it has set that relayer aside and discarded this Session's SURBs through it as first relayer,
-    /// since that moment. `None` for an unknown Session, a relayer not named, a streak that went quiet, and an older
-    /// Exit, which never sends a notice.
+    /// current streak of set-aside notices (`KeepAliveFlag::SettingRelayersAside`), if its last notice naming it is
+    /// at most `SET_ASIDE_REPORT_FRESHNESS` old. `None` for an unknown Session, a relayer not named, a streak that
+    /// went quiet, and an older Exit.
     pub fn counterparty_set_aside_since(&self, session: &SessionId, key_id: u32) -> Option<Instant> {
         self.sessions
             .get(session)

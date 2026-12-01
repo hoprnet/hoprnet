@@ -250,19 +250,16 @@ struct SetAsideStreak {
 
 /// How long a set-aside notice is believed, counted from when it arrived: 5 s.
 ///
-/// The Exit sends a notice every other slot, every 2 s at the degraded period of 1 s, so one lost notice leaves a 4 s
-/// gap and the streak of the relayer goes on; two lost leave 6 s and the streak is over (and a notice after that starts
-/// a new one). A degraded period above 1 s makes the spacing the period's double, and above 2 s the gaps are longer
-/// than this: the streak breaks between notices and the Entry sees it ended early. It is also how long the Entry goes
-/// on treating a relayer as named after the Exit stopped naming it. What that can cost: SURBs through the relayer that
-/// reached the Exit after its purge are spent, once the Exit has taken the relayer back, although the Entry no longer
-/// wipes them, until the stock turns over; which is what the Entry's check of a streak that ended early is for (see
-/// [`SetAsideNaming`]).
+/// The Exit sends a notice every other slot (every 2 s at the degraded period of 1 s), so one lost notice leaves a 4 s
+/// gap and the streak goes on; two leave 6 s and end it. A relayer is named every two periods (every four with three or
+/// four relayers due), so the gaps exceed this above a degraded period of 2.5 s (1.25 s with three or four relayers)
+/// and the streak breaks between notices. It is also how long the Entry goes on treating a relayer as named after the
+/// Exit stopped naming it: SURBs that reached the Exit after its purge may then be spent once it takes the relayer
+/// back, which is what the lease check of a streak that ended early is for (see [`SetAsideNaming`]).
 pub const SET_ASIDE_REPORT_FRESHNESS: Duration = Duration::from_secs(5);
 
-/// How long a relayer's notices must have been absent before the Entry reads it as the Exit having stopped naming
-/// it: the freshness a notice is believed for plus two spacings, 9 s. Up to three notices in a row can be lost (or
-/// not sent) inside that without deciding anything.
+/// How long a relayer's notices must have been absent before the Entry reads it as the Exit having stopped naming it:
+/// the freshness plus two spacings, 9 s, so that up to three lost notices in a row decide nothing.
 pub const SET_ASIDE_ABSENCE_DELAY: Duration =
     Duration::from_secs(SET_ASIDE_REPORT_FRESHNESS.as_secs() + 2 * crate::utils::SET_ASIDE_NOTICE_SPACING.as_secs());
 
@@ -270,16 +267,14 @@ pub const SET_ASIDE_ABSENCE_DELAY: Duration =
 /// [`counterparty_set_aside_naming`](BalancerStateValues::counterparty_set_aside_naming).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetAsideNaming {
-    /// A notice named the relayer at most [`SET_ASIDE_REPORT_FRESHNESS`] ago; `first` is the first notice of the
-    /// streak and `last` the latest one (up to the freshness before the instant asked about).
+    /// A notice named the relayer at most [`SET_ASIDE_REPORT_FRESHNESS`] ago; `first` and `last` are the first and the
+    /// latest notice of the streak.
     Named {
         first: std::time::Instant,
         last: std::time::Instant,
     },
-    /// The notices that named the relayer stopped: none within the freshness. `last` is the instant of the last one.
-    /// Whether that is an early end (the Exit took the relayer back inside its hold) or the end of the Exit's window
-    /// is for the reader to judge against what it knows: a streak breaks on lost notices too, so nothing here says
-    /// the Exit stopped naming.
+    /// The notices that named the relayer stopped (none within the freshness); `last` is the last one. A streak breaks
+    /// on lost notices too, so this alone does not say the Exit stopped naming.
     Ended { last: std::time::Instant },
     /// Nothing is known: the counterparty never named the relayer to this Session, or the record was dropped (the
     /// Entry keeps a bounded number).
@@ -651,8 +646,8 @@ impl BalancerStateValues {
         self.set_aside_capable.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Whether the counterparty has shown the capability mark on a level report: its node sets silent first return
-    /// relayers aside and sends set-aside notices, so a notice for a relayer it has covered is worth waiting for.
+    /// Whether the counterparty has shown the capability mark on a level report: it sends set-aside notices, so a
+    /// notice for a relayer it has covered is worth waiting for.
     pub fn counterparty_shows_set_aside_capability(&self) -> bool {
         self.set_aside_capable.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -677,7 +672,7 @@ impl BalancerStateValues {
     }
 
     /// What the counterparty's notices say about the relayer with key id `key_id`: named now, ended (with the instant
-    /// of the last notice, and whether the streak ran to the end of its window), or nothing known.
+    /// of the last notice), or nothing known.
     pub fn counterparty_set_aside_naming(&self, key_id: u32) -> SetAsideNaming {
         self.counterparty_set_aside_naming_at(key_id, std::time::Instant::now())
     }
@@ -898,12 +893,9 @@ impl BalancerStateValues {
     }
 
     /// Makes the Session produce no SURBs at all, in data packets and by keep-alive, until `until`, whatever the level
-    /// is: for the wait the Entry keeps for a counterparty's notice, during which a wipe may still come, and what a
-    /// wipe takes it would take with the SURBs minted meanwhile. It expires by itself at `until`, and ends sooner
-    /// by [`resume_production`](Self::resume_production) or by
-    /// [`on_counterparty_wiped`](Self::on_counterparty_wiped). A second call keeps the later of the two instants. A
-    /// Session without rate control (a disabled balancer) produces SURBs by no rule of this state, so there is
-    /// nothing to pause and the call changes nothing it does.
+    /// is: for the Entry's wait for a notice, during which a wipe may still come. It ends at `until`, or sooner by
+    /// [`resume_production`](Self::resume_production) or [`on_counterparty_wiped`](Self::on_counterparty_wiped). A
+    /// second call keeps the later instant. A Session without rate control (a disabled balancer) has nothing to pause.
     pub fn pause_production_until(&self, until: std::time::Instant) {
         let ms = u64::try_from(until.saturating_duration_since(self.epoch.0).as_millis()).unwrap_or(u64::MAX - 1);
         self.production_paused_until

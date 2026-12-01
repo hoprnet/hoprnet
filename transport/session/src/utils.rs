@@ -283,8 +283,7 @@ impl std::fmt::Debug for SetAsideSource {
 ///
 /// It has to outlast the Entry's own verdict on the relayer, which comes 6 to 14 s after the Exit set the relayer aside
 /// when the Session is idle, and up to about 40 s in scenarios where the relayer stalls rather than dies. Under load
-/// the verdict often comes first, 1 to 7 s after the fault against 2 to 3 s for the Exit; the Entry then waits for the
-/// notice (`notice_wait`) instead. Nothing restarts it while
+/// the verdict often comes first; the Entry then waits for the notice (`notice_wait`). Nothing restarts it while
 /// the relayer stays set aside, the refusal of a probation probe included. Taking the relayer back inside the Exit's
 /// hold ends it at the next slot; after the hold the Exit has given the relayer up, and it names it to the end of the
 /// window also when the relayer answers again (and also with a hold of zero). While it runs the Session reports at the
