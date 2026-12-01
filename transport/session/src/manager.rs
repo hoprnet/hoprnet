@@ -2571,7 +2571,7 @@ impl SessionSlot {
 }
 
 /// Counts the SURB a return packet will take as consumed in `estimator`, and attaches the refund that
-/// gives it back.
+/// gives it back and books the SURBs discarded while resolution looks for it as evicted.
 ///
 /// The Exit counts as it hands a packet on, because its reserve and admission decisions need the count
 /// at once. The packet can still be dropped before it takes a SURB: the PIX egress gate may never admit
@@ -2589,9 +2589,12 @@ impl SessionSlot {
 /// the balancer's level, which the egress rate and the level reports follow, saturates at zero and
 /// has already absorbed a count made while it was empty (see
 /// [`SurbFlowEstimator::estimate_surbs_refunded`]).
+///
+/// The handle also books the SURBs a pop discards (first relayer no longer payable) as `evicted`, like insert
+/// evictions, so the level the Exit reports does not stay above what the store holds.
 fn count_return_packet_surb(estimator: &AtomicSurbFlowEstimator, mut data: ApplicationDataOut) -> ApplicationDataOut {
     estimator.consumed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    data.surb_refund = SurbRefund::to(estimator.refunded.clone());
+    data.surb_refund = SurbRefund::to(estimator.refunded.clone()).and_book_evictions_to(estimator.evicted.clone());
     data
 }
 
@@ -13588,6 +13591,39 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         admission.retired(pseudonym)
+    }
+
+    /// SURBs the store discards while resolution looks for a return packet's SURB are booked through its handle as
+    /// evicted in the estimator that counted it; a packet that then starves still gives its own SURB back.
+    #[test]
+    fn a_counted_return_packet_should_book_the_surbs_discarded_for_it_as_evicted() -> anyhow::Result<()> {
+        use crate::balancer::SurbFlowEstimator;
+
+        let estimator = AtomicSurbFlowEstimator::default();
+        estimator.produced.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
+        let data = count_return_packet_surb(&estimator, small_outgoing_packet()?);
+        assert!(
+            data.surb_refund.books_evictions(),
+            "a counted packet carries the way to book"
+        );
+        assert_eq!(9, estimator.saturating_diff());
+
+        // Resolution discarded three SURBs on its way to the one it took.
+        data.surb_refund.book_evicted(3);
+        assert_eq!(3, estimator.evicted.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(6, estimator.saturating_diff(), "the level drops by what the store lost");
+
+        // The next packet finds nothing, discards two more, and times out.
+        let starved = count_return_packet_surb(&estimator, small_outgoing_packet()?);
+        starved.surb_refund.book_evicted(2);
+        starved.surb_refund.give_back();
+        assert_eq!(5, estimator.evicted.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            4,
+            estimator.saturating_diff(),
+            "10 produced, 2 consumed less the 1 the starved packet gave back, 5 discarded"
+        );
+        Ok(())
     }
 
     /// A return packet the Exit counted as consumed, and routing resolution then dropped for want of a
@@ -32480,7 +32516,7 @@ mod tests {
 
         let estimator = AtomicSurbFlowEstimator::default();
         estimator.produced.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
-        let refund = SurbRefund::to(estimator.refunded.clone());
+        let refund = SurbRefund::to(estimator.refunded.clone()).and_book_evictions_to(estimator.evicted.clone());
 
         let (_, data) = offer_counted_packet(&ServiceGate::new(10, 10), &estimator)?
             .await
