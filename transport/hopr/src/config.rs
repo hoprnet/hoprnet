@@ -272,8 +272,6 @@ pub const MIN_RETURN_RELAYER_SILENCE_TICK: Duration = Duration::from_millis(10);
 /// Bounds of [`ReturnRelayerSilenceConfig::tick`].
 pub const MAX_RETURN_RELAYER_SILENCE_TICK: Duration = Duration::from_secs(5);
 /// Bounds of [`ReturnRelayerSilenceConfig::silence_after`].
-///
-/// The ceiling of the range is the longest a dead relayer may go unnoticed.
 pub const MIN_RETURN_RELAYER_SILENCE_AFTER: Duration = Duration::from_millis(100);
 /// Bounds of [`ReturnRelayerSilenceConfig::silence_after`].
 pub const MAX_RETURN_RELAYER_SILENCE_AFTER: Duration = Duration::from_secs(60);
@@ -333,11 +331,8 @@ fn validate_return_relayer_silence_ordering(cfg: &ReturnRelayerSilenceConfig) ->
     Ok(())
 }
 
-/// Detector for next hops that stop acknowledging the packets this node sends them.
-///
-/// A node that replies through SURBs can only tell that a return relayer has died by the lack of
-/// acknowledgments. The detector watches the per-peer totals of the protocol counters on every node
-/// role. It only observes: it logs and counts its verdicts and acts on nothing.
+/// Detector for next hops that stop acknowledging the packets this node sends them. It watches the per-peer totals
+/// of the protocol counters on every node role and only observes: it logs and counts its verdicts, and acts on nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Validate, smart_default::SmartDefault)]
 #[cfg_attr(
     feature = "serde",
@@ -346,17 +341,13 @@ fn validate_return_relayer_silence_ordering(cfg: &ReturnRelayerSilenceConfig) ->
 )]
 #[validate(schema(function = "validate_return_relayer_silence_ordering", skip_on_field_errors = true))]
 pub struct ReturnRelayerSilenceConfig {
-    /// Whether the detector runs.
-    ///
-    /// Defaults to true.
+    /// Whether the detector runs. Defaults to true.
     #[default(true)]
     pub enabled: bool,
 
-    /// How often the totals are sampled and judged.
-    ///
-    /// It is the resolution of every duration the detector reports, and the delay of a verdict
-    /// beyond `silence_after`. Between 10 ms and 5 s, not above `silence_after`, and at least a
-    /// thousandth of `ack_grace`. Defaults to 250 ms.
+    /// How often the totals are sampled and judged: the resolution of every reported duration and the delay of a
+    /// verdict beyond `silence_after`. Between 10 ms and 5 s, not above `silence_after`, at least a thousandth of
+    /// `ack_grace`. Defaults to 250 ms.
     #[default(default_return_relayer_silence_tick())]
     #[validate(custom(function = "validate_return_relayer_silence_tick"))]
     #[cfg_attr(
@@ -365,14 +356,12 @@ pub struct ReturnRelayerSilenceConfig {
     )]
     pub tick: Duration,
 
-    /// How long, counted from its first unanswered packet, a peer must go without any acknowledgment while
-    /// others are acknowledging, to be judged silent: the corroborated time of its loaded gap (at least
-    /// `min_unacked` packets in it, and sending observed in its second half), the same that makes the judge's
-    /// `GapCrossed` event at this length.
-    ///
-    /// It has to outlast the relayer's ack buffering and the mixer delay, and the lag a cold burst
-    /// shows (hoprnet#8484), or a slow peer reads as a dead one. Between 100 ms and 60 s. Defaults
-    /// to 2 s.
+    /// How long, from its first unanswered packet, a peer must go without any acknowledgment while others are
+    /// acknowledging (the corroborated time of its loaded gap, as for the judge's `GapCrossed` at this length). It is
+    /// a threshold, not a deadline: a verdict also needs the gap loaded (see `min_unacked`), so it comes at
+    /// `silence_after` when `silence_after / 2` plus `ack_grace` is at most `silence_after` (the defaults), later
+    /// otherwise, and not at all without traffic to the peer or another peer answering. It must outlast ack buffering,
+    /// the mixer delay and a cold burst's lag (hoprnet#8484). Between 100 ms and 60 s. Defaults to 2 s.
     #[default(default_return_relayer_silence_after())]
     #[validate(custom(function = "validate_return_relayer_silence_after"))]
     #[cfg_attr(
@@ -381,12 +370,8 @@ pub struct ReturnRelayerSilenceConfig {
     )]
     pub silence_after: Duration,
 
-    /// How long a packet is given to be acknowledged before it counts against its next hop.
-    ///
-    /// It has two roles. It is the grace of the loaded gap: packets sent within it of now are
-    /// not evidence yet. And it is the freshness window of corroboration: a peer counts as
-    /// vouching for the network only if an acknowledgment from it was seen at most this long
-    /// ago (plus half a tick, against timer jitter). Must be at least one `tick` and shorter than
+    /// How long a packet is given to be acknowledged before it counts against its next hop: the grace of the loaded
+    /// gap and the freshness window of corroboration (plus half a tick). At least one `tick`, shorter than
     /// `silence_after`. Defaults to 500 ms.
     #[default(default_return_relayer_ack_grace())]
     #[cfg_attr(
@@ -395,12 +380,9 @@ pub struct ReturnRelayerSilenceConfig {
     )]
     pub ack_grace: Duration,
 
-    /// Packets that must have been sent to a peer in its unanswered gap, at least `ack_grace` ago, for its
-    /// silence to count. The gap must also have been sent to in its second half (from `silence_after / 2` past its
-    /// start, at least `ack_grace` ago): an isolated burst, with nothing after it, is not judged.
-    ///
-    /// Without traffic a quiet peer is just idle; a peer that gets few packets is judged on the few. Between 1 and
-    /// 100,000. Defaults to 16.
+    /// Packets that must have been sent to a peer in its unanswered gap, at least `ack_grace` ago, for its silence to
+    /// count; the gap must also have been sent to from `silence_after / 2` after its first unanswered packet (at least
+    /// `ack_grace` ago), so an isolated burst is not judged. Between 1 and 100,000. Defaults to 16.
     #[default(default_return_relayer_min_unacked())]
     #[validate(range(min = 1, max = 100_000))]
     #[cfg_attr(feature = "serde", serde(default = "default_return_relayer_min_unacked"))]
