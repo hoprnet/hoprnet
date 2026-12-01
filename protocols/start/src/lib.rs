@@ -529,28 +529,23 @@ flagset::flags! {
         /// Set-aside: alone, the keep-alive is a set-aside notice; beside [`BalancerState`](Self::BalancerState) it is
         /// the capability mark.
         ///
-        /// **Notice.** The sender is setting the relayers it names aside: it keeps the SURBs of this Session through them
-        /// aside for a hold, and names them from the start of the hold. `additional_data` holds two relayer key ids of 4
-        /// bytes, big-endian: the first in the high half, the second in the low half. A notice for one relayer repeats it
-        /// in both. If the relayer answers inside the hold the sender takes it back and stops naming it, and the kept SURBs
-        /// are spent again; if not, it purges them when the hold ends and names the relayer to the end of the 45 s window.
-        /// So a notice tells the Entry that the Exit is not spending the SURBs of this Session through those relayers, so
-        /// the Entry need not have the Exit drop its whole stock (a SURB generation bump) for a relayer it judges dead; and
-        /// notices that stop long before the window is over (and that the relayer was not named for the hold's cap plus
-        /// a notice spacing after they began) tell it that the SURBs it treated as gone are being spent again: the
-        /// sender takes a relayer back only once it has answered again for twice its silence threshold. A lost notice
-        /// alone says nothing: an Entry that reads notices takes an absence as one only after 9 s, and believes a
-        /// notice for 5 s after it arrived.
+        /// **Notice.** The sender keeps the SURBs of this Session through the relayers it names aside for a hold, and
+        /// names them from the start of the hold. `additional_data` holds two relayer key ids of 4 bytes, big-endian:
+        /// the first in the high half, the second in the low half; a notice for one relayer repeats it in both. If a
+        /// relayer is answering again inside the hold (for twice its silence threshold) the sender takes it back and
+        /// stops naming it; if not, it purges the SURBs when the hold ends and names the relayer to the end of the 45 s
+        /// window. A notice tells the Entry that the Exit is not spending those SURBs, so the Entry need not have the
+        /// Exit drop its whole stock for a relayer it judges dead.
         ///
         /// **Capability mark.** Beside `BalancerState` the bit names nobody and `additional_data` stays the level: it
         /// only says that this replier sets silent first relayers aside and sends notices, so that the Entry can wait
         /// for one before it gives up the stock. Beside `BalancerTarget` the bit means nothing.
         ///
-        /// The figure of `BalancerState` or `BalancerTarget` owns `additional_data`, so a keep-alive that carries one is
-        /// never read as a notice ([`KeepAliveMessage::set_aside_relayers`]).
+        /// The figure of `BalancerState` or `BalancerTarget` owns `additional_data`, so a keep-alive that carries one
+        /// is never read as a notice ([`KeepAliveMessage::set_aside_relayers`]).
         ///
-        /// A node that predates this flag drops the bit when it decodes the message and reads a keep-alive without
-        /// flags (a notice), which it counts as a spent SURB and otherwise ignores, or the level report it is.
+        /// A node that predates this flag drops the bit when it decodes the message and reads a notice as a keep-alive
+        /// without flags (it counts it as a spent SURB and otherwise ignores it), or the level report it is.
         SettingRelayersAside = 0x08,
     }
 }
@@ -2405,9 +2400,9 @@ mod tests {
         Ok(())
     }
 
-    /// The figure of a balancer keep-alive owns `additional_data`: with the set-aside bit beside it the figure is
-    /// read and no relayer is named. Beside `BalancerState` the bit is the capability mark, and beside `BalancerTarget`
-    /// it is nothing.
+    /// The figure of a balancer keep-alive owns `additional_data`: with the set-aside bit beside it the figure is read
+    /// and no relayer is named (beside `BalancerState` the bit is the capability mark, beside `BalancerTarget`
+    /// nothing).
     #[test]
     fn the_figure_of_a_balancer_keep_alive_wins_over_the_set_aside_bit() -> anyhow::Result<()> {
         type Protocol = StartProtocol<i32, String, u8, Box<[u8]>, Box<[u8]>, MinimalDeposit>;

@@ -254,13 +254,12 @@ pub struct SurbInsertOutcome {
     pub superseded: usize,
 }
 
-/// The SURBs a pop discarded because their return path could no longer be paid for (their first relayer was
-/// invalidated), as taken by `SurbStore::take_discarded_surbs`.
+/// The SURBs a pop discarded because their first relayer was invalidated, as taken by
+/// `SurbStore::take_discarded_surbs`.
 ///
-/// A pop discards rather than skips such a SURB, so it leaves the store without ever being handed out, and the
-/// popping packet may find no SURB at all. Whoever tracks what the store holds (the Exit's flow estimate) has to
-/// learn of these as well, or its level stays above the real one. They are told apart by what they cost, as
-/// [`SurbInsertOutcome::evicted_shares`] is: a discarded share-bearing SURB takes its PIX share with it for good.
+/// They leave the store without being handed out, so whoever tracks what it holds (the Exit's flow estimate) must
+/// learn of them. Told apart by cost, as [`SurbInsertOutcome::evicted_shares`] is: a discarded share-bearing SURB
+/// takes its PIX share with it for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DiscardedSurbs {
     /// Share-bearing SURBs discarded.
@@ -279,22 +278,22 @@ impl DiscardedSurbs {
 /// What [`SurbStore::set_aside_relayer`](crate::SurbStore::set_aside_relayer) did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetAsideOutcome {
-    /// No ring is marked for the relayer after the pass: no ring that holds SURBs through it also holds one through a
-    /// relayer that is answering, and none was marked before. Nothing was removed and no ring refuses the relayer.
+    /// No ring is marked for the relayer after the pass: none that holds SURBs through it also holds one through an
+    /// answering relayer, and none was marked before. Nothing was removed.
     Uncorroborated {
         /// How many rings (admitted and quarantine) hold SURBs through the relayer; zero if it has none at all.
         stock_rings: usize,
     },
     /// At least one ring is marked for the relayer (held or refused), so that it does not spend its SURBs.
     SetAside {
-        /// What the pass removed, per pseudonym: the SURBs through the relayer in the rings that are corroborated,
-        /// and the ones it held, for a refuse pass; to be booked by the caller. Empty for a hold pass.
+        /// What the pass removed, per pseudonym, for the caller to book: the SURBs through the relayer in corroborated
+        /// rings, held ones included. Empty for a hold pass, except for rings that refused the relayer already.
         purged: Vec<(HoprPseudonym, DiscardedSurbs)>,
-        /// What a hold pass moved into the rings' held sets, per pseudonym: kept aside, counted nowhere, and not to be
-        /// booked. Empty for a refuse pass, and for a hold pass that found everything held already.
+        /// What a hold pass moved into the rings' held sets, per pseudonym: not lost, not to be booked. Empty for a
+        /// refuse pass, and for a hold pass that found everything held already.
         held: Vec<(HoprPseudonym, DiscardedSurbs)>,
-        /// How many rings are marked for the relayer after the pass: those it purged, and those marked by an earlier
-        /// pass (a pass never clears a mark), some of which may hold none of its SURBs.
+        /// How many rings are marked for the relayer after the pass, earlier marks included (a pass never clears one);
+        /// some may hold none of its SURBs.
         marked_rings: usize,
         /// How many rings hold SURBs through the relayer and are *not* marked: no pass has found them corroborated.
         /// They keep the SURBs and use them.
@@ -324,11 +323,10 @@ pub struct ReturnedSurbs {
 
 /// A relayer set aside in the ring of one pseudonym, as reported by `SurbStore::set_aside_relayers`.
 ///
-/// What tells a Session's Exit which relayers to name to its Entry, and since when: `since` is the instant of the pass
-/// that marked the pseudonym's ring for the relayer, after it found SURBs of the pseudonym through it and held or
-/// purged them. A later pass on the ring keeps it. It goes with the ring, or with the reinstatement of a relayer that
-/// was held; after a reinstatement that follows a give-up the ring keeps naming the relayer for a while, with the same
-/// instant, as a stance that refuses nothing (the Entry must not read the end of the notices as "the SURBs are back").
+/// `since` is the instant of the pass that marked the pseudonym's ring for the relayer, after finding SURBs of the
+/// pseudonym through it and holding or purging them; a later pass keeps it. It goes with the ring or with the
+/// reinstatement of a held relayer; after a reinstatement that follows a purge the ring keeps naming the relayer for a
+/// while, with the same instant, as a stance that refuses nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SetAsideRelayer {
     /// The relayer that was set aside.

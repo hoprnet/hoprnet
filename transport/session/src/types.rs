@@ -587,12 +587,12 @@ pub trait SurbAdmissionControl: Send + Sync + 'static {
     /// Called by an Entry before it repeats a `StartSession`. Defaults to a no-op.
     fn advance_generation(&self, _pseudonym: &SessionId) {}
 
-    /// The relayers set aside that cost `pseudonym` SURBs, each with when it first did in its current set-aside,
-    /// oldest first.
+    /// The relayers set aside that cost `pseudonym` SURBs, each with when it first did in its current set-aside, oldest
+    /// first.
     ///
-    /// What the Exit names to its Entry in the set-aside notices (`KeepAliveFlag::SettingRelayersAside`) is built from
-    /// this. Called for every slot of the notification stream and every poll of its cadence, so it must be cheap and
-    /// must not disturb the store's rings. Defaults to nothing.
+    /// The set-aside notices (`KeepAliveFlag::SettingRelayersAside`) are built from this. Called for every slot of the
+    /// notification stream and every poll of its cadence, so it must be cheap and leave the store's rings undisturbed.
+    /// Defaults to nothing.
     fn set_aside_relayers(&self, _pseudonym: &SessionId) -> Vec<SetAsideRelayer> {
         Vec::new()
     }

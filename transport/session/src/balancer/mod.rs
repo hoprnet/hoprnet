@@ -28,10 +28,11 @@ pub trait SurbFlowEstimator {
     /// Value returned on each call must be equal or greater to the value returned by a previous call.
     fn estimate_surbs_produced(&self) -> u64;
 
-    /// Estimates the number of received SURBs the buffer evicted on overflow.
+    /// Estimates the number of received SURBs that left the buffer unused: evicted on overflow, or discarded at pop
+    /// time because their first relayer became unusable.
     ///
-    /// An evicted SURB has left the buffer exactly as a consumed one has; the difference is only that
-    /// the full store dropped it on arrival instead of it being spent. Counting it keeps
+    /// An evicted or discarded SURB has left the buffer exactly as a consumed one has; the difference is only that the
+    /// full store dropped it on arrival, or a pop discarded it, instead of it being spent. Counting it keeps
     /// [`saturating_diff`](Self::saturating_diff) equal to what the buffer actually holds. Defaults to
     /// `0` for estimators that never observe eviction (the Entry, whose store does not overflow, and
     /// test mocks). Value returned on each call must be equal or greater to a previous call.
@@ -153,7 +154,7 @@ pub struct SimpleSurbFlowEstimator {
     pub produced: u64,
     /// Number of consumed SURBs.
     pub consumed: u64,
-    /// Number of SURBs evicted from the buffer on overflow.
+    /// Number of SURBs that left the buffer unused (evicted on overflow, or discarded at pop time as unusable).
     pub evicted: u64,
     /// Number of SURBs counted as consumed for packets that then found none, and given back.
     pub refunded: u64,
@@ -196,7 +197,8 @@ pub struct AtomicSurbFlowEstimator {
     pub consumed: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Number of produced or received SURBs.
     pub produced: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// Number of received SURBs the buffer evicted on overflow.
+    /// Number of received SURBs that left the buffer unused (evicted on overflow, or discarded at pop time as
+    /// unusable).
     pub evicted: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Number of SURBs counted as consumed for packets that then found none, and given back.
     pub refunded: std::sync::Arc<std::sync::atomic::AtomicU64>,

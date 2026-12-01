@@ -423,18 +423,14 @@ fn has_announced_surb_target(balancer: &BalancerStateValues) -> bool {
 /// * **Something to report faster about**: the forward path is losing frames or they stall (below), or a relayer set
 ///   aside cost this Session SURBs within its window (`set_aside_due`: the Session names at least one relayer in its
 ///   set-aside notices, which it does for 45 s after the relayer first cost it a SURB in its current set-aside). The
-///   second is not about the forward path: the notice (`KeepAliveFlag::SettingRelayersAside`) has to reach the Entry
-///   before its own verdict on the relayer, which the normal period would often miss, and at the degraded period it
-///   takes every second slot of the stream, a notice every 2 s. Per Session and bounded in time, so a node that holds
-///   set-aside peers its Sessions have nothing to do with reports at the normal period, and a relayer taken back inside
-///   the Exit's hold stops it at the next slot (one given up is named to the end of its window, also when it answers
-///   again, and also with a hold of zero). Reporting faster is the only thing it changes, so the other three conditions
-///   bound it as for a loss. *The forward path is losing frames, or they stall.* The Exit's echo replies are what
-///   corroborate a dead relayer's overdue races. While frames do not reassemble, no reply goes out, and the Entry's
-///   only remaining evidence is this report. Without loss there is nothing to report faster about. A loss is known only
-///   once a frame times out, so frames that stalled for [`SURB_DEGRADED_STALL`] count as well (`recently_stalled`,
-///   which the driver holds for [`SURB_DEGRADED_HOLD`] like a loss): that is the same dark forward path, seconds before
-///   its first frame times out.
+///   notice (`KeepAliveFlag::SettingRelayersAside`) has to reach the Entry before its own verdict on the relayer, which
+///   the normal period would often miss, and at the degraded period it takes every second slot. Per Session and bounded
+///   in time; a relayer taken back inside the Exit's hold stops it at the next slot (one given up is named to the end
+///   of its window, also when it answers again, and also with a hold of zero). Reporting faster is the only thing it
+///   changes, so the other three conditions bound it as for a loss. *The forward path is losing frames, or they stall.*
+///   The Exit's echo replies corroborate a dead relayer's overdue races; while frames do not reassemble none goes out,
+///   and this report is the Entry's only evidence. A loss is known only once a frame times out, so frames that stalled
+///   for [`SURB_DEGRADED_STALL`] count as well (`recently_stalled`, held for [`SURB_DEGRADED_HOLD`] like a loss).
 /// * **The Entry reads the reports.** As [`PixFillControl::admit`] decides anyway, but also here: a report to an Entry
 ///   with no balancer spends a SURB to say nothing, and reporting one per second to it would do so fifteen times as
 ///   often.
@@ -2600,10 +2596,8 @@ impl SessionSlot {
 /// has already absorbed a count made while it was empty (see
 /// [`SurbFlowEstimator::estimate_surbs_refunded`]).
 ///
-/// The same handle carries the other half of the store's side of the level: SURBs the pop discards
-/// because their first relayer is no longer payable leave the store unannounced, and are booked as
-/// `evicted` like the ones an insert evicts, so the level the Exit reports does not stay above what it
-/// holds.
+/// The handle also books the SURBs a pop discards (first relayer no longer payable) as `evicted`, like insert
+/// evictions, so the level the Exit reports does not stay above what the store holds.
 fn count_return_packet_surb(estimator: &AtomicSurbFlowEstimator, mut data: ApplicationDataOut) -> ApplicationDataOut {
     estimator.consumed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     data.surb_refund = SurbRefund::to(estimator.refunded.clone()).and_book_evictions_to(estimator.evicted.clone());
@@ -8344,7 +8338,7 @@ where
         );
 
         // Resolved per call: the admission seam is set once by the composition root, possibly after this Session
-        // starts. What it answers is this Session's own, never the node's.
+        // starts.
         let set_aside: utils::SetAsideSource = {
             let admission = self.surb_admission.clone();
             let capable = admission.clone();
@@ -8404,11 +8398,9 @@ where
                 .insert(SessionHandles::SurbNotifyDelay, notify_delay);
         }
 
-        // No notification period means nothing to make faster, and `degraded_period` is already `None` in that
-        // case: the driver needs a period to speed up to. A signal of frame loss is optional: a Session without
-        // frames to lose (no loss signal) still gets the driver, with a fresh signal that never records, because a
-        // relayer set aside with its SURBs on it speeds its reports up whatever its forward path does, and the driver
-        // is the one place that switches the cadence.
+        // No notification period means nothing to make faster (`degraded_period` is `None` then). A Session without
+        // frames to lose still gets the driver, with a signal that never records: a set-aside relayer speeds
+        // its reports up whatever its forward path does.
         if let Some(degraded_period) = degraded_period {
             let loss_signal = loss_signal.unwrap_or_else(|| Arc::new(FrameLossSignal::new()));
             let set_aside = set_aside.clone();
@@ -9525,10 +9517,9 @@ where
             .is_some()
     }
 
-    /// Books `count` SURBs the counterparty-facing store dropped on its own, for a reason the Session did not see
-    /// (their first return relayer was set aside), as evicted in the level estimate of the Exit-side Session
-    /// `session`, so the level it reports falls by what is gone. `false` if there is no such Session, or it is not
-    /// one that replies through SURBs.
+    /// Books `count` SURBs the store dropped for a set-aside first return relayer as evicted in the level estimate of
+    /// the Exit-side Session `session`, so the level it reports falls by what is gone. `false` if there is no such
+    /// Session, or it does not reply through SURBs.
     pub fn book_evicted_surbs(&self, session: &SessionId, count: u64) -> bool {
         self.sessions
             .get(session)
@@ -13709,10 +13700,8 @@ mod tests {
         admission.retired(pseudonym)
     }
 
-    /// The SURBs the store discards while resolution looks for a return packet's SURB leave the Exit's
-    /// store without any packet reporting them. Resolution books them through the packet's handle, as
-    /// evicted in the estimator that counted the packet, so that the level the Exit reports follows the
-    /// store; and a packet that then starves still gives its own SURB back.
+    /// SURBs the store discards while resolution looks for a return packet's SURB are booked through its handle as
+    /// evicted in the estimator that counted it; a packet that then starves still gives its own SURB back.
     #[test]
     fn a_counted_return_packet_should_book_the_surbs_discarded_for_it_as_evicted() -> anyhow::Result<()> {
         use crate::balancer::SurbFlowEstimator;
@@ -15178,8 +15167,8 @@ mod tests {
     /// Only a Session with frames to lose gets a loss signal; every Session with a degraded period gets the driver.
     ///
     /// A raw Session (no `Capability::Segmentation`) has no frames, and its socket never takes a signal, so
-    /// one would be recorded into by nothing. Its driver reads a signal nothing records into, and only
-    /// follows what the store says it discarded of this Session for a set-aside relayer.
+    /// one would be recorded into by nothing. Its driver follows only what the store says it discarded for a set-aside
+    /// relayer.
     #[rstest]
     #[case::raw(Capabilities::empty(), false)]
     #[case::raw_without_rate_control(Capability::NoRateControl.into(), false)]
@@ -15260,10 +15249,9 @@ mod tests {
     /// * a relayer first named 41 s ago: degraded for the 4 s the window has left, then back;
     /// * a stock at the keep-alive reserve: never degraded, whatever is named.
     ///
-    /// A raw Session, which has no loss signal at all: what the store says is the only thing that can switch the
-    /// cadence here. The driver's poll, the rate limiter's chunk and the notice spacing run on the real clock (the
-    /// pure schedule is tested with explicit instants in `utils`), so the budgets here are the 1 s the design promises
-    /// plus 2 s of scheduler slack, and the degraded flag is sampled every 50 ms against a window of 4 s.
+    /// A raw Session has no loss signal, so what the store says is the only thing that can switch the cadence. The
+    /// driver's poll, the rate limiter and the notice spacing run on the real clock, so the budgets are the
+    /// promised 1 s plus 2 s of slack, and the degraded flag is sampled every 50 ms against a window of 4 s.
     #[test_log::test(tokio::test)]
     async fn an_exit_session_names_its_own_set_aside_relayers_for_their_window_only() -> anyhow::Result<()> {
         let normal = Duration::from_secs(15);
@@ -15329,10 +15317,8 @@ mod tests {
             .records
             .lock()
             .insert(HoprPseudonym::random(), vec![named(9, Duration::ZERO)]);
-        // (That no notice goes for a relayer that is not named for this Session, or after reinstatement or past the
-        // window, is checked on the stream itself, over slots that really happen, in
-        // `the_stream_alternates_notices_and_level_reports_and_stops_at_reinstatement`: in 3 s of this test's 15 s
-        // period there would usually be no slot to look at.)
+        // (That no notice goes for another Session's relayer, after reinstatement or past the window is checked in
+        // `the_stream_alternates_notices_and_level_reports_and_stops_at_reinstatement`.)
         assert!(
             !control.is_degraded(),
             "another Session's relayer does not speed this one up"

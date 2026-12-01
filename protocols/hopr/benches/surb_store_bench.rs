@@ -1,8 +1,8 @@
-//! Cost of the SURB store's silenced-relayer handling: the one-pass `set_aside_relayer` over every ring (corroborated
-//! and not), and the per-pop check of the ring's marks.
+//! Cost of the SURB store's set-aside handling: the one-pass `set_aside_relayer` over every ring (corroborated and
+//! not), and the per-pop check of the ring's marks.
 //!
-//! SURBs are real [`HoprSurb`] values assembled from their wire layout (as the store's own test fixtures do),
-//! with two-hop return paths, spread evenly over `k` distinct first relayers, half of them carrying a PIX share.
+//! SURBs are real [`HoprSurb`] values built from their wire layout, with two-hop return paths, spread evenly over `k`
+//! first relayers, half of them carrying a PIX share.
 
 use std::{
     collections::HashSet,

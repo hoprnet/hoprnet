@@ -281,18 +281,18 @@ impl std::fmt::Debug for SetAsideSource {
 /// How long the Exit names a relayer to a Session after the relayer first cost it a SURB in its current set-aside:
 /// 45 s, one window per (Session, relayer, set-aside).
 ///
-/// It has to outlast the Entry's own verdict on the relayer, which comes 6 to 14 s after the Exit set the relayer aside
-/// when the Session is idle, and up to about 40 s in scenarios where the relayer stalls rather than dies. Under load
-/// the verdict often comes first; the Entry then waits for the notice (`notice_wait`). Nothing restarts it while
-/// the relayer stays set aside, the refusal of a probation probe included. Taking the relayer back inside the Exit's
-/// hold ends it at the next slot; after the hold the Exit has given the relayer up, and it names it to the end of the
-/// window also when the relayer answers again (and also with a hold of zero). While it runs the Session reports at the
-/// degraded period, so a window costs at most 45 keep-alives.
+/// It has to outlast the Entry's own verdict on the relayer (up to about 40 s when the relayer stalls rather than
+/// dies); a verdict that comes first waits for the notice (`notice_wait`). Nothing restarts it while the relayer stays
+/// set aside, the refusal of a probation probe included. Taking the relayer back inside the Exit's hold ends it at the
+/// next slot; after the hold the Exit has given the relayer up, and it names it to the end of the window also when the
+/// relayer answers again (and also with a hold of zero). While it runs the Session reports at the degraded period, so a
+/// window costs at most 45 keep-alives.
 pub(crate) const SET_ASIDE_NOTICE_WINDOW: Duration = Duration::from_secs(45);
 
 /// The least time between two set-aside notices of one Session: 2 s. The slots in between carry level reports, so the
-/// two alternate at the degraded period of 1 s. A degraded period above 2 s leaves gaps between notices longer than
-/// the 5 s an Entry that reads notices believes one for, and such an Entry then sees the streak end early.
+/// two alternate at the degraded period of 1 s. With a notice every other slot a relayer is named every two periods
+/// (every four with three or four relayers due), so the gaps exceed the 5 s an Entry that reads notices believes a
+/// notice for above a degraded period of 2.5 s (1.25 s with three or four relayers).
 pub const SET_ASIDE_NOTICE_SPACING: Duration = Duration::from_secs(2);
 
 /// The relayers of `relayers` still inside their window at `now`, oldest-named first.
@@ -305,19 +305,17 @@ pub(crate) fn set_aside_due_at(mut relayers: Vec<SetAsideRelayer>, now: Instant)
 /// When a Session's stream sends a set-aside notice instead of a level report, and which relayers it names.
 ///
 /// A notice takes a slot of the stream, and never two in a row: the slot after a notice that was sent is a level
-/// report, whatever the slot period. A stream whose period is the normal one (15 s) or more, or the idle backoff, would
-/// otherwise send nothing but notices for as long as a relayer is due (45 s), and the Entry would get no level report
-/// meanwhile. At the degraded period of 1 s that rule is an alternation, a notice every 2 s.
+/// report, whatever the slot period, so that the Entry still gets level reports while a relayer is due (45 s). At the
+/// degraded period of 1 s that rule is an alternation, a notice every 2 s.
 ///
 /// The schedule moves only when a message was really sent ([`notice_sent`](Self::notice_sent),
-/// [`report_sent`](Self::report_sent)): a slot the admission predicate drops leaves it as it was, so a dropped notice
-/// does not delay the next one.
+/// [`report_sent`](Self::report_sent)): a slot the admission predicate drops leaves it as it was.
 ///
-/// Each notice names two relayers, and the Entry believes a notice for `SET_ASIDE_REPORT_FRESHNESS` (5 s) only. With
-/// one to four relayers due every one is named at least every 4 s, without a gap (two relayers: every 2 s). With more,
-/// the rotation names each of them less often than that (five relayers: every 4 to 6 s, six: every 6 s), and the Entry
-/// then treats the unnamed ones as unnamed: it waits for a notice or bumps, as it would without notices. That is
-/// accepted: a Session with five relayers set aside at once is not the case the notice is for.
+/// Each notice names two relayers, rotating through those due, and the Entry believes a notice for
+/// `SET_ASIDE_REPORT_FRESHNESS` (5 s) only. With one to four relayers due every one is named at least every 4 s; with
+/// more, each is named less often and the Entry may see a relayer's streak end between its notices (it then waits for a
+/// notice or bumps, as without notices). That is accepted: five relayers set aside at once is not the case the notice
+/// is for.
 #[derive(Debug, Default)]
 pub(crate) struct NoticeSchedule {
     last: Option<Instant>,
@@ -493,8 +491,8 @@ where
                 // SURBs and counts a wiped generation as gone, so it needs no clamp of its own.
                 SurbNotificationMode::Level { estimator, set_aside } => {
                     let now = Instant::now();
-                    // A notice takes the slot of a report, and spends a SURB like it. It counts as sent only if
-                    // `admit` lets it through (see the filter below); a slot it drops leaves the schedule as it was.
+                    // A notice takes the slot of a report and counts as sent only if `admit` lets it through (see the
+                    // filter below).
                     match schedule.lock().notice_at(&set_aside_due_at(set_aside.get(), now), now) {
                         Some((first, second)) => (
                             HoprStartProtocol::KeepAlive(KeepAliveMessage::set_aside_notice(session_id, first, second)),
@@ -1207,8 +1205,7 @@ mod tests {
     }
 
     /// A notice never takes two slots in a row, whatever the slot period: at the normal 15 s period, and past 2 s
-    /// generally, notices and level reports alternate, so a Session at the keep-alive reserve (which the driver does
-    /// not degrade) keeps its level reports for the whole window.
+    /// generally, notices and level reports alternate.
     #[test]
     fn a_notice_never_takes_two_slots_in_a_row_at_any_period() {
         let at = Instant::now();

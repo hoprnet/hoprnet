@@ -1,30 +1,19 @@
-//! Judges which next hops have stopped answering the packets this node sends them.
-//!
-//! A node that replies through SURBs learns that a return relayer is dead only from the lack of
-//! its acknowledgments. The per-peer counters are swapped to zero by every flush and carry no
-//! time, so this judge is fed their cumulative totals once per tick and keeps its own short
-//! history. It is pure: no I/O, no clock of its own, and time comes in as an `Instant`.
-//!
-//! The signal is "the peer answered", not "the packet was acknowledged": the counter that feeds
-//! the totals counts acknowledgments as they are received, before any verification, so random
-//! acknowledgments and those for unknown challenges count as well. A peer that answers with
-//! garbage is therefore not silent, which is what a judge of liveness wants.
+//! Judges which next hops have stopped answering the packets this node sends them. It is fed the cumulative per-peer
+//! totals of the protocol counters once per tick and is pure (no I/O, no clock; time comes in as an [`Instant`]). An
+//! answer is an acknowledgment as the counters count it, on receipt and before verification, so a peer that answers
+//! garbage is not silent.
 //!
 //! # Rule
 //!
-//! A peer's *gap* is the stretch during which a packet sent to it is waiting for an answer. After
-//! every observed answer, and after every restart (first sight, blind tick, late tick), the gap is
-//! *unarmed* and the sent total at that tick is recorded. It *arms* at the first tick at which the
-//! peer's sent total exceeds the recorded one; time before that is idle time and counts for nothing:
-//! an unarmed gap charges nothing and emits nothing. Answers are seen at tick resolution.
+//! A peer's *gap* is the stretch during which a packet sent to it waits for an answer. After every observed answer and
+//! every restart (first sight, blind tick, late tick) the gap is *unarmed* and the sent total is recorded; it *arms* at
+//! the first tick at which the sent total exceeds the recorded one, so a gap starts at the first unanswered packet.
+//! Idle time before that charges nothing and emits nothing. Answers are seen at tick resolution.
 //!
-//! Only *corroborated* time counts: at every ordinary tick after the arming tick, the interval since
-//! the previous tick is added to the peer's `charged` time of the gap if another peer is *fresh* at
-//! that tick, that is, had an answer observed at most `ack_grace` + `tick` / 2 ago (the half tick
-//! keeps timer jitter from turning a healthy peer stale). Time during which nobody could vouch for
-//! the network, such as the staggered end of an uplink outage, is not charged. `wall` is the time
-//! since the arming tick. With `silence_after` = T, `ack_grace` = G and `min_unacked` = N, a peer is
-//! judged silent at a tick when all of these hold:
+//! Only *corroborated* time counts: at every ordinary tick after the arming tick, the interval since the previous tick
+//! is added to the gap's `charged` time if another peer is *fresh*, that is, had an answer observed at most `ack_grace`
+//! plus `tick` / 2 ago (the half tick absorbs timer jitter). `wall` is the time since the arming tick. With
+//! `silence_after` = T, `ack_grace` = G and `min_unacked` = N, a peer is judged silent at a tick when all hold:
 //!
 //! 1. its gap is armed and its charged time is at least T;
 //! 2. the gap is *loaded*: at least N packets were sent to it in the gap, at least G before now (`sent_in_gap`), and
@@ -32,95 +21,56 @@
 //!    plus T / 2 (the first such tick is `late_send`), and that tick is at least G before now;
 //! 3. another peer is fresh now.
 //!
-//! This is exactly the condition of a `AckSilenceEvent::GapCrossed` at T, and at T equal to one of
-//! `GAP_THRESHOLDS` the two are emitted at the same tick; `GapEnded` uses the same notion of a loaded gap. The
-//! load N is counted in the gap and not in a window of the last T, because a gap starts at the first unanswered
-//! packet: a window would ask a peer that gets few packets to be sent more than it is.
+//! N is counted in the gap, not in a window of the last T, so a peer that gets few packets is not asked to be sent
+//! more than it is. The load must also be spread, because the acks of an isolated burst can be lost, late
+//! (hoprnet#8484) or the burst dropped locally after being counted. With sustained traffic the verdict comes T after
+//! arming only when T / 2 plus G is at most T; a larger grace delays it. Not excluded: a healthy peer whose acks lag
+//! beyond T behind a burst followed by one more packet in the second half of the gap; its verdict stands until the
+//! acks arrive.
 //!
-//! The load alone is not enough, it must be spread. An isolated burst, with nothing sent after it, is not evidence
-//! of a dead peer: acknowledgments travel batched, so one lost datagram erases the acks of a whole burst, a cold
-//! burst can be acknowledged late (hoprnet#8484), and a burst can be dropped locally after being counted as sent.
-//! Judging it would cost a healthy relayer all its SURBs. A peer that is sent packets *while* the silence lasts, in
-//! the second half of the gap at the latest, and still does not answer, is another matter. With sustained traffic
-//! (any rate) `late_send` is the arming tick plus T / 2 and the gap is loaded G later, so the verdict comes at T
-//! after arming as before whenever T / 2 + G <= T. What this does not exclude is a healthy peer whose acks lag
-//! beyond T behind a burst that is followed by one more packet in the second half of the gap: its verdict stands until
-//! the acks arrive.
+//! When no peer has had an answer observed for T (a pause, an uplink outage, an idle node) the node is *blind*: nobody
+//! is judged, every gap restarts and every standing verdict *lapses* ([`LapseReason::Blind`]); this says nothing about
+//! the peer, which is judged again after T of corroborated silence (the verdict is then *censored*). A verdict lifts at
+//! the first tick that sees a new answer from the peer.
 //!
-//! The third condition says that this node is running, its uplink carries traffic and the network
-//! is delivering *now*. The charging rule extends it to the whole gap.
-//!
-//! When no peer at all has had an answer observed for T (a pause of this node, an outage of its
-//! uplink, an idle node) the node is *blind*: nobody is judged, every gap restarts at that tick, and
-//! every standing verdict *lapses* (`AckSilenceEvent::VerdictLapsed` with `LapseReason::Blind`), since
-//! what it was based on can no longer be told. Blindness says nothing about the peer. The first blind tick of a stretch
-//! emits `AckSilenceEvent::WentBlind` (if the node has heard anybody before) and the first tick that hears somebody
-//! again emits `AckSilenceEvent::SeesAgain`. A peer that stays silent after the outage ends is judged again
-//! after T of corroborated silence, and the verdict is *censored*.
-//!
-//! A verdict lifts at the first tick that sees a new answer from the peer.
+//! [`AckSilenceEvent::GapCrossed`] and [`AckSilenceEvent::GapEnded`] report how long healthy relayers stay quiet, so T
+//! can be set from data.
 //!
 //! # Late ticks
 //!
-//! A starved task produces one long interval between two ticks. When a tick arrives more than
-//! `LATE_TICK_FACTOR` times the configured `tick` after the previous one, nothing was observed
-//! during the stall, so that tick only ingests the totals as a fresh baseline for every peer (gaps
-//! restart), emits `AckSilenceEvent::TickLate` and judges nothing. Standing verdicts are left
-//! alone unless an answer is seen.
-//!
-//! # Calibration events
-//!
-//! An armed gap is *loaded* while at least N packets were sent in it (since the restart) at least G
-//! before now. For every fixed threshold in `GAP_THRESHOLDS` that a loaded gap reaches,
-//! `AckSilenceEvent::GapCrossed` is emitted once per gap, when its charged time reaches the
-//! threshold (under the third condition, independently of T). A loaded gap of at least `GAP_ENDED_MIN` charged time
-//! that ends with an answer emits `AckSilenceEvent::GapEnded`. These exist to measure how long healthy relayers
-//! really stay quiet, so T can be set from data.
-//!
-//! The events carry the charged time as `gap` (or the threshold it reached) and the wall-clock time
-//! of the gap as `wall`, and the age of the last answer seen from the peer as `last_ack_age`
-//! (`None` if it never answered since it was tracked), which shows idle spells. A verdict and the
-//! gap events carry a `censored` flag: the gap began at a restart (first sight, blind tick or late
-//! tick) rather than at an observed answer, so its true length may be longer than reported.
+//! A tick more than [`LATE_TICK_FACTOR`] times `tick` after the previous one observed nothing in between: it only
+//! re-baselines the totals (gaps restart), emits [`AckSilenceEvent::TickLate`] and judges nothing; standing verdicts
+//! stay, and lift if the peer answered.
 //!
 //! # Witnesses
 //!
 //! The node sets a relayer aside only where another first return relayer of the same stock is answering (see
-//! `super::set_aside`), and who counts as answering is decided here (`AckSilenceJudge::witnesses`): a peer that is
+//! [`super::set_aside`]). Who counts as answering is decided here ([`AckSilenceJudge::witnesses`]): a peer that is
 //! fresh at the last tick and has not come out of a silence in the last `2 * silence_after`. A peer comes out of a
 //! silence when an answer ends a stretch of at least `silence_after` in which packets were sent to it and none
-//! acknowledged; the stretch is followed from the first unanswered packet on, through blind and late ticks (which
-//! restart the gaps), and needs neither a verdict nor `min_unacked` packets. So the first peers to answer after a
-//! common outage vouch for nobody until the others have had time to follow. A peer that was merely idle has no stretch
-//! to end and counts as soon as it is fresh.
+//! acknowledged; the stretch is followed from the first unanswered packet, through blind and late ticks, and needs
+//! neither a verdict nor `min_unacked` packets. So the first peers to answer after a common outage vouch for nobody
+//! until the others have had time to follow. A peer that was merely idle counts as soon as it is fresh.
 //!
-//! The same test decides when a relayer that was set aside is spent into again: it is taken back when it is a witness
-//! again. A first answer after a silence says only that the relayer delivered something sent that long ago (answers
-//! that were in flight during the silence), so the rule waits out `2 * silence_after` after the last answer that
-//! ended a silence. The limit: it waits out the answers that were in flight, it does not measure how old an answer is.
-//! The judge sees no age in the totals (every packet lost for good leaves the acknowledged total behind the sent one
-//! for ever), and a link that delays every datagram by a steady time gives answers without a gap, which it cannot tell
-//! from a healthy one; such a relayer is not judged silent in the first place, and if it was before the delay became
-//! steady it is taken back by this rule while its answers are still late.
+//! The same test decides when a set-aside relayer is taken back. A first answer after a silence only says that the
+//! relayer delivered something sent long ago, so the rule waits out `2 * silence_after` after the last answer that
+//! ended a silence. It does not measure how old an answer is: a link that delays every datagram by a steady time gives
+//! answers without a gap, which the judge cannot tell from a healthy one, so such a relayer is taken back while its
+//! answers are still late.
 //!
-//! A relayer that was sent nothing during an outage has no packet waiting, nothing late to acknowledge, and is a
-//! witness at its first answer. This is harmless on the assumption that every neighbour is sent probe traffic that
-//! counts in the judge's totals (a ping to a neighbour is acknowledged and counted, as the test of `3cf78dc4e0` pins),
-//! so that within an outage of a few seconds each first relayer has packets outstanding.
+//! A relayer that was sent nothing during an outage has no packet waiting and is a witness at its first answer. This is
+//! harmless if every neighbour is sent probe traffic that counts in the totals, so that within an outage of a few
+//! seconds each first relayer has packets outstanding.
 //!
-//! The limit of this guard: silences that begin more than about `silence_after` minus the fresh window apart are not
-//! a common outage for it. The earlier relayer is judged while the later ones still answer, and is set aside.
+//! Limit: silences that begin more than about `silence_after` minus the fresh window apart are not a common outage for
+//! this guard: the earlier relayer is judged while the later ones still answer, and is set aside.
 //!
 //! # Memory
 //!
-//! Per peer the judge keeps the samples of the last G plus the newest older one, that is
-//! `G / tick + 2` entries at a regular tick, and a few scalars (the two instants of the witness rule among them;
-//! the one of a dropped peer is carried in a map bounded with its dropped totals). A peer whose totals have not
-//! changed for `IDLE_RETENTION_FLOOR` (or three times T, if longer) is dropped, verdict and all
-//! (`LapseReason::IdleDrop`), unless it is *retained* (`AckSilenceJudge::retain_peers`); only its last
-//! totals are kept, so that the unchanged totals the counters keep reporting do not bring it back.
-//! A dropped peer whose totals change shows up afresh. Peers never seen with traffic are not
-//! tracked.
+//! Per peer: the samples of the last G and the newest older one, and a few scalars (the two instants of the witness
+//! rule among them; a dropped peer's is kept in a map bounded with its dropped totals). A peer whose totals stay
+//! unchanged for [`idle_retention`] is dropped, verdict and all ([`LapseReason::IdleDrop`]), unless it is retained
+//! ([`AckSilenceJudge::retain_peers`]); its last totals are kept so unchanged totals do not bring it back.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
@@ -134,8 +84,8 @@ use crate::config::ReturnRelayerSilenceConfig;
 /// The target of every log line of this feature, here and in [`super::set_aside`], so one filter selects it all.
 pub const LOG_TARGET: &str = "hopr_transport::protocol::ack_silence";
 
-/// How long a peer's totals may stay unchanged before the judge drops it, verdict and all: the idle floor, or
-/// three times `silence_after` if longer.
+/// How long a peer's totals may stay unchanged before it is dropped: [`IDLE_RETENTION_FLOOR`] or three times
+/// `silence_after`, if longer.
 pub fn idle_retention(cfg: &ReturnRelayerSilenceConfig) -> Duration {
     IDLE_RETENTION_FLOOR.max(cfg.silence_after.saturating_mul(3))
 }
@@ -152,12 +102,10 @@ pub const GAP_THRESHOLDS: [Duration; 5] = [
 /// Shortest loaded gap that is reported with [`AckSilenceEvent::GapEnded`] when it ends.
 pub const GAP_ENDED_MIN: Duration = Duration::from_millis(500);
 
-/// A peer whose totals stay unchanged for this long is forgotten, if three times `silence_after`
-/// does not make it longer.
+/// The idle floor of [`idle_retention`].
 pub const IDLE_RETENTION_FLOOR: Duration = Duration::from_secs(60);
 
-/// A tick that comes more than this many configured ticks after the previous one is a late tick:
-/// the time between them was not observed.
+/// A tick later than this many configured ticks after the previous one is a late tick.
 pub const LATE_TICK_FACTOR: u32 = 3;
 
 /// Why a standing verdict lapsed without an answer from the peer.
@@ -193,8 +141,7 @@ pub enum AckSilenceEvent {
         /// Time between the verdict and this answer.
         silent_for: Duration,
     },
-    /// A standing verdict was lifted without an answer: the node went blind (nobody was heard for
-    /// `silence_after`), or the peer's state was dropped as idle.
+    /// A standing verdict was lifted without an answer; see [`LapseReason`].
     VerdictLapsed {
         peer: OffchainPublicKey,
         /// Time between the verdict and its lapse.
@@ -230,8 +177,7 @@ pub enum AckSilenceEvent {
         /// Age of the last answer before this one; `None` if the peer had never been seen to answer.
         last_ack_age: Option<Duration>,
     },
-    /// Nobody was heard for `silence_after`: nobody is judged, verdicts lapse, gaps restart. Emitted
-    /// on the first blind tick of a stretch, and only after the node has heard somebody at all.
+    /// Nobody was heard for `silence_after`; emitted on the first such tick of a stretch, once somebody was heard.
     WentBlind,
     /// The first tick that hears somebody after a blind stretch.
     SeesAgain {
@@ -242,14 +188,8 @@ pub enum AckSilenceEvent {
     TickLate { interval: Duration },
 }
 
-/// Logs an event. All logging of this feature goes through here, so that its target is this
-/// module's path and can be filtered on its own.
-///
-/// `set_aside` was added to the signature together with the set-aside feature; the function has no caller outside
-/// this crate.
-///
-/// The message starts with `ack silence (shadow):` while the detector only observes (`set_aside` off) and with
-/// `ack silence:` when it acts, the rest being the same.
+/// Logs an event under this module's target. The message starts with `ack silence (shadow):` while the detector only
+/// observes (`set_aside` off), else with `ack silence:`.
 pub fn log_event(event: &AckSilenceEvent, set_aside: bool) {
     let prefix = if set_aside {
         "ack silence"
@@ -340,8 +280,7 @@ struct Sample {
 
 #[derive(Debug)]
 struct PeerState {
-    /// Sent totals, oldest first: the samples of the last `ack_grace` and the newest one before, which is
-    /// what the packets of a gap at least `ack_grace` old are counted against.
+    /// Sent totals, oldest first: the samples of the last `ack_grace` and the newest one before.
     history: VecDeque<Sample>,
     last_totals: (u64, u64),
     /// Last tick at which a total changed.
@@ -350,28 +289,24 @@ struct PeerState {
     last_ack: Option<Instant>,
     /// Whether an answer was seen at the current tick.
     acked_now: bool,
-    /// Whether a packet sent since the restart is waiting for an answer. Only an armed gap charges
-    /// time or emits anything.
+    /// Whether a packet sent since the restart is waiting for an answer; only an armed gap charges or emits.
     armed: bool,
     /// The tick at which the gap armed (before that, the tick of the restart).
     gap_start: Instant,
     /// The sent total at the restart.
     gap_start_sent: u64,
-    /// The time of the gap that another peer could vouch for: the sum of the intervals ending at
-    /// ticks at which some other peer was fresh.
+    /// The time of the gap that another peer could vouch for.
     charged: Duration,
     /// The gap began at a restart, not at an observed answer.
     gap_censored: bool,
     /// How many of [`GAP_THRESHOLDS`] were reported for this gap.
     thresholds_crossed: usize,
-    /// The first tick at or after `gap_start + silence_after / 2` at which the peer's sent total rose: proof that
-    /// sending went on into the second half of the gap. Without it the gap is not loaded, however many packets it
-    /// holds (see the module doc).
+    /// The first tick at or after `gap_start + silence_after / 2` at which the sent total rose (see the module doc).
     late_send: Option<Instant>,
     silent_since: Option<Instant>,
-    /// Since when packets sent to the peer have gone unacknowledged: the tick at which the total rose with nothing
-    /// waiting, cleared by every answer. Unlike the gap it is not restarted by a blind or late tick, nor does it need
-    /// `min_unacked` packets or a verdict: it is what tells that an answer ends a silence.
+    /// Since when packets sent to the peer have gone unacknowledged: set when the total rises with nothing waiting,
+    /// cleared by every answer. Unlike the gap it survives blind and late ticks and needs neither `min_unacked`
+    /// packets nor a verdict: it is what tells that an answer ends a silence.
     unacked_since: Option<Instant>,
     /// When an answer last ended a silence of at least `silence_after` (see `unacked_since`).
     out_of_silence: Option<Instant>,
@@ -420,10 +355,8 @@ impl PeerState {
             .map_or(0, |sent| sent.saturating_sub(self.gap_start_sent))
     }
 
-    /// The packets waiting in the gap if it is *loaded* at `now`, else `None`: at least `min` packets sent in it at
-    /// least `ack_grace` ago, and sending observed in its second half (`late_send`), also at least `ack_grace` ago.
-    ///
-    /// The one notion of a loaded gap that `GapCrossed`, `GapEnded` and the verdict share.
+    /// The packets waiting in the gap if it is *loaded* at `now`, else `None`: at least `min` sent, and `late_send`
+    /// reached, both at least `ack_grace` ago. The one notion of a loaded gap that events and verdict share.
     fn loaded(&self, now: Instant, ack_grace: Duration, min: u64) -> Option<u64> {
         let sent_in_gap = self.sent_in_gap(now, ack_grace);
         let late_send_is_old_enough = self
@@ -459,10 +392,7 @@ pub struct AckSilenceJudge {
     cfg: ReturnRelayerSilenceConfig,
     idle_retention: Duration,
     peers: HashMap<OffchainPublicKey, PeerState>,
-    /// The totals of peers dropped as idle, so that unchanged totals do not bring them back.
-    ///
-    /// The registry the totals come from holds every peer ever seen, and so does this map at most:
-    /// it is no new order of growth, and it holds two integers per peer, not a history.
+    /// The totals of peers dropped as idle, so that unchanged totals do not bring them back: two integers per peer.
     dropped: HashMap<OffchainPublicKey, (u64, u64)>,
     /// The instant of the previous tick.
     last_tick: Option<Instant>,
@@ -478,8 +408,8 @@ pub struct AckSilenceJudge {
 }
 
 impl AckSilenceJudge {
-    /// Creates a judge with the given thresholds; `cfg.enabled` is the caller's business, `cfg.tick`
-    /// is the interval the caller feeds ticks at, against which late ticks are recognised.
+    /// Creates a judge; `cfg.tick` is the interval ticks are fed at, against which late ticks are recognised.
+    /// `cfg.enabled` is the caller's business: the judge never reads it.
     pub fn new(cfg: ReturnRelayerSilenceConfig) -> Self {
         Self {
             idle_retention: idle_retention(&cfg),
@@ -494,18 +424,13 @@ impl AckSilenceJudge {
         }
     }
 
-    /// Sets the peers that are not dropped as idle, whatever their totals do; replaces the previous set.
-    ///
-    /// For the peers the node has set aside: a dropped peer is tracked afresh when its totals change, and an
-    /// acknowledgment already in the totals at that first sight counts for nothing, so an answer arriving in
-    /// the same tick as the packet it answers would go unseen. A retained peer is tracked all along and
-    /// every answer is seen at the tick it arrives.
+    /// Sets the peers that are not dropped as idle, replacing the previous set; for the peers the node has set aside,
+    /// so that an answer in the same tick as their first packet is seen.
     pub fn retain_peers(&mut self, peers: impl IntoIterator<Item = OffchainPublicKey>) {
         self.retained = peers.into_iter().collect();
     }
 
-    /// Forgets the peer, verdict included, without an event. Its totals are remembered so that unchanged
-    /// ones do not bring it back; it is tracked afresh, and judged afresh, when they change.
+    /// Forgets the peer, verdict included, without an event; it is tracked afresh when its totals change.
     pub fn forget(&mut self, peer: &OffchainPublicKey) {
         if let Some(state) = self.peers.remove(peer) {
             self.dropped.insert(*peer, state.last_totals);
@@ -526,8 +451,7 @@ impl AckSilenceJudge {
         self.peers.get(peer).map(|s| s.charged)
     }
 
-    /// Whether an answer from the peer was seen at the tick just observed (its acknowledged total rose),
-    /// whether or not a verdict stands on it, on a late tick as well.
+    /// Whether an answer from the peer was seen at the tick just observed, on a late tick as well.
     pub fn answered_now(&self, peer: &OffchainPublicKey) -> bool {
         self.peers.get(peer).is_some_and(|s| s.acked_now)
     }
@@ -537,9 +461,8 @@ impl AckSilenceJudge {
         self.cfg.ack_grace + self.cfg.tick / 2
     }
 
-    /// The peers that are fresh at the tick last observed: an answer seen at that tick, or at most `ack_grace` plus
-    /// half a tick before it. The notion the judge's own corroboration uses (see the module doc), at the same
-    /// instant; empty before the first tick and at a tick that was blind (nobody is fresh then).
+    /// The peers that are fresh at the tick last observed: an answer seen then, or at most `ack_grace` plus half a tick
+    /// before it (the notion of corroboration in the module doc). Empty before the first tick and at a blind tick.
     pub fn fresh_peers(&self) -> impl Iterator<Item = &OffchainPublicKey> {
         let (now, window) = (self.last_tick, self.fresh_window());
         self.peers
@@ -549,15 +472,10 @@ impl AckSilenceJudge {
     }
 
     /// The peers whose answers can vouch for a stock of SURBs when another relayer of it is set aside: the
-    /// [fresh](Self::fresh_peers) ones that have not come out of a silence lately. A peer is *out of a silence* when
-    /// an answer ended a stretch of at least `silence_after` with packets sent to it and none acknowledged (a verdict
-    /// is not needed, nor `min_unacked` packets), and stays out for `2 * silence_after`. This keeps the first peers to
-    /// answer after a common outage (whose verdicts lapsed while the node was blind, or never came) from getting the
-    /// ones that have not answered yet purged. A peer that was merely idle (nothing sent to it, so no stretch to end)
-    /// counts as soon as it is fresh.
-    ///
-    /// The limit: silences that begin more than about `silence_after` minus the fresh window apart are not a common
-    /// outage for this guard. The earlier relayer is judged while the later ones still answer, and is set aside.
+    /// [fresh](Self::fresh_peers) ones that have not come out of a silence in the last `2 * silence_after`, that is,
+    /// whose answer did not end a stretch of at least `silence_after` with packets sent and none acknowledged (a
+    /// verdict and `min_unacked` are not needed). A peer that was merely idle counts as soon as it is fresh. See
+    /// the module doc, "Witnesses".
     pub fn witnesses(&self) -> impl Iterator<Item = &OffchainPublicKey> {
         let (now, quiet) = (self.last_tick, self.cfg.silence_after.saturating_mul(2));
         self.fresh_peers().filter(move |peer| {
@@ -590,11 +508,8 @@ impl AckSilenceJudge {
         self.peers.len()
     }
 
-    /// Feeds one tick with the cumulative `(peer, total_sent, total_acked)` of the peers and returns
-    /// what happened since the last one.
-    ///
-    /// A peer missing from `totals` is taken to be unchanged. The totals are expected not to decrease;
-    /// one that does is taken as the new baseline and counts as no answer.
+    /// Feeds one tick with the cumulative `(peer, total_sent, total_acked)` of the peers and returns what happened.
+    /// A peer missing from `totals` is unchanged; totals that decrease become the new baseline and count as no answer.
     pub fn observe(
         &mut self,
         now: Instant,
@@ -615,8 +530,7 @@ impl AckSilenceJudge {
         for (peer, sent, acked) in totals {
             match self.peers.entry(peer) {
                 Entry::Vacant(slot) => {
-                    // A peer that never had traffic would be created and dropped over and over,
-                    // and so would one whose unchanged totals the counters keep reporting.
+                    // Not a peer that never had traffic, nor one whose unchanged totals the counters keep reporting.
                     if (sent > 0 || acked > 0) && self.dropped.get(&peer) != Some(&(sent, acked)) {
                         self.dropped.remove(&peer);
                         let mut state = PeerState::new(now, sent, acked);
@@ -650,15 +564,12 @@ impl AckSilenceJudge {
             }
         }
 
-        // Fresh means an answer at this tick, or within the grace plus half a tick: the half tick
-        // keeps a tick that comes a little late from turning a healthy peer stale.
         let fresh_window = self.fresh_window();
         let step = interval.unwrap_or_default();
         let fresh = self.peers.values().filter(|s| s.is_fresh(now, fresh_window)).count();
 
         if late {
-            // Nothing was observed during the stall: every gap starts over, nobody is judged. An
-            // answer seen now arrived somewhere inside the stall, so its gap is censored as well.
+            // Nothing was observed during the stall: gaps restart, censored, also after an answer seen now.
             for (peer, state) in self.peers.iter_mut() {
                 if state.acked_now {
                     if let Some(since) = state.silent_since.take() {
@@ -702,8 +613,6 @@ impl AckSilenceJudge {
         }
 
         if !self.peers.values().any(|s| s.heard_within(now, cfg.silence_after)) {
-            // Nobody could be heard, so nobody can be charged for this time, and what a verdict
-            // rested on is gone.
             if self.heard_anybody && self.blind_since.is_none() {
                 self.blind_since = Some(now);
                 events.push(AckSilenceEvent::WentBlind);
@@ -728,8 +637,6 @@ impl AckSilenceJudge {
         }
 
         for (peer, state) in self.peers.iter_mut() {
-            // A gap arms at the first tick that sees a packet sent since its restart; time before
-            // that was idle, and nothing is waiting for an answer.
             if !state.armed {
                 if state.last_totals.0 <= state.gap_start_sent {
                     continue;
@@ -737,8 +644,7 @@ impl AckSilenceJudge {
                 state.armed = true;
                 state.gap_start = now;
             }
-            // Others, not this peer's own answers, corroborate, and they must be fresh. Only
-            // corroborated time is charged to the gap.
+            // Only other peers corroborate, and they must be fresh; only corroborated time is charged.
             if fresh - usize::from(state.is_fresh(now, fresh_window)) == 0 {
                 continue;
             }
@@ -765,8 +671,7 @@ impl AckSilenceJudge {
                 });
             }
 
-            // The very condition of a `GapCrossed` at `silence_after`: a loaded gap whose corroborated time has
-            // reached it. The two are emitted at the same tick.
+            // The condition of a `GapCrossed` at `silence_after`, emitted at the same tick.
             if state.silent_since.is_none()
                 && gap >= cfg.silence_after
                 && let Some(in_gap) = loaded
@@ -805,8 +710,7 @@ fn ingest(cfg: &ReturnRelayerSilenceConfig, state: &mut PeerState, now: Instant,
         // answered with it: a peer that is sent and acknowledged in the same tick is not in a silence.)
         state.unacked_since = Some(now);
     }
-    // Sending in the second half of the gap: the first tick at or after half of `silence_after` past the arming
-    // tick at which the total rose. A gap that is not armed yet has no second half.
+    // The first tick at or after the arming tick plus half of `silence_after` at which the total rose.
     if state.armed
         && state.late_send.is_none()
         && sent > state.last_totals.0
@@ -864,8 +768,8 @@ mod tests {
             self.peers[i].0
         }
 
-        /// Runs ticks up to and including `until`; each peer sends `sends[i]` per tick and has all
-        /// of them acknowledged when `acking[i]`.
+        /// Runs ticks up to and including `until`; peer `i` sends `sends[i]` per tick, all acknowledged when
+        /// `acking[i]`.
         fn run(&mut self, until: Duration, sends: &[u64], acking: &[bool]) -> Vec<(Duration, AckSilenceEvent)> {
             let mut events = Vec::new();
             while self.elapsed + TICK <= until {
@@ -940,8 +844,7 @@ mod tests {
         let events = sim.run(ms(10_000), &[10, 10], &[false, true]);
         let (a, b) = (sim.peer(0), sim.peer(1));
 
-        // Baseline at 250 ms, the gap arms at 500 ms (the first tick that sees a packet sent since)
-        // and reaches 2 s of charged time at 2500 ms.
+        // Baseline at 250 ms, the gap arms at 500 ms and reaches 2 s of charged time at 2500 ms.
         assert_eq!(
             silent_verdicts(&events),
             vec![(
@@ -966,7 +869,7 @@ mod tests {
     #[test]
     fn fewer_than_the_minimum_packets_judge_nobody() {
         let mut sim = Sim::new(2);
-        // A trickle of 8 packets in all, then none: never loaded, in the window or in the gap.
+        // A trickle of 8 packets in all, then none: never loaded.
         let mut events = sim.run(ms(2000), &[1, 10], &[false, true]);
         events.extend(sim.run(ms(20_000), &[0, 10], &[false, true]));
         assert!(silent_verdicts(&events).is_empty());
@@ -980,16 +883,15 @@ mod tests {
 
     #[test]
     fn an_unloaded_gap_that_ends_with_an_ack_emits_nothing() {
-        // A sends one packet per tick for 2 s (8 in all, fewer than 16) and then answers; its gap is
-        // armed and long enough to be reported, but never loaded.
+        // A sends one packet per tick for 2 s (8 in all) and then answers: armed and long enough to be reported, but
+        // never loaded.
         let mut sim = Sim::new(2);
         sim.run(ms(2000), &[1, 10], &[false, true]);
         sim.peers[0].2 += 1;
         let events = sim.run(ms(2250), &[0, 10], &[false, true]);
         assert!(events.is_empty(), "{events:?}");
 
-        // Control: with 3 per tick the same gap is loaded (18 sent in it, at least 500 ms old) and
-        // ends with a report of 1750 ms charged.
+        // Control: with 3 per tick the gap is loaded (18 sent, at least 500 ms old) and ends with 1750 ms charged.
         let mut sim = Sim::new(2);
         let a = sim.peer(0);
         sim.run(ms(2000), &[3, 10], &[false, true]);
@@ -1013,8 +915,8 @@ mod tests {
 
     #[test]
     fn exactly_the_minimum_packets_judge() {
-        // 2 per tick, the gap armed at 500 ms: at 2.5 s, when 2 s are charged, the packets of the ticks up to 2 s
-        // (the grace is 500 ms) are counted, 7 ticks, 14 packets; each 250 ms tick after adds 2.
+        // 2 per tick, armed at 500 ms: at 2.5 s (2 s charged) the packets up to 2 s count (grace 500 ms), 14; each
+        // 250 ms tick after adds 2.
         for (min_unacked, at) in [(14, ms(2500)), (15, ms(2750)), (16, ms(2750)), (17, ms(3000))] {
             let cfg = ReturnRelayerSilenceConfig {
                 min_unacked,
@@ -1028,11 +930,11 @@ mod tests {
         }
     }
 
-    /// A peer that gets few packets is judged on the few: the load is counted in the gap, not in a window of the
-    /// last `silence_after`, so a rate below `min_unacked / silence_after` is no shelter.
+    /// A peer that gets few packets is judged on the few: the load is counted in the gap, not in a window of the last
+    /// `silence_after`.
     #[test]
     fn a_peer_that_gets_few_packets_is_judged_when_the_gap_holds_enough() {
-        // 4 per second, 16 packets in 4 s: judged once the 16th is past the grace, not at 2 s.
+        // 4 per second: judged once the 16th packet is past the grace, not at 2 s.
         let mut sim = Sim::new(2);
         let events = sim.run(ms(8000), &[1, 10], &[false, true]);
         let verdicts = silent_verdicts(&events);
@@ -1195,11 +1097,9 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        // The baseline is taken at 250 ms and the gap arms at 500 ms. A threshold is crossed once the
-        // charged time reaches it and the gap is loaded: 16 packets were sent since the baseline, at least 500 ms
-        // ago, and sending went on in the second half of the gap: `late_send` is 1500 ms (the arming tick plus
-        // T / 2 = 1 s), so the gap is loaded from 2000 ms. The 1 s threshold, reached by the charged time at
-        // 1500 ms, is crossed at 2000 ms; the others are later than that already.
+        // Baseline at 250 ms, armed at 500 ms. A threshold is crossed once the charged time reaches it and the gap is
+        // loaded: `late_send` is 1500 ms (the arming tick plus T / 2 = 1 s), so the gap is loaded from 2000 ms. The 1 s
+        // threshold (charged time reached at 1500 ms) is crossed at 2000 ms; the others are later anyway.
         assert_eq!(
             crossed,
             vec![
@@ -1271,8 +1171,7 @@ mod tests {
         assert_eq!(sim.judge.tracked_peers(), 1);
         assert!(!sim.judge.is_silent(&sim.peer(0)));
 
-        // The totals of the dropped peer stay unchanged, and the counters keep reporting them:
-        // it must not come back.
+        // Its totals stay unchanged and the counters keep reporting them: it must not come back.
         for until in [60_500, 61_000, 90_000, 200_000] {
             sim.run(ms(until), &[0, 10], &[false, true]);
             assert_eq!(sim.judge.tracked_peers(), 1, "re-inserted by {until} ms");
@@ -1352,8 +1251,8 @@ mod tests {
     fn the_onset_of_an_uplink_outage_judges_nobody() {
         let mut sim = Sim::new(2);
         let (a, b) = (sim.peer(0), sim.peer(1));
-        // 10 packets per tick to each. B's last ack is seen at 9.75 s and A's at 10 s, then the
-        // uplink drops: sends keep being counted, nothing is heard.
+        // 10 per tick to each. B's last ack is seen at 9.75 s and A's at 10 s, then the uplink drops: sends are
+        // counted, nothing is heard.
         let mut events = sim.run(ms(9750), &[10, 10], &[true, true]);
         events.extend(sim.run(ms(10_000), &[10, 10], &[true, false]));
         let outage = sim.run(ms(20_000), &[10, 10], &[false, false]);
@@ -1377,8 +1276,7 @@ mod tests {
         assert_eq!(silent_verdicts(&first).len(), 1);
         assert!(sim.judge.is_silent(&a));
 
-        // The uplink is down for 5 s. B was last heard at 10 s: at 12 s nobody has been heard
-        // for T and the verdict lapses, and every gap restarts.
+        // The uplink is down for 5 s: at 12 s nobody has been heard for T, the verdict lapses, every gap restarts.
         let outage = sim.run(ms(15_000), &[10, 10], &[false, false]);
         assert_eq!(
             outage
@@ -1401,8 +1299,8 @@ mod tests {
         );
         assert!(!sim.judge.is_silent(&a));
 
-        // B resumes at 15.25 s, A does not: A is judged afresh after T of corroborated silence,
-        // counted from the tick at which its restarted gap arms (15.25 s).
+        // B resumes at 15.25 s, A does not: A is judged afresh after T of corroborated silence, counted from the
+        // arming tick of its restarted gap (15.25 s).
         let after = sim.run(ms(20_000), &[10, 10], &[false, true]);
         assert_eq!(
             silent_verdicts(&after),
@@ -1474,8 +1372,8 @@ mod tests {
 
     #[test]
     fn idle_time_is_not_charged() {
-        // X's last ack is seen at 1 s; nothing is sent to X until a burst of 20 packets at 10 s;
-        // the others answer all along; X's acks for the burst are seen at 10.75 s.
+        // X's last ack is seen at 1 s; nothing is sent to X until a burst of 20 at 10 s, acked at 10.75 s; the others
+        // answer all along.
         let mut sim = Sim::new(2);
         let x = sim.peer(0);
         let mut events = sim.run(ms(1000), &[10, 10], &[true, true]);
@@ -1485,12 +1383,10 @@ mod tests {
         // Nothing so far: no verdict, no crossing, no report.
         assert!(events.is_empty(), "{events:?}");
         assert!(!sim.judge.is_silent(&x));
-        // The gap armed at 10 s; only the time since then is charged, not the 9 s of idleness before: 500 ms at
-        // 10.5 s.
+        // The gap armed at 10 s; only the time since then is charged (500 ms at 10.5 s), not the 9 s of idleness.
         assert_eq!(Some(ms(500)), sim.judge.charged(&x));
 
-        // The burst is isolated, so its gap is never loaded (nothing was sent in its second half) and the answers
-        // at 10.75 s end it without a report, whatever the idle spell before.
+        // The burst is isolated, so its gap is never loaded: the answers at 10.75 s end it without a report.
         let ended = sim.run(ms(10_750), &[0, 10], &[true, true]);
         assert!(ended.is_empty(), "{ended:?}");
     }
@@ -1510,8 +1406,8 @@ mod tests {
                 ms(12_000),
                 &AckSilenceEvent::BecameSilent {
                     peer: x,
-                    // 20 per tick from 10 s to 11.5 s, the packets at least the grace old at 12 s: all of the burst
-                    // since its first unanswered packet, not a window of the last 2 s.
+                    // 20 per tick from 10 s to 11.5 s, those at least the grace old at 12 s: all of the burst, not a
+                    // window of the last 2 s.
                     sent_in_gap: 140,
                     gap: ms(2000),
                     wall: ms(2000),
@@ -1652,12 +1548,11 @@ mod tests {
         let (a, b) = (sim.peer(0), sim.peer(1));
         // Both last acks are seen at 10 s, then the uplink drops. Sends keep being counted.
         let mut events = sim.run(ms(10_000), &[10, 10], &[true, true]);
-        // From 10.75 s to 11.5 s nobody is fresh (ages above ack_grace + tick / 2 = 625 ms), and
-        // nobody is blind either, since the last ack is less than T old.
+        // From 10.75 s to 11.5 s nobody is fresh (ages above 625 ms) and nobody is blind (the last ack is less than T
+        // old).
         events.extend(sim.run(ms(11_750), &[10, 10], &[false, false]));
-        // A's first ack is seen at 12 s; B's gap is 2 s long in wall-clock time by then, its window
-        // holds 60 packets and A is fresh. B's gap armed at 10.25 s (no time charged at that tick),
-        // and it was charged at 10.5 s (A's age 500 ms) and at 12 s (A's age 0): 500 ms, well below T.
+        // A's first ack is seen at 12 s. B's gap armed at 10.25 s and was charged at 10.5 s (A's age 500 ms) and at
+        // 12 s (A's age 0): 500 ms, well below T.
         events.extend(sim.run(ms(12_000), &[10, 10], &[true, false]));
         assert!(no_verdicts(&events), "{events:?}");
         assert!(
@@ -1665,8 +1560,7 @@ mod tests {
                 .iter()
                 .any(|(_, e)| matches!(e, AckSilenceEvent::GapCrossed { .. }))
         );
-        // B resumes at 12.25 s: its gap ends with 500 ms + 250 ms (A fresh) charged, 2 s of wall
-        // time since it armed.
+        // B resumes at 12.25 s: its gap ends with 750 ms charged and 2 s of wall time.
         let ended = sim.run(ms(12_250), &[10, 10], &[true, true]);
         assert_eq!(
             ended,
@@ -1694,8 +1588,7 @@ mod tests {
     fn a_staggered_onset_charges_only_corroborated_time() {
         let mut sim = Sim::new(3);
         let (a, b, c) = (sim.peer(0), sim.peer(1), sim.peer(2));
-        // Last acks: C at 9.5 s, B at 9.75 s, A at 10.25 s (one tick later than before, since a gap
-        // now arms one tick after its ack), then the uplink drops.
+        // Last acks: C at 9.5 s, B at 9.75 s, A at 10.25 s (a gap arms one tick after its ack), then the uplink drops.
         let mut events = sim.run(ms(9500), &[10, 10, 10], &[true, true, true]);
         events.extend(sim.run(ms(9750), &[10, 10, 10], &[true, true, false]));
         events.extend(sim.run(ms(10_250), &[10, 10, 10], &[true, false, false]));
@@ -1707,15 +1600,14 @@ mod tests {
         );
         events.extend(sim.run(ms(20_000), &[10, 10, 10], &[false, false, false]));
         // Fresh means an ack at most 625 ms ago, so ages 0, 250 and 500 ms at these ticks.
-        // C (armed at 9.75 s): 10 s +250 (A, B fresh), 10.25 s +250, 10.5 s +250 (A fresh), 10.75 s
-        //   +250 (A, age 500): 1 s, crossed at 10.75 s with 1 s of wall time as well; after that
+        // C (armed at 9.75 s) is charged 250 ms at each tick from 10 s to 10.75 s (A fresh): 1 s at 10.75 s; after that
         //   nobody is fresh.
-        // B (armed at 10 s): 10.25 s, 10.5 s, 10.75 s (A fresh): 750 ms, nothing.
+        // B (armed at 10 s): charged at 10.25 s, 10.5 s, 10.75 s (A fresh): 750 ms, nothing.
         // A (armed at 10.5 s): nobody else is fresh at 10.5 s (B, C aged 750 ms and more): nothing.
         // At 12.25 s the node is blind and every gap restarts.
         //
-        // C's 1 s is reached at 10.75 s, but its gap is loaded only from 11.25 s (`late_send` 10.75 s plus the
-        // grace), when nobody is fresh any more: nothing is crossed. The charged times pin the accounting.
+        // C reaches 1 s at 10.75 s, but its gap is loaded only from 11.25 s (`late_send` 10.75 s plus the grace),
+        // when nobody is fresh any more: nothing is crossed. The charged times pin the accounting.
         assert!(crossings(&events, a).is_empty() && crossings(&events, b).is_empty());
         assert!(crossings(&events, c).is_empty());
         assert!(no_verdicts(&events), "{events:?}");
@@ -1760,11 +1652,10 @@ mod tests {
     fn a_dead_peer_next_to_a_corroborator_acking_every_second_is_judged_at_3_5_s() {
         let (events, sim) = verdicts_next_to_a_slow_corroborator(ms(1000));
         let a = sim.peer(0);
-        // B's acks are seen at 1.25 s, 2.25 s, ...; before the first nobody is heard (blind, gaps
-        // restart at every tick up to 1 s). A's gap arms at 1.25 s. B is fresh at ages 0, 250 and
-        // 500 ms and stale at 750 ms, so 750 ms are charged per second, except in the first (the
-        // arming tick charges nothing): 1.5 and 1.75 s (500 ms), 2.25 to 2.75 s (1.25 s), 3.25 s
-        // (1.5 s), 3.5 s (1.75 s) and 3.75 s (2 s).
+        // B's acks are seen at 1.25 s, 2.25 s, ...; before the first nobody is heard (blind, gaps restart at every
+        // tick up to 1 s). A's gap arms at 1.25 s. B is fresh at ages 0, 250 and 500 ms, stale at 750 ms: 750 ms are
+        // charged per second, except in the first: 1.5 and 1.75 s (500 ms), 2.25 to 2.75 s (1.25 s), 3.25 s (1.5 s),
+        // 3.5 s (1.75 s) and 3.75 s (2 s).
         assert_eq!(
             silent_verdicts(&events),
             vec![(
@@ -1795,10 +1686,9 @@ mod tests {
         assert_eq!(sim.judge.silent_count(), 0);
     }
 
-    /// Ticks 260 ms apart; A acknowledges every `period` ticks from tick 1, D never. Returns the tick
-    /// at which D's charged time first reaches 1 s. With `silence_after` at 1 s that is the tick of its verdict:
-    /// the gap is loaded (`late_send` half a second after arming, and the grace after that) by the time the charged
-    /// time gets there, so the verdict tells the charged time.
+    /// Ticks 260 ms apart; A acknowledges every `period` ticks from tick 1, D never. Returns the tick at which D's
+    /// charged time first reaches 1 s. With `silence_after` at 1 s that is the tick of its verdict: the gap is loaded
+    /// by then, so the verdict tells the charged time.
     fn tick_of_the_first_second(period: usize) -> Option<usize> {
         let mut judge = AckSilenceJudge::new(ReturnRelayerSilenceConfig {
             silence_after: ms(1000),
@@ -1826,12 +1716,11 @@ mod tests {
 
     #[test]
     fn freshness_tolerates_half_a_tick_of_jitter() {
-        // The window is ack_grace + tick / 2 = 625 ms. A acked two ticks ago (520 ms) is fresh, so
-        // with an ack every third tick D (armed at tick 1, which charges nothing) is charged at every
-        // tick from tick 2: 4 x 260 ms = 1.04 s at tick 5.
+        // The window is 625 ms. A acked two ticks ago (520 ms) is fresh, so with an ack every third tick D (armed at
+        // tick 1) is charged from tick 2: 1.04 s at tick 5.
         assert_eq!(tick_of_the_first_second(3), Some(5));
-        // Acked three ticks ago (780 ms) is stale: with an ack every fourth tick, tick 4 is not
-        // charged and the second is reached at tick 6.
+        // Acked three ticks ago (780 ms) is stale: with an ack every fourth tick, tick 4 is not charged and 1 s is
+        // reached at tick 6.
         assert_eq!(tick_of_the_first_second(4), Some(6));
     }
 
@@ -1854,10 +1743,10 @@ mod tests {
 
     #[test]
     fn a_gap_ended_report_needs_500_ms_of_charged_time_and_a_loaded_gap() {
-        // Both ack at 250 ms; X arms at 500 ms (40 sent, 20 at the restart) while Y answers there. Y is fresh at
-        // 750 ms and at the third tick (ages 250 ms and up to 500 ms), and stale after that, so that X is charged
-        // only until then. X keeps being sent to and answers at 2000 ms: its gap is 1500 ms long, loaded
-        // (`late_send` at 1500 ms, 500 ms before 2000 ms; 100 sent by then, 20 at the restart).
+        // Both ack at 250 ms; X arms at 500 ms (40 sent, 20 at the restart) while Y answers there. Y is fresh at 750 ms
+        // and at the third tick, stale after that, so X is charged only until then. X keeps being sent to and answers
+        // at 2000 ms: its gap is 1500 ms long, loaded (`late_send` at 1500 ms; 100 sent by then, 20 at the
+        // restart).
         let ticks = |third: u64| {
             [
                 (0, 10, 0, 10, 0),
@@ -1891,10 +1780,9 @@ mod tests {
 
     #[test]
     fn freshness_ends_exactly_at_the_grace_plus_half_a_tick() {
-        // Y's last ack is seen at 500 ms, X's gap arms at that tick. At the next tick Y is `age`
-        // old: fresh up to 625 ms (grace 500 ms + half of 250 ms), stale after. X is sent to at 1500 ms (the
-        // second half of its gap) and answers at 2000 ms, when Y is stale in both cases; what X was charged shows
-        // in its report.
+        // Y's last ack is seen at 500 ms, X's gap arms at that tick. At the next tick Y is `age` old: fresh up to 625
+        // ms (grace 500 ms plus half of 250 ms), stale after. X is sent to at 1500 ms and answers at 2000 ms,
+        // when Y is stale in both cases; what X was charged shows in its report.
         let ticks = |age: u64| {
             [
                 (0, 10, 0, 10, 0),
@@ -2062,9 +1950,8 @@ mod tests {
             .collect()
     }
 
-    /// Sustained traffic, at any rate: the gap arms at 500 ms, `late_send` is the arming tick plus T / 2 = 1500 ms,
-    /// and the gap is loaded from 2000 ms (the grace later), so the crossing of 1 s is at 2 s and the verdict, with
-    /// 2 s charged, at 2.5 s: the same ticks as when the count alone loaded the gap.
+    /// Sustained traffic, at any rate: the gap arms at 500 ms, `late_send` is 1500 ms and the gap is loaded from 2000
+    /// ms, so the crossing of 1 s is at 2 s and the verdict, with 2 s charged, at 2.5 s.
     #[test]
     fn sustained_traffic_loads_the_gap_one_grace_after_late_send_at_any_rate() {
         for (sends, min_unacked) in [(10, 16), (1, 1)] {
@@ -2088,8 +1975,8 @@ mod tests {
         }
     }
 
-    /// A burst and then nothing is not evidence of a dead peer, however large: not judged, not crossed, and when
-    /// its acks arrive late there is no report either.
+    /// A burst and then nothing is no evidence of a dead peer, however large: not judged, not crossed, and no report
+    /// when its acks arrive late.
     #[test]
     fn an_isolated_burst_is_never_judged_and_its_late_acks_end_no_gap() {
         let mut sim = Sim::new(2);
@@ -2105,9 +1992,9 @@ mod tests {
         assert_eq!(0, sim.judge.silent_count());
     }
 
-    /// An isolated burst, silence, and a second burst 5 s after the arming to a peer that stays dead: `late_send`
-    /// is the tick of the second burst (5.5 s), and the gap is loaded from 6.0 s, with 5.5 s charged: every
-    /// threshold up to 5 s is crossed at that tick, together with the verdict.
+    /// An isolated burst, silence, and a second burst 5 s after the arming to a peer that stays dead: `late_send` is
+    /// 5.5 s and the gap is loaded from 6.0 s, with 5.5 s charged: every threshold up to 5 s is crossed at that tick,
+    /// together with the verdict.
     #[test]
     fn a_second_burst_in_the_second_half_of_the_gap_loads_it_at_once() {
         let mut sim = Sim::new(2);
@@ -2135,10 +2022,10 @@ mod tests {
         ));
     }
 
-    /// The residual false positive. A healthy peer whose acks lag 2.5 s behind a burst that is followed by one more
-    /// packet 1 s into the gap looks like a dead one. The burst of 20 at 500 ms arms the gap, the packet at
-    /// 1500 ms is `late_send`; the gap is loaded from 2.0 s (crossing of 1 s), has 2 s charged at 2.5 s (the verdict)
-    /// and the acks arrive at 3.0 s, which ends the gap (and the verdict, `silent_for` 500 ms).
+    /// The residual false positive: a healthy peer whose acks lag 2.5 s behind a burst that is followed by one more
+    /// packet 1 s into the gap looks dead. The burst at 500 ms arms the gap, the packet at 1500 ms is `late_send`; the
+    /// gap is loaded from 2.0 s, the verdict comes at 2.5 s and the acks at 3.0 s end the gap and the verdict
+    /// (`silent_for` 500 ms).
     #[test]
     fn a_burst_and_one_late_packet_with_acks_lagging_2_5_s_is_judged_for_half_a_second() {
         let mut sim = Sim::new(2);

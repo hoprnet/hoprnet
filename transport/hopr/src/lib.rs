@@ -1563,8 +1563,7 @@ where
             let silence_store = self.path_planner.surb_store.clone();
             let silence_smgr = self.smgr.clone();
             let silence_chain = self.chain_api.clone();
-            // The probe pings of a set-aside relayer go through the same channel as a manual ping, which is why
-            // it is created above this block's spawn.
+            // The probe pings of a set-aside relayer share the manual ping channel, created above.
             let silence_ping_tx = manual_ping_tx.clone();
             let silence_ping_timeout = self.cfg.probe.timeout;
             #[cfg(all(feature = "telemetry", not(test)))]
