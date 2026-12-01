@@ -538,11 +538,11 @@ pub struct ReturnRelayerSilenceConfig {
     /// How long a relayer stays set aside without answering before it is reinstated anyway.
     ///
     /// Otherwise a set-aside ends only when the peer is a witness again (see `hold`), except one purged at once (see
-    /// `cooldown`), which only this ends; this bounds the state and the pinging
-    /// for a peer that is gone for good. If it is still dead and still gets traffic, the judge sets it aside again.
-    /// Every expiry without an answer, and every expiry of a set-aside purged at once, doubles the lifetime of that
-    /// peer's next set-aside, up to eight times this value; taking the peer back because it answers resets it. Not
-    /// shorter than `probe_backoff_max` and longer than `hold`, at most 24 h. Defaults to 10 min.
+    /// `cooldown`), which only this ends; this bounds the state and the pinging for a peer that is gone for good. If
+    /// it is still dead and still gets traffic, the judge sets it aside again. Every expiry without an answer, and
+    /// every expiry of a set-aside purged at once, doubles the lifetime of that peer's next set-aside, up to eight
+    /// times this value; taking the peer back because it answers resets it. Not shorter than `probe_backoff_max`
+    /// and longer than `hold`, at most 24 h. Defaults to 10 min.
     #[default(default_return_relayer_set_aside_max())]
     #[validate(custom(function = "validate_return_relayer_set_aside_max"))]
     #[cfg_attr(
