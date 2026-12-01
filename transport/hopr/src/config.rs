@@ -588,11 +588,12 @@ pub struct ReturnRelayerSilenceConfig {
     /// Whether this node, as an Entry, keeps a Session's SURB generation when its counterparty says it has the dead
     /// relayer covered.
     ///
-    /// The counterparty (the Exit) sets a silent first return relayer's SURBs aside and names the relayer in set-aside
-    /// notices (`KeepAliveFlag::SettingRelayersAside`, every 2 s at the degraded period of 1 s) to the Sessions it
-    /// marked. A verdict on a named relayer skips the generation advance only when the relayer is first on every
-    /// stock SURB of the Session through it; the Entry then writes off just those SURBs. A Session that also holds
-    /// the relayer deeper on a return path advances its generation as before, whatever hop the verdict is about.
+    /// A counterparty (an Exit) that sets relayers aside (its own `set_aside`, off by default) keeps a silent first
+    /// return relayer's SURBs aside and names the relayer in set-aside notices (`KeepAliveFlag::SettingRelayersAside`,
+    /// every 2 s at the degraded period of 1 s) to the Sessions it marked. A verdict on a named relayer skips the
+    /// generation advance only when the relayer is first on every stock SURB of the Session through it; the Entry
+    /// then writes off just those SURBs. A Session that also holds the relayer deeper on a return path advances
+    /// its generation as before, whatever hop the verdict is about.
     ///
     /// The cover is a lease: it is final once the relayer was still named `MAX_RETURN_RELAYER_HOLD` plus one notice
     /// spacing (2 s) after it began. If the notices stop earlier, replies home through the relayer settle the cover at
@@ -608,8 +609,8 @@ pub struct ReturnRelayerSilenceConfig {
     /// and the PIX cycle recovers 5 to 8 s later.
     ///
     /// When false, every verdict advances the generation as before and `notice_wait` is not waited. It acts on this
-    /// node's own verdicts, so it needs neither `set_aside` nor `enabled` here, and the counterparty sends its
-    /// notices regardless. Defaults to true.
+    /// node's own verdicts, so it needs neither `set_aside` nor `enabled` here, and a counterparty that sets relayers
+    /// aside sends its notices whatever this node's config. Defaults to true.
     #[default(default_return_relayer_keep_generation_when_covered())]
     #[cfg_attr(
         feature = "serde",
