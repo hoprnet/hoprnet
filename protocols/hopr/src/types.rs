@@ -254,8 +254,8 @@ pub struct SurbInsertOutcome {
     pub superseded: usize,
 }
 
-/// The SURBs a pop discarded because their first relayer was invalidated, as taken by
-/// `SurbStore::take_discarded_surbs`.
+/// The SURBs a pop discarded because their first relayer was invalidated or is refused in that ring (set aside), as
+/// taken by `SurbStore::take_discarded_surbs`.
 ///
 /// They leave the store without being handed out, so whoever tracks what it holds (the Exit's flow estimate) must
 /// learn of them. Told apart by cost, as [`SurbInsertOutcome::evicted_shares`] is: a discarded share-bearing SURB

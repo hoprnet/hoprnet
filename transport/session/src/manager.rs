@@ -9528,7 +9528,13 @@ where
             .map(|slot| {
                 slot.surb_estimator
                     .evicted
-                    .fetch_add(count, std::sync::atomic::Ordering::Relaxed)
+                    .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                // The stock may have fallen to the reserve, which ends the idle report backoff.
+                if count > 0
+                    && let Some(control) = slot.pix_fill.get()
+                {
+                    control.recheck_reserve();
+                }
             })
             .is_some()
     }
@@ -17132,6 +17138,54 @@ mod tests {
                 evicted: 10_000
             }
         ));
+
+        assert_eq!(Some(KEEP_ALIVE_PERIOD), control.notify_period_in_force());
+        Ok(())
+    }
+
+    /// SURBs a purged hold books as evicted end the backoff of a backed-off Exit Session as other evictions do.
+    #[test_log::test(tokio::test)]
+    async fn a_purged_hold_booked_as_evicted_ends_the_backoff_of_an_idle_exit_session() -> anyhow::Result<()> {
+        let cap = Duration::from_secs(4);
+        let (mgr, _msg_rx, _new_session_rx, pseudonym) = exit_session_reporting_levels_with(
+            Capabilities::empty(),
+            64,
+            SessionManagerConfig {
+                surb_balance_notify_period: Some(KEEP_ALIVE_PERIOD),
+                surb_idle_notify_period: Some(cap),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let control = mgr
+            .sessions
+            .get(&pseudonym)
+            .and_then(|slot| slot.pix_fill.get().cloned())
+            .context("an Exit Session with a notification period steers a fill control")?;
+        show_exit_its_entry(
+            &mgr,
+            pseudonym,
+            SimulatedEntry::Balancing {
+                target_notify: false,
+                surbs: ENTRY_SURBS,
+            },
+        )
+        .await?;
+        mgr.sessions
+            .get(&pseudonym)
+            .context("the session slot must exist")?
+            .surb_estimator
+            .produced
+            .fetch_add(10_000, Ordering::Relaxed);
+        timeout(Duration::from_secs(30), async {
+            while control.notify_period_in_force() != Some(cap) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("an idle Session never backed its reports off to the cap")?;
+
+        assert!(mgr.book_evicted_surbs(&pseudonym, 10_000));
 
         assert_eq!(Some(KEEP_ALIVE_PERIOD), control.notify_period_in_force());
         Ok(())

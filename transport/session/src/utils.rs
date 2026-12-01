@@ -291,8 +291,8 @@ pub(crate) const SET_ASIDE_NOTICE_WINDOW: Duration = Duration::from_secs(45);
 
 /// The least time between two set-aside notices of one Session: 2 s. The slots in between carry level reports, so the
 /// two alternate at the degraded period of 1 s. With a notice every other slot a relayer is named every two periods
-/// (every four with three or four relayers due), so the gaps exceed the 5 s an Entry that reads notices believes a
-/// notice for above a degraded period of 2.5 s (1.25 s with three or four relayers).
+/// (every four with three or four relayers due), so above a degraded period of 2.5 s (1.25 s with three or four
+/// relayers) the gaps exceed the 5 s for which an Entry that reads notices believes a notice.
 pub const SET_ASIDE_NOTICE_SPACING: Duration = Duration::from_secs(2);
 
 /// The relayers of `relayers` still inside their window at `now`, oldest-named first.

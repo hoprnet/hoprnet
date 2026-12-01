@@ -119,8 +119,8 @@ pub trait SurbStore {
     /// * not corroborated: the SURBs stay. A marked ring keeps its mark, an unmarked ring stays unmarked and uses them
     ///   (a relayer that is not corroborated is not refused, not even for a moment).
     ///
-    /// A ring with no SURB through `relayer` is not touched. A pass never clears a mark (a healthy
-    /// relayer that is sent few packets is a fresh witness only part of the time); only
+    /// A ring with no SURB through `relayer` is not touched. A pass never clears a mark (a healthy relayer that is sent
+    /// few packets is a fresh witness only part of the time); only
     /// [`unsilence_relayer`](Self::unsilence_relayer) (a refusal then becomes a naming-only stance, a hold goes) and
     /// [`clear_stale_marks`](Self::clear_stale_marks) do, and a mark goes with its ring. A witness must be fresh at the
     /// pass. The mark belongs to the ring: a SURB through `relayer` is refused only in a ring marked for it, and used
@@ -139,13 +139,14 @@ pub trait SurbStore {
 
     /// The same pass as [`set_aside_relayer`](Self::set_aside_relayer), but the SURBs through `relayer` in the
     /// corroborated rings are *held* instead of dropped: they move to the ring's held set, in their order, and the
-    /// ring is marked as *holding* the relayer. Held SURBs are not spent (a pop takes them only as a last resort,
-    /// when both tiers are empty), not counted as lost, and not returned for booking; SURBs through `relayer` that
-    /// arrive while the ring holds it join them. They count towards the ring's capacity, and on overflow the oldest
-    /// held SURB of the class goes before the oldest one in the tiers. A ring already marked `Refuse` is treated as
-    /// by a refuse pass; one that holds the relayer keeps its instant. Held SURBs are given up by a later refuse
-    /// pass or put back by [`unsilence_relayer`](Self::unsilence_relayer). Same corroboration rule and outcome.
-    /// Defaults to "uncorroborated".
+    /// ring is marked as *holding* the relayer. Held SURBs are spent last: a pop takes the oldest of them only when
+    /// both tiers are empty, so a ring with nothing else is no worse off. They are not counted as lost, and not
+    /// returned for booking; SURBs through `relayer` that arrive while the ring holds it join them. They count
+    /// towards the ring's capacity, and on overflow the oldest held SURB of the class goes before the oldest one in
+    /// the tiers. A ring already marked `Refuse` is treated as by a refuse pass; one that holds the relayer keeps
+    /// its instant. Held SURBs are given up by a later refuse pass or put back by
+    /// [`unsilence_relayer`](Self::unsilence_relayer). Same corroboration rule and outcome. Defaults to
+    /// "uncorroborated".
     fn hold_relayer_aside(&self, _relayer: &HoprKeyIdent, _answering: &HashSet<HoprKeyIdent>) -> SetAsideOutcome {
         SetAsideOutcome::Uncorroborated { stock_rings: 0 }
     }

@@ -6,14 +6,17 @@
 //! # Rule
 //!
 //! A peer's *gap* is the stretch during which a packet sent to it waits for an answer. After every observed answer and
-//! every restart (first sight, blind tick, late tick) the gap is *unarmed* and the sent total is recorded; it *arms* at
-//! the first tick at which the sent total exceeds the recorded one, so a gap starts at the first unanswered packet.
-//! Idle time before that charges nothing and emits nothing. Answers are seen at tick resolution.
+//! every restart (first sight, blind tick, late tick, totals that go down) the gap is *unarmed* and the sent total is
+//! recorded; it *arms* at the first tick at which the sent total exceeds the recorded one, so a gap starts at the first
+//! unanswered packet. Idle time before that charges nothing and emits nothing. Answers are seen at tick resolution.
 //!
 //! Only *corroborated* time counts: at every ordinary tick after the arming tick, the interval since the previous tick
 //! is added to the gap's `charged` time if another peer is *fresh*, that is, had an answer observed at most `ack_grace`
-//! plus `tick` / 2 ago (the half tick absorbs timer jitter). `wall` is the time since the arming tick. With
-//! `silence_after` = T, `ack_grace` = G and `min_unacked` = N, a peer is judged silent at a tick when all hold:
+//! plus `tick` / 2 ago (the half tick absorbs timer jitter). An answer seen at a tick makes its peer fresh at
+//! that tick, so a peer that answers after a stale spell corroborates the whole interval in which its answer arrived,
+//! and no earlier one: up to [`LATE_TICK_FACTOR`] times `tick`, as a longer interval is a late tick, which charges
+//! nothing. `wall` is the time since the arming tick.
+//! With `silence_after` = T, `ack_grace` = G and `min_unacked` = N, a peer is judged silent at a tick when all hold:
 //!
 //! 1. its gap is armed and its charged time is at least T;
 //! 2. the gap is *loaded*: at least N packets were sent to it in the gap, at least G before now (`sent_in_gap`), and
@@ -38,9 +41,9 @@
 //!
 //! # Late ticks
 //!
-//! A tick more than [`LATE_TICK_FACTOR`] times `tick` after the previous one observed nothing in between: it only
-//! re-baselines the totals (gaps restart), emits [`AckSilenceEvent::TickLate`] and judges nothing; standing verdicts
-//! stay, and lift if the peer answered.
+//! A tick more than [`LATE_TICK_FACTOR`] times `tick` after the previous one observed nothing in between: it
+//! re-baselines the totals (gaps restart), emits [`AckSilenceEvent::TickLate`], checks blindness as any tick does and
+//! judges nothing: standing verdicts lift if the peer answered and lapse if the node is blind.
 //!
 //! # Witnesses
 //!
@@ -582,6 +585,7 @@ impl AckSilenceJudge {
                 }
                 state.restart_gap(now, true);
             }
+            self.check_blindness(now, &mut events);
             return events;
         }
 
@@ -612,28 +616,8 @@ impl AckSilenceJudge {
             state.restart_gap(now, false);
         }
 
-        if !self.peers.values().any(|s| s.heard_within(now, cfg.silence_after)) {
-            if self.heard_anybody && self.blind_since.is_none() {
-                self.blind_since = Some(now);
-                events.push(AckSilenceEvent::WentBlind);
-            }
-            for (peer, state) in self.peers.iter_mut() {
-                if let Some(since) = state.silent_since.take() {
-                    events.push(AckSilenceEvent::VerdictLapsed {
-                        peer: *peer,
-                        silent_for: now.saturating_duration_since(since),
-                        reason: LapseReason::Blind,
-                    });
-                }
-                state.restart_gap(now, true);
-            }
+        if self.check_blindness(now, &mut events) {
             return events;
-        }
-        self.heard_anybody = true;
-        if let Some(since) = self.blind_since.take() {
-            events.push(AckSilenceEvent::SeesAgain {
-                blind_for: now.saturating_duration_since(since),
-            });
         }
 
         for (peer, state) in self.peers.iter_mut() {
@@ -689,9 +673,47 @@ impl AckSilenceJudge {
         }
         events
     }
+
+    /// Ends or starts a blind stretch. When nobody was heard within `silence_after`, every standing verdict lapses and
+    /// every gap restarts; returns whether the node is blind.
+    fn check_blindness(&mut self, now: Instant, events: &mut Vec<AckSilenceEvent>) -> bool {
+        if !self.peers.values().any(|s| s.heard_within(now, self.cfg.silence_after)) {
+            if self.heard_anybody && self.blind_since.is_none() {
+                self.blind_since = Some(now);
+                events.push(AckSilenceEvent::WentBlind);
+            }
+            for (peer, state) in self.peers.iter_mut() {
+                if let Some(since) = state.silent_since.take() {
+                    events.push(AckSilenceEvent::VerdictLapsed {
+                        peer: *peer,
+                        silent_for: now.saturating_duration_since(since),
+                        reason: LapseReason::Blind,
+                    });
+                }
+                state.restart_gap(now, true);
+            }
+            return true;
+        }
+        self.heard_anybody = true;
+        if let Some(since) = self.blind_since.take() {
+            events.push(AckSilenceEvent::SeesAgain {
+                blind_for: now.saturating_duration_since(since),
+            });
+        }
+        false
+    }
 }
 
 fn ingest(cfg: &ReturnRelayerSilenceConfig, state: &mut PeerState, now: Instant, sent: u64, acked: u64) {
+    // Totals that went down start over: the old samples and gap say nothing about the new counts.
+    if sent < state.last_totals.0 || acked < state.last_totals.1 {
+        state.last_totals = (sent, acked);
+        state.last_activity = now;
+        state.acked_now = false;
+        state.history = VecDeque::from([Sample { at: now, sent }]);
+        state.restart_gap(now, true);
+        return;
+    }
     if (sent, acked) != state.last_totals {
         state.last_activity = now;
     }
@@ -1498,6 +1520,101 @@ mod tests {
                 )
             ]
         );
+    }
+
+    #[test]
+    fn a_run_of_late_ticks_in_which_nobody_answers_lapses_the_verdicts() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(3000), &[10, 10], &[false, true]); // verdict on A at 2.5 s; B last heard at 3 s
+        assert!(sim.judge.is_silent(&a));
+        let mut events = Vec::new();
+        for until in [4000, 5000, 6000] {
+            sim.elapsed += ms(750); // each tick 1 s after the previous one: late
+            events.extend(sim.run(ms(until), &[10, 10], &[false, false]));
+        }
+        // At 5 s nobody has been heard for T.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|(at, _)| *at == ms(5000))
+                .map(|(_, e)| e)
+                .collect::<Vec<_>>(),
+            vec![
+                &AckSilenceEvent::TickLate { interval: ms(1000) },
+                &AckSilenceEvent::WentBlind,
+                &AckSilenceEvent::VerdictLapsed {
+                    peer: a,
+                    silent_for: ms(2500),
+                    reason: LapseReason::Blind
+                },
+            ]
+        );
+        assert!(!sim.judge.is_silent(&a));
+        assert!(silent_verdicts(&events).is_empty());
+
+        // B answers at the next late tick: the node sees again.
+        sim.elapsed += ms(750);
+        let back = sim.run(ms(7000), &[10, 10], &[false, true]);
+        assert_eq!(
+            back,
+            vec![
+                (ms(7000), AckSilenceEvent::TickLate { interval: ms(1000) }),
+                (ms(7000), AckSilenceEvent::SeesAgain { blind_for: ms(2000) }),
+            ]
+        );
+    }
+
+    #[test]
+    fn totals_that_start_over_are_a_new_baseline() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(2250), &[10, 10], &[false, true]); // A has 1.75 s charged; its verdict is due at 2.5 s
+        sim.peers[0].1 = 0; // A's counters start over: 10 at 2.5 s
+        let events = sim.run(ms(5000), &[10, 10], &[false, true]);
+        // Re-armed at 2.75 s from the new baseline, judged T later.
+        assert_eq!(
+            silent_verdicts(&events),
+            vec![(
+                ms(4750),
+                &AckSilenceEvent::BecameSilent {
+                    peer: a,
+                    sent_in_gap: 70,
+                    gap: ms(2000),
+                    wall: ms(2000),
+                    censored: true,
+                    last_ack_age: None,
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn an_answer_after_a_stale_spell_corroborates_the_one_interval_it_arrived_in() {
+        // A never answers; B answers until 1 s. A's gap arms at 500 ms and is charged while B is fresh
+        // (age <= 625 ms): up to 1.5 s, 1 s in all.
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[10, 10], &[false, true]);
+        sim.run(ms(2000), &[10, 10], &[false, false]);
+        assert_eq!(Some(ms(1000)), sim.judge.charged(&a));
+        // B, stale since 1.75 s, answers at 2.25 s: (2 s, 2.25 s] is charged, not the time since B went stale.
+        sim.run(ms(2250), &[10, 10], &[false, true]);
+        assert_eq!(Some(ms(1250)), sim.judge.charged(&a));
+
+        // The longest interval that is not late (3 ticks, 1.75 s to 2.5 s) is charged whole.
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[10, 10], &[false, true]);
+        sim.run(ms(1750), &[10, 10], &[false, false]);
+        sim.elapsed += ms(500);
+        let events = sim.run(ms(2500), &[10, 10], &[false, true]);
+        assert!(
+            !events
+                .iter()
+                .any(|(_, e)| matches!(e, AckSilenceEvent::TickLate { .. }))
+        );
+        assert_eq!(Some(ms(1750)), sim.judge.charged(&a));
     }
 
     #[test]

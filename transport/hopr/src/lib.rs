@@ -184,7 +184,7 @@ lazy_static::lazy_static! {
     static ref METRIC_ACK_SILENCE_VERDICTS: hopr_api::types::telemetry::SimpleCounter =
         hopr_api::types::telemetry::SimpleCounter::new(
             "hopr_ack_silence_verdicts_total",
-            "Next hops judged silent, that is unacknowledging despite traffic while others acknowledge (whether they are set aside depends on `set_aside`)",
+            "Silence verdicts: next hops judged silent, that is unacknowledging despite traffic while others acknowledge; a peer judged silent again counts again (whether they are set aside depends on `set_aside`)",
         )
         .unwrap();
     static ref METRIC_ACK_SILENCE_PROBES: hopr_api::types::telemetry::SimpleCounter =
