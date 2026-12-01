@@ -1278,8 +1278,7 @@ mod tests {
             }
             worst
         };
-        // What an Entry that reads notices believes one for.
-        let fresh = Duration::from_secs(5);
+        let fresh = crate::balancer::SET_ASIDE_REPORT_FRESHNESS;
         for n in 1..=4u32 {
             let ids: Vec<u32> = (1..=n).collect();
             assert!(

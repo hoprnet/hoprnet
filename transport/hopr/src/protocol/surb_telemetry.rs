@@ -4010,7 +4010,7 @@ mod tests {
                 .forward()
                 .context("forward receipts on")?
                 .judge_at(exit, relayer, ago(age)?);
-            refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+            refresh_relayer_health(&registry, &graph, 4, 1.0, |_, _| Cover::Unknown, || async {}).await;
             assert_eq!(judged, health.is_known_dead(&relayer), "a forward verdict {age:?} old");
         }
         Ok(())
@@ -6239,10 +6239,17 @@ mod tests {
         health.record_reply();
 
         let seen_at_replan = std::cell::Cell::new(None);
-        let first_flush = refresh_relayer_health(&registry, &graph, 4, 1.0, || async {
-            let edge_health = graph.edge(&me, &dead).and_then(|edge| edge.health());
-            seen_at_replan.set(Some((edge_health, registry.pending.get(&surb_id(1)).is_some())));
-        })
+        let first_flush = refresh_relayer_health(
+            &registry,
+            &graph,
+            4,
+            1.0,
+            |_, _| Cover::Unknown,
+            || async {
+                let edge_health = graph.edge(&me, &dead).and_then(|edge| edge.health());
+                seen_at_replan.set(Some((edge_health, registry.pending.get(&surb_id(1)).is_some())));
+            },
+        )
         .await;
 
         assert_eq!(
@@ -6257,7 +6264,7 @@ mod tests {
 
         // The next flush, a second later, finds the relayer still dead.
         confirm_verdicts(&health);
-        let bumped = refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+        let bumped = refresh_relayer_health(&registry, &graph, 4, 1.0, |_, _| Cover::Unknown, || async {}).await;
         assert!(
             registry.pending.get(&surb_id(1)).is_none(),
             "written off once confirmed: out of the pending map"
@@ -6289,9 +6296,9 @@ mod tests {
         open_since(&health, dead, MIN_RACES as u8, ago(Duration::from_secs(5))?);
         health.record_reply();
 
-        refresh_relayer_health(&registry, &graph, 4, 0.0, || async {}).await;
+        refresh_relayer_health(&registry, &graph, 4, 0.0, |_, _| Cover::Unknown, || async {}).await;
         confirm_verdicts(&health);
-        let bumped = refresh_relayer_health(&registry, &graph, 4, 0.0, || async {}).await;
+        let bumped = refresh_relayer_health(&registry, &graph, 4, 0.0, |_, _| Cover::Unknown, || async {}).await;
 
         assert!(bumped.is_empty(), "no session is handed back for a generation advance");
         assert!(!registry.has_write_offs(), "nothing is written off");
@@ -6310,10 +6317,10 @@ mod tests {
         settled_since(&health, dead, ago(Duration::from_secs(10))?, jitter(0));
         open_since(&health, dead, MIN_RACES as u8, ago(Duration::from_secs(5))?);
         health.record_reply();
-        refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+        refresh_relayer_health(&registry, &graph, 4, 1.0, |_, _| Cover::Unknown, || async {}).await;
 
         graph.add_edge(&me, &dead)?;
-        refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+        refresh_relayer_health(&registry, &graph, 4, 1.0, |_, _| Cover::Unknown, || async {}).await;
         assert_eq!(Some(0.0), graph.edge(&me, &dead).and_then(|edge| edge.health()));
         Ok(())
     }
@@ -6359,7 +6366,7 @@ mod tests {
             }
             Standing::OnProbation => put_on_probation(&health, relayer)?,
         }
-        refresh_relayer_health(&registry, &graph, 4, weight, || async {}).await;
+        refresh_relayer_health(&registry, &graph, 4, weight, |_, _| Cover::Unknown, || async {}).await;
 
         let on_edge = graph.edge(&me, &relayer).and_then(|edge| edge.health()).unwrap_or(1.0);
         assert!((on_edge - recorded).abs() < 1e-9, "got {on_edge}");
@@ -8010,7 +8017,7 @@ mod tests {
         };
         health.revive_by_reply(&leg(&[dead]), reply_minted_at);
         assert_eq!(fresh, !health.is_known_dead(&dead));
-        let reached = registry.write_off(stock);
+        let reached = registry.write_off(stock, &|_, _| Cover::Unknown);
         if fresh {
             assert_eq!(Vec::<HoprPseudonym>::new(), reached, "revived: no session is reached");
             assert!(registry.pending.contains_key(&surb_id(1)) && registry.pending.contains_key(&surb_id(2)));
@@ -8065,7 +8072,7 @@ mod tests {
         assert!(health.is_confirmed_dead(&dead));
         assert_eq!(
             Vec::<HoprPseudonym>::new(),
-            registry.write_off(stock),
+            registry.write_off(stock, &|_, _| Cover::Unknown),
             "no session is reached"
         );
         assert!(registry.pending.contains_key(&surb_id(1)), "the probe stays pending");
@@ -8084,7 +8091,7 @@ mod tests {
 
         let stock = registry.dead_stock();
         registry.pending.remove(&surb_id(1));
-        assert!(registry.write_off(stock).is_empty());
+        assert!(registry.write_off(stock, &|_, _| Cover::Unknown).is_empty());
         assert!(registry.invalid().is_empty(), "it is not counted as held");
         assert!(!registry.written_off_legs.contains_key(&surb_id(1)), "nor remembered");
     }
@@ -8164,6 +8171,2150 @@ mod tests {
             "a record costs {per_record:.0} B, more than the {accounted} B accounted"
         );
         Ok(())
+    }
+
+    // -- covered write-offs: the counterparty has named the dead relayer, so the generation is kept
+
+    /// What the counterparty says: it has set exactly these relayers aside, each since the instant given, for every
+    /// session.
+    fn names(entries: Vec<(OffchainPublicKey, Instant)>) -> impl Fn(&HoprPseudonym, &OffchainPublicKey) -> Cover {
+        move |_, relayer| {
+            entries
+                .iter()
+                .find(|(named, _)| named == relayer)
+                .map_or(Cover::Unknown, |(_, onset)| Cover::Named {
+                    first: *onset,
+                    last: *onset,
+                })
+        }
+    }
+
+    /// An onset late enough that every SURB minted so far was minted well before it (and so was purged).
+    fn onset_after_the_stock() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
+    /// One flush's write-off of the standing verdicts, with the counterparty saying what `covered` says.
+    fn write_off_with_cover(
+        registry: &SurbRoundTripRegistry,
+        covered: impl Fn(&HoprPseudonym, &OffchainPublicKey) -> Cover,
+    ) -> Vec<HoprPseudonym> {
+        registry.age_write_offs();
+        registry.write_off_dead_stock(&covered)
+    }
+
+    fn pending_through(relayers: &[OffchainPublicKey]) -> PendingSurb {
+        pending_to(relayers, None, 0)
+    }
+
+    /// A black hole whose SURBs are all first on their legs, which the counterparty names: no session is reached, only
+    /// the relayer's SURBs leave `pending` (their legs kept), nothing is counted as written off (they were minted well
+    /// before the onset), the pair is handled once, and no probe is wiped.
+    #[test]
+    fn a_named_black_hole_with_the_relayer_first_everywhere_keeps_the_generation() {
+        let registry = SurbRoundTripRegistry::default();
+        let health = registry.relayer_health();
+        let [dead, alive] = [(); 2].map(|_| key());
+        for seed in 1..=3 {
+            registry.pending.insert(surb_id(seed), pending_through(&[dead]));
+        }
+        registry.pending.insert(surb_id(4), pending_through(&[alive]));
+        registry.pending.insert(surb_id(5), pending_through(&[alive, key()]));
+        judge_dead(&health, dead);
+        health.probed.insert(alive, 1);
+        health.probe_wait.insert(alive, Instant::now());
+        let covered = names(vec![(dead, onset_after_the_stock())]);
+
+        assert!(
+            write_off_with_cover(&registry, &covered).is_empty(),
+            "the session is not reached"
+        );
+        for seed in 1..=3 {
+            assert!(
+                registry.pending.get(&surb_id(seed)).is_none(),
+                "the relayer's SURB leaves pending"
+            );
+            assert!(
+                registry.written_off_legs.contains_key(&surb_id(seed)),
+                "its leg is kept for a late reply"
+            );
+        }
+        assert!(
+            registry.pending.contains_key(&surb_id(4)) && registry.pending.contains_key(&surb_id(5)),
+            "the healthy rest of the stock is untouched"
+        );
+        assert!(
+            registry.written_off.is_empty(),
+            "nothing is added to the written-off count"
+        );
+        assert!(registry.invalid().is_empty());
+        assert!(
+            registry.bumped.contains_key(&(*SESSION, dead)) && registry.covered_pairs.contains_key(&(*SESSION, dead))
+        );
+        assert!(
+            health.probed.contains_key(&alive) && health.probe_wait.contains_key(&alive),
+            "no probe is wiped"
+        );
+        assert_eq!(1, registry.take_covered_write_offs());
+
+        registry.pending.insert(surb_id(6), pending_through(&[dead]));
+        assert!(
+            write_off_with_cover(&registry, &covered).is_empty(),
+            "the pair is not reported again"
+        );
+        assert_eq!(0, registry.take_covered_write_offs());
+    }
+
+    /// Round 1, major: the Exit named A, the Entry judges B. B was never purged, so B's session is bumped as before; A,
+    /// which it did name, is covered.
+    #[test]
+    fn a_relayer_the_counterparty_did_not_name_is_bumped_for() {
+        let registry = SurbRoundTripRegistry::default();
+        let [named, other] = [(); 2].map(|_| key());
+        registry.pending.insert(surb_id(1), pending_through(&[other]));
+        judge_dead(&registry.relayer_health(), other);
+        let covered = names(vec![(named, onset_after_the_stock())]);
+
+        assert_eq!(
+            vec![*SESSION],
+            write_off_with_cover(&registry, &covered),
+            "B is not covered by naming A"
+        );
+        assert!(registry.covered_pairs.is_empty());
+        assert_eq!(0, registry.take_covered_write_offs());
+
+        // Both dead in one pass, only one named: the session is bumped, nothing is covered.
+        let registry = SurbRoundTripRegistry::default();
+        registry.pending.insert(surb_id(1), pending_through(&[named]));
+        registry.pending.insert(surb_id(2), pending_through(&[other]));
+        judge_dead(&registry.relayer_health(), named);
+        judge_dead(&registry.relayer_health(), other);
+        assert_eq!(vec![*SESSION], write_off_with_cover(&registry, &covered));
+        assert!(registry.covered_pairs.is_empty());
+    }
+
+    /// The counterparty purges SURBs with the relayer first. With a two-hop return path, one with the relayer first is
+    /// covered; any stock with it deeper makes the session a bump, whatever hop the verdict is about.
+    #[test]
+    fn only_a_relayer_first_on_every_stock_surb_is_covered() {
+        let [dead, alive] = [(); 2].map(|_| key());
+        let covered = names(vec![(dead, onset_after_the_stock())]);
+
+        let registry = SurbRoundTripRegistry::default();
+        registry.pending.insert(surb_id(1), pending_through(&[dead, alive]));
+        registry.pending.insert(surb_id(2), pending_through(&[dead]));
+        judge_dead(&registry.relayer_health(), dead);
+        assert!(
+            write_off_with_cover(&registry, &covered).is_empty(),
+            "first on both legs: covered"
+        );
+        assert!(registry.pending.is_empty());
+
+        let registry = SurbRoundTripRegistry::default();
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        registry.pending.insert(surb_id(2), pending_through(&[alive, dead]));
+        judge_dead(&registry.relayer_health(), dead);
+        assert_eq!(
+            vec![*SESSION],
+            write_off_with_cover(&registry, &covered),
+            "deeper on one leg: a bump"
+        );
+        assert!(registry.covered_pairs.is_empty());
+
+        let registry = SurbRoundTripRegistry::default();
+        registry.pending.insert(surb_id(1), pending_through(&[alive, dead]));
+        judge_dead(&registry.relayer_health(), dead);
+        registry.relayer_health().dead_over.insert(dead, Hop::FromRelayer);
+        assert_eq!(
+            vec![*SESSION],
+            write_off_with_cover(&registry, &covered),
+            "a verdict about the hop from another relayer does not change that"
+        );
+    }
+
+    /// Not named: identical to a verdict without the cover.
+    #[test]
+    fn an_unnamed_verdict_bumps_as_before() {
+        let registry = SurbRoundTripRegistry::default();
+        let [dead, alive] = [(); 2].map(|_| key());
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        registry.pending.insert(surb_id(2), pending_through(&[alive]));
+        judge_dead(&registry.relayer_health(), dead);
+
+        assert_eq!(vec![*SESSION], write_off_with_cover(&registry, |_, _| Cover::Unknown));
+        assert!(registry.pending.is_empty(), "the wipe takes the whole stock");
+        assert!(registry.invalid().is_empty());
+        assert!(registry.covered_pairs.is_empty());
+        assert_eq!(0, registry.take_covered_write_offs());
+    }
+
+    /// The cover is decided per session: another session of the same relayer without it is bumped.
+    #[test]
+    fn the_cover_is_decided_per_session() {
+        let registry = SurbRoundTripRegistry::default();
+        let dead = key();
+        let other = HoprPseudonym::random();
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        registry.pending.insert(
+            surb_id(2),
+            PendingSurb {
+                pseudonym: other,
+                ..pending_through(&[dead])
+            },
+        );
+        judge_dead(&registry.relayer_health(), dead);
+
+        let covered_session = *SESSION;
+        let onset = onset_after_the_stock();
+        let reached = write_off_with_cover(&registry, move |pseudonym, _| {
+            if *pseudonym == covered_session {
+                Cover::Named {
+                    first: onset,
+                    last: onset,
+                }
+            } else {
+                Cover::Unknown
+            }
+        });
+        assert_eq!(vec![other], reached);
+        assert!(registry.covered_pairs.contains_key(&(*SESSION, dead)));
+    }
+
+    /// The switch off: the predicate the flush passes says nothing is covered, whatever the counterparty says.
+    #[test]
+    fn the_switch_off_leaves_every_verdict_to_bump() {
+        let registry = SurbRoundTripRegistry::default();
+        let dead = key();
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        judge_dead(&registry.relayer_health(), dead);
+
+        let onset = onset_after_the_stock();
+        let off = cover_predicate(false, move |_, _| Cover::Named {
+            first: onset,
+            last: onset,
+        });
+        let on = cover_predicate(true, move |_, _| Cover::Named {
+            first: onset,
+            last: onset,
+        });
+        assert!(
+            on(&SESSION, &dead)
+                == Cover::Named {
+                    first: onset,
+                    last: onset
+                }
+                && off(&SESSION, &dead) == Cover::Unknown
+        );
+        assert_eq!(vec![*SESSION], write_off_with_cover(&registry, off));
+    }
+
+    /// Of the covered SURBs, those minted well before the onset are the ones the Exit purged and booked: not counted.
+    /// Those minted within a mixing delay of it, or after, the Exit still holds until they come up: counted as any
+    /// written-off stock, and still not a reason to bump.
+    #[test]
+    fn the_covered_surbs_are_counted_only_from_a_mixing_delay_before_the_onset() -> anyhow::Result<()> {
+        let registry = SurbRoundTripRegistry::default();
+        let health = registry.relayer_health();
+        let dead = key();
+        let onset = Instant::now();
+        for (seed, minted_ago) in [(1, 30), (2, 3), (3, 1)] {
+            registry.pending.insert(
+                surb_id(seed),
+                PendingSurb {
+                    minted_at: ago(Duration::from_secs(minted_ago))?,
+                    ..pending_through(&[dead])
+                },
+            );
+        }
+        // After the verdict the onset is in the past: the verdict is now, the Exit set the relayer aside before it.
+        judge_dead(&health, dead);
+
+        assert!(write_off_with_cover(&registry, names(vec![(dead, onset)])).is_empty());
+        assert!(registry.pending.is_empty(), "all three leave pending");
+        assert_eq!(
+            HashMap::from([(*SESSION, (1, 1.0))]),
+            registry.invalid(),
+            "only the SURB minted 1 s before the onset is counted: the 30 s and 3 s old ones were purged"
+        );
+        Ok(())
+    }
+
+    /// A SURB minted through the relayer after the verdict is a probe, written off and counted as ever, in a covered
+    /// session too, and it reports nothing.
+    #[test]
+    fn a_probe_after_a_covered_verdict_is_written_off_as_before() -> anyhow::Result<()> {
+        let registry = SurbRoundTripRegistry::default();
+        let health = registry.relayer_health();
+        let dead = key();
+        registry.pending.insert(
+            surb_id(1),
+            PendingSurb {
+                minted_at: ago(Duration::from_secs(5))?,
+                ..pending_through(&[dead])
+            },
+        );
+        judge_dead(&health, dead);
+        health.known_dead_since.insert(dead, ago(Duration::from_secs(2))?);
+        let covered = names(vec![(dead, onset_after_the_stock())]);
+        assert!(write_off_with_cover(&registry, &covered).is_empty());
+        assert!(registry.invalid().is_empty());
+
+        registry.pending.insert(surb_id(2), pending_through(&[dead]));
+        assert!(write_off_with_cover(&registry, &covered).is_empty());
+        assert!(registry.pending.get(&surb_id(2)).is_none());
+        assert_eq!(
+            HashMap::from([(*SESSION, (1, 1.0))]),
+            registry.invalid(),
+            "the probe is counted, as through any relayer already handled"
+        );
+        Ok(())
+    }
+
+    /// The confirmation is read once more right before the pair is marked: a relayer revived while the predicate was
+    /// being asked is not marked handled.
+    #[test]
+    fn a_relayer_revived_while_the_cover_is_asked_is_not_marked() {
+        let registry = SurbRoundTripRegistry::default();
+        let health = registry.relayer_health();
+        let dead = key();
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        judge_dead(&health, dead);
+        let onset = onset_after_the_stock();
+        let reviving = {
+            let health = health.clone();
+            move |_: &HoprPseudonym, relayer: &OffchainPublicKey| {
+                health.dead.remove(relayer);
+                health.confirmed.remove(relayer);
+                Cover::Named {
+                    first: onset,
+                    last: onset,
+                }
+            }
+        };
+
+        assert!(write_off_with_cover(&registry, reviving).is_empty());
+        assert!(
+            registry.bumped.is_empty() && registry.covered_pairs.is_empty(),
+            "nothing is marked"
+        );
+        assert_eq!(0, registry.take_covered_write_offs());
+        assert!(registry.pending.contains_key(&surb_id(1)), "and nothing is written off");
+    }
+
+    /// After a covered write-off the relayer is revived by a reply and dies again: inside the cooldown, with a
+    /// counterparty that names nothing, the verdict is written off but reports nothing and is not covered (a
+    /// counterparty that names it covers it again, see the asked-again tests); outside it, it is a new verdict,
+    /// covered again.
+    #[test]
+    fn a_covered_pair_revived_and_judged_again_follows_the_cooldown() -> anyhow::Result<()> {
+        let (graph, _me, _peers) = graph_with(0);
+        let recorder = recorder(graph);
+        let registry = &recorder.registry;
+        let health = registry.relayer_health();
+        let dead = key();
+        let covered = |_: &HoprPseudonym, relayer: &OffchainPublicKey| {
+            if *relayer == dead {
+                Cover::Named {
+                    first: onset_after_the_stock(),
+                    last: onset_after_the_stock(),
+                }
+            } else {
+                Cover::Unknown
+            }
+        };
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        judge_dead(&health, dead);
+        assert!(write_off_with_cover(registry, covered).is_empty());
+        assert!(registry.covered_pairs.contains_key(&(*SESSION, dead)));
+
+        registry.pending.insert(surb_id(2), pending_through(&[dead]));
+        recorder.on_replied(&surb_id(2));
+        assert!(!health.is_known_dead(&dead), "revived by a reply");
+        registry.age_write_offs();
+        assert!(registry.covered_pairs.is_empty(), "a cover does not outlive the death");
+        assert_eq!(1, registry.bumped.len(), "the mark is kept for the cooldown");
+
+        registry.pending.insert(surb_id(3), pending_through(&[dead]));
+        judge_dead(&health, dead);
+        assert!(
+            write_off_with_cover(registry, |_, _| Cover::Unknown).is_empty(),
+            "inside the cooldown: nothing reported"
+        );
+        assert!(registry.covered_pairs.is_empty(), "and not a cover either");
+        assert_eq!(
+            HashMap::from([(*SESSION, (1, 1.0))]),
+            registry.invalid(),
+            "written off as before"
+        );
+
+        health.dead.remove(&dead);
+        health.known_dead_since.remove(&dead);
+        for mut entry in registry.bumped.iter_mut() {
+            *entry.value_mut() = ago(REBUMP_COOLDOWN + Duration::from_secs(1))?;
+        }
+        registry.age_write_offs();
+        assert!(registry.bumped.is_empty());
+
+        registry.pending.insert(surb_id(4), pending_through(&[dead]));
+        judge_dead(&health, dead);
+        assert!(
+            write_off_with_cover(registry, covered).is_empty(),
+            "a new verdict, covered again"
+        );
+        assert!(registry.covered_pairs.contains_key(&(*SESSION, dead)));
+        Ok(())
+    }
+
+    // -- the cover is a lease
+
+    /// A pair covered by a notice, to be looked at again: `through` SURBs through `dead` (all first, minted well before
+    /// the onset, so purged by the counterparty) and `others` SURBs through `alive`, one session. Time is explicit: the
+    /// lease is covered at `t0` with its onset there, and a pass is run `at(secs, says)` after it, with what the
+    /// counterparty says then.
+    struct Lease {
+        recorder: SurbTelemetryCodec<()>,
+        dead: OffchainPublicKey,
+        t0: Instant,
+    }
+
+    impl Lease {
+        fn new(through: u8, others: u8) -> anyhow::Result<Self> {
+            let (graph, _me, _peers) = graph_with(0);
+            let recorder = recorder(graph);
+            let [dead, alive] = [(); 2].map(|_| key());
+            for seed in 1..=through {
+                recorder
+                    .registry
+                    .pending
+                    .insert(surb_id(seed), pending_through(&[dead]));
+            }
+            for seed in 0..others {
+                recorder
+                    .registry
+                    .pending
+                    .insert(surb_id(100 + seed), pending_through(&[alive]));
+            }
+            judge_dead(&recorder.registry.relayer_health(), dead);
+            let t0 = Instant::now();
+            let lease = Self { recorder, dead, t0 };
+            // Covered by a notice that names the relayer.
+            let named = Cover::Named {
+                first: onset_after_the_stock(),
+                last: onset_after_the_stock(),
+            };
+            assert!(
+                write_off_with_cover(lease.registry(), move |_, _| named).is_empty(),
+                "covered by the notice"
+            );
+            lease.edit(|lease| {
+                lease.onset = t0;
+                lease.last_named = t0;
+            });
+            Ok(lease)
+        }
+
+        fn registry(&self) -> &SurbRoundTripRegistry {
+            &self.recorder.registry
+        }
+
+        fn edit(&self, change: impl FnOnce(&mut CoverLease)) {
+            let mut lease = self
+                .registry()
+                .covered_pairs
+                .get_mut(&(*SESSION, self.dead))
+                .expect("a covered pair");
+            change(&mut lease);
+        }
+
+        fn read<T>(&self, read: impl FnOnce(&CoverLease) -> T) -> T {
+            read(
+                &self
+                    .registry()
+                    .covered_pairs
+                    .get(&(*SESSION, self.dead))
+                    .expect("a covered pair"),
+            )
+        }
+
+        /// The instant `secs` seconds after the cover.
+        fn at(&self, secs: u64) -> Instant {
+            self.t0 + Duration::from_secs(secs)
+        }
+
+        /// What the counterparty says: named since `first` seconds after the cover, the last notice `last` seconds
+        /// after it.
+        fn named(&self, first: u64, last: u64) -> Cover {
+            Cover::Named {
+                first: self.at(first),
+                last: self.at(last),
+            }
+        }
+
+        /// A pass `secs` after the cover that finds the relayer named since `first`, with its last notice at the pass.
+        fn pass_named(&self, secs: u64, first: u64) -> Vec<HoprPseudonym> {
+            self.pass(secs, self.named(first, secs))
+        }
+
+        /// What the counterparty says: its notices ended, the last `last` seconds after the cover.
+        fn ended(&self, last: u64) -> Cover {
+            Cover::Ended { last: self.at(last) }
+        }
+
+        /// One pass of the lease check `secs` after the cover with what the counterparty says then.
+        fn pass(&self, secs: u64, says: Cover) -> Vec<HoprPseudonym> {
+            self.registry().check_leases(&move |_, _| says, self.at(secs))
+        }
+
+        /// The session's other SURBs have had `n` replies since the cover (counted as the reply path counts them).
+        fn others_replied(&self, n: u64) {
+            self.edit(|lease| lease.others = n);
+        }
+
+        /// A reply comes home on covered SURB `seed`: through the relayer.
+        fn reply_through(&self, seed: u8) {
+            self.recorder.on_replied(&surb_id(seed));
+        }
+
+        fn dead_still(&self) -> bool {
+            self.registry().relayer_health().is_known_dead(&self.dead)
+        }
+
+        fn settled(&self) -> bool {
+            self.read(|lease| lease.settled)
+        }
+    }
+
+    /// Notices every 2 s from 0 to 44 s, two of them lost a little before the cover is final
+    /// (the ones at 22 and 24 s with a cap of 30 s), every pass finding plenty of replies on other SURBs and none
+    /// through the relayer (the Exit purged it). The cover is never withdrawn: it became final when the relayer was
+    /// still named `LEASE_FINAL_AFTER` after the lease's onset.
+    #[test]
+    fn two_lost_notices_in_a_window_never_withdraw_a_cover_that_became_final() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 28)?;
+        // On the grid of the notices, a little before the cover is final.
+        let lost = (LEASE_FINAL_AFTER.as_secs() - 8) & !1;
+        let notices: Vec<u64> = (0..=44).step_by(2).filter(|n| *n != lost && *n != lost + 2).collect();
+        // What the Entry's record says at `ms`: named while the last notice is at most 5 s old.
+        let says = |ms: u64| -> Cover {
+            let last = notices.iter().copied().filter(|n| n * 1000 <= ms).max().unwrap_or(0);
+            if ms - last * 1000 <= 5000 {
+                let first = notices
+                    .iter()
+                    .copied()
+                    .rev()
+                    .take_while(|n| *n <= last)
+                    .fold(last, |first, n| if first - n <= 5 { n } else { first });
+                lease.named(first, last)
+            } else {
+                lease.ended(last)
+            }
+        };
+        // Passes every half second, so that the 6 s gap is seen as ended before the next notice arrives.
+        let mut saw_ended = false;
+        for half in 0..=120 {
+            let ms = half * 500;
+            let t = ms / 1000;
+            lease.others_replied(28 + t * 3);
+            let says = says(ms);
+            saw_ended |= matches!(says, Cover::Ended { last } if last == lease.at(lost - 2));
+            let withdrawn = lease
+                .registry()
+                .check_leases(&move |_, _| says, lease.t0 + Duration::from_millis(ms));
+            assert!(withdrawn.is_empty(), "never withdrawn, at {ms} ms");
+        }
+        assert!(saw_ended, "the gap after the lost notices is seen as an end");
+        assert!(lease.settled(), "and final");
+        assert_eq!(0, lease.registry().take_covered_withdrawals());
+        Ok(())
+    }
+
+    /// "Named" is the last notice, not the pass: the record says named for the freshness after the last notice, so a
+    /// take-back late in the hold (its notices stopped at `LEASE_FINAL_AFTER - 5 s`) is still seen named by a pass at
+    /// `LEASE_FINAL_AFTER`, and that is no proof the relayer was named `LEASE_FINAL_AFTER` after the onset. The cover
+    /// is not final then; once the streak has ended, the evidence decides.
+    #[test]
+    fn a_relayer_still_read_as_named_after_its_last_notice_is_not_final_at_the_caps_pass() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 28)?;
+        let cap = LEASE_FINAL_AFTER.as_secs();
+        lease.others_replied(10);
+        // Notices every 2 s up to `cap - 5`, then none (the Exit took the relayer back).
+        let last = cap - 5;
+        for t in (2..=last).step_by(2) {
+            assert!(lease.pass(t, lease.named(0, t)).is_empty());
+        }
+        assert!(
+            lease.pass(cap, lease.named(0, last)).is_empty(),
+            "named by the record at the cap"
+        );
+        assert!(!lease.settled(), "but its last notice was before the cap: not final");
+        // The streak has ended; the session's other replies come home and none through the relayer.
+        lease.others_replied(1_000);
+        assert_eq!(
+            vec![*SESSION],
+            lease.pass(last + 9, lease.ended(last)),
+            "the evidence decides: withdrawn after the absence delay"
+        );
+        Ok(())
+    }
+
+    /// The mirror: the last notice at or after `LEASE_FINAL_AFTER` after the onset is final, seen named.
+    #[test]
+    fn a_relayer_whose_last_notice_is_at_the_cap_is_final() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 28)?;
+        let cap = LEASE_FINAL_AFTER.as_secs();
+        lease.others_replied(10);
+        assert!(lease.pass(cap - 1, lease.named(0, cap - 2)).is_empty());
+        assert!(!lease.settled());
+        assert!(lease.pass(cap, lease.named(0, cap)).is_empty());
+        assert!(lease.settled(), "named at the cap: final");
+        lease.others_replied(1_000);
+        assert!(lease.pass(cap + 20, lease.ended(cap)).is_empty(), "and never withdrawn");
+        Ok(())
+    }
+
+    /// A relayer the Exit takes back in the last moment of its hold has its last notice at the start of the hold
+    /// plus `HOLD_MAX`, and the onset is the first notice, a slot after that start: with jitter the two differ by
+    /// `HOLD_MAX` or a little more. That is no give-up: the cover is final only one notice spacing later. The
+    /// mirror: a last notice a spacing after the cap is final.
+    #[test]
+    fn a_take_back_at_the_holds_cap_is_not_final_and_one_spacing_later_is() -> anyhow::Result<()> {
+        let cap = HOLD_MAX.as_secs();
+        let spacing = SET_ASIDE_NOTICE_SPACING.as_secs();
+        let lease = Lease::new(4, 28)?;
+        lease.others_replied(10);
+        for t in (2..cap).step_by(2) {
+            assert!(lease.pass_named(t, 0).is_empty());
+        }
+        assert!(lease.pass(cap, lease.named(0, cap)).is_empty(), "a notice at the cap");
+        assert!(!lease.settled(), "named at the cap only: not final");
+        lease.others_replied(1_000);
+        assert_eq!(
+            vec![*SESSION],
+            lease.pass(cap + 9, lease.ended(cap)),
+            "taken back: decided on the evidence"
+        );
+
+        let lease = Lease::new(4, 28)?;
+        lease.others_replied(10);
+        assert!(lease.pass(cap + spacing, lease.named(0, cap + spacing)).is_empty());
+        assert!(lease.settled(), "named a spacing after the cap: final");
+        Ok(())
+    }
+
+    /// Two notices lost in a row inside the first 10 s: nothing is decided, the streak that follows is the same
+    /// set-aside, and the cover goes on until it is final.
+    #[test]
+    fn two_lost_notices_early_decide_nothing() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 28)?;
+        lease.others_replied(100);
+        // Notices at 0, 2, 4 (the ones at 6 and 8 lost), then every 2 s from 10: the record is named through 9 s.
+        for t in 0..=9 {
+            assert!(lease.pass_named(t, 0).is_empty(), "at {t} s");
+        }
+        assert!(
+            lease.pass(10, lease.ended(4)).is_empty(),
+            "six seconds without a notice are not nine"
+        );
+        assert!(lease.pass_named(11, 10).is_empty(), "the notices resume");
+        assert_eq!(
+            lease.at(0),
+            lease.read(|l| l.onset),
+            "the same set-aside: the onset stays"
+        );
+        for t in 11..=40 {
+            assert!(lease.pass_named(t, 10).is_empty());
+        }
+        assert!(lease.settled(), "final at the onset plus the hold's cap");
+        Ok(())
+    }
+
+    /// A streak that starts 6 s late and runs to the end of its window: final.
+    #[test]
+    fn a_late_streak_that_runs_to_the_end_of_the_window_is_final() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 28)?;
+        lease.edit(|l| l.onset = lease.at(6));
+        lease.others_replied(100);
+        for t in (6..=60).step_by(2) {
+            let says = if t <= 49 { lease.named(6, t) } else { lease.ended(50) };
+            assert!(lease.pass(t, says).is_empty(), "at {t} s");
+        }
+        assert!(lease.settled());
+        Ok(())
+    }
+
+    /// Named until the lease's onset plus `LEASE_FINAL_AFTER`, then silence for good: final, however long it lasts and
+    /// however much comes home on other SURBs.
+    #[test]
+    fn a_relayer_named_until_the_holds_cap_and_then_silence_is_final() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 28)?;
+        lease.others_replied(1_000);
+        // Sparse passes: the one that sees it ended finds its last notice at the cap.
+        assert!(lease.pass_named(5, 0).is_empty());
+        let cap = LEASE_FINAL_AFTER.as_secs();
+        assert!(lease.pass(200, Cover::Ended { last: lease.at(cap) }).is_empty());
+        assert!(
+            lease.settled(),
+            "named the cap after the onset: given up by the Exit, not taken back"
+        );
+        assert!(lease.pass(300, lease.ended(cap)).is_empty());
+        assert_eq!(0, lease.registry().take_covered_withdrawals());
+
+        // Just short of the cap it is an early end, decided as usual.
+        let lease = Lease::new(4, 28)?;
+        lease.others_replied(1_000);
+        assert!(lease.pass_named(5, 0).is_empty());
+        lease.others_replied(2_000);
+        assert_eq!(
+            vec![*SESSION],
+            lease.pass(200, lease.ended(LEASE_FINAL_AFTER.as_secs() - 1)),
+            "a second short of the cap: taken back"
+        );
+        Ok(())
+    }
+
+    /// The notices stop 6 s after the onset and a reply comes home through the relayer: settled at once, without the
+    /// 9 s wait. The relayer's verdict stands.
+    #[test]
+    fn a_reply_through_the_relayer_settles_at_once_without_waiting_for_the_absence_delay() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 28)?;
+        assert!(lease.pass_named(5, 0).is_empty());
+        lease.edit(|l| l.last_home = Some(lease.at(7)));
+        assert!(
+            lease.pass(8, lease.ended(6)).is_empty(),
+            "two seconds after the last notice"
+        );
+        assert!(lease.settled(), "settled by the reply through it");
+        assert!(lease.dead_still(), "its verdict stands until its probe");
+        lease.others_replied(1_000);
+        assert!(lease.pass(100, lease.ended(6)).is_empty(), "never bumped afterwards");
+        Ok(())
+    }
+
+    /// A reply through the relayer that came home BEFORE the last notice does not settle the pair.
+    #[test]
+    fn a_reply_through_the_relayer_before_the_last_notice_does_not_settle_the_pair() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 28)?;
+        lease.edit(|l| l.last_home = Some(lease.at(3)));
+        lease.others_replied(100);
+        assert!(lease.pass_named(5, 0).is_empty());
+        lease.others_replied(200);
+        assert_eq!(
+            vec![*SESSION],
+            lease.pass(20, lease.ended(6)),
+            "the reply was before the last notice: the cover is withdrawn"
+        );
+        Ok(())
+    }
+
+    /// The notices stop 6 s after the onset and nothing comes home through the relayer while other replies do:
+    /// withdrawn at the first pass at or after the last notice plus 9 s, once, and not before.
+    #[test]
+    fn replies_on_other_surbs_without_one_through_the_relayer_withdraw_the_cover_once_after_the_delay()
+    -> anyhow::Result<()> {
+        let lease = Lease::new(4, 12)?;
+        assert!(lease.pass_named(5, 0).is_empty());
+        lease.others_replied(12);
+        assert!(
+            lease.pass(14, lease.ended(6)).is_empty(),
+            "eight seconds after the last notice: not yet"
+        );
+        assert!(lease.registry().covered_pairs.contains_key(&(*SESSION, lease.dead)));
+        assert_eq!(
+            vec![*SESSION],
+            lease.pass(15, lease.ended(6)),
+            "nine seconds: withdrawn"
+        );
+        assert!(!lease.registry().covered_pairs.contains_key(&(*SESSION, lease.dead)));
+        assert_eq!(1, lease.registry().take_covered_withdrawals());
+        assert!(lease.pass(16, lease.ended(6)).is_empty(), "and not again");
+        assert_eq!(0, lease.registry().take_covered_withdrawals());
+        Ok(())
+    }
+
+    /// Replies on the session's other SURBs while the relayer is still named do not count towards a withdrawal after
+    /// the streak ends: the snapshot taken at the last pass that found it named leaves them out. (It under-counts by up
+    /// to the freshness, which is the safe side.)
+    #[test]
+    fn replies_while_the_relayer_is_named_do_not_count_after_the_streak_ends() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 12)?;
+        lease.others_replied(12);
+        assert!(lease.pass_named(5, 0).is_empty(), "named: the twelve are snapshotted");
+        assert!(
+            lease.pass(20, lease.ended(6)).is_empty(),
+            "ended: none came home since, nothing to withdraw on"
+        );
+        assert!(lease.registry().covered_pairs.contains_key(&(*SESSION, lease.dead)));
+        lease.others_replied(24);
+        assert_eq!(
+            vec![*SESSION],
+            lease.pass(21, lease.ended(6)),
+            "twelve more after the end: withdrawn"
+        );
+        Ok(())
+    }
+
+    /// A quiet session: the notices stop and nothing comes home at all: no bump, still undecided; a streak that is
+    /// named again after the absence is a new set-aside (the onset moves) and is decided as usual when it ends; and
+    /// a lease nothing came home on is given up without a bump after `WRITE_OFF_HORIZON`.
+    #[test]
+    fn a_quiet_session_is_waited_for_a_new_streak_is_a_new_set_aside_and_the_lease_is_given_up_after_the_horizon()
+    -> anyhow::Result<()> {
+        let lease = Lease::new(4, 12)?;
+        assert!(lease.pass_named(5, 0).is_empty());
+        assert!(
+            lease.pass(20, lease.ended(6)).is_empty(),
+            "nothing came home: undecided"
+        );
+        assert!(
+            lease.read(|l| l.absent),
+            "the lease saw the notices absent beyond the delay"
+        );
+
+        // A new streak, long after: a new set-aside.
+        lease.others_replied(50);
+        assert!(lease.pass_named(100, 100).is_empty());
+        assert_eq!(
+            lease.at(100),
+            lease.read(|l| l.onset),
+            "the onset moved to the new streak"
+        );
+        assert!(!lease.read(|l| l.absent));
+        // The new streak ends early: decided as usual, on what came home since the snapshot.
+        assert!(lease.pass(120, lease.ended(106)).is_empty(), "nothing came home since");
+        lease.others_replied(62);
+        assert_eq!(vec![*SESSION], lease.pass(121, lease.ended(106)));
+
+        let lease = Lease::new(4, 12)?;
+        assert!(lease.pass_named(5, 0).is_empty());
+        let late = WRITE_OFF_HORIZON.as_secs() + 7;
+        assert!(lease.pass(late, lease.ended(6)).is_empty(), "given up: no bump");
+        assert!(lease.settled());
+        lease.others_replied(1_000);
+        assert!(lease.pass(late + 1, lease.ended(6)).is_empty(), "and decided for good");
+        Ok(())
+    }
+
+    /// The threshold follows the relayer's share of the covered stock, never below eight.
+    #[test]
+    fn the_replies_that_withdraw_a_cover_follow_the_relayers_share_of_the_stock() -> anyhow::Result<()> {
+        // A quarter: eleven do not, twelve do. An eighth: twenty-seven do not, twenty-eight do. A large share: eight.
+        for (through, others, needed) in [(4_u8, 12_u8, 12_u64), (4, 28, 28), (12, 8, 8)] {
+            let lease = Lease::new(through, others)?;
+            assert!(lease.pass_named(5, 0).is_empty());
+            lease.others_replied(needed - 1);
+            assert!(
+                lease.pass(20, lease.ended(6)).is_empty(),
+                "{} replies are not enough at {through} of {}",
+                needed - 1,
+                through + others
+            );
+            lease.others_replied(needed);
+            assert_eq!(vec![*SESSION], lease.pass(21, lease.ended(6)), "{needed} are");
+        }
+        Ok(())
+    }
+
+    /// No record at all: treated as ended, from the last moment the lease itself saw the relayer named (at the start,
+    /// its last notice).
+    #[test]
+    fn a_dropped_record_is_taken_for_an_end_from_the_last_time_the_lease_saw_the_relayer_named() -> anyhow::Result<()> {
+        for says in [Cover::Capable, Cover::Unknown] {
+            let lease = Lease::new(4, 12)?;
+            lease.others_replied(12);
+            assert!(
+                lease.pass(8, says).is_empty(),
+                "{says:?}: eight seconds after the cover is not nine"
+            );
+            assert_eq!(vec![*SESSION], lease.pass(10, says), "{says:?}: nine seconds and more");
+        }
+        // Seen named a little before the cover would be final (so no final cover is in play).
+        let named_at = LEASE_FINAL_AFTER.as_secs() - 3;
+        let lease = Lease::new(4, 12)?;
+        assert!(lease.pass_named(named_at, 0).is_empty());
+        lease.others_replied(12);
+        assert!(
+            lease.pass(named_at + 5, Cover::Unknown).is_empty(),
+            "the last time it saw the relayer named was at {named_at} s"
+        );
+        assert_eq!(vec![*SESSION], lease.pass(named_at + 10, Cover::Unknown));
+
+        let lease = Lease::new(4, 12)?;
+        lease.edit(|l| l.last_home = Some(lease.at(5)));
+        lease.others_replied(12);
+        assert!(
+            lease.pass(10, Cover::Unknown).is_empty(),
+            "a reply through the relayer settles it also then"
+        );
+        Ok(())
+    }
+
+    /// A relayer that is not dead any more has nothing to withdraw, and the session going away drops the lease.
+    #[test]
+    fn a_revived_relayer_or_a_forgotten_session_ends_the_lease_without_a_bump() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 12)?;
+        lease.others_replied(12);
+        let health = lease.registry().relayer_health();
+        health.dead.remove(&lease.dead);
+        health.confirmed.remove(&lease.dead);
+        health.known_dead_since.remove(&lease.dead);
+        assert!(lease.pass(60, lease.ended(6)).is_empty());
+        lease.registry().age_write_offs();
+        assert!(lease.registry().covered_pairs.is_empty() && lease.registry().covered_ids.is_empty());
+        assert_eq!(
+            0,
+            lease.registry().unsettled_leases.load(Ordering::Relaxed),
+            "and the reply path is back to one load"
+        );
+
+        let lease = Lease::new(4, 12)?;
+        lease.registry().forget_session(&SESSION);
+        assert!(lease.registry().covered_pairs.is_empty());
+        assert_eq!(0, lease.registry().unsettled_leases.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    /// The covered SURBs' replies stay attributable: a covered SURB's reply is found in `covered_ids` and leaves it,
+    /// and no pair covered means the reply path touches nothing. Once the last lease is decided the reply path
+    /// costs one load again, and a reply for another session touches no lease.
+    #[test]
+    fn covered_replies_are_attributed_and_cost_nothing_unless_a_lease_is_undecided() -> anyhow::Result<()> {
+        let (graph, _me, _peers) = graph_with(0);
+        let recorder = recorder(graph);
+        let dead = key();
+        recorder.registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        recorder.on_replied(&surb_id(1));
+        assert!(
+            recorder.registry.covered_ids.is_empty(),
+            "nothing is kept while no pair is covered"
+        );
+
+        let lease = Lease::new(4, 0)?;
+        assert_eq!(
+            4,
+            lease.registry().covered_ids.len(),
+            "the covered SURBs are attributable"
+        );
+        assert_eq!(1, lease.registry().unsettled_leases.load(Ordering::Relaxed));
+        lease.reply_through(2);
+        assert_eq!(3, lease.registry().covered_ids.len(), "a reply consumes its entry");
+        assert!(lease.read(|l| l.last_home.is_some()));
+
+        // A reply of another session touches no lease of this one.
+        let other = HoprPseudonym::random();
+        lease.registry().pending.insert(
+            surb_id(200),
+            PendingSurb {
+                pseudonym: other,
+                ..pending_through(&[key()])
+            },
+        );
+        lease.recorder.on_replied(&surb_id(200));
+        assert_eq!(
+            0,
+            lease.read(|l| l.others),
+            "the other session's reply counted for nobody"
+        );
+
+        // Decided: the count goes to zero and the covered SURBs' attribution goes with it.
+        assert!(lease.pass_named(5, 0).is_empty());
+        lease.edit(|l| l.last_home = Some(lease.at(8)));
+        assert!(lease.pass(8, lease.ended(6)).is_empty());
+        assert!(lease.settled());
+        assert_eq!(
+            0,
+            lease.registry().unsettled_leases.load(Ordering::Relaxed),
+            "the count goes to zero"
+        );
+        assert!(lease.registry().covered_ids.is_empty());
+        let before = lease.read(|l| (l.others, l.last_home));
+        lease.reply_through(3);
+        assert_eq!(
+            before,
+            lease.read(|l| (l.others, l.last_home)),
+            "a settled lease is not touched"
+        );
+        Ok(())
+    }
+
+    /// A pair that starts waiting pauses its session's production until its wait ends; a notice that covers it
+    /// resumes it, and with two waiting pairs only the last one settled does; a bump leaves it to the wipe.
+    #[test]
+    fn a_waiting_pair_pauses_its_sessions_production_and_a_notice_resumes_it() {
+        let registry = registry_waiting(THE_WAIT);
+        let [first, second] = [(); 2].map(|_| key());
+        registry.pending.insert(surb_id(1), pending_through(&[first]));
+        registry.pending.insert(surb_id(2), pending_through(&[second]));
+        judge_dead(&registry.relayer_health(), first);
+        judge_dead(&registry.relayer_health(), second);
+        let onset = onset_after_the_stock();
+        let says = move |named: Vec<OffchainPublicKey>| {
+            move |_: &HoprPseudonym, relayer: &OffchainPublicKey| {
+                if named.contains(relayer) {
+                    Cover::Named {
+                        first: onset,
+                        last: onset,
+                    }
+                } else {
+                    Cover::Capable
+                }
+            }
+        };
+
+        assert!(write_off_with_cover(&registry, says(vec![])).is_empty());
+        let events = registry.take_pause_events();
+        assert_eq!(2, events.len(), "one pause per waiting pair: {events:?}");
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, PauseEvent::Pause { session, until }
+            if *session == *SESSION && *until > Instant::now() && *until <= Instant::now() + THE_WAIT))
+        );
+        assert!(write_off_with_cover(&registry, says(vec![])).is_empty());
+        assert!(
+            registry.take_pause_events().is_empty(),
+            "a pair that goes on waiting asks nothing more"
+        );
+
+        // The first is named: covered; the second still waits, so the session stays paused.
+        assert!(write_off_with_cover(&registry, says(vec![first])).is_empty());
+        assert!(
+            registry.take_pause_events().is_empty(),
+            "another pair of the session still waits"
+        );
+        // The second is named too: nothing waits any more.
+        assert!(write_off_with_cover(&registry, says(vec![first, second])).is_empty());
+        assert_eq!(
+            vec![PauseEvent::Resume { session: *SESSION }],
+            registry.take_pause_events()
+        );
+    }
+
+    /// The Resume of a session is held back by another pair of it only while that pair's wait is still running: its
+    /// relayer confirmed dead and `notice_wait` not yet over. An entry kept past a revival (for `REBUMP_COOLDOWN`) or
+    /// one whose wait is over (its stock gone from the pass) is no wait, and a pair named next to it resumes the
+    /// session.
+    #[test]
+    fn only_a_wait_still_running_holds_back_the_resume_of_a_named_pair() -> anyhow::Result<()> {
+        enum Other {
+            Revived,
+            WaitOver,
+            StillWaiting,
+        }
+        for other in [Other::Revived, Other::WaitOver, Other::StillWaiting] {
+            let registry = registry_waiting(THE_WAIT);
+            let health = registry.relayer_health();
+            let [first, second] = [(); 2].map(|_| key());
+            registry.pending.insert(surb_id(1), pending_through(&[first]));
+            registry.pending.insert(surb_id(2), pending_through(&[second]));
+            judge_dead(&health, first);
+            judge_dead(&health, second);
+            let says = move |named: bool| {
+                move |_: &HoprPseudonym, relayer: &OffchainPublicKey| {
+                    if named && *relayer == first {
+                        Cover::Named {
+                            first: onset_after_the_stock(),
+                            last: onset_after_the_stock(),
+                        }
+                    } else {
+                        Cover::Capable
+                    }
+                }
+            };
+            assert!(write_off_with_cover(&registry, says(false)).is_empty());
+            assert_eq!(
+                2,
+                registry.take_pause_events().len(),
+                "both wait, the session is paused"
+            );
+            match other {
+                Other::Revived => {
+                    health.dead.remove(&second);
+                    health.confirmed.remove(&second);
+                    health.known_dead_since.remove(&second);
+                    assert!(
+                        registry.waiting_pairs.contains_key(&(*SESSION, second)),
+                        "its entry is kept"
+                    );
+                }
+                Other::WaitOver => {
+                    // Its wait ran out while nothing of its stock was in the pass.
+                    registry.pending.remove(&surb_id(2));
+                    registry
+                        .waiting_pairs
+                        .insert((*SESSION, second), ago(THE_WAIT + Duration::from_secs(1))?);
+                }
+                Other::StillWaiting => {}
+            }
+            assert!(write_off_with_cover(&registry, says(true)).is_empty());
+            let events = registry.take_pause_events();
+            match other {
+                Other::StillWaiting => assert!(events.is_empty(), "a wait still running holds the resume back"),
+                _ => assert_eq!(vec![PauseEvent::Resume { session: *SESSION }], events),
+            }
+        }
+        Ok(())
+    }
+
+    /// A wait that ends in a bump asks for no resume: the wipe clears the pause.
+    #[test]
+    fn a_wait_that_ends_in_a_bump_leaves_the_pause_to_the_wipe() -> anyhow::Result<()> {
+        let registry = registry_waiting(THE_WAIT);
+        let dead = key();
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        judge_dead(&registry.relayer_health(), dead);
+        let capable = |_: &HoprPseudonym, _: &OffchainPublicKey| Cover::Capable;
+        assert!(write_off_with_cover(&registry, capable).is_empty());
+        assert_eq!(1, registry.take_pause_events().len());
+        registry
+            .waiting_pairs
+            .insert((*SESSION, dead), ago(THE_WAIT + Duration::from_millis(1))?);
+        assert_eq!(
+            vec![*SESSION],
+            write_off_with_cover(&registry, capable),
+            "the wait is over: bumped"
+        );
+        assert!(
+            registry.take_pause_events().is_empty(),
+            "no resume: the wipe ends the pause"
+        );
+        Ok(())
+    }
+
+    // -- two-hop return paths: the relayer first on some stock SURBs and deeper on others
+
+    /// A two-hop stock of one session: `first` SURBs with the relayer first (`[dead, alive]`, seeds from 1), `deeper`
+    /// with it second (`[alive, dead]`, seeds from 50) and `others` through `alive` alone (seeds from 100), the verdict
+    /// on the relayer standing and, if given, about one hop (`over`). `says` is what the counterparty says about it.
+    struct TwoHop {
+        recorder: SurbTelemetryCodec<()>,
+        dead: OffchainPublicKey,
+        says: Arc<parking_lot::Mutex<Cover>>,
+    }
+
+    impl TwoHop {
+        fn new(first: u8, deeper: u8, others: u8, over: Option<Hop>, says: Cover) -> Self {
+            Self::with_wait(first, deeper, others, over, says, Duration::ZERO)
+        }
+
+        fn with_wait(first: u8, deeper: u8, others: u8, over: Option<Hop>, says: Cover, wait: Duration) -> Self {
+            let (graph, _me, _peers) = graph_with(0);
+            let recorder = {
+                let me = *graph.identity();
+                SurbTelemetryCodec::new(
+                    (),
+                    me,
+                    path_slots_of(graph),
+                    SurbRoundTripRegistry::default().with_notice_wait(wait),
+                )
+            };
+            let [dead, alive] = [(); 2].map(|_| key());
+            let pending = &recorder.registry.pending;
+            for seed in 0..first {
+                pending.insert(surb_id(1 + seed), pending_through(&[dead, alive]));
+            }
+            for seed in 0..deeper {
+                pending.insert(surb_id(50 + seed), pending_through(&[alive, dead]));
+            }
+            for seed in 0..others {
+                pending.insert(surb_id(100 + seed), pending_through(&[alive]));
+            }
+            let health = recorder.registry.relayer_health();
+            judge_dead(&health, dead);
+            if let Some(hop) = over {
+                health.dead_over.insert(dead, hop);
+            }
+            Self {
+                recorder,
+                dead,
+                says: Arc::new(parking_lot::Mutex::new(says)),
+            }
+        }
+
+        fn registry(&self) -> &SurbRoundTripRegistry {
+            &self.recorder.registry
+        }
+
+        fn pass(&self) -> Vec<HoprPseudonym> {
+            let says = self.says.clone();
+            write_off_with_cover(self.registry(), move |_, _| *says.lock())
+        }
+
+        fn pending(&self, seeds: std::ops::Range<u8>) -> usize {
+            seeds
+                .filter(|seed| self.registry().pending.contains_key(&surb_id(*seed)))
+                .count()
+        }
+
+        fn named() -> Cover {
+            Cover::Named {
+                first: onset_after_the_stock(),
+                last: onset_after_the_stock(),
+            }
+        }
+    }
+
+    /// O1. The verdict is about the first hop (also: the relayer as a whole, the hop from a relayer), the counterparty
+    /// names the relayer, and the session holds it first on 4 stock SURBs and deeper on 6: the session is reached and
+    /// bumped, with its whole stock. No lease, no covered write-off, no wait, no pause event.
+    #[test]
+    fn a_verdict_about_any_hop_bumps_when_the_relayer_is_deeper_on_some_stock() {
+        for over in [Some(Hop::FromReplier), Some(Hop::FromRelayer), None] {
+            let case = TwoHop::new(4, 6, 10, over, TwoHop::named());
+            assert_eq!(vec![*SESSION], case.pass(), "{over:?}: reached");
+            let registry = case.registry();
+            assert!(registry.covered_pairs.is_empty(), "{over:?}: no lease");
+            assert_eq!(0, registry.take_covered_write_offs(), "{over:?}: no covered write-off");
+            assert!(registry.take_pause_events().is_empty(), "{over:?}: no pause event");
+            assert!(registry.waiting_pairs.is_empty(), "{over:?}: no wait");
+            assert_eq!(
+                0,
+                case.pending(1..5) + case.pending(50..56),
+                "{over:?}: the wipe took the stock"
+            );
+        }
+    }
+
+    /// O2. As O1 with the relayer deeper ONLY (no stock SURB with it first): reached, whatever the counterparty says.
+    #[test]
+    fn a_verdict_on_a_relayer_held_deeper_only_bumps() {
+        for says in [TwoHop::named(), Cover::Capable, Cover::Unknown] {
+            let case = TwoHop::with_wait(0, 6, 10, Some(Hop::FromReplier), says, Duration::from_secs(3));
+            assert_eq!(vec![*SESSION], case.pass(), "{says:?}: reached");
+            let registry = case.registry();
+            assert!(registry.covered_pairs.is_empty(), "{says:?}: no lease");
+            assert_eq!(0, registry.take_covered_write_offs());
+            assert!(registry.take_pause_events().is_empty(), "{says:?}: no pause");
+            assert!(registry.waiting_pairs.is_empty(), "{says:?}: no wait");
+            assert_eq!(0, case.pending(50..56), "{says:?}: the wipe took the stock");
+        }
+    }
+
+    /// O3. As O1 with a counterparty that has shown the capability and a notice wait: nothing waits, no `Pause`; the
+    /// session is reached in the first pass.
+    #[test]
+    fn a_verdict_with_the_relayer_deeper_on_some_stock_does_not_wait_for_a_notice() {
+        let case = TwoHop::with_wait(4, 6, 10, Some(Hop::FromReplier), Cover::Capable, Duration::from_secs(3));
+        assert_eq!(vec![*SESSION], case.pass(), "reached in the first pass");
+        assert!(case.registry().take_pause_events().is_empty(), "no Pause");
+        assert!(case.registry().waiting_pairs.is_empty());
+    }
+
+    /// O4. The relayer first on all the stock, for each kind of verdict: asked, and named it is covered: no bump, only
+    /// the relayer's SURBs leave `pending`, nothing counted.
+    #[test]
+    fn a_relayer_first_on_all_the_stock_is_covered_whatever_hop_the_verdict_is_about() {
+        for over in [Some(Hop::FromReplier), Some(Hop::FromRelayer), None] {
+            let case = TwoHop::new(4, 0, 10, over, TwoHop::named());
+            assert!(case.pass().is_empty(), "{over:?}: covered, no bump");
+            assert_eq!(0, case.pending(1..5), "{over:?}: the relayer's SURBs left pending");
+            assert_eq!(10, case.pending(100..110), "{over:?}: the rest of the stock stays");
+            assert!(case.registry().written_off.is_empty(), "{over:?}: nothing counted");
+            assert_eq!(
+                Some((4, 14)),
+                case.registry()
+                    .covered_pairs
+                    .get(&(*SESSION, case.dead))
+                    .map(|lease| (lease.through, lease.stock)),
+                "{over:?}: a lease"
+            );
+            assert_eq!(1, case.registry().take_covered_write_offs());
+        }
+    }
+
+    /// O5. A covered all-first pair, and a later pass finds a stock SURB with the relayer deeper (minted before the
+    /// death): counted like any written-off stock, and nothing is bumped (the pair is marked).
+    #[test]
+    fn a_deeper_stock_surb_found_after_the_cover_is_counted_and_bumps_nothing() -> anyhow::Result<()> {
+        let case = TwoHop::new(4, 0, 10, Some(Hop::FromReplier), TwoHop::named());
+        assert!(case.pass().is_empty(), "covered");
+        let alive = key();
+        case.registry().pending.insert(
+            surb_id(50),
+            PendingSurb {
+                minted_at: ago(Duration::from_secs(5))?,
+                ..pending_through(&[alive, case.dead])
+            },
+        );
+        assert!(case.pass().is_empty(), "no bump");
+        assert!(!case.registry().pending.contains_key(&surb_id(50)), "written off");
+        let counted = case
+            .registry()
+            .written_off
+            .get(&*SESSION)
+            .and_then(|session| session.get(&case.dead).map(VecDeque::len));
+        assert_eq!(Some(1), counted, "counted like any written-off stock");
+        assert_eq!(
+            1,
+            case.registry().take_covered_write_offs(),
+            "the cover of the first pass only"
+        );
+        assert!(case.registry().covered_pairs.contains_key(&(*SESSION, case.dead)));
+        Ok(())
+    }
+
+    /// O6. Two pairs of one session in one pass: relayer X first on all its stock and named, relayer Y deeper on some:
+    /// the session bumps and X's cover is not taken.
+    #[test]
+    fn a_pair_with_deeper_stock_makes_the_session_bump_and_the_other_cover_is_not_taken() {
+        let registry = SurbRoundTripRegistry::default();
+        let [x, y, alive] = [(); 3].map(|_| key());
+        for seed in 0..4 {
+            registry.pending.insert(surb_id(1 + seed), pending_through(&[x, alive]));
+        }
+        for seed in 0..3 {
+            registry
+                .pending
+                .insert(surb_id(20 + seed), pending_through(&[y, alive]));
+        }
+        for seed in 0..3 {
+            registry
+                .pending
+                .insert(surb_id(50 + seed), pending_through(&[alive, y]));
+        }
+        for seed in 0..10 {
+            registry.pending.insert(surb_id(100 + seed), pending_through(&[alive]));
+        }
+        let health = registry.relayer_health();
+        judge_dead(&health, x);
+        judge_dead(&health, y);
+        health.dead_over.insert(y, Hop::FromReplier);
+        let covered = names(vec![(x, onset_after_the_stock()), (y, onset_after_the_stock())]);
+        assert_eq!(
+            vec![*SESSION],
+            write_off_with_cover(&registry, &covered),
+            "the session bumps"
+        );
+        assert!(registry.covered_pairs.is_empty(), "X's cover is not taken");
+        assert_eq!(0, registry.take_covered_write_offs());
+        assert!(registry.pending.is_empty(), "the wipe took the whole stock");
+    }
+
+    /// With the relayer deeper on some stock and the counterparty having said nothing: bumped at once, as before.
+    #[test]
+    fn a_verdict_the_counterparty_says_nothing_about_bumps_at_once_with_deeper_stock() {
+        let case = TwoHop::new(4, 6, 10, Some(Hop::FromReplier), Cover::Unknown);
+        assert_eq!(vec![*SESSION], case.pass());
+    }
+
+    /// Through `write_off` (the `Lease` fixture overwrites `last_named` after the
+    /// cover): the hold at its cap, the last notice at the onset plus `HOLD_MAX`, the covering pass 19 s after the
+    /// onset while the record still says named (it believes a notice for 5 s). The lease starts at the last notice, not
+    /// at the pass: the next lease pass must not make the cover final, for the relayer was named for `HOLD_MAX` only,
+    /// less than `LEASE_FINAL_AFTER`.
+    #[test]
+    fn a_lease_starts_at_the_last_notice_and_not_at_the_covering_pass() -> anyhow::Result<()> {
+        let registry = SurbRoundTripRegistry::default();
+        let dead = key();
+        for seed in 1..=4 {
+            registry.pending.insert(surb_id(seed), pending_through(&[dead]));
+        }
+        judge_dead(&registry.relayer_health(), dead);
+        let onset = ago(Duration::from_secs(19))?;
+        let last = onset + HOLD_MAX;
+        assert!(
+            last + Duration::from_secs(1) < Instant::now(),
+            "the last notice is in the past"
+        );
+        assert!(HOLD_MAX < LEASE_FINAL_AFTER && Duration::from_secs(19) >= LEASE_FINAL_AFTER);
+        let says = move |_: &HoprPseudonym, _: &OffchainPublicKey| Cover::Named { first: onset, last };
+
+        assert!(write_off_with_cover(&registry, says).is_empty(), "covered");
+        let (lease_last, settled) = registry
+            .covered_pairs
+            .get(&(*SESSION, dead))
+            .map(|lease| (lease.last_named, lease.settled))
+            .context("a lease")?;
+        assert_eq!(last, lease_last, "the lease starts at the last notice");
+        assert!(!settled);
+
+        assert!(write_off_with_cover(&registry, says).is_empty());
+        assert!(
+            !registry
+                .covered_pairs
+                .get(&(*SESSION, dead))
+                .context("a lease")?
+                .settled,
+            "named for the hold's cap only: the cover is not final"
+        );
+        Ok(())
+    }
+
+    // -- a pair whose last verdict was covered is asked again at a new death
+
+    /// A session whose pair (`dead`, first on its stock) had a first verdict: covered by a notice (the lease then
+    /// settles), or bumped. The relayer is then revived and judged dead again (`revive`, `die_again`) with new stock
+    /// through it, inside `REBUMP_COOLDOWN`, and a pass is run with what `says` has for each relayer.
+    struct Again {
+        registry: SurbRoundTripRegistry,
+        dead: OffchainPublicKey,
+        alive: OffchainPublicKey,
+        says: Arc<parking_lot::Mutex<HashMap<OffchainPublicKey, Cover>>>,
+        /// How often the counterparty was asked about `dead`.
+        asked: Arc<AtomicUsize>,
+    }
+
+    impl Again {
+        fn new(first: Cover, wait: Duration) -> Self {
+            let registry = SurbRoundTripRegistry::default().with_notice_wait(wait);
+            let [dead, alive] = [(); 2].map(|_| key());
+            for seed in 1..=4 {
+                registry.pending.insert(surb_id(seed), pending_through(&[dead, alive]));
+            }
+            for seed in 0..10 {
+                registry.pending.insert(surb_id(100 + seed), pending_through(&[alive]));
+            }
+            judge_dead(&registry.relayer_health(), dead);
+            let this = Self {
+                registry,
+                dead,
+                alive,
+                says: Default::default(),
+                asked: Default::default(),
+            };
+            this.says.lock().insert(dead, first);
+            let reached = this.pass();
+            match first {
+                Cover::Named { .. } => {
+                    assert!(reached.is_empty(), "the first verdict is covered");
+                    assert!(this.registry.cover_marks.contains(&(*SESSION, dead)));
+                    this.edit(|lease| lease.settled = true);
+                }
+                _ => {
+                    assert_eq!(vec![*SESSION], reached, "the first verdict bumps");
+                    assert!(!this.registry.cover_marks.contains(&(*SESSION, dead)));
+                }
+            }
+            this.registry.prune_covered_ids();
+            this.registry.take_covered_write_offs();
+            this.registry.take_pause_events();
+            this.asked.store(0, Ordering::Relaxed);
+            this
+        }
+
+        fn edit(&self, change: impl FnOnce(&mut CoverLease)) {
+            change(
+                &mut self
+                    .registry
+                    .covered_pairs
+                    .get_mut(&(*SESSION, self.dead))
+                    .expect("a covered pair"),
+            );
+        }
+
+        fn lease(&self) -> Option<CoverLease> {
+            self.registry
+                .covered_pairs
+                .get(&(*SESSION, self.dead))
+                .map(|lease| lease.clone())
+        }
+
+        /// A reply revived the relayer, and a flush ran.
+        fn revive(&self) {
+            self.take_down(self.dead);
+            self.registry.age_write_offs();
+        }
+
+        fn take_down(&self, relayer: OffchainPublicKey) {
+            let health = self.registry.relayer_health();
+            health.dead.remove(&relayer);
+            health.confirmed.remove(&relayer);
+            health.known_dead_since.remove(&relayer);
+            health.dead_over.remove(&relayer);
+        }
+
+        /// New stock through the relayer, `first` SURBs with it first and `deeper` with it second, and its verdict
+        /// again, as a new death.
+        fn die_again(&self, first: u8, deeper: u8) {
+            let pending = &self.registry.pending;
+            for seed in 0..first {
+                pending.insert(surb_id(10 + seed), pending_through(&[self.dead, self.alive]));
+            }
+            for seed in 0..deeper {
+                pending.insert(surb_id(30 + seed), pending_through(&[self.alive, self.dead]));
+            }
+            judge_dead(&self.registry.relayer_health(), self.dead);
+        }
+
+        /// As `die_again`, with the death `age` old (its stock minted before it), so that a wait that ran out inside
+        /// this death can be set up with explicit instants.
+        fn die_again_aged(&self, first: u8, deeper: u8, age: Duration) {
+            let pending = &self.registry.pending;
+            let minted_at = Instant::now() - age - Duration::from_millis(2);
+            for seed in 0..first {
+                pending.insert(
+                    surb_id(10 + seed),
+                    PendingSurb {
+                        minted_at,
+                        ..pending_through(&[self.dead, self.alive])
+                    },
+                );
+            }
+            for seed in 0..deeper {
+                pending.insert(
+                    surb_id(30 + seed),
+                    PendingSurb {
+                        minted_at,
+                        ..pending_through(&[self.alive, self.dead])
+                    },
+                );
+            }
+            let health = self.registry.relayer_health();
+            judge_dead(&health, self.dead);
+            health.known_dead_since.insert(self.dead, Instant::now() - age);
+        }
+
+        fn say(&self, relayer: OffchainPublicKey, cover: Cover) {
+            self.says.lock().insert(relayer, cover);
+        }
+
+        fn pass(&self) -> Vec<HoprPseudonym> {
+            let says = self.says.clone();
+            let asked = self.asked.clone();
+            let dead = self.dead;
+            write_off_with_cover(&self.registry, move |_, relayer| {
+                if *relayer == dead {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                }
+                says.lock().get(relayer).copied().unwrap_or(Cover::Unknown)
+            })
+        }
+
+        fn counted(&self) -> usize {
+            self.registry
+                .written_off
+                .get(&*SESSION)
+                .and_then(|session| session.get(&self.dead).map(VecDeque::len))
+                .unwrap_or(0)
+        }
+
+        fn pending_of(&self, seeds: std::ops::Range<u8>) -> usize {
+            seeds
+                .filter(|seed| self.registry.pending.contains_key(&surb_id(*seed)))
+                .count()
+        }
+    }
+
+    /// A1. The cluster case: cover, the lease settles, the relayer is revived (the lease goes, the mark stays), it is
+    /// confirmed dead again inside the cooldown with new stock through it and the counterparty names it: covered
+    /// again. No session reached, nothing counted for the pair, a new lease, the SURBs in the written-off legs, one
+    /// more covered write-off.
+    #[test]
+    fn a_pair_covered_before_is_covered_again_at_a_new_death() {
+        let case = Again::new(TwoHop::named(), Duration::ZERO);
+        case.revive();
+        assert!(case.lease().is_none(), "the lease went with the death");
+        assert!(
+            case.registry.cover_marks.contains(&(*SESSION, case.dead)),
+            "the mark stays"
+        );
+        case.die_again(4, 0);
+
+        assert!(case.pass().is_empty(), "no session reached");
+        assert_eq!(0, case.counted(), "nothing counted");
+        let lease = case.lease().expect("a new lease");
+        assert!(!lease.settled);
+        assert_eq!(
+            Some(lease.death),
+            case.registry.relayer_health().known_dead_since(&case.dead)
+        );
+        assert_eq!(0, case.pending_of(10..14), "the SURBs left pending");
+        assert!((10..14).all(|seed| case.registry.written_off_legs.contains_key(&surb_id(seed))));
+        assert_eq!(1, case.registry.take_covered_write_offs());
+        assert!(
+            case.registry.cover_marks.contains(&(*SESSION, case.dead)),
+            "the mark is renewed"
+        );
+        assert_eq!(10, case.pending_of(100..110), "the healthy stock stays");
+    }
+
+    /// A2. As A1 with a counterparty that has shown the capability only: the pair waits (SURBs pending, one `Pause`),
+    /// then it is named: covered, a `Resume`.
+    #[test]
+    fn a_pair_covered_before_waits_for_the_notice_at_a_new_death_and_is_then_covered() {
+        let case = Again::new(TwoHop::named(), Duration::from_secs(3));
+        case.revive();
+        case.die_again(4, 0);
+        case.say(case.dead, Cover::Capable);
+
+        assert!(case.pass().is_empty());
+        assert_eq!(4, case.pending_of(10..14), "the SURBs stay pending");
+        assert!(case.lease().is_none());
+        assert!(matches!(
+            case.registry.take_pause_events().as_slice(),
+            [PauseEvent::Pause { .. }]
+        ));
+        assert!(case.registry.waiting_pairs.contains_key(&(*SESSION, case.dead)));
+        assert!(case.pass().is_empty());
+        assert!(case.registry.take_pause_events().is_empty(), "no second Pause");
+
+        case.say(case.dead, TwoHop::named());
+        assert!(case.pass().is_empty(), "named: covered");
+        assert!(case.lease().is_some());
+        assert_eq!(0, case.pending_of(10..14));
+        assert_eq!(
+            vec![PauseEvent::Resume { session: *SESSION }],
+            case.registry.take_pause_events()
+        );
+        assert_eq!(0, case.counted());
+    }
+
+    /// A3. As A2, the wait runs out: the counted write-off of today (the stock through the relayer), no session
+    /// reached, no second `Pause`; and a second pair of the same session that is named in the same pass is still
+    /// covered: the asked-again pair is neutral.
+    #[test]
+    fn a_pair_covered_before_whose_wait_ran_out_is_counted_and_bumps_nothing() -> anyhow::Result<()> {
+        let wait = Duration::from_secs(3);
+        let case = Again::new(TwoHop::named(), wait);
+        let second = key();
+        for seed in 0..3 {
+            case.registry
+                .pending
+                .insert(surb_id(60 + seed), pending_through(&[second, case.alive]));
+        }
+        case.revive();
+        case.die_again_aged(4, 0, wait + Duration::from_millis(10));
+        judge_dead(&case.registry.relayer_health(), second);
+        case.say(case.dead, Cover::Capable);
+        case.say(second, TwoHop::named());
+        case.registry.take_pause_events();
+        assert!(case.pass().is_empty(), "waiting; the second pair is covered");
+        assert!(case.registry.covered_pairs.contains_key(&(*SESSION, second)));
+        assert!(matches!(
+            case.registry.take_pause_events().as_slice(),
+            [PauseEvent::Pause { .. }]
+        ));
+
+        // The wait runs out; the second pair was handled in the first pass.
+        case.registry
+            .waiting_pairs
+            .insert((*SESSION, case.dead), ago(wait + Duration::from_millis(1))?);
+        let third = key();
+        for seed in 0..3 {
+            case.registry
+                .pending
+                .insert(surb_id(70 + seed), pending_through(&[third, case.alive]));
+        }
+        judge_dead(&case.registry.relayer_health(), third);
+        case.say(third, TwoHop::named());
+        assert!(case.pass().is_empty(), "no session reached");
+        assert_eq!(4, case.counted(), "the counted write-off of today");
+        assert!(case.lease().is_none());
+        assert!(
+            case.registry.covered_pairs.contains_key(&(*SESSION, third)),
+            "the pair named in the same pass is covered"
+        );
+        assert!(case.registry.take_pause_events().is_empty(), "no second Pause");
+        Ok(())
+    }
+
+    /// A4. `Unknown` counterparty: counted at once, as today; nothing bumped, no wait.
+    #[test]
+    fn a_pair_covered_before_is_counted_at_once_when_the_counterparty_says_nothing() {
+        let case = Again::new(TwoHop::named(), Duration::from_secs(3));
+        case.revive();
+        case.die_again(4, 0);
+        case.say(case.dead, Cover::Unknown);
+        assert!(case.pass().is_empty(), "no session reached");
+        assert_eq!(4, case.counted());
+        assert!(case.lease().is_none());
+        assert!(case.registry.take_pause_events().is_empty());
+        assert!(case.registry.waiting_pairs.is_empty());
+        assert_eq!(0, case.registry.take_covered_write_offs());
+    }
+
+    /// A5. A pair marked by a real bump, revived, dead again inside the cooldown, the counterparty naming it: counted
+    /// as today, not asked (no wait, no cover).
+    #[test]
+    fn a_pair_marked_by_a_bump_is_not_asked_again() {
+        let case = Again::new(Cover::Unknown, Duration::from_secs(3));
+        case.registry
+            .pending
+            .insert(surb_id(100), pending_through(&[case.alive]));
+        case.revive();
+        case.die_again(4, 0);
+        case.say(case.dead, TwoHop::named());
+        assert!(case.pass().is_empty());
+        assert_eq!(0, case.asked.load(Ordering::Relaxed), "not asked");
+        assert_eq!(4, case.counted());
+        assert!(case.lease().is_none());
+        assert!(case.registry.take_pause_events().is_empty());
+        assert_eq!(0, case.registry.take_covered_write_offs());
+    }
+
+    /// A6. A pair whose lease was withdrawn (which bumps the session), then as A5: not asked.
+    #[test]
+    fn a_pair_whose_lease_was_withdrawn_is_not_asked_again() {
+        let case = Again::new(TwoHop::named(), Duration::from_secs(3));
+        case.edit(|lease| {
+            lease.settled = false;
+            lease.last_named = Instant::now() - Duration::from_secs(20);
+            lease.others = 100;
+        });
+        case.registry.prune_covered_ids();
+        case.say(case.dead, Cover::Unknown);
+        assert_eq!(vec![*SESSION], case.pass(), "withdrawn: the session is bumped");
+        assert!(case.lease().is_none());
+        assert!(!case.registry.cover_marks.contains(&(*SESSION, case.dead)));
+
+        case.revive();
+        case.die_again(4, 0);
+        case.say(case.dead, TwoHop::named());
+        case.asked.store(0, Ordering::Relaxed);
+        assert!(case.pass().is_empty());
+        assert_eq!(0, case.asked.load(Ordering::Relaxed), "not asked");
+        assert_eq!(4, case.counted());
+        assert!(case.lease().is_none());
+        assert!(case.registry.take_pause_events().is_empty());
+    }
+
+    /// A7. A lease made by an asked-again cover withdraws and bumps like any other.
+    #[test]
+    fn a_lease_made_by_an_asked_again_cover_withdraws_and_bumps_like_any_other() {
+        let case = Again::new(TwoHop::named(), Duration::ZERO);
+        case.revive();
+        case.die_again(4, 0);
+        assert!(case.pass().is_empty());
+        assert!(case.lease().is_some());
+        case.edit(|lease| {
+            lease.last_named = Instant::now() - Duration::from_secs(20);
+            lease.others = 100;
+        });
+        case.say(case.dead, Cover::Unknown);
+        assert_eq!(vec![*SESSION], case.pass(), "withdrawn: the session is bumped");
+        assert!(case.lease().is_none());
+        assert_eq!(1, case.registry.take_covered_withdrawals());
+        assert!(!case.registry.cover_marks.contains(&(*SESSION, case.dead)));
+    }
+
+    /// A8. The death rule: a relayer revived and judged again before `age_write_offs` runs does not keep its old
+    /// lease, though it is known dead all the time; the pair is then asked again.
+    #[test]
+    fn a_relayer_judged_again_between_two_passes_does_not_keep_the_old_lease() {
+        let case = Again::new(TwoHop::named(), Duration::ZERO);
+        let old = case.lease().expect("a lease").death;
+        case.take_down(case.dead);
+        case.die_again(4, 0);
+        let health = case.registry.relayer_health();
+        health.known_dead_since.insert(case.dead, old + Duration::from_secs(1));
+        assert!(health.is_known_dead(&case.dead));
+        case.registry.age_write_offs();
+        assert!(case.lease().is_none(), "the lease belonged to the old death");
+        assert!(case.registry.bumped.contains_key(&(*SESSION, case.dead)));
+        assert!(case.registry.cover_marks.contains(&(*SESSION, case.dead)));
+
+        assert!(case.pass().is_empty());
+        assert_eq!(1, case.asked.load(Ordering::Relaxed), "asked again");
+        assert_eq!(
+            Some(old + Duration::from_secs(1)),
+            case.lease().map(|lease| lease.death)
+        );
+    }
+
+    /// A9. No cover flag is left after a bump of the session (also for its other relayer's pair), after the mark ages
+    /// out, and after `forget_session`.
+    #[test]
+    fn no_cover_flag_outlives_its_mark_or_a_bump_of_the_session() -> anyhow::Result<()> {
+        let pair = |case: &Again| (*SESSION, case.dead);
+
+        // A bump of the session for its other relayer's pair.
+        let case = Again::new(TwoHop::named(), Duration::ZERO);
+        let other = key();
+        case.registry
+            .pending
+            .insert(surb_id(80), pending_through(&[other, case.alive]));
+        judge_dead(&case.registry.relayer_health(), other);
+        case.say(other, Cover::Unknown);
+        assert_eq!(
+            vec![*SESSION],
+            case.pass(),
+            "the other relayer's verdict bumps the session"
+        );
+        assert!(
+            case.registry.cover_marks.is_empty(),
+            "every mark of the session is a bump's now"
+        );
+        assert!(case.registry.bumped.contains_key(&pair(&case)), "the mark itself stays");
+
+        // The mark ages out.
+        let case = Again::new(TwoHop::named(), Duration::ZERO);
+        case.revive();
+        assert!(case.registry.cover_marks.contains(&pair(&case)));
+        for mut entry in case.registry.bumped.iter_mut() {
+            *entry.value_mut() = ago(REBUMP_COOLDOWN + Duration::from_secs(1))?;
+        }
+        case.registry.age_write_offs();
+        assert!(case.registry.bumped.is_empty() && case.registry.cover_marks.is_empty());
+
+        // The session is forgotten.
+        let case = Again::new(TwoHop::named(), Duration::ZERO);
+        assert!(case.registry.cover_marks.contains(&pair(&case)));
+        case.registry.forget_session(&SESSION);
+        assert!(case.registry.cover_marks.is_empty());
+        Ok(())
+    }
+
+    /// A covered pair whose lease stands (the same death) is not asked again when a late stock SURB of that death turns
+    /// up: the lease is kept as it is and no second cover is counted.
+    #[test]
+    fn a_covered_pair_with_a_standing_lease_is_not_asked_again_for_a_late_stock_surb() -> anyhow::Result<()> {
+        let case = Again::new(TwoHop::named(), Duration::ZERO);
+        let since = case
+            .registry
+            .relayer_health()
+            .known_dead_since(&case.dead)
+            .context("dead")?;
+        case.registry.pending.insert(
+            surb_id(40),
+            PendingSurb {
+                minted_at: since - Duration::from_secs(1),
+                ..pending_through(&[case.dead, case.alive])
+            },
+        );
+        assert!(case.pass().is_empty());
+        assert_eq!(0, case.asked.load(Ordering::Relaxed), "not asked");
+        assert!(case.lease().context("lease")?.settled, "the old lease stands");
+        assert_eq!(0, case.registry.take_covered_write_offs(), "no second cover");
+        Ok(())
+    }
+
+    /// A10. An asked-again pair whose new stock holds the relayer deeper than first on one SURB is a first verdict that
+    /// does not qualify: not asked, no wait, no pause, and the session is reached (its whole stock written off), the
+    /// cover flag is gone, and a second pair of the session that is named in the same pass does not keep its cover.
+    #[test]
+    fn an_asked_again_pair_with_deeper_stock_bumps_the_session() {
+        // Alone, and with a second pair of the session that is named in the same pass.
+        for with_second in [false, true] {
+            let case = Again::new(TwoHop::named(), Duration::from_secs(3));
+            let second = key();
+            if with_second {
+                for seed in 0..3 {
+                    case.registry
+                        .pending
+                        .insert(surb_id(60 + seed), pending_through(&[second, case.alive]));
+                }
+            }
+            case.revive();
+            case.die_again(3, 1);
+            if with_second {
+                judge_dead(&case.registry.relayer_health(), second);
+                case.say(second, TwoHop::named());
+            }
+            case.say(case.dead, TwoHop::named());
+            assert_eq!(vec![*SESSION], case.pass(), "{with_second}: the session is reached");
+            assert_eq!(0, case.asked.load(Ordering::Relaxed), "{with_second}: not asked");
+            assert!(
+                case.registry.pending.is_empty(),
+                "{with_second}: the whole stock is written off"
+            );
+            assert!(case.lease().is_none());
+            assert!(
+                !case.registry.covered_pairs.contains_key(&(*SESSION, second)),
+                "{with_second}: the session's other pair does not keep its cover"
+            );
+            assert_eq!(0, case.registry.take_covered_write_offs());
+            assert!(case.registry.take_pause_events().is_empty(), "{with_second}: no wait");
+            assert!(case.registry.waiting_pairs.is_empty());
+            assert!(
+                case.registry.cover_marks.is_empty(),
+                "{with_second}: the cover flag is gone"
+            );
+            assert!(
+                case.registry.bumped.contains_key(&(*SESSION, case.dead)),
+                "{with_second}: the pair is marked by a bump now"
+            );
+        }
+    }
+
+    /// R1-B. An asked-again pair waits once per death: the entry a run-out leaves is no wait of the next death. A
+    /// third death waits (one `Pause`), and a notice inside the wait covers it (one `Resume`); within one death a pass
+    /// after the run-out pushes no second `Pause`.
+    #[test]
+    fn an_asked_again_pair_waits_once_per_death() -> anyhow::Result<()> {
+        let wait = Duration::from_secs(3);
+        let case = Again::new(TwoHop::named(), wait);
+        case.revive();
+        case.die_again_aged(4, 0, wait + Duration::from_millis(10));
+        case.say(case.dead, Cover::Capable);
+        assert!(case.pass().is_empty());
+        assert_eq!(1, case.registry.take_pause_events().len(), "the second death waits");
+        case.registry
+            .waiting_pairs
+            .insert((*SESSION, case.dead), ago(wait + Duration::from_millis(1))?);
+        assert!(case.pass().is_empty());
+        assert_eq!(4, case.counted(), "the wait ran out: counted");
+        assert!(case.pass().is_empty());
+        assert!(
+            case.registry.take_pause_events().is_empty(),
+            "no second Pause within the death"
+        );
+
+        // The third death.
+        case.revive();
+        assert!(
+            case.registry.waiting_pairs.contains_key(&(*SESSION, case.dead)),
+            "the run-out entry is kept past the revival"
+        );
+        case.die_again(4, 0);
+        assert!(case.pass().is_empty());
+        assert_eq!(4, case.pending_of(10..14), "it waits: the SURBs stay pending");
+        assert!(matches!(
+            case.registry.take_pause_events().as_slice(),
+            [PauseEvent::Pause { .. }]
+        ));
+        case.say(case.dead, TwoHop::named());
+        assert!(case.pass().is_empty());
+        assert!(case.lease().is_some(), "named inside the wait: covered");
+        assert_eq!(
+            vec![PauseEvent::Resume { session: *SESSION }],
+            case.registry.take_pause_events()
+        );
+        Ok(())
+    }
+
+    // -- the bounded wait for a notice
+
+    fn registry_waiting(wait: Duration) -> SurbRoundTripRegistry {
+        SurbRoundTripRegistry::default().with_notice_wait(wait)
+    }
+
+    const THE_WAIT: Duration = Duration::from_secs(3);
+
+    /// A counterparty that sends notices but has named nothing yet: the verdict waits, its SURBs stay pending and
+    /// nothing is written off, counted or reported; a notice meanwhile makes it a covered write-off.
+    #[test]
+    fn a_verdict_waits_for_the_notice_of_a_counterparty_that_sends_them_and_is_then_covered() {
+        let registry = registry_waiting(THE_WAIT);
+        let dead = key();
+        for seed in 1..=2 {
+            registry.pending.insert(surb_id(seed), pending_through(&[dead]));
+        }
+        judge_dead(&registry.relayer_health(), dead);
+        let capable = |_: &HoprPseudonym, _: &OffchainPublicKey| Cover::Capable;
+
+        assert!(
+            write_off_with_cover(&registry, capable).is_empty(),
+            "nothing is reported while waiting"
+        );
+        assert_eq!(2, registry.pending.len(), "the SURBs stay pending");
+        assert!(registry.written_off.is_empty() && registry.bumped.is_empty());
+        assert!(registry.waiting_pairs.contains_key(&(*SESSION, dead)));
+
+        // The next flush offers the same stock again: nothing was lost from its input.
+        assert!(write_off_with_cover(&registry, capable).is_empty());
+        assert_eq!(2, registry.pending.len());
+        assert_eq!(1, registry.waiting_pairs.len());
+
+        let notice = names(vec![(dead, onset_after_the_stock())]);
+        assert!(
+            write_off_with_cover(&registry, notice).is_empty(),
+            "the notice came: covered, not bumped"
+        );
+        assert!(registry.pending.is_empty(), "now the purged SURBs leave pending");
+        assert!(registry.covered_pairs.contains_key(&(*SESSION, dead)));
+        assert!(registry.waiting_pairs.is_empty());
+        assert_eq!(1, registry.take_covered_write_offs());
+    }
+
+    /// The wait runs out: the session is bumped, once.
+    #[test]
+    fn a_verdict_whose_wait_ran_out_is_bumped_once() -> anyhow::Result<()> {
+        let registry = registry_waiting(THE_WAIT);
+        let dead = key();
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        judge_dead(&registry.relayer_health(), dead);
+        let capable = |_: &HoprPseudonym, _: &OffchainPublicKey| Cover::Capable;
+
+        assert!(write_off_with_cover(&registry, capable).is_empty());
+        registry
+            .waiting_pairs
+            .insert((*SESSION, dead), ago(THE_WAIT + Duration::from_millis(1))?);
+        assert_eq!(
+            vec![*SESSION],
+            write_off_with_cover(&registry, capable),
+            "bumped as today"
+        );
+        assert!(registry.waiting_pairs.is_empty());
+        assert!(registry.covered_pairs.is_empty());
+
+        registry.pending.insert(surb_id(2), pending_through(&[dead]));
+        assert!(
+            write_off_with_cover(&registry, capable).is_empty(),
+            "and not a second time"
+        );
+        Ok(())
+    }
+
+    /// No wait without the mark, with the relayer deeper on some stock, or with the wait switched off.
+    #[test]
+    fn a_verdict_is_bumped_at_once_without_a_reason_to_wait() {
+        let capable = |_: &HoprPseudonym, _: &OffchainPublicKey| Cover::Capable;
+        let [dead, alive] = [(); 2].map(|_| key());
+
+        // The counterparty never showed the mark.
+        let registry = registry_waiting(THE_WAIT);
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        judge_dead(&registry.relayer_health(), dead);
+        assert_eq!(vec![*SESSION], write_off_with_cover(&registry, |_, _| Cover::Unknown));
+
+        // The relayer is not first on all the stock.
+        let registry = registry_waiting(THE_WAIT);
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        registry.pending.insert(surb_id(2), pending_through(&[alive, dead]));
+        judge_dead(&registry.relayer_health(), dead);
+        assert_eq!(vec![*SESSION], write_off_with_cover(&registry, capable));
+        assert!(registry.waiting_pairs.is_empty());
+
+        // The wait is switched off.
+        let registry = registry_waiting(Duration::ZERO);
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        judge_dead(&registry.relayer_health(), dead);
+        assert_eq!(vec![*SESSION], write_off_with_cover(&registry, capable));
+        assert!(registry.waiting_pairs.is_empty());
+    }
+
+    /// A relayer revived during the wait is not written off; its wait is kept for `REBUMP_COOLDOWN`, as its mark in
+    /// `bumped` would be, so that a relayer that flaps does not start the wait over each time it dies again: dead,
+    /// waiting from t0, revived, dead again at t0 + 2 s, bumped at t0 + `notice_wait` and not later.
+    #[test]
+    fn a_revival_during_the_wait_does_not_restart_the_wait() -> anyhow::Result<()> {
+        let registry = registry_waiting(THE_WAIT);
+        let health = registry.relayer_health();
+        let dead = key();
+        registry.pending.insert(surb_id(1), pending_through(&[dead]));
+        judge_dead(&health, dead);
+        let capable = |_: &HoprPseudonym, _: &OffchainPublicKey| Cover::Capable;
+        assert!(write_off_with_cover(&registry, capable).is_empty());
+        let first_ready = *registry
+            .waiting_pairs
+            .get(&(*SESSION, dead))
+            .context("waiting")?
+            .value();
+        // The wait started 2 s ago.
+        registry
+            .waiting_pairs
+            .insert((*SESSION, dead), first_ready - Duration::from_secs(2));
+
+        health.dead.remove(&dead);
+        health.confirmed.remove(&dead);
+        health.known_dead_since.remove(&dead);
+        assert!(write_off_with_cover(&registry, capable).is_empty());
+        assert!(
+            registry.pending.contains_key(&surb_id(1)),
+            "nothing was written off for a relayer that is not dead"
+        );
+        assert!(
+            registry.waiting_pairs.contains_key(&(*SESSION, dead)),
+            "the wait is kept through the revival"
+        );
+
+        // Dead again 2 s after t0: the wait goes on from t0, so it has 1 s left, not 3.
+        judge_dead(&health, dead);
+        assert!(
+            write_off_with_cover(&registry, capable).is_empty(),
+            "still inside the wait"
+        );
+        registry
+            .waiting_pairs
+            .insert((*SESSION, dead), ago(THE_WAIT + Duration::from_millis(1))?);
+        assert_eq!(
+            vec![*SESSION],
+            write_off_with_cover(&registry, capable),
+            "bumped when t0 + notice_wait has passed"
+        );
+        assert!(registry.waiting_pairs.is_empty());
+
+        // After the cooldown a revived relayer's wait is forgotten.
+        let other = key();
+        registry.pending.insert(surb_id(2), pending_through(&[other]));
+        judge_dead(&health, other);
+        assert!(write_off_with_cover(&registry, capable).is_empty());
+        health.dead.remove(&other);
+        health.confirmed.remove(&other);
+        health.known_dead_since.remove(&other);
+        registry
+            .waiting_pairs
+            .insert((*SESSION, other), ago(REBUMP_COOLDOWN + Duration::from_secs(1))?);
+        registry.age_write_offs();
+        assert!(registry.waiting_pairs.is_empty());
+        Ok(())
+    }
+
+    /// A pair that waits does not keep another covered pair of the session from being covered, and the pair that
+    /// bumps takes the whole session as ever.
+    #[test]
+    fn a_waiting_pair_lets_a_named_pair_of_the_session_be_covered() {
+        let registry = registry_waiting(THE_WAIT);
+        let [named, waiting] = [(); 2].map(|_| key());
+        registry.pending.insert(surb_id(1), pending_through(&[named]));
+        registry.pending.insert(surb_id(2), pending_through(&[waiting]));
+        judge_dead(&registry.relayer_health(), named);
+        judge_dead(&registry.relayer_health(), waiting);
+        let onset = onset_after_the_stock();
+        let says = move |_: &HoprPseudonym, relayer: &OffchainPublicKey| {
+            if *relayer == named {
+                Cover::Named {
+                    first: onset,
+                    last: onset,
+                }
+            } else {
+                Cover::Capable
+            }
+        };
+
+        assert!(write_off_with_cover(&registry, says).is_empty());
+        assert!(registry.covered_pairs.contains_key(&(*SESSION, named)));
+        assert!(registry.waiting_pairs.contains_key(&(*SESSION, waiting)));
+        assert!(
+            registry.pending.contains_key(&surb_id(2)),
+            "the waiting pair's SURB stays pending"
+        );
+        assert!(
+            !registry.pending.contains_key(&surb_id(1)),
+            "the named pair's SURB left"
+        );
+    }
+
+    /// The flush's use of the verdicts: a covered session is neither told its stock is gone nor has its generation
+    /// advanced; an uncovered one is both.
+    #[test]
+    fn the_flush_advances_the_generation_of_uncovered_sessions_only() {
+        for (covered, expected) in [(true, 0), (false, 1)] {
+            let registry = SurbRoundTripRegistry::default();
+            let dead = key();
+            registry.pending.insert(surb_id(1), pending_through(&[dead]));
+            judge_dead(&registry.relayer_health(), dead);
+            registry.age_write_offs();
+            let onset = onset_after_the_stock();
+            let reached = registry.write_off_dead_stock(&cover_predicate(true, move |_, _| {
+                if covered {
+                    Cover::Named {
+                        first: onset,
+                        last: onset,
+                    }
+                } else {
+                    Cover::Unknown
+                }
+            }));
+
+            let (mut wiped, mut bumped, mut forgotten) = (0, 0, 0);
+            advance_reached_sessions(
+                reached,
+                |_| {
+                    wiped += 1;
+                    true
+                },
+                |_| {
+                    bumped += 1;
+                    1
+                },
+                |_| forgotten += 1,
+            );
+            assert_eq!(
+                (expected, expected, 0),
+                (wiped, bumped, forgotten),
+                "covered: {covered}"
+            );
+        }
     }
 
     #[test]

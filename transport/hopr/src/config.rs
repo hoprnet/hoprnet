@@ -2271,6 +2271,15 @@ mod tests {
         let cfg = ReturnRelayerSilenceConfig::default();
         assert!(cfg.enabled);
         assert_eq!(
+            Duration::from_secs(3),
+            cfg.notice_wait,
+            "the wait for a notice defaults to 3 s"
+        );
+        assert!(
+            cfg.keep_generation_when_covered,
+            "the Entry keeps the generation when covered by default"
+        );
+        assert_eq!(
             (cfg.tick, cfg.silence_after, cfg.ack_grace, cfg.min_unacked),
             (
                 Duration::from_millis(250),
@@ -2327,6 +2336,10 @@ mod tests {
             },
             ReturnRelayerSilenceConfig { min_unacked: 0, ..cfg },
             ReturnRelayerSilenceConfig {
+                notice_wait: MAX_RETURN_RELAYER_NOTICE_WAIT + Duration::from_millis(1),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
                 hold: MAX_RETURN_RELAYER_HOLD + Duration::from_millis(1),
                 ..cfg
             },
@@ -2353,6 +2366,12 @@ mod tests {
             assert!(
                 ReturnRelayerSilenceConfig { hold, ..cfg }.validate().is_ok(),
                 "a hold of {hold:?} is allowed"
+            );
+        }
+        for notice_wait in [Duration::ZERO, MAX_RETURN_RELAYER_NOTICE_WAIT] {
+            assert!(
+                ReturnRelayerSilenceConfig { notice_wait, ..cfg }.validate().is_ok(),
+                "a notice wait of {notice_wait:?} is allowed"
             );
         }
 

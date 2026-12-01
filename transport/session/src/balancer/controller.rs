@@ -1403,6 +1403,140 @@ mod tests {
     use super::*;
     use crate::balancer::{AtomicSurbFlowEstimator, MockSurbFlowController, pid::PidBalancerController};
 
+    /// A relayer is named while its last notice is at most 5 s old, with the first notice of its streak; a notice later
+    /// than that after the last starts a new streak; a notice for one relayer says nothing of another.
+    #[test]
+    fn a_named_relayer_is_believed_for_a_streak_of_fresh_notices() {
+        let state = BalancerStateValues::default();
+        let t0 = std::time::Instant::now();
+        let fresh = SET_ASIDE_REPORT_FRESHNESS;
+        assert_eq!(None, state.counterparty_set_aside_since_at(1, t0), "nothing named yet");
+
+        state.note_set_aside_notice_at([1, 2], t0);
+        assert_eq!(Some(t0), state.counterparty_set_aside_since_at(1, t0));
+        assert_eq!(Some(t0), state.counterparty_set_aside_since_at(2, t0));
+        assert_eq!(None, state.counterparty_set_aside_since_at(3, t0), "only the named");
+
+        let t1 = t0 + Duration::from_secs(2);
+        state.note_set_aside_notice_at([1, 1], t1);
+        assert_eq!(
+            Some(t0),
+            state.counterparty_set_aside_since_at(1, t1),
+            "the streak goes on from its first notice"
+        );
+        assert_eq!(
+            Some(t0),
+            state.counterparty_set_aside_since_at(2, t0 + fresh),
+            "5 s after its last notice a relayer is still named"
+        );
+        assert_eq!(
+            None,
+            state.counterparty_set_aside_since_at(2, t0 + fresh + Duration::from_millis(1)),
+            "and not a moment later"
+        );
+        assert_eq!(Some(t0), state.counterparty_set_aside_since_at(1, t1 + fresh));
+
+        // Silent for longer than the freshness, then named again: a new streak.
+        let t2 = t1 + fresh + Duration::from_secs(1);
+        assert_eq!(None, state.counterparty_set_aside_since_at(1, t2));
+        state.note_set_aside_notice_at([1, 2], t2);
+        assert_eq!(
+            Some(t2),
+            state.counterparty_set_aside_since_at(1, t2),
+            "a new streak starts at its notice"
+        );
+        assert_eq!(Some(t2), state.counterparty_set_aside_since_at(2, t2));
+    }
+
+    /// One notice lost in a stream of notices every 2 s leaves a 4 s gap: the relayer is still named and the streak
+    /// goes on; two lost leave 6 s: it is not named any more, and a notice after that starts a new streak.
+    #[test]
+    fn one_lost_notice_keeps_the_streak_and_two_lost_end_it() {
+        let state = BalancerStateValues::default();
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        state.note_set_aside_notice_at([1, 1], at(0));
+        state.note_set_aside_notice_at([1, 1], at(2));
+        // The notice at 4 s is lost; the next, at 6 s, arrives.
+        assert_eq!(
+            Some(t0),
+            state.counterparty_set_aside_since_at(1, at(5)),
+            "still named 3 s after the last"
+        );
+        state.note_set_aside_notice_at([1, 1], at(6));
+        assert_eq!(
+            Some(t0),
+            state.counterparty_set_aside_since_at(1, at(6)),
+            "one lost: the streak goes on"
+        );
+
+        // Two lost: nothing at 8 and 10 s; named still at 11 s (5 s after 6 s), not at 11.5 s.
+        assert!(state.counterparty_set_aside_since_at(1, at(11)).is_some());
+        assert!(
+            state
+                .counterparty_set_aside_since_at(1, at(11) + Duration::from_millis(500))
+                .is_none()
+        );
+        state.note_set_aside_notice_at([1, 1], at(12));
+        assert_eq!(
+            Some(at(12)),
+            state.counterparty_set_aside_since_at(1, at(12)),
+            "a new streak"
+        );
+    }
+
+    /// The naming of a relayer: named now; ended, with the last notice of its streak; nothing known. A gap that breaks
+    /// a streak and starts another reads as ended in between: what that means is for the reader to judge.
+    #[test]
+    fn the_naming_of_a_relayer_is_named_ended_or_unknown() {
+        let state = BalancerStateValues::default();
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        assert_eq!(SetAsideNaming::Unknown, state.counterparty_set_aside_naming_at(1, t0));
+
+        for secs in (0..=10).step_by(2) {
+            state.note_set_aside_notice_at([1, 1], at(secs));
+        }
+        assert_eq!(
+            SetAsideNaming::Named {
+                first: t0,
+                last: at(10)
+            },
+            state.counterparty_set_aside_naming_at(1, at(12))
+        );
+        assert_eq!(
+            SetAsideNaming::Ended { last: at(10) },
+            state.counterparty_set_aside_naming_at(1, at(16))
+        );
+        // Two notices lost in a row (at 12 and 14, then 16, 18, 20 as well): the streak breaks, and the one that
+        // follows is a streak of its own, with its own first notice.
+        state.note_set_aside_notice_at([1, 1], at(22));
+        assert_eq!(
+            SetAsideNaming::Named {
+                first: at(22),
+                last: at(22)
+            },
+            state.counterparty_set_aside_naming_at(1, at(23))
+        );
+        assert_eq!(Duration::from_secs(9), SET_ASIDE_ABSENCE_DELAY);
+    }
+
+    /// An Entry remembers at most eight named relayers per Session, forgetting the one named longest ago.
+    #[test]
+    fn the_named_relayers_are_bounded() {
+        let state = BalancerStateValues::default();
+        let t0 = std::time::Instant::now();
+        for id in 0..(SET_ASIDE_NAMED_BOUND as u32 + 3) {
+            state.note_set_aside_notice_at([id, id], t0 + Duration::from_millis(id as u64));
+        }
+        let now = t0 + Duration::from_secs(1);
+        let known = (0..SET_ASIDE_NAMED_BOUND as u32 + 3)
+            .filter(|id| state.counterparty_set_aside_since_at(*id, now).is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(SET_ASIDE_NAMED_BOUND, known.len());
+        assert_eq!(vec![3, 4, 5, 6, 7, 8, 9, 10], known, "the first named went first");
+    }
+
     #[test]
     fn surb_balancer_config_should_be_convertible_to_atomics() {
         let cfg = SurbBalancerConfig::default();
@@ -1507,6 +1641,106 @@ mod tests {
     fn organic_surbs_should_stop_once_the_counterparty_reaches_its_target() {
         assert_eq!(0, gate_state(100, 100).organic_surbs_per_packet());
         assert_eq!(0, gate_state(100, 200).organic_surbs_per_packet());
+    }
+
+    /// Paused production: no SURB in data packets, also far below the target and in distress; it expires by itself,
+    /// a resume or a wipe ends it, a second pause keeps the later instant, and a Session without rate control has
+    /// nothing to pause.
+    #[test]
+    fn a_paused_session_produces_nothing_until_it_expires_is_resumed_or_wiped() {
+        let state = gate_state(100, 0);
+        assert_eq!(
+            1,
+            state.organic_surbs_per_packet(),
+            "precondition: far below the target"
+        );
+        let now = std::time::Instant::now();
+
+        state.pause_production_until(now + Duration::from_secs(10));
+        assert!(state.production_paused_at(now));
+        assert_eq!(
+            0,
+            state.organic_surbs_per_packet(),
+            "paused: nothing, level far below target"
+        );
+        state.observe_counterparty_signals(PacketSignal::OutOfSurbs.into());
+        assert_eq!(0, state.organic_surbs_per_packet(), "also in distress");
+        assert!(state.production_paused_at(now + Duration::from_secs(10) - Duration::from_millis(10)));
+        assert!(
+            !state.production_paused_at(now + Duration::from_secs(10) + Duration::from_millis(10)),
+            "it ends at T by itself"
+        );
+
+        // The later of two instants stays.
+        state.pause_production_until(now + Duration::from_secs(5));
+        assert!(state.production_paused_at(now + Duration::from_secs(8)));
+
+        state.resume_production();
+        assert!(!state.production_paused());
+        assert_eq!(1, state.organic_surbs_per_packet(), "a resume ends it");
+
+        state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        assert!(state.production_paused());
+        state.on_counterparty_wiped();
+        assert!(
+            !state.production_paused(),
+            "a wipe ends it, and the paced refill runs as before"
+        );
+        assert!(state.refill_pacing_active());
+
+        let disabled = BalancerStateValues::default();
+        disabled.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        assert!(!disabled.production_paused(), "no rate control: nothing to pause");
+        assert_eq!(1, disabled.organic_surbs_per_packet());
+    }
+
+    /// The balancer commands no SURBs while production is paused, with the level far below the target, and goes on
+    /// when it is resumed. The pause is long and ended by an explicit resume, not by waiting for its expiry, which the
+    /// unit test of the pause checks at explicit instants: no real-time margin decides this test.
+    #[tokio::test]
+    async fn a_paused_balancer_commands_no_surbs_and_goes_on_when_it_is_resumed() {
+        let session_id = HoprPseudonym::random();
+        let cfg = SurbBalancerConfig {
+            target_surb_buffer_size: 1000,
+            max_surbs_per_sec: 1000,
+            surb_decay: None,
+        };
+        let outputs = Arc::new(parking_lot::Mutex::new(Vec::<usize>::new()));
+        let recorded = outputs.clone();
+        let mut flow = MockSurbFlowController::new();
+        flow.expect_adjust_surb_flow()
+            .returning(move |rate| recorded.lock().push(rate));
+        let state: Arc<BalancerStateValues> = Arc::new(cfg.into());
+        let balancer = SurbBalancer::new(
+            session_id,
+            PidBalancerController::default(),
+            SimpleSurbFlowEstimator::default(),
+            flow,
+            state.clone(),
+        );
+        // Paused before the loop starts, or its first tick may command SURBs before the pause is there.
+        state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        let (stream, handle) = balancer.start_control_loop(Duration::from_millis(100));
+        let mut stream = Box::pin(stream);
+
+        for _ in 0..4 {
+            stream.next().await;
+        }
+        assert!(
+            outputs.lock().iter().all(|rate| *rate == 0),
+            "paused: no SURBs commanded at a level of zero against a target of 1000: {:?}",
+            outputs.lock()
+        );
+        state.resume_production();
+        for _ in 0..30 {
+            stream.next().await;
+        }
+        handle.abort();
+        assert!(
+            outputs.lock().iter().any(|rate| *rate > 0),
+            "resumed: the balancer went on: {:?}",
+            outputs.lock()
+        );
     }
 
     /// The safety valve. Our level estimate counts SURBs as delivered when they are *sent*, so

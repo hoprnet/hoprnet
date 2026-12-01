@@ -3199,7 +3199,15 @@ mod tests {
                 Duration::from_secs(3),
             );
         }
-        refresh_relayer_health(&registry, &graph, 4, 1.0, || planner.refresh_cached_paths()).await;
+        refresh_relayer_health(
+            &registry,
+            &graph,
+            4,
+            1.0,
+            |_, _| crate::protocol::surb_telemetry::Cover::Unknown,
+            || planner.refresh_cached_paths(),
+        )
+        .await;
 
         let after = share_of(&fill_return_cache(&planner).await, &b);
         assert!(
