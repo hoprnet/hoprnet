@@ -3,7 +3,7 @@
 //! A node that replies through SURBs learns that a return relayer is dead only from the lack of
 //! its acknowledgments. The per-peer counters are swapped to zero by every flush and carry no
 //! time, so this judge is fed their cumulative totals once per tick and keeps its own short
-//! history. It is pure: no I/O, no clock of its own, and time comes in as an [`Instant`].
+//! history. It is pure: no I/O, no clock of its own, and time comes in as an `Instant`.
 //!
 //! The signal is "the peer answered", not "the packet was acknowledged": the counter that feeds
 //! the totals counts acknowledgments as they are received, before any verification, so random
@@ -32,8 +32,8 @@
 //!    plus T / 2 (the first such tick is `late_send`), and that tick is at least G before now;
 //! 3. another peer is fresh now.
 //!
-//! This is exactly the condition of a [`AckSilenceEvent::GapCrossed`] at T, and at T equal to one of
-//! [`GAP_THRESHOLDS`] the two are emitted at the same tick; `GapEnded` uses the same notion of a loaded gap. The
+//! This is exactly the condition of a `AckSilenceEvent::GapCrossed` at T, and at T equal to one of
+//! `GAP_THRESHOLDS` the two are emitted at the same tick; `GapEnded` uses the same notion of a loaded gap. The
 //! load N is counted in the gap and not in a window of the last T, because a gap starts at the first unanswered
 //! packet: a window would ask a peer that gets few packets to be sent more than it is.
 //!
@@ -52,10 +52,10 @@
 //!
 //! When no peer at all has had an answer observed for T (a pause of this node, an outage of its
 //! uplink, an idle node) the node is *blind*: nobody is judged, every gap restarts at that tick, and
-//! every standing verdict *lapses* ([`AckSilenceEvent::VerdictLapsed`] with [`LapseReason::Blind`]), since
+//! every standing verdict *lapses* (`AckSilenceEvent::VerdictLapsed` with `LapseReason::Blind`), since
 //! what it was based on can no longer be told. Blindness says nothing about the peer. The first blind tick of a stretch
-//! emits [`AckSilenceEvent::WentBlind`] (if the node has heard anybody before) and the first tick that hears somebody
-//! again emits [`AckSilenceEvent::SeesAgain`]. A peer that stays silent after the outage ends is judged again
+//! emits `AckSilenceEvent::WentBlind` (if the node has heard anybody before) and the first tick that hears somebody
+//! again emits `AckSilenceEvent::SeesAgain`. A peer that stays silent after the outage ends is judged again
 //! after T of corroborated silence, and the verdict is *censored*.
 //!
 //! A verdict lifts at the first tick that sees a new answer from the peer.
@@ -63,18 +63,18 @@
 //! # Late ticks
 //!
 //! A starved task produces one long interval between two ticks. When a tick arrives more than
-//! [`LATE_TICK_FACTOR`] times the configured `tick` after the previous one, nothing was observed
+//! `LATE_TICK_FACTOR` times the configured `tick` after the previous one, nothing was observed
 //! during the stall, so that tick only ingests the totals as a fresh baseline for every peer (gaps
-//! restart), emits [`AckSilenceEvent::TickLate`] and judges nothing. Standing verdicts are left
+//! restart), emits `AckSilenceEvent::TickLate` and judges nothing. Standing verdicts are left
 //! alone unless an answer is seen.
 //!
 //! # Calibration events
 //!
 //! An armed gap is *loaded* while at least N packets were sent in it (since the restart) at least G
-//! before now. For every fixed threshold in [`GAP_THRESHOLDS`] that a loaded gap reaches,
-//! [`AckSilenceEvent::GapCrossed`] is emitted once per gap, when its charged time reaches the
-//! threshold (under the third condition, independently of T). A loaded gap of at least [`GAP_ENDED_MIN`] charged time
-//! that ends with an answer emits [`AckSilenceEvent::GapEnded`]. These exist to measure how long healthy relayers
+//! before now. For every fixed threshold in `GAP_THRESHOLDS` that a loaded gap reaches,
+//! `AckSilenceEvent::GapCrossed` is emitted once per gap, when its charged time reaches the
+//! threshold (under the third condition, independently of T). A loaded gap of at least `GAP_ENDED_MIN` charged time
+//! that ends with an answer emits `AckSilenceEvent::GapEnded`. These exist to measure how long healthy relayers
 //! really stay quiet, so T can be set from data.
 //!
 //! The events carry the charged time as `gap` (or the threshold it reached) and the wall-clock time
@@ -83,12 +83,41 @@
 //! gap events carry a `censored` flag: the gap began at a restart (first sight, blind tick or late
 //! tick) rather than at an observed answer, so its true length may be longer than reported.
 //!
+//! # Witnesses
+//!
+//! The node sets a relayer aside only where another first return relayer of the same stock is answering (see
+//! `super::set_aside`), and who counts as answering is decided here (`AckSilenceJudge::witnesses`): a peer that is
+//! fresh at the last tick and has not come out of a silence in the last `2 * silence_after`. A peer comes out of a
+//! silence when an answer ends a stretch of at least `silence_after` in which packets were sent to it and none
+//! acknowledged; the stretch is followed from the first unanswered packet on, through blind and late ticks (which
+//! restart the gaps), and needs neither a verdict nor `min_unacked` packets. So the first peers to answer after a
+//! common outage vouch for nobody until the others have had time to follow. A peer that was merely idle has no stretch
+//! to end and counts as soon as it is fresh.
+//!
+//! The same test decides when a relayer that was set aside is spent into again: it is taken back when it is a witness
+//! again. A first answer after a silence says only that the relayer delivered something sent that long ago (answers
+//! that were in flight during the silence), so the rule waits out `2 * silence_after` after the last answer that
+//! ended a silence. The limit: it waits out the answers that were in flight, it does not measure how old an answer is.
+//! The judge sees no age in the totals (every packet lost for good leaves the acknowledged total behind the sent one
+//! for ever), and a link that delays every datagram by a steady time gives answers without a gap, which it cannot tell
+//! from a healthy one; such a relayer is not judged silent in the first place, and if it was before the delay became
+//! steady it is taken back by this rule while its answers are still late.
+//!
+//! A relayer that was sent nothing during an outage has no packet waiting, nothing late to acknowledge, and is a
+//! witness at its first answer. This is harmless on the assumption that every neighbour is sent probe traffic that
+//! counts in the judge's totals (a ping to a neighbour is acknowledged and counted, as the test of `3cf78dc4e0` pins),
+//! so that within an outage of a few seconds each first relayer has packets outstanding.
+//!
+//! The limit of this guard: silences that begin more than about `silence_after` minus the fresh window apart are not
+//! a common outage for it. The earlier relayer is judged while the later ones still answer, and is set aside.
+//!
 //! # Memory
 //!
 //! Per peer the judge keeps the samples of the last G plus the newest older one, that is
-//! `G / tick + 2` entries at a regular tick, and a few scalars. A peer whose totals have not changed for
-//! [`IDLE_RETENTION_FLOOR`] (or three times T, if longer) is dropped, verdict and all
-//! ([`LapseReason::IdleDrop`]), unless it is *retained* ([`AckSilenceJudge::retain_peers`]); only its last
+//! `G / tick + 2` entries at a regular tick, and a few scalars (the two instants of the witness rule among them;
+//! the one of a dropped peer is carried in a map bounded with its dropped totals). A peer whose totals have not
+//! changed for `IDLE_RETENTION_FLOOR` (or three times T, if longer) is dropped, verdict and all
+//! (`LapseReason::IdleDrop`), unless it is *retained* (`AckSilenceJudge::retain_peers`); only its last
 //! totals are kept, so that the unchanged totals the counters keep reporting do not bring it back.
 //! A dropped peer whose totals change shows up afresh. Peers never seen with traffic are not
 //! tracked.
@@ -102,7 +131,7 @@ use hopr_api::types::crypto::types::OffchainPublicKey;
 
 use crate::config::ReturnRelayerSilenceConfig;
 
-/// The target of every log line of this feature, so one filter selects it all.
+/// The target of every log line of this feature, here and in [`super::set_aside`], so one filter selects it all.
 pub const LOG_TARGET: &str = "hopr_transport::protocol::ack_silence";
 
 /// How long a peer's totals may stay unchanged before the judge drops it, verdict and all: the idle floor, or
@@ -340,6 +369,12 @@ struct PeerState {
     /// holds (see the module doc).
     late_send: Option<Instant>,
     silent_since: Option<Instant>,
+    /// Since when packets sent to the peer have gone unacknowledged: the tick at which the total rose with nothing
+    /// waiting, cleared by every answer. Unlike the gap it is not restarted by a blind or late tick, nor does it need
+    /// `min_unacked` packets or a verdict: it is what tells that an answer ends a silence.
+    unacked_since: Option<Instant>,
+    /// When an answer last ended a silence of at least `silence_after` (see `unacked_since`).
+    out_of_silence: Option<Instant>,
 }
 
 impl PeerState {
@@ -358,6 +393,8 @@ impl PeerState {
             thresholds_crossed: 0,
             late_send: None,
             silent_since: None,
+            unacked_since: None,
+            out_of_silence: None,
         }
     }
 
@@ -435,6 +472,9 @@ pub struct AckSilenceJudge {
     blind_since: Option<Instant>,
     /// Peers that are not dropped as idle (see [`retain_peers`](Self::retain_peers)).
     retained: HashSet<OffchainPublicKey>,
+    /// `unacked_since` of peers whose state was dropped or forgotten with packets waiting, for the state they get
+    /// when they are tracked again. Bounded with `dropped`, whose peers it is a subset of.
+    carried: HashMap<OffchainPublicKey, Instant>,
 }
 
 impl AckSilenceJudge {
@@ -450,6 +490,7 @@ impl AckSilenceJudge {
             heard_anybody: false,
             blind_since: None,
             retained: HashSet::new(),
+            carried: HashMap::new(),
         }
     }
 
@@ -468,6 +509,14 @@ impl AckSilenceJudge {
     pub fn forget(&mut self, peer: &OffchainPublicKey) {
         if let Some(state) = self.peers.remove(peer) {
             self.dropped.insert(*peer, state.last_totals);
+            self.carry(peer, &state);
+        }
+    }
+
+    /// Remembers how long packets have been waiting at a peer whose state goes: the silence it is in goes on.
+    fn carry(&mut self, peer: &OffchainPublicKey, state: &PeerState) {
+        if let Some(since) = state.unacked_since {
+            self.carried.insert(*peer, since);
         }
     }
 
@@ -481,6 +530,42 @@ impl AckSilenceJudge {
     /// whether or not a verdict stands on it, on a late tick as well.
     pub fn answered_now(&self, peer: &OffchainPublicKey) -> bool {
         self.peers.get(peer).is_some_and(|s| s.acked_now)
+    }
+
+    /// How recent an answer must be for a peer to count as *fresh*: `ack_grace` plus half a tick.
+    fn fresh_window(&self) -> Duration {
+        self.cfg.ack_grace + self.cfg.tick / 2
+    }
+
+    /// The peers that are fresh at the tick last observed: an answer seen at that tick, or at most `ack_grace` plus
+    /// half a tick before it. The notion the judge's own corroboration uses (see the module doc), at the same
+    /// instant; empty before the first tick and at a tick that was blind (nobody is fresh then).
+    pub fn fresh_peers(&self) -> impl Iterator<Item = &OffchainPublicKey> {
+        let (now, window) = (self.last_tick, self.fresh_window());
+        self.peers
+            .iter()
+            .filter(move |(_, state)| now.is_some_and(|now| state.is_fresh(now, window)))
+            .map(|(peer, _)| peer)
+    }
+
+    /// The peers whose answers can vouch for a stock of SURBs when another relayer of it is set aside: the
+    /// [fresh](Self::fresh_peers) ones that have not come out of a silence lately. A peer is *out of a silence* when
+    /// an answer ended a stretch of at least `silence_after` with packets sent to it and none acknowledged (a verdict
+    /// is not needed, nor `min_unacked` packets), and stays out for `2 * silence_after`. This keeps the first peers to
+    /// answer after a common outage (whose verdicts lapsed while the node was blind, or never came) from getting the
+    /// ones that have not answered yet purged. A peer that was merely idle (nothing sent to it, so no stretch to end)
+    /// counts as soon as it is fresh.
+    ///
+    /// The limit: silences that begin more than about `silence_after` minus the fresh window apart are not a common
+    /// outage for this guard. The earlier relayer is judged while the later ones still answer, and is set aside.
+    pub fn witnesses(&self) -> impl Iterator<Item = &OffchainPublicKey> {
+        let (now, quiet) = (self.last_tick, self.cfg.silence_after.saturating_mul(2));
+        self.fresh_peers().filter(move |peer| {
+            self.peers
+                .get(*peer)
+                .and_then(|state| state.out_of_silence)
+                .is_none_or(|at| now.is_none_or(|now| now.saturating_duration_since(at) >= quiet))
+        })
     }
 
     /// Whether the peer is currently judged silent.
@@ -534,7 +619,9 @@ impl AckSilenceJudge {
                     // and so would one whose unchanged totals the counters keep reporting.
                     if (sent > 0 || acked > 0) && self.dropped.get(&peer) != Some(&(sent, acked)) {
                         self.dropped.remove(&peer);
-                        slot.insert(PeerState::new(now, sent, acked));
+                        let mut state = PeerState::new(now, sent, acked);
+                        state.unacked_since = self.carried.remove(&peer);
+                        slot.insert(state);
                     }
                 }
                 Entry::Occupied(mut slot) => ingest(&cfg, slot.get_mut(), now, sent, acked),
@@ -559,12 +646,13 @@ impl AckSilenceJudge {
                     });
                 }
                 self.dropped.insert(peer, state.last_totals);
+                self.carry(&peer, &state);
             }
         }
 
         // Fresh means an answer at this tick, or within the grace plus half a tick: the half tick
         // keeps a tick that comes a little late from turning a healthy peer stale.
-        let fresh_window = cfg.ack_grace + cfg.tick / 2;
+        let fresh_window = self.fresh_window();
         let step = interval.unwrap_or_default();
         let fresh = self.peers.values().filter(|s| s.is_fresh(now, fresh_window)).count();
 
@@ -703,6 +791,20 @@ fn ingest(cfg: &ReturnRelayerSilenceConfig, state: &mut PeerState, now: Instant,
         state.last_activity = now;
     }
     state.acked_now = acked > state.last_totals.1;
+    // An answer ends the stretch in which packets went unacknowledged; if that was a silence, the peer is out of it.
+    if state.acked_now {
+        if state
+            .unacked_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= cfg.silence_after)
+        {
+            state.out_of_silence = Some(now);
+        }
+        state.unacked_since = None;
+    } else if sent > state.last_totals.0 && state.unacked_since.is_none() {
+        // Packets went out and nothing came back at this tick. (When something did, the new packets are taken to be
+        // answered with it: a peer that is sent and acknowledged in the same tick is not in a silence.)
+        state.unacked_since = Some(now);
+    }
     // Sending in the second half of the gap: the first tick at or after half of `silence_after` past the arming
     // tick at which the total rose. A gap that is not armed yet has no second half.
     if state.armed

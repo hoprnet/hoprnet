@@ -526,6 +526,59 @@ flagset::flags! {
         /// A node that predates this flag drops the bit when it decodes the message, and treats the
         /// ping as it always did.
         ManualPing = 0x04,
+        /// Set-aside: alone, the keep-alive is a set-aside notice; beside [`BalancerState`](Self::BalancerState) it is
+        /// the capability mark.
+        ///
+        /// **Notice.** The sender is setting the relayers it names aside: it keeps the SURBs of this Session through them
+        /// aside for a hold, and names them from the start of the hold. `additional_data` holds two relayer key ids of 4
+        /// bytes, big-endian: the first in the high half, the second in the low half. A notice for one relayer repeats it
+        /// in both. If the relayer answers inside the hold the sender takes it back and stops naming it, and the kept SURBs
+        /// are spent again; if not, it purges them when the hold ends and names the relayer to the end of the 45 s window.
+        /// So a notice tells the Entry that the Exit is not spending the SURBs of this Session through those relayers, so
+        /// the Entry need not have the Exit drop its whole stock (a SURB generation bump) for a relayer it judges dead; and
+        /// notices that stop long before the window is over (and that the relayer was not named for the hold's cap plus
+        /// a notice spacing after they began) tell it that the SURBs it treated as gone are being spent again: the
+        /// sender takes a relayer back only once it has answered again for twice its silence threshold. A lost notice
+        /// alone says nothing: an Entry that reads notices takes an absence as one only after 9 s, and believes a
+        /// notice for 5 s after it arrived.
+        ///
+        /// **Capability mark.** Beside `BalancerState` the bit names nobody and `additional_data` stays the level: it
+        /// only says that this replier sets silent first relayers aside and sends notices, so that the Entry can wait
+        /// for one before it gives up the stock. Beside `BalancerTarget` the bit means nothing.
+        ///
+        /// The figure of `BalancerState` or `BalancerTarget` owns `additional_data`, so a keep-alive that carries one is
+        /// never read as a notice ([`KeepAliveMessage::set_aside_relayers`]).
+        ///
+        /// A node that predates this flag drops the bit when it decodes the message and reads a keep-alive without
+        /// flags (a notice), which it counts as a spent SURB and otherwise ignores, or the level report it is.
+        SettingRelayersAside = 0x08,
+    }
+}
+
+impl<I> KeepAliveMessage<I> {
+    /// A set-aside notice for the relayers `first` and `second` (key ids), see [`KeepAliveFlag::SettingRelayersAside`].
+    /// Pass the same id twice to name one relayer.
+    pub fn set_aside_notice(session_id: I, first: u32, second: u32) -> Self {
+        Self {
+            session_id,
+            flags: KeepAliveFlag::SettingRelayersAside.into(),
+            additional_data: (u64::from(first) << 32) | u64::from(second),
+        }
+    }
+
+    /// Whether this keep-alive is a level report that carries the capability mark: its sender sets silent first
+    /// relayers aside and sends notices (see [`KeepAliveFlag::SettingRelayersAside`]).
+    pub fn shows_set_aside_capability(&self) -> bool {
+        self.flags.contains(KeepAliveFlag::SettingRelayersAside) && self.flags.contains(KeepAliveFlag::BalancerState)
+    }
+
+    /// The relayer key ids this keep-alive names as set aside, if it is a set-aside notice: it carries
+    /// [`KeepAliveFlag::SettingRelayersAside`] and neither of the flags whose figure owns `additional_data`.
+    pub fn set_aside_relayers(&self) -> Option<[u32; 2]> {
+        (self.flags.contains(KeepAliveFlag::SettingRelayersAside)
+            && !self.flags.contains(KeepAliveFlag::BalancerState)
+            && !self.flags.contains(KeepAliveFlag::BalancerTarget))
+        .then_some([(self.additional_data >> 32) as u32, self.additional_data as u32])
     }
 }
 

@@ -82,8 +82,7 @@ pub(crate) fn surb_resolution_wait(configured: Option<std::time::Duration>) -> s
 /// A pong is the exception: its SURB came with its ping, so it gets one attempt.
 ///
 /// `take_discarded` is asked, after every attempt on a return route, how many SURBs the store discarded for the
-/// pseudonym since it was last asked (in production
-/// [`SurbStore::take_discarded_surbs`](hopr_protocol_hopr::SurbStore::take_discarded_surbs)). They are booked on the
+/// pseudonym since it was last asked (in production `SurbStore::take_discarded_surbs`). They are booked on the
 /// packet's [`SurbRefund`], if its sender wants them: a pop that discards the SURBs it cannot use may find no SURB
 /// at all, and no resolved route would then carry the news back. Asking after the attempt, and not only after a
 /// success, is what lets the packet that times out book them, and the zero a later ask returns is what keeps each

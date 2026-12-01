@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,7 +10,10 @@ use hopr_protocol_pix::SsaIndex;
 use moka::notification::RemovalCause;
 use validator::ValidationError;
 
-use crate::{DiscardedSurbs, FoundSurb, SurbInsertOutcome, traits::SurbStore};
+use crate::{
+    DiscardedSurbs, FoundSurb, ReturnedSurbs, SetAsideOutcome, SetAsideRelayer, SetAsideStance, SurbInsertOutcome,
+    traits::SurbStore,
+};
 
 /// Lower bound on [`SurbStoreConfig::pseudonyms_lifetime`], enforced by the config validator.
 ///
@@ -536,6 +539,15 @@ pub struct MemorySurbStore {
     /// cache's own `max_capacity` × `quarantine_rb_capacity` is the hard bound, and a few SURBs of
     /// drift between a `ring.len()` read and the listener cannot exceed it.
     ///
+    /// A purge for a silenced relayer ([`SurbStore::set_aside_relayer`]) refunds what it removed from a quarantine
+    /// ring the same way. It can run between a pop's (or a promotion's) read of the ring's length before and
+    /// after, so that the same SURBs are refunded twice, once by the purge and once as part of the delta that
+    /// other site computes. The counter then reads lower than what the quarantine holds, by at most the SURBs
+    /// purged in that window, and the saturation keeps it from wrapping. That is harmless: the budget is only the
+    /// backstop of the quarantine's cap, which the cache's own `max_capacity` × `quarantine_rb_capacity` enforces
+    /// structurally, and an under-count only admits a few more SURBs until the next insert or drain tops it back
+    /// up.
+    ///
     /// Refunds saturate at zero rather than wrapping: the refund sites read ring lengths without the
     /// ring lock, so a stale reader could otherwise drive the counter past zero and permanently lock
     /// out every quarantine insert — see [`refund_quarantine_budget`].
@@ -543,6 +555,17 @@ pub struct MemorySurbStore {
     /// Relayers this node can no longer pay. Holds at most a handful of entries (our own closing
     /// channels), so a plain set behind an `RwLock` beats a concurrent map on this read-heavy path.
     invalidated_relayers: Arc<parking_lot::RwLock<std::collections::HashSet<HoprKeyIdent>>>,
+    /// Relayers this node has set aside because they stopped acknowledging (see [`SurbStore::set_aside_relayer`]): it
+    /// is marked in at least one ring.
+    ///
+    /// Kept apart from [`invalidated_relayers`](Self::invalidated_relayers) on purpose: that set
+    /// follows the channel (a `Open` event takes a relayer out of it), this one follows the relayer's
+    /// answers. Merged, a channel opening would un-silence a relayer that is still mute, and
+    /// un-silencing one would revalidate a relayer whose channel is closed.
+    silenced_relayers: Arc<parking_lot::RwLock<std::collections::HashSet<HoprKeyIdent>>>,
+    /// Size of [`silenced_relayers`](Self::silenced_relayers), so that the pop path, which runs for
+    /// every SURB, takes no lock at all while nothing is set aside.
+    silenced_count: Arc<std::sync::atomic::AtomicUsize>,
     /// Current SURB-batch generation per pseudonym we originate for (sending side). Advanced on a
     /// return-path change so the replying side can drop SURBs for the superseded path.
     ///
@@ -570,13 +593,13 @@ pub struct MemorySurbStore {
 lazy_static::lazy_static! {
     static ref METRIC_SURB_STORE_EVICTIONS: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
         "hopr_surb_store_evictions_count",
-        "Number of entries evicted from the SURB store caches, by cache and removal cause (SURBs discarded at pop time included)",
+        "Number of entries evicted from the SURB store caches, by cache and removal cause (SURBs discarded at pop time and those of set-aside return relayers included)",
         &["cache", "cause"],
     )
     .unwrap();
     static ref METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
         "hopr_surb_store_evictions_last_interval",
-        "Entries evicted from the SURB store caches during the last completed report interval, by cache and removal cause (SURBs discarded at pop time included)",
+        "Entries evicted from the SURB store caches during the last completed report interval, by cache and removal cause (SURBs discarded at pop time and those of set-aside return relayers included)",
         &["cache", "cause"],
     )
     .unwrap();
@@ -590,6 +613,11 @@ lazy_static::lazy_static! {
         "hopr_surb_store_surbs_held",
         "SURBs currently held by the SURB store, by trust class",
         &["class"],
+    )
+    .unwrap();
+    static ref METRIC_SURB_STORE_SILENCED_RELAYERS: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
+        "hopr_surb_store_silenced_relayers",
+        "Return relayers currently set aside because they stopped acknowledging: stored SURBs through them are held aside during the hold (config `hold`) and dropped after it, and no new ones are spent",
     )
     .unwrap();
 }
@@ -688,6 +716,135 @@ fn cause_label(cause: RemovalCause) -> &'static str {
 #[cfg(all(feature = "telemetry", not(test)))]
 const DISCARDED_CAUSE_LABEL: &str = "discarded";
 
+/// Value of the `cause` label for SURBs of a set-aside relayer, purged or refused at pop time.
+#[cfg(all(feature = "telemetry", not(test)))]
+const SILENCED_CAUSE_LABEL: &str = "silenced";
+
+/// What the store makes of a stored SURB at pop time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurbVerdict {
+    /// May be spent.
+    Usable,
+    /// Its first relayer is no longer payable (closing or closed channel).
+    Invalidated,
+    /// Its first relayer is set aside for silence in the ring the SURB was popped from.
+    Silenced,
+}
+
+/// What a ring does with the SURBs through one relayer, once a pass of [`SurbStore::set_aside_relayer`] or
+/// [`SurbStore::hold_relayer_aside`] has marked it. A mark is set by a pass that finds the ring corroborated; a later
+/// pass never clears it (a witness must be fresh at the tick, and a healthy relayer that is sent few packets is fresh
+/// only part of the time), only [`SurbStore::unsilence_relayer`] does, or the sweep of stale marks; it goes with the
+/// ring.
+///
+/// A type of its own, not a flag in a set: it has three states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayerStance {
+    /// The ring keeps the relayer's SURBs aside (in its held set), unused and unbooked, from `since`, the instant of
+    /// the pass that marked it. SURBs that arrive through the relayer join them.
+    Hold { since: Instant },
+    /// The ring was purged of the relayer's SURBs, and the ones that arrive later are refused at pop. `since` is the
+    /// instant of the pass that marked it (kept when a hold became a refusal): it names one window per marking, until
+    /// the mark is cleared and set again.
+    Refuse { since: Instant },
+    /// The relayer was reinstated after the ring had refused it: nothing is refused or held, but the ring keeps naming
+    /// it with the mark's instant, until [`NAMED_FOR`] has passed since that instant or a pass replaces it.
+    Named { since: Instant },
+}
+
+impl RelayerStance {
+    fn since(&self) -> Instant {
+        match self {
+            Self::Hold { since } | Self::Refuse { since } | Self::Named { since } => *since,
+        }
+    }
+
+    /// Whether the ring has the relayer set aside (held or refused), as opposed to naming it only.
+    fn is_set_aside(&self) -> bool {
+        !matches!(self, Self::Named { .. })
+    }
+}
+
+/// How long a ring keeps naming a relayer that was reinstated after a give-up: the notice window is 45 s.
+const NAMED_FOR: Duration = Duration::from_secs(120);
+
+/// The stances of one ring towards the relayers set aside in it. Lives in the ring, under its lock, so that a pop
+/// reads it with no lock of its own and no node-wide state; empty (one `is_empty` test) unless a relayer is set aside
+/// in this ring.
+#[derive(Clone, Debug, Default)]
+struct RingMarks {
+    stances: HashMap<HoprKeyIdent, RelayerStance>,
+}
+
+impl RingMarks {
+    fn is_empty(&self) -> bool {
+        self.stances.is_empty()
+    }
+
+    fn get(&self, relayer: &HoprKeyIdent) -> Option<RelayerStance> {
+        self.stances.get(relayer).copied()
+    }
+
+    /// Marks the ring as holding the relayer from `now`, unless it holds or refuses it already (it keeps its mark and
+    /// its instant). A naming-only stance is replaced.
+    fn hold(&mut self, relayer: HoprKeyIdent, now: Instant) {
+        match self.stances.get(&relayer) {
+            Some(stance) if stance.is_set_aside() => {}
+            _ => {
+                self.stances.insert(relayer, RelayerStance::Hold { since: now });
+            }
+        }
+    }
+
+    /// Marks the ring as refusing the relayer. A hold becomes a refusal and keeps its instant (one notice window per
+    /// set-aside); a refusal stays; otherwise the instant is `now`.
+    fn refuse(&mut self, relayer: HoprKeyIdent, now: Instant) {
+        let since = match self.stances.get(&relayer) {
+            Some(stance) if stance.is_set_aside() => stance.since(),
+            _ => now,
+        };
+        self.stances.insert(relayer, RelayerStance::Refuse { since });
+    }
+
+    fn remove(&mut self, relayer: &HoprKeyIdent) -> Option<RelayerStance> {
+        self.stances.remove(relayer)
+    }
+
+    /// Replaces the relayer's mark by the naming-only stance, with the instant it had.
+    fn name(&mut self, relayer: HoprKeyIdent, since: Instant) {
+        self.stances.insert(relayer, RelayerStance::Named { since });
+    }
+
+    /// The relayers the ring names, each with the instant of its mark, oldest first.
+    fn marked(&self) -> Vec<(HoprKeyIdent, Instant)> {
+        let mut marked: Vec<_> = self
+            .stances
+            .iter()
+            .map(|(relayer, stance)| (*relayer, stance.since()))
+            .collect();
+        marked.sort_by_key(|(_, since)| *since);
+        marked
+    }
+
+    fn refuses(&self, relayer: &HoprKeyIdent) -> bool {
+        matches!(self.stances.get(relayer), Some(RelayerStance::Refuse { .. }))
+    }
+
+    fn holds(&self, relayer: &HoprKeyIdent) -> bool {
+        matches!(self.stances.get(relayer), Some(RelayerStance::Hold { .. }))
+    }
+
+    /// Adds the marks of `other` for which `keep` holds (a quarantine ring promoted into this one).
+    fn union(&mut self, other: &RingMarks, keep: impl Fn(&HoprKeyIdent, &RelayerStance) -> bool) {
+        for (relayer, stance) in &other.stances {
+            // A ring that is marked keeps its own instant; the promoted ring's mark counts only where it has none.
+            if keep(relayer, stance) {
+                self.stances.entry(*relayer).or_insert(*stance);
+            }
+        }
+    }
+}
+
 /// Evictions from one cache in one report interval, by cause.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct EvictionCounts {
@@ -697,6 +854,9 @@ struct EvictionCounts {
     /// SURBs a pop discarded for an invalidated first relayer. Not a moka removal cause, so it has no
     /// [`RemovalCause`] of its own; it is recorded through [`EvictionStats::record_discarded`].
     discarded: u64,
+    /// SURBs of a set-aside relayer, purged when it was set aside or refused at pop time after. Recorded
+    /// through [`EvictionStats::record_silenced`].
+    silenced: u64,
 }
 
 impl EvictionCounts {
@@ -713,7 +873,7 @@ impl EvictionCounts {
     }
 
     fn total(&self) -> u64 {
-        self.expired + self.size + self.replaced + self.discarded
+        self.expired + self.size + self.replaced + self.discarded + self.silenced
     }
 }
 
@@ -781,6 +941,26 @@ impl EvictionStats {
         #[cfg(all(feature = "telemetry", not(test)))]
         if n > 0 {
             METRIC_SURB_STORE_EVICTIONS.increment_by(&[cache.into(), DISCARDED_CAUSE_LABEL], n);
+        }
+        report
+    }
+
+    /// Counts `n` SURBs of a set-aside relayer that left `cache` (`RingShare` or `RingPlain`), purged or refused.
+    ///
+    /// A cause of its own, not [`record_discarded`](Self::record_discarded) and not a size eviction: the
+    /// integration tests read `cause="size"` as overflow, and an operator reads `discarded` as closing channels.
+    fn record_silenced(&self, cache: EvictedCache, n: u64) {
+        if let Some(report) = self.record_silenced_at(cache, n, Instant::now()) {
+            report.log();
+        }
+    }
+
+    fn record_silenced_at(&self, cache: EvictedCache, n: u64, now: Instant) -> Option<EvictionReport> {
+        let report = self.count_at(cache, n, now, |counts| counts.silenced += n);
+
+        #[cfg(all(feature = "telemetry", not(test)))]
+        if n > 0 {
+            METRIC_SURB_STORE_EVICTIONS.increment_by(&[cache.into(), SILENCED_CAUSE_LABEL], n);
         }
         report
     }
@@ -867,6 +1047,8 @@ impl EvictionReport {
             if matches!(cache, EvictedCache::RingShare | EvictedCache::RingPlain) {
                 METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL
                     .set(&[cache.into(), DISCARDED_CAUSE_LABEL], counts.discarded as f64);
+                METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL
+                    .set(&[cache.into(), SILENCED_CAUSE_LABEL], counts.silenced as f64);
             }
 
             if counts.total() == 0 {
@@ -879,6 +1061,7 @@ impl EvictionReport {
                     size = counts.size,
                     replaced = counts.replaced,
                     discarded = counts.discarded,
+                    silenced = counts.silenced,
                     interval_secs,
                     "SURB store evicted entries in the last interval"
                 );
@@ -889,6 +1072,7 @@ impl EvictionReport {
                     size = counts.size,
                     replaced = counts.replaced,
                     discarded = counts.discarded,
+                    silenced = counts.silenced,
                     interval_secs,
                     "SURB store evicted entries in the last interval"
                 );
@@ -906,6 +1090,7 @@ impl MemorySurbStore {
             lazy_static::initialize(&METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL);
             lazy_static::initialize(&METRIC_SURB_STORE_ADMISSIONS);
             lazy_static::initialize(&METRIC_SURB_STORE_SURBS_HELD);
+            lazy_static::initialize(&METRIC_SURB_STORE_SILENCED_RELAYERS);
         }
         let stats = Arc::new(EvictionStats::new(&cfg));
         let budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -985,6 +1170,8 @@ impl MemorySurbStore {
                 .max_capacity(cfg.quarantine_max_pseudonyms.max(MINIMUM_QUARANTINE_PSEUDONYMS) as u64)
                 .build(),
             invalidated_relayers: Default::default(),
+            silenced_relayers: Default::default(),
+            silenced_count: Default::default(),
             generations: moka::sync::Cache::builder()
                 // Sending-side state, so it is sized and aged like the sibling sending-side
                 // `pseudonym_openers` cache — NOT like the receiving-side admitted/quarantine SURB
@@ -1021,6 +1208,28 @@ impl MemorySurbStore {
     /// Whether `relayer` is currently unusable as a return path's first hop.
     pub fn is_relayer_invalidated(&self, relayer: &HoprKeyIdent) -> bool {
         self.invalidated_relayers.read().contains(relayer)
+    }
+
+    /// Whether `relayer` is currently set aside for silence (see [`SurbStore::set_aside_relayer`]): it is marked in at
+    /// least one ring.
+    pub fn is_relayer_silenced(&self, relayer: &HoprKeyIdent) -> bool {
+        self.silenced_count.load(std::sync::atomic::Ordering::Relaxed) > 0
+            && self.silenced_relayers.read().contains(relayer)
+    }
+
+    /// How many SURBs the ring of `pseudonym` keeps aside for relayers it holds, as `(share-bearing, share-less)`; they
+    /// are part of what the ring holds (`surbs_held`, its capacity) and are not among `tier_lens`. `None` if there is
+    /// no ring.
+    pub fn held_lens(&self, pseudonym: &HoprPseudonym) -> Option<(usize, usize)> {
+        self.admitted_surbs_per_pseudonym
+            .get(pseudonym)
+            .map(|rb| rb.held_lens())
+            .or_else(|| self.quarantine_surbs.get(pseudonym).map(|rb| rb.held_lens()))
+    }
+
+    /// Number of relayers currently set aside for silence.
+    pub fn silenced_relayer_count(&self) -> usize {
+        self.silenced_count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Ceiling on how many SURBs the admitted ring for `pseudonym` can hold, or `None` when it holds
@@ -1171,6 +1380,30 @@ impl MemorySurbStore {
         admitted: &SurbRingBuffer<HoprSurb>,
     ) -> Option<SurbInsertOutcome> {
         let quarantined = self.take_quarantine_ring(pseudonym)?;
+        self.fold_taken_into(quarantined, admitted)
+    }
+
+    /// The second half of [`fold_quarantine_into`](Self::fold_quarantine_into), on a quarantine ring that has been
+    /// taken out of its cache (a seam for the tests that replay the interleavings of a reinstatement with a
+    /// promotion).
+    fn fold_taken_into(
+        &self,
+        quarantined: SurbRingBuffer<HoprSurb>,
+        admitted: &SurbRingBuffer<HoprSurb>,
+    ) -> Option<SurbInsertOutcome> {
+        // Its marks go with it: SURBs through a relayer set aside there stay refused in the ring they now join.
+        // Under the node-wide list's read lock, and only the marks of relayers that are in it (and the naming-only
+        // ones): a reinstatement that took its write lock before this has left the list already, and one that
+        // comes after walks the admitted ring this merges into, which is in the cache since before the fold
+        // (see `admit`).
+        {
+            let set = self.silenced_relayers.read();
+            admitted.merge_marks(
+                &quarantined.marks(),
+                |relayer, stance| matches!(stance, RelayerStance::Named { .. }) || set.contains(relayer),
+                is_through,
+            );
+        }
         let (generation, held) = quarantined.take_all();
         // Carry the discards nobody has taken yet along: the ring is gone after this, and
         // `take_discarded_surbs` looks at the admitted one first. Each swap and add is atomic, so a
@@ -1446,15 +1679,235 @@ impl MemorySurbStore {
         }
     }
 
-    /// Whether a stored SURB can still be used to reply: its first relayer must still be payable.
+    /// Enters `relayer` in the node-wide list of relayers set aside, which the policy keeps (`is_relayer_silenced`, the
+    /// count, the metric); whether it was in it already. It decides no pop: that is the ring's mark.
     ///
-    /// A direct return path is exempt — its "first relayer" is the final recipient, which needs no
-    /// channel (RFC-0003 §3.2, RFC-0006 §6.1). Without that exemption, closing an unrelated channel
-    /// to a session's originator would discard perfectly good SURBs.
-    fn is_surb_usable(&self, surb: &HoprSurb) -> bool {
+    /// The list is the arbiter of the marks that are alive: a pass enters the relayer *before* it marks a ring, a
+    /// promotion merges only the marks of relayers in it, and a reinstatement leaves it before it clears any mark,
+    /// each under the list's lock, so that a mark cannot outlive its relayer's entry (the sweep clears the rest). Lock
+    /// order: this one first, a ring's after; a pop takes a ring's lock only.
+    fn mark_silenced(&self, relayer: &HoprKeyIdent) -> bool {
+        let mut set = self.silenced_relayers.write();
+        let was = !set.insert(*relayer);
+        self.silenced_count
+            .store(set.len(), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_SURB_STORE_SILENCED_RELAYERS.set(set.len() as f64);
+        was
+    }
+
+    /// Takes `relayer` out of the node-wide list again (a pass that marked no ring).
+    fn forget_silenced(&self, relayer: &HoprKeyIdent) {
+        let mut set = self.silenced_relayers.write();
+        set.remove(relayer);
+        self.silenced_count
+            .store(set.len(), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_SURB_STORE_SILENCED_RELAYERS.set(set.len() as f64);
+    }
+
+    /// The single pass of [`SurbStore::set_aside_relayer`] (`stance` refuse) and [`SurbStore::hold_relayer_aside`]
+    /// (hold): every ring is looked at under one acquisition of its lock.
+    ///
+    /// For each ring that holds SURBs through `relayer`: corroborated (it also holds one through a witness), then the
+    /// SURBs are purged there and then (refuse) or moved to the ring's held set (hold) and the ring is marked, so that
+    /// the ones that arrive later are refused, or held, at its pushes and pops; not corroborated, then the SURBs stay,
+    /// and so does the ring's mark if it has one (a pass never clears a mark; an unmarked ring stays unmarked and uses
+    /// them). A ring that holds no SURB through `relayer` is not touched.
+    ///
+    /// Witnesses are `answering` without `relayer` and without relayers whose channel is invalidated (their SURBs are
+    /// refused at pop, so they are no stock to fall back on).
+    ///
+    /// The marks are the rings' own, so a ring that was never corroborated is never refused, whatever the others are.
+    /// A ring that `admit` folds into an admitted ring between the quarantine and the admitted pass is missed by both
+    /// (or marked after its marks were carried over); the next pass of the policy, which is repeated while the relayer
+    /// is set aside, sets it right.
+    ///
+    /// The relayer enters the node-wide list first (see [`mark_silenced`](Self::mark_silenced)), and leaves it again if
+    /// no ring has it set aside after the pass.
+    fn set_aside(
+        &self,
+        relayer: &HoprKeyIdent,
+        answering: &HashSet<HoprKeyIdent>,
+        now: Instant,
+        stance: SetAsideStance,
+    ) -> SetAsideOutcome {
+        let witnesses: HashSet<HoprKeyIdent> = {
+            let invalidated = self.invalidated_relayers.read();
+            answering
+                .iter()
+                .filter(|id| *id != relayer && !invalidated.contains(id))
+                .copied()
+                .collect()
+        };
+        let was_listed = self.mark_silenced(relayer);
+        let mut purged: HashMap<HoprPseudonym, DiscardedSurbs> = HashMap::new();
+        let mut held: HashMap<HoprPseudonym, DiscardedSurbs> = HashMap::new();
+        let (mut stock_rings, mut kept_rings, mut marked_rings) = (0, 0, 0);
+        let mut visit = |pseudonym: &HoprPseudonym, ring: &SurbRingBuffer<HoprSurb>, quarantine: bool| {
+            match ring.set_aside_scan(
+                relayer,
+                now,
+                stance,
+                |surb| is_through(surb, relayer),
+                |surb| is_through_any(surb, &witnesses),
+            ) {
+                RingScan::NoStock { marked } => marked_rings += usize::from(marked),
+                RingScan::Uncorroborated { marked } => {
+                    stock_rings += 1;
+                    if marked {
+                        marked_rings += 1;
+                    } else {
+                        kept_rings += 1;
+                    }
+                }
+                RingScan::Held(moved) => {
+                    stock_rings += 1;
+                    marked_rings += 1;
+                    add_purged(&mut held, pseudonym, moved);
+                }
+                RingScan::Purged(removed) => {
+                    stock_rings += 1;
+                    marked_rings += 1;
+                    if quarantine {
+                        // What left the quarantine is no longer held against its budget.
+                        refund_quarantine_budget(&self.quarantine_budget, removed.total());
+                    }
+                    add_purged(&mut purged, pseudonym, removed);
+                }
+            }
+        };
+        for (pseudonym, admitted) in self.admitted_surbs_per_pseudonym.iter() {
+            visit(&pseudonym, &admitted.ring, false);
+        }
+        for (pseudonym, ring) in self.quarantine_surbs.iter() {
+            visit(&pseudonym, &ring, true);
+        }
+
+        if marked_rings == 0 {
+            if !was_listed {
+                self.forget_silenced(relayer);
+            }
+            return SetAsideOutcome::Uncorroborated { stock_rings };
+        }
+        let (shares, plain) = purged.values().fold((0, 0), |(s, p), d| (s + d.shares, p + d.plain));
+        self.stats.record_silenced(EvictedCache::RingShare, shares as u64);
+        self.stats.record_silenced(EvictedCache::RingPlain, plain as u64);
+        SetAsideOutcome::SetAside {
+            purged: purged.into_iter().collect(),
+            held: held.into_iter().collect(),
+            marked_rings,
+            kept_rings,
+        }
+    }
+
+    /// The side of [`SurbStore::unsilence_relayer`] that walks the rings: the relayer leaves the node-wide list first,
+    /// and the list's write lock is kept while the rings are walked, so that a promotion (which merges marks under
+    /// the list's read lock, and only those of relayers in it) either merged before, and the ring it merged into is
+    /// walked here, or merges nothing for this relayer.
+    fn reinstate_relayer(&self, relayer: &HoprKeyIdent) -> Vec<ReturnedSurbs> {
+        let mut set = self.silenced_relayers.write();
+        set.remove(relayer);
+        self.silenced_count
+            .store(set.len(), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_SURB_STORE_SILENCED_RELAYERS.set(set.len() as f64);
+
+        let mut returned = Vec::new();
+        let mut visit = |pseudonym: &HoprPseudonym, ring: &SurbRingBuffer<HoprSurb>| {
+            if let RingReinstate::TakenBack { since, counts } =
+                ring.reinstate(relayer, |surb| is_through(surb, relayer))
+                && counts.total() > 0
+            {
+                returned.push(ReturnedSurbs {
+                    pseudonym: *pseudonym,
+                    counts,
+                    since,
+                });
+            }
+        };
+        for (pseudonym, admitted) in self.admitted_surbs_per_pseudonym.iter() {
+            visit(&pseudonym, &admitted.ring);
+        }
+        for (pseudonym, ring) in self.quarantine_surbs.iter() {
+            visit(&pseudonym, &ring);
+        }
+        returned
+    }
+
+    /// The sweep of stale marks at `now`: a hold of a relayer that is not in the node-wide list goes (its SURBs return
+    /// to the tiers), a stale refusal becomes a naming-only stance, naming-only stances older than two minutes are
+    /// forgotten. The list's read lock
+    /// is held while the rings are walked, so that a pass (which enters the list before it marks) is never seen half
+    /// way. Returns what went back.
+    fn sweep_stale_marks(&self, now: Instant) -> Vec<ReturnedSurbs> {
+        let set = self.silenced_relayers.read();
+        let mut returned = Vec::new();
+        let mut visit = |pseudonym: &HoprPseudonym, ring: &SurbRingBuffer<HoprSurb>| {
+            for (_, since, counts) in ring.sweep_marks(now, |relayer| set.contains(relayer), is_through) {
+                if counts.total() > 0 {
+                    returned.push(ReturnedSurbs {
+                        pseudonym: *pseudonym,
+                        counts,
+                        since,
+                    });
+                }
+            }
+        };
+        for (pseudonym, admitted) in self.admitted_surbs_per_pseudonym.iter() {
+            visit(&pseudonym, &admitted.ring);
+        }
+        for (pseudonym, ring) in self.quarantine_surbs.iter() {
+            visit(&pseudonym, &ring);
+        }
+        returned
+    }
+
+    /// Sets `relayer` aside in every ring that exists, corroborated or not, and purges what it holds there: what the
+    /// store did in one piece before the guard. Tests of the pop path and of the bookkeeping use it where the
+    /// corroboration is not the point.
+    #[cfg(test)]
+    fn silence_relayer(&self, relayer: &HoprKeyIdent) -> Vec<(HoprPseudonym, DiscardedSurbs)> {
+        self.mark_silenced(relayer);
+        let mut purged: HashMap<HoprPseudonym, DiscardedSurbs> = HashMap::new();
+        for (pseudonym, admitted) in self.admitted_surbs_per_pseudonym.iter() {
+            add_purged(
+                &mut purged,
+                &pseudonym,
+                admitted.ring.force_silence(relayer, |surb| is_through(surb, relayer)),
+            );
+        }
+        for (pseudonym, ring) in self.quarantine_surbs.iter() {
+            let removed = ring.force_silence(relayer, |surb| is_through(surb, relayer));
+            refund_quarantine_budget(&self.quarantine_budget, removed.total());
+            add_purged(&mut purged, &pseudonym, removed);
+        }
+        let (shares, plain) = purged.values().fold((0, 0), |(s, p), d| (s + d.shares, p + d.plain));
+        self.stats.record_silenced(EvictedCache::RingShare, shares as u64);
+        self.stats.record_silenced(EvictedCache::RingPlain, plain as u64);
+        purged.into_iter().collect()
+    }
+
+    /// Whether a stored SURB can still be used to reply: its first relayer must still be payable and
+    /// must not be set aside in the ring it is in. See [`surb_verdict`](Self::surb_verdict).
+    #[cfg(test)]
+    fn is_surb_usable(&self, surb: &HoprSurb, ring_refuses: bool) -> bool {
+        self.surb_verdict(surb, ring_refuses) == SurbVerdict::Usable
+    }
+
+    /// What to do with a stored SURB at pop time.
+    ///
+    /// A direct return path is exempt from both checks — its "first relayer" is the final recipient, which
+    /// needs no channel (RFC-0003 §3.2, RFC-0006 §6.1) and is not a relayer this node sets aside. Without
+    /// that exemption, closing an unrelated channel to a session's originator would discard perfectly good
+    /// SURBs.
+    ///
+    /// `ring_refuses` is the ring's own mark on the SURB's first relayer, read by the pop under the ring's lock; an
+    /// invalidated relayer is refused before it counts.
+    fn surb_verdict(&self, surb: &HoprSurb, ring_refuses: bool) -> SurbVerdict {
         match surb.additional_data_receiver.proof_of_relay_values().chain_length() {
             // Direct return path: the "first relayer" is the final recipient, which needs no channel.
-            1 => true,
+            1 => SurbVerdict::Usable,
             // A chain length is hops + 1, so 0 cannot occur on a well-formed SURB. Refuse it rather
             // than let a malformed value pass as "direct" and bypass the check below.
             //
@@ -1465,17 +1918,25 @@ impl MemorySurbStore {
                     first_relayer = %surb.first_relayer,
                     "refusing a malformed SURB declaring a zero-length return path"
                 );
-                false
+                SurbVerdict::Invalidated
             }
             _ => {
-                let usable = !self.invalidated_relayers.read().contains(&surb.first_relayer);
-                if !usable {
+                if self.invalidated_relayers.read().contains(&surb.first_relayer) {
                     tracing::trace!(
                         first_relayer = %surb.first_relayer,
                         "refusing a SURB whose first relayer is invalidated"
                     );
+                    return SurbVerdict::Invalidated;
                 }
-                usable
+                if ring_refuses {
+                    tracing::trace!(
+                        first_relayer = %surb.first_relayer,
+                        "refusing a SURB whose first relayer is set aside in its ring"
+                    );
+                    SurbVerdict::Silenced
+                } else {
+                    SurbVerdict::Usable
+                }
             }
         }
     }
@@ -1516,12 +1977,35 @@ impl SurbStore for MemorySurbStore {
             // that spends this pseudonym's SURBs has to learn that they are gone, and a pop that
             // discards them all has no `FoundSurb` to tell it with.
             SurbMatcher::Pseudonym(_) => {
+                // Told apart by cause for the eviction stats; the tally the Session books from does not
+                // care, a SURB that is gone is gone.
+                let silenced = std::cell::Cell::new(DiscardedSurbs::default());
                 let (popped, discarded) =
-                    surbs_for_pseudonym.pop_next_valid_counting(|_, surb| self.is_surb_usable(surb));
+                    surbs_for_pseudonym.pop_next_valid_counting(|_, surb, ring_refuses| {
+                        match self.surb_verdict(surb, ring_refuses) {
+                            SurbVerdict::Usable => true,
+                            SurbVerdict::Invalidated => false,
+                            SurbVerdict::Silenced => {
+                                let mut tally = silenced.get();
+                                if surb.ssa_index().is_some() {
+                                    tally.shares += 1;
+                                } else {
+                                    tally.plain += 1;
+                                }
+                                silenced.set(tally);
+                                false
+                            }
+                        }
+                    });
+                let silenced = silenced.get();
                 self.stats
-                    .record_discarded(EvictedCache::RingShare, discarded.shares as u64);
+                    .record_discarded(EvictedCache::RingShare, (discarded.shares - silenced.shares) as u64);
                 self.stats
-                    .record_discarded(EvictedCache::RingPlain, discarded.plain as u64);
+                    .record_discarded(EvictedCache::RingPlain, (discarded.plain - silenced.plain) as u64);
+                self.stats
+                    .record_silenced(EvictedCache::RingShare, silenced.shares as u64);
+                self.stats
+                    .record_silenced(EvictedCache::RingPlain, silenced.plain as u64);
                 surbs_for_pseudonym.add_unbooked_discards(discarded);
                 if is_quarantine {
                     self.move_discards_of_admitted_quarantine_pop(&pseudonym, &surbs_for_pseudonym);
@@ -1839,6 +2323,42 @@ impl SurbStore for MemorySurbStore {
         }
     }
 
+    #[tracing::instrument(skip_all, level = "trace", fields(first_relayer = %relayer))]
+    fn set_aside_relayer(&self, relayer: &HoprKeyIdent, answering: &HashSet<HoprKeyIdent>) -> SetAsideOutcome {
+        self.set_aside(relayer, answering, Instant::now(), SetAsideStance::Refuse)
+    }
+
+    #[tracing::instrument(skip_all, level = "trace", fields(first_relayer = %relayer))]
+    fn hold_relayer_aside(&self, relayer: &HoprKeyIdent, answering: &HashSet<HoprKeyIdent>) -> SetAsideOutcome {
+        self.set_aside(relayer, answering, Instant::now(), SetAsideStance::Hold)
+    }
+
+    fn set_aside_relayers(&self, pseudonym: &HoprPseudonym) -> Vec<SetAsideRelayer> {
+        // The marks of the pseudonym's own ring, read under its lock: nothing is written, and no state of the node's
+        // is consulted. Admitted first, else quarantine, as `find_surb` picks the ring. (The cache lookup is the one
+        // `find_surb` does at every pop of the ring; moka has no lookup that leaves the entry's recency alone.)
+        let ring = match self.admitted_surbs_per_pseudonym.get(pseudonym) {
+            Some(admitted) => Some(admitted.ring),
+            None => self.quarantine_surbs.get(pseudonym),
+        };
+        ring.map(|ring| {
+            ring.marked_relayers()
+                .into_iter()
+                .map(|(relayer, since)| SetAsideRelayer { relayer, since })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    #[tracing::instrument(skip_all, level = "trace", fields(first_relayer = %relayer))]
+    fn unsilence_relayer(&self, relayer: &HoprKeyIdent) -> Vec<ReturnedSurbs> {
+        self.reinstate_relayer(relayer)
+    }
+
+    fn clear_stale_marks(&self) -> Vec<ReturnedSurbs> {
+        self.sweep_stale_marks(Instant::now())
+    }
+
     #[tracing::instrument(skip_all, level = "trace", fields(?sender_id), ret)]
     fn find_reply_opener(&self, sender_id: &HoprSenderId) -> Option<ReplyOpener> {
         self.pseudonym_openers
@@ -1871,6 +2391,53 @@ impl SurbStore for MemorySurbStore {
     }
 }
 
+/// Adds `purged` to the count of `pseudonym`, if it is anything.
+fn add_purged(into: &mut HashMap<HoprPseudonym, DiscardedSurbs>, pseudonym: &HoprPseudonym, purged: DiscardedSurbs) {
+    if purged.total() > 0 {
+        let total = into.entry(*pseudonym).or_default();
+        total.shares += purged.shares;
+        total.plain += purged.plain;
+    }
+}
+
+/// Whether `surb`'s return path starts at the relayer `relayer`. A direct path (chain length 1) names the final
+/// recipient as its "first relayer", which is not a relayer in this sense, and never counts.
+fn is_through(surb: &HoprSurb, relayer: &HoprKeyIdent) -> bool {
+    surb.first_relayer == *relayer && surb.additional_data_receiver.proof_of_relay_values().chain_length() != 1
+}
+
+/// Whether `surb`'s return path starts at one of `relayers` (a direct path never does, see [`is_through`]).
+fn is_through_any(surb: &HoprSurb, relayers: &HashSet<HoprKeyIdent>) -> bool {
+    relayers.contains(&surb.first_relayer) && surb.additional_data_receiver.proof_of_relay_values().chain_length() != 1
+}
+
+/// What [`SurbRingBuffer::set_aside_scan`] found in a ring.
+enum RingScan {
+    /// No SURB through the relayer; the ring was not touched. `marked`: it has the relayer set aside all the same.
+    NoStock { marked: bool },
+    /// SURBs through the relayer, and none through a witness: nothing was changed. `marked`: the ring has the relayer
+    /// set aside (held or refused) and stays so.
+    Uncorroborated { marked: bool },
+    /// SURBs through the relayer and through a witness, and a hold pass: the SURBs through the relayer moved to the
+    /// held set (counted here, they are not lost), and the ring holds the relayer.
+    Held(DiscardedSurbs),
+    /// SURBs through the relayer and through a witness, and a refuse pass (or a ring that refused already): the SURBs
+    /// through the relayer were dropped, held ones included, and the ring refuses the relayer.
+    Purged(DiscardedSurbs),
+}
+
+/// What [`SurbRingBuffer::reinstate`] did to a ring.
+enum RingReinstate {
+    Untouched,
+    /// The ring held the relayer: its held SURBs are back in the tiers, and the mark is gone.
+    TakenBack {
+        since: Instant,
+        counts: DiscardedSurbs,
+    },
+    /// The ring refused the relayer: it names it only from now on.
+    Named,
+}
+
 /// Represents a single SURB along with its ID popped from the [`SurbRingBuffer`].
 #[derive(Debug, Clone)]
 pub struct PoppedSurb<S> {
@@ -1878,7 +2445,9 @@ pub struct PoppedSurb<S> {
     pub id: HoprSurbId,
     /// The popped SURB.
     pub surb: S,
-    /// Number of SURBs left in the RB after the pop.
+    /// Number of SURBs left in the RB's two tiers after the pop: the ones a reply can use. The SURBs kept aside for a
+    /// relayer the ring holds are not counted (they are a last resort, and the distress and out-of-SURBs signals this
+    /// feeds are about the usable stock); the ring's capacity counts them.
     pub remaining: usize,
 }
 
@@ -1901,9 +2470,19 @@ fn generation_is_newer(a: u8, b: u8) -> bool {
 pub trait SurbShareInfo {
     /// The SSA index of the share this SURB carries, or `None` for a share-less SURB.
     fn ssa_index(&self) -> Option<SsaIndex>;
+
+    /// The relayer this SURB's return path starts at, or `None` if it has none the store could set aside (a direct
+    /// path, whose "first relayer" is the final recipient). Not every stand-in used by the buffer tests has one.
+    fn through_relayer(&self) -> Option<HoprKeyIdent> {
+        None
+    }
 }
 
 impl SurbShareInfo for HoprSurb {
+    fn through_relayer(&self) -> Option<HoprKeyIdent> {
+        (self.additional_data_receiver.proof_of_relay_values().chain_length() != 1).then_some(self.first_relayer)
+    }
+
     fn ssa_index(&self) -> Option<SsaIndex> {
         let share = self.additional_data_receiver.encrypted_partial_ssa_share();
         // The very test the packet builder applies when it decides whether a reply carries this share
@@ -2072,55 +2651,99 @@ impl std::ops::Deref for AdmittedRing {
 #[derive(Debug)]
 struct GenerationalBuffer<S> {
     /// SURBs carrying a PIX share, in insertion order. The Entry emits shares in SSA-index order, so
-    /// FIFO here is also lowest-SSA-first.
-    shares: VecDeque<(HoprSurbId, S)>,
+    /// FIFO here is also lowest-SSA-first. Every entry carries the stamp of its arrival (`next_seq`), ascending
+    /// within a tier, so that held SURBs can be put back at the places their arrival gives them.
+    shares: VecDeque<Entry<S>>,
     /// SURBs carrying no share: pure return paths.
-    plain: VecDeque<(HoprSurbId, S)>,
+    plain: VecDeque<Entry<S>>,
+    /// The SURBs kept aside for the relayers the ring *holds* (see [`RelayerStance::Hold`]), in the same two tiers and
+    /// in the same arrival order. A pop takes from them only when both tiers are empty; they count towards the
+    /// ring's capacity and its length, and are cleared with the tiers by a newer generation.
+    held_shares: VecDeque<Entry<S>>,
+    held_plain: VecDeque<Entry<S>>,
+    /// The stamp the next SURB to arrive gets.
+    next_seq: u64,
     /// Highest generation seen; `None` until the first push.
     generation: Option<u8>,
+    /// The relayers set aside in this ring. Not touched by a generation change (which clears the SURBs, not the
+    /// verdict on the relayers); gone with the ring.
+    marks: RingMarks,
 }
 
+/// A stored SURB with the id it was pushed with and the stamp of its arrival at the ring.
+type Entry<S> = (HoprSurbId, S, u64);
+
 impl<S> GenerationalBuffer<S> {
-    /// SURBs held across both tiers: the quantity the capacity bounds.
+    /// SURBs held across both tiers and the held sets: the quantity the capacity bounds.
     fn len(&self) -> usize {
+        self.shares.len() + self.plain.len() + self.held_len()
+    }
+
+    /// SURBs a pop can hand out before it has to fall back on the held ones: the two tiers. This is what `remaining`
+    /// reports (it feeds the distress and out-of-SURBs signals, which are about the stock a reply can use); `len()`
+    /// stays the capacity measure.
+    fn usable_len(&self) -> usize {
         self.shares.len() + self.plain.len()
     }
 
-    /// Drops every SURB of both tiers.
+    /// SURBs kept aside for relayers the ring holds.
+    fn held_len(&self) -> usize {
+        self.held_shares.len() + self.held_plain.len()
+    }
+
+    /// Drops every SURB, of both tiers and of the held sets.
     fn clear(&mut self) {
         self.shares.clear();
         self.plain.clear();
+        self.held_shares.clear();
+        self.held_plain.clear();
     }
 
-    /// The tier a pop takes from: share-bearing SURBs for as long as there are any, share-less ones only
-    /// once there are none. The single place that priority is decided, so peeking and popping — and
-    /// with them the exact-ID pop — cannot disagree about which SURB is next.
-    fn next_tier(&self) -> &VecDeque<(HoprSurbId, S)> {
-        if self.shares.is_empty() {
-            &self.plain
-        } else {
+    /// The stamp of the next arrival.
+    fn stamp(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    /// The queue a pop takes from: share-bearing SURBs for as long as there are any, share-less ones only once there
+    /// are none, and only when both tiers are empty the held ones (shares before plain), as a last resort. The
+    /// single place that priority is decided, so peeking and popping — and with them the exact-ID pop — cannot
+    /// disagree about which SURB is next.
+    fn next_tier(&self) -> &VecDeque<Entry<S>> {
+        if !self.shares.is_empty() {
             &self.shares
+        } else if !self.plain.is_empty() {
+            &self.plain
+        } else if !self.held_shares.is_empty() {
+            &self.held_shares
+        } else {
+            &self.held_plain
         }
     }
 
     /// As [`next_tier`](Self::next_tier), for removing from it.
-    fn next_tier_mut(&mut self) -> &mut VecDeque<(HoprSurbId, S)> {
-        if self.shares.is_empty() {
-            &mut self.plain
-        } else {
+    fn next_tier_mut(&mut self) -> &mut VecDeque<Entry<S>> {
+        if !self.shares.is_empty() {
             &mut self.shares
+        } else if !self.plain.is_empty() {
+            &mut self.plain
+        } else if !self.held_shares.is_empty() {
+            &mut self.held_shares
+        } else {
+            &mut self.held_plain
         }
     }
 
     /// The SURB the next pop would take: the oldest of the next tier. Peeking and popping both go
     /// through [`next_tier`](Self::next_tier), so they stay in step.
-    fn peek_next(&self) -> Option<&(HoprSurbId, S)> {
+    fn peek_next(&self) -> Option<&Entry<S>> {
         self.next_tier().front()
     }
 
     /// Removes and returns the oldest SURB of the next tier.
     fn pop_next(&mut self) -> Option<(HoprSurbId, S)> {
-        self.next_tier_mut().pop_front()
+        self.next_tier_mut().pop_front().map(|(id, surb, _)| (id, surb))
     }
 
     /// Makes room in a full buffer for one more SURB by evicting the oldest share-less one.
@@ -2129,17 +2752,54 @@ impl<S> GenerationalBuffer<S> {
     /// newcomer is turned away instead — a return path is not worth a share nothing can replace — and
     /// [`MadeRoom::Refused`] says so: there is no room for it, and the caller must not insert it.
     ///
+    /// Within a class the oldest *held* SURB goes before the oldest one in the tiers: it is the one that cannot be
+    /// spent anyway.
+    ///
     /// What happened is returned rather than just whether there is room, because the cost differs: a
     /// share-less SURB is only a lost return path, a share-bearing one is a share nothing can replace.
     fn make_room_for(&mut self, newcomer_carries_share: bool) -> MadeRoom {
-        if self.plain.pop_front().is_some() {
+        if self.held_plain.pop_front().is_some() || self.plain.pop_front().is_some() {
             MadeRoom::EvictedPlain
-        } else if newcomer_carries_share && self.shares.pop_front().is_some() {
+        } else if newcomer_carries_share
+            && (self.held_shares.pop_front().is_some() || self.shares.pop_front().is_some())
+        {
             MadeRoom::EvictedShare
         } else {
             MadeRoom::Refused
         }
     }
+}
+
+/// Merges two queues that are ascending in their stamps into one.
+fn merge_by_arrival<S>(queue: &mut VecDeque<Entry<S>>, returned: Vec<Entry<S>>) {
+    if returned.is_empty() {
+        return;
+    }
+    let mut merged = VecDeque::with_capacity(queue.len() + returned.len());
+    let mut returned = returned.into_iter().peekable();
+    for entry in queue.drain(..) {
+        while let Some(back) = returned.next_if(|back| back.2 < entry.2) {
+            merged.push_back(back);
+        }
+        merged.push_back(entry);
+    }
+    merged.extend(returned);
+    *queue = merged;
+}
+
+/// Splits `queue` into what `through` holds for and the rest, each in its order.
+fn extract_where<S>(queue: &mut VecDeque<Entry<S>>, through: impl Fn(&S) -> bool) -> Vec<Entry<S>> {
+    let mut taken = Vec::new();
+    let mut kept = VecDeque::with_capacity(queue.len());
+    for entry in queue.drain(..) {
+        if through(&entry.1) {
+            taken.push(entry);
+        } else {
+            kept.push_back(entry);
+        }
+    }
+    *queue = kept;
+    taken
 }
 
 /// What [`GenerationalBuffer::make_room_for`] did to a full buffer.
@@ -2163,7 +2823,11 @@ impl<S> SurbRingBuffer<S> {
             inner: Arc::new(parking_lot::Mutex::new(GenerationalBuffer {
                 shares: VecDeque::new(),
                 plain: VecDeque::new(),
+                held_shares: VecDeque::new(),
+                held_plain: VecDeque::new(),
+                next_seq: 0,
                 generation: None,
+                marks: RingMarks::default(),
             })),
             // A zero capacity would make the eviction below pop from an empty buffer and then push
             // past the bound. Callers already clamp to `MIN_SURB_RB_CAPACITY`; this is belt-and-braces.
@@ -2222,13 +2886,26 @@ impl<S> SurbRingBuffer<S> {
     /// Used to move a ring between the store's two classes: the caller pushes the returned batch into
     /// the destination ring, whose own generation logic then decides how the two merge (append, supersede
     /// or discard). The returned order is pop order — share-bearing SURBs first, each tier oldest
-    /// first — not the arrival order, which is the order that matters to a consumer.
+    /// first — not the arrival order, which is the order that matters to a consumer. The SURBs held aside for relayers
+    /// the ring holds come last; the ring they are pushed into holds them again if it holds the relayer too (the marks
+    /// are merged first), else they join its tiers.
     fn take_all(&self) -> (Option<u8>, Vec<(HoprSurbId, S)>) {
         let mut inner = self.inner.lock();
         let generation = inner.generation;
         let shares = std::mem::take(&mut inner.shares);
         let plain = std::mem::take(&mut inner.plain);
-        (generation, shares.into_iter().chain(plain).collect())
+        let held_shares = std::mem::take(&mut inner.held_shares);
+        let held_plain = std::mem::take(&mut inner.held_plain);
+        (
+            generation,
+            shares
+                .into_iter()
+                .chain(plain)
+                .chain(held_shares)
+                .chain(held_plain)
+                .map(|(id, surb, _)| (id, surb))
+                .collect(),
+        )
     }
 
     /// Pushes all SURBs of one batch, stamped with `generation`, evicting past capacity.
@@ -2282,7 +2959,7 @@ impl<S> SurbRingBuffer<S> {
                 // Return path changed: everything held is for the superseded path. Drop it wholesale
                 // so the newer batch is all that remains and the next reply uses the live path.
                 superseded = inner.len();
-                replaced_shares = inner.shares.len();
+                replaced_shares = inner.shares.len() + inner.held_shares.len();
                 inner.clear();
                 inner.generation = Some(generation);
             }
@@ -2324,12 +3001,19 @@ impl<S> SurbRingBuffer<S> {
                 }
             }
 
-            let tier = if carries_share {
-                &mut inner.shares
-            } else {
-                &mut inner.plain
+            let seq = inner.stamp();
+            // Through a relayer the ring holds: kept aside, not in the tiers.
+            let held = !inner.marks.is_empty()
+                && surb
+                    .through_relayer()
+                    .is_some_and(|relayer| inner.marks.holds(&relayer));
+            let tier = match (held, carries_share) {
+                (false, true) => &mut inner.shares,
+                (false, false) => &mut inner.plain,
+                (true, true) => &mut inner.held_shares,
+                (true, false) => &mut inner.held_plain,
             };
-            tier.push_back((id, surb));
+            tier.push_back((id, surb, seq));
         }
         let outcome = SurbInsertOutcome {
             retained: inner.len(),
@@ -2357,7 +3041,7 @@ impl<S> SurbRingBuffer<S> {
         F: Fn(&HoprSurbId, &S) -> bool,
         S: SurbShareInfo,
     {
-        self.pop_next_valid_counting(is_valid).0
+        self.pop_next_valid_counting(|id, surb, _| is_valid(id, surb)).0
     }
 
     /// Pops the next SURB that `is_valid` accepts: a share-bearing one while any is held, the oldest of
@@ -2372,23 +3056,31 @@ impl<S> SurbRingBuffer<S> {
     /// SURB held leaves no [`PoppedSurb`] to carry the news, yet the SURBs are gone all the same.
     ///
     /// `is_valid` runs *outside* the lock: it is caller-supplied and may take locks of its own, so
-    /// calling it inside the critical section would invite lock-order inversion.
+    /// calling it inside the critical section would invite lock-order inversion. Its third argument is whether the
+    /// ring is marked for the SURB's relayer ([`SurbShareInfo::through_relayer`]), read under the lock the pop holds
+    /// anyway: no lock of its own, and no work at all while nothing is marked.
     pub fn pop_next_valid_counting<F>(&self, is_valid: F) -> (Option<PoppedSurb<S>>, DiscardedSurbs)
     where
-        F: Fn(&HoprSurbId, &S) -> bool,
+        F: Fn(&HoprSurbId, &S, bool) -> bool,
         S: SurbShareInfo,
     {
         let mut discarded = DiscardedSurbs::default();
         loop {
             let popped = {
                 let mut inner = self.inner.lock();
-                inner.pop_next().map(|(id, surb)| (id, surb, inner.len()))
+                inner.pop_next().map(|(id, surb)| {
+                    let refused = !inner.marks.is_empty()
+                        && surb
+                            .through_relayer()
+                            .is_some_and(|relayer| inner.marks.refuses(&relayer));
+                    (id, surb, inner.usable_len(), refused)
+                })
             };
-            let Some((id, surb, remaining)) = popped else {
+            let Some((id, surb, remaining, refused)) = popped else {
                 return (None, discarded);
             };
 
-            if is_valid(&id, &surb) {
+            if is_valid(&id, &surb, refused) {
                 return (Some(PoppedSurb { id, surb, remaining }), discarded);
             }
             if surb.ssa_index().is_some() {
@@ -2396,6 +3088,226 @@ impl<S> SurbRingBuffer<S> {
             } else {
                 discarded.plain += 1;
             }
+        }
+    }
+
+    /// Removes every SURB `purge` accepts, from both tiers, counts what went, and marks the ring for `relayer`.
+    #[cfg(test)]
+    fn force_silence<F>(&self, relayer: &HoprKeyIdent, purge: F) -> DiscardedSurbs
+    where
+        F: Fn(&S) -> bool,
+    {
+        let mut inner = self.inner.lock();
+        let before = (inner.shares.len(), inner.plain.len());
+        inner.shares.retain(|(_, surb, _)| !purge(surb));
+        inner.plain.retain(|(_, surb, _)| !purge(surb));
+        inner.marks.refuse(*relayer, Instant::now());
+        DiscardedSurbs {
+            shares: before.0 - inner.shares.len(),
+            plain: before.1 - inner.plain.len(),
+        }
+    }
+
+    /// The ring's side of [`SurbStore::set_aside_relayer`] and [`SurbStore::hold_relayer_aside`] (`stance`), under one
+    /// acquisition of its lock and in one scan unless the ring turns out to be corroborated.
+    ///
+    /// Not corroborated (`target` holds for some SURB, `witness` for none): nothing changes, a mark stays as it is.
+    /// With no `target` SURB the ring is left alone. Corroborated (`target` and `witness` hold for some SURB each):
+    /// * refuse: the SURBs `target` holds for are removed, from the tiers and from the held set, and counted; the ring
+    ///   is marked `Refuse`, keeping the instant of a hold it replaces;
+    /// * hold: those in the tiers move to the held set, in their order, and the ring is marked `Hold { since: now }`
+    ///   unless it holds or refuses the relayer already (a ring that refuses it is treated as by a refuse pass).
+    ///
+    /// Exactly-once against a concurrent pop, which takes the SURB out under this same lock. Both predicates run under
+    /// the lock and must not take any.
+    fn set_aside_scan<T, W>(
+        &self,
+        relayer: &HoprKeyIdent,
+        now: Instant,
+        stance: SetAsideStance,
+        target: T,
+        witness: W,
+    ) -> RingScan
+    where
+        T: Fn(&S) -> bool,
+        W: Fn(&S) -> bool,
+    {
+        let mut inner = self.inner.lock();
+        let (mut has_target, mut has_witness) = (false, false);
+        for (_, surb, _) in inner
+            .shares
+            .iter()
+            .chain(inner.plain.iter())
+            .chain(inner.held_shares.iter())
+            .chain(inner.held_plain.iter())
+        {
+            has_target |= target(surb);
+            has_witness = has_witness || witness(surb);
+            if has_target && has_witness {
+                break;
+            }
+        }
+        let current = inner.marks.get(relayer);
+        let set_aside = current.is_some_and(|stance| stance.is_set_aside());
+        match (has_target, has_witness) {
+            (false, _) => RingScan::NoStock { marked: set_aside },
+            (true, false) => RingScan::Uncorroborated { marked: set_aside },
+            (true, true) => {
+                let refuse = stance == SetAsideStance::Refuse || matches!(current, Some(RelayerStance::Refuse { .. }));
+                let inner = &mut *inner;
+                if refuse {
+                    let before = (
+                        inner.shares.len() + inner.held_shares.len(),
+                        inner.plain.len() + inner.held_plain.len(),
+                    );
+                    inner.shares.retain(|(_, surb, _)| !target(surb));
+                    inner.plain.retain(|(_, surb, _)| !target(surb));
+                    inner.held_shares.retain(|(_, surb, _)| !target(surb));
+                    inner.held_plain.retain(|(_, surb, _)| !target(surb));
+                    inner.marks.refuse(*relayer, now);
+                    RingScan::Purged(DiscardedSurbs {
+                        shares: before.0 - inner.shares.len() - inner.held_shares.len(),
+                        plain: before.1 - inner.plain.len() - inner.held_plain.len(),
+                    })
+                } else {
+                    let shares = extract_where(&mut inner.shares, &target);
+                    let plain = extract_where(&mut inner.plain, &target);
+                    let moved = DiscardedSurbs {
+                        shares: shares.len(),
+                        plain: plain.len(),
+                    };
+                    merge_by_arrival(&mut inner.held_shares, shares);
+                    merge_by_arrival(&mut inner.held_plain, plain);
+                    inner.marks.hold(*relayer, now);
+                    RingScan::Held(moved)
+                }
+            }
+        }
+    }
+
+    /// Takes the held SURBs `through` holds for back into the tiers, at the places their arrival gives them, and
+    /// counts them. Under the caller's lock.
+    ///
+    /// Two things shape the order. A promotion (`take_all`, then pushes) re-stamps the SURBs it moves, a quarantine
+    /// ring's held ones after all its tier SURBs, so a take-back after a promotion puts them behind. And overflow
+    /// during a hold changes which SURB goes (the held one of the class before the one in the tiers). The arrival
+    /// stamps do not keep a run of the relayer's SURBs from the front: every returned SURB older than what is left
+    /// at the head comes up first, a run as long as what the tiers spent during the hold.
+    fn take_back_locked(inner: &mut GenerationalBuffer<S>, through: impl Fn(&S) -> bool) -> DiscardedSurbs {
+        let shares = extract_where(&mut inner.held_shares, &through);
+        let plain = extract_where(&mut inner.held_plain, &through);
+        let counts = DiscardedSurbs {
+            shares: shares.len(),
+            plain: plain.len(),
+        };
+        merge_by_arrival(&mut inner.shares, shares);
+        merge_by_arrival(&mut inner.plain, plain);
+        counts
+    }
+
+    /// The ring's side of [`SurbStore::unsilence_relayer`]: a ring that held the relayer takes its held SURBs back (at
+    /// the places their arrival gives them) and loses the mark; one that refused it keeps naming it, as `Named`;
+    /// otherwise nothing changes.
+    fn reinstate<T>(&self, relayer: &HoprKeyIdent, through: T) -> RingReinstate
+    where
+        T: Fn(&S) -> bool,
+    {
+        let mut inner = self.inner.lock();
+        match inner.marks.get(relayer) {
+            Some(RelayerStance::Hold { since }) => {
+                let counts = Self::take_back_locked(&mut inner, through);
+                inner.marks.remove(relayer);
+                RingReinstate::TakenBack { since, counts }
+            }
+            Some(RelayerStance::Refuse { since }) => {
+                inner.marks.name(*relayer, since);
+                RingReinstate::Named
+            }
+            Some(RelayerStance::Named { .. }) | None => RingReinstate::Untouched,
+        }
+    }
+
+    /// The ring's side of the sweep of stale marks: a hold of a relayer `is_set_aside` does not know goes (its SURBs
+    /// return to the tiers), a refusal of one becomes a naming-only stance (the ring purged it, and keeps naming it),
+    /// and a naming-only stance older than [`NAMED_FOR`] at `now` is forgotten.
+    /// Returns what went back, per relayer and with the instant of its mark.
+    fn sweep_marks(
+        &self,
+        now: Instant,
+        is_set_aside: impl Fn(&HoprKeyIdent) -> bool,
+        through: impl Fn(&S, &HoprKeyIdent) -> bool,
+    ) -> Vec<(HoprKeyIdent, Instant, DiscardedSurbs)> {
+        let mut inner = self.inner.lock();
+        if inner.marks.is_empty() {
+            return Vec::new();
+        }
+        let mut returned = Vec::new();
+        let stale: Vec<(HoprKeyIdent, RelayerStance)> = inner
+            .marks
+            .stances
+            .iter()
+            .filter(|(relayer, stance)| match stance {
+                RelayerStance::Named { since } => now.saturating_duration_since(*since) > NAMED_FOR,
+                _ => !is_set_aside(relayer),
+            })
+            .map(|(relayer, stance)| (*relayer, *stance))
+            .collect();
+        for (relayer, stance) in stale {
+            match stance {
+                RelayerStance::Hold { since } => {
+                    let counts = Self::take_back_locked(&mut inner, |surb| through(surb, &relayer));
+                    returned.push((relayer, since, counts));
+                    inner.marks.remove(&relayer);
+                }
+                // The ring purged the relayer: it keeps naming it to the end of its window, so that the notices do
+                // not stop before the window is over (the Entry would read that as an early end).
+                RelayerStance::Refuse { since } => inner.marks.name(relayer, since),
+                RelayerStance::Named { .. } => {
+                    inner.marks.remove(&relayer);
+                }
+            }
+        }
+        returned
+    }
+
+    /// The relayers the ring is marked for, with the instant of each mark, oldest first.
+    fn marked_relayers(&self) -> Vec<(HoprKeyIdent, Instant)> {
+        self.inner.lock().marks.marked()
+    }
+
+    /// The ring's marks.
+    fn marks(&self) -> RingMarks {
+        self.inner.lock().marks.clone()
+    }
+
+    /// Adds the marks of `marks` for which `keep` holds to the ring's own (the ring they came from is being promoted
+    /// into this one). For every relayer the ring holds after that, the ring's own tier SURBs through it move to the
+    /// held set under the same lock, as a hold pass does (nothing is booked): the mark says the relayer's SURBs are not
+    /// spent here, and a Hold mark merged into a ring with SURBs through the relayer in its tiers would otherwise let
+    /// them be spent until the next pass.
+    fn merge_marks(
+        &self,
+        marks: &RingMarks,
+        keep: impl Fn(&HoprKeyIdent, &RelayerStance) -> bool,
+        through: impl Fn(&S, &HoprKeyIdent) -> bool,
+    ) {
+        if marks.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        inner.marks.union(marks, keep);
+        let holding: Vec<HoprKeyIdent> = inner
+            .marks
+            .stances
+            .iter()
+            .filter(|(_, stance)| matches!(stance, RelayerStance::Hold { .. }))
+            .map(|(relayer, _)| *relayer)
+            .collect();
+        for relayer in holding {
+            let shares = extract_where(&mut inner.shares, |surb| through(surb, &relayer));
+            let plain = extract_where(&mut inner.plain, |surb| through(surb, &relayer));
+            merge_by_arrival(&mut inner.held_shares, shares);
+            merge_by_arrival(&mut inner.held_plain, plain);
         }
     }
 
@@ -2429,17 +3341,24 @@ impl<S> SurbRingBuffer<S> {
         (inner.shares.len(), inner.plain.len())
     }
 
-    /// Pops the next SURB (the one [`pop_next_valid_counting`](Self::pop_next_valid_counting) would take first) only if
-    /// it has the given ID.
+    /// Number of SURBs kept aside for the relayers the ring holds, as `(share-bearing, share-less)`. They are part of
+    /// [`len`](Self::len) and not of [`tier_lens`](Self::tier_lens).
+    fn held_lens(&self) -> (usize, usize) {
+        let inner = self.inner.lock();
+        (inner.held_shares.len(), inner.held_plain.len())
+    }
+
+    /// Pops the next SURB (the one `pop_next_valid` would take first) only if it has
+    /// the given ID.
     pub fn pop_one_if_has_id(&self, id: &HoprSurbId) -> Option<PoppedSurb<S>> {
         let mut inner = self.inner.lock();
 
-        if inner.peek_next().is_some_and(|(surb_id, _)| surb_id == id) {
+        if inner.peek_next().is_some_and(|(surb_id, ..)| surb_id == id) {
             let (id, surb) = inner.pop_next()?;
             Some(PoppedSurb {
                 id,
                 surb,
-                remaining: inner.len(),
+                remaining: inner.usable_len(),
             })
         } else {
             None

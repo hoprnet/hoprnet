@@ -418,14 +418,23 @@ fn has_announced_surb_target(balancer: &BalancerStateValues) -> bool {
 
 /// Whether the Exit should report its SURB level faster than its normal period.
 ///
-/// Four conditions, all of them required:
+/// Four conditions, all of them required, the first of which is any of three triggers:
 ///
-/// * **The forward path is losing frames, or they stall.** The Exit's echo replies are what corroborate a dead
-///   relayer's overdue races. While frames do not reassemble, no reply goes out, and the Entry's only remaining
-///   evidence is this report. Without loss there is nothing to report faster about. A loss is known only once a frame
-///   times out, so frames that stalled for [`SURB_DEGRADED_STALL`] count as well (`recently_stalled`, which the driver
-///   holds for [`SURB_DEGRADED_HOLD`] like a loss): that is the same dark forward path, seconds before its first frame
-///   times out.
+/// * **Something to report faster about**: the forward path is losing frames or they stall (below), or a relayer set
+///   aside cost this Session SURBs within its window (`set_aside_due`: the Session names at least one relayer in its
+///   set-aside notices, which it does for 45 s after the relayer first cost it a SURB in its current set-aside). The
+///   second is not about the forward path: the notice (`KeepAliveFlag::SettingRelayersAside`) has to reach the Entry
+///   before its own verdict on the relayer, which the normal period would often miss, and at the degraded period it
+///   takes every second slot of the stream, a notice every 2 s. Per Session and bounded in time, so a node that holds
+///   set-aside peers its Sessions have nothing to do with reports at the normal period, and a relayer taken back inside
+///   the Exit's hold stops it at the next slot (one given up is named to the end of its window, also when it answers
+///   again, and also with a hold of zero). Reporting faster is the only thing it changes, so the other three conditions
+///   bound it as for a loss. *The forward path is losing frames, or they stall.* The Exit's echo replies are what
+///   corroborate a dead relayer's overdue races. While frames do not reassemble, no reply goes out, and the Entry's
+///   only remaining evidence is this report. Without loss there is nothing to report faster about. A loss is known only
+///   once a frame times out, so frames that stalled for [`SURB_DEGRADED_STALL`] count as well (`recently_stalled`,
+///   which the driver holds for [`SURB_DEGRADED_HOLD`] like a loss): that is the same dark forward path, seconds before
+///   its first frame times out.
 /// * **The Entry reads the reports.** As [`PixFillControl::admit`] decides anyway, but also here: a report to an Entry
 ///   with no balancer spends a SURB to say nothing, and reporting one per second to it would do so fifteen times as
 ///   often.
@@ -438,9 +447,10 @@ fn exit_forward_path_is_degraded(
     estimator: &AtomicSurbFlowEstimator,
     balancer: &BalancerStateValues,
     recently_stalled: bool,
+    set_aside_due: bool,
 ) -> bool {
     has_announced_surb_target(balancer)
-        && (loss_signal.lost_within(SURB_DEGRADED_HOLD) || recently_stalled)
+        && (loss_signal.lost_within(SURB_DEGRADED_HOLD) || recently_stalled || set_aside_due)
         && balancer.counterparty_refills()
         && estimator.saturating_diff() > current_keep_alive_surb_reserve(balancer)
 }
@@ -8287,6 +8297,21 @@ where
             }),
         );
 
+        // Resolved per call: the admission seam is set once by the composition root, possibly after this Session
+        // starts. What it answers is this Session's own, never the node's.
+        let set_aside: utils::SetAsideSource = {
+            let admission = self.surb_admission.clone();
+            let capable = admission.clone();
+            utils::SetAsideSource::new(
+                move || {
+                    admission
+                        .get()
+                        .map(|admission| admission.set_aside_relayers(&session_id))
+                        .unwrap_or_default()
+                },
+                move || capable.get().is_some_and(|admission| admission.sets_relayers_aside()),
+            )
+        };
         let control_for_admission = control.clone();
         let surb_estimator = slot.surb_estimator.clone();
         let ka_abort_handle = utils::spawn_keep_alive_stream(
@@ -8302,7 +8327,10 @@ where
                 futures::future::ok::<_, S::Error>((routing, data))
             }),
             slot.routing_opts.clone(),
-            SurbNotificationMode::Level(slot.surb_estimator.clone()),
+            SurbNotificationMode::Level {
+                estimator: slot.surb_estimator.clone(),
+                set_aside: set_aside.clone(),
+            },
             slot.surb_mgmt.clone(),
             &controller,
             move || control_for_admission.admit(),
@@ -8330,9 +8358,14 @@ where
                 .insert(SessionHandles::SurbNotifyDelay, notify_delay);
         }
 
-        // No notification period means nothing to make faster, and `degraded_period` is already `None`
-        // in that case; the driver needs both a period to speed up and a signal that says when.
-        if let (Some(degraded_period), Some(loss_signal)) = (degraded_period, loss_signal) {
+        // No notification period means nothing to make faster, and `degraded_period` is already `None` in that
+        // case: the driver needs a period to speed up to. A signal of frame loss is optional: a Session without
+        // frames to lose (no loss signal) still gets the driver, with a fresh signal that never records, because a
+        // relayer set aside with its SURBs on it speeds its reports up whatever its forward path does, and the driver
+        // is the one place that switches the cadence.
+        if let Some(degraded_period) = degraded_period {
+            let loss_signal = loss_signal.unwrap_or_else(|| Arc::new(FrameLossSignal::new()));
+            let set_aside = set_aside.clone();
             let driver_control = control.clone();
             let surb_estimator = slot.surb_estimator.clone();
             let surb_mgmt = slot.surb_mgmt.clone();
@@ -8360,8 +8393,13 @@ where
                     }
                     let recently_stalled =
                         switch.note_stall(loss_signal.stalled_for(SURB_DEGRADED_STALL), Instant::now());
-                    let next =
-                        exit_forward_path_is_degraded(&loss_signal, &surb_estimator, &surb_mgmt, recently_stalled);
+                    let next = exit_forward_path_is_degraded(
+                        &loss_signal,
+                        &surb_estimator,
+                        &surb_mgmt,
+                        recently_stalled,
+                        !utils::set_aside_due_at(set_aside.get(), Instant::now()).is_empty(),
+                    );
                     // Degraded by frames that stalled is a dark forward path, which reports faster still
                     // (`SURB_DARK_NOTIFY_PERIOD`); degraded by loss alone keeps the degraded period.
                     let dark = next && recently_stalled;
@@ -9438,6 +9476,22 @@ where
         self.sessions
             .get(session)
             .map(|slot| slot.surb_mgmt.set_invalid_surbs(count, share))
+            .is_some()
+    }
+
+    /// Books `count` SURBs the counterparty-facing store dropped on its own, for a reason the Session did not see
+    /// (their first return relayer was set aside), as evicted in the level estimate of the Exit-side Session
+    /// `session`, so the level it reports falls by what is gone. `false` if there is no such Session, or it is not
+    /// one that replies through SURBs.
+    pub fn book_evicted_surbs(&self, session: &SessionId, count: u64) -> bool {
+        self.sessions
+            .get(session)
+            .filter(|slot| matches!(slot.routing_opts, DestinationRouting::Return(_)))
+            .map(|slot| {
+                slot.surb_estimator
+                    .evicted
+                    .fetch_add(count, std::sync::atomic::Ordering::Relaxed)
+            })
             .is_some()
     }
 

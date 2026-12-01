@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures::{SinkExt, StreamExt, TryStreamExt};
@@ -586,6 +586,32 @@ pub trait SurbAdmissionControl: Send + Sync + 'static {
     ///
     /// Called by an Entry before it repeats a `StartSession`. Defaults to a no-op.
     fn advance_generation(&self, _pseudonym: &SessionId) {}
+
+    /// The relayers set aside that cost `pseudonym` SURBs, each with when it first did in its current set-aside,
+    /// oldest first.
+    ///
+    /// What the Exit names to its Entry in the set-aside notices (`KeepAliveFlag::SettingRelayersAside`) is built from
+    /// this. Called for every slot of the notification stream and every poll of its cadence, so it must be cheap and
+    /// must not disturb the store's rings. Defaults to nothing.
+    fn set_aside_relayers(&self, _pseudonym: &SessionId) -> Vec<SetAsideRelayer> {
+        Vec::new()
+    }
+
+    /// Whether this node sets silent first return relayers aside (and so sends the notices built from
+    /// [`set_aside_relayers`](Self::set_aside_relayers)). The Exit's level reports carry the capability mark
+    /// (`KeepAliveFlag::SettingRelayersAside` beside `BalancerState`) while it does. Defaults to `false`.
+    fn sets_relayers_aside(&self) -> bool {
+        false
+    }
+}
+
+/// A relayer set aside that cost one Session SURBs, as told by [`SurbAdmissionControl::set_aside_relayers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetAsideRelayer {
+    /// The relayer's key id (`HoprKeyIdent`, 4 bytes), as it travels in a set-aside notice.
+    pub key_id: u32,
+    /// When the relayer first cost the Session a SURB in its current set-aside; later refusals do not move it.
+    pub since: Instant,
 }
 
 /// Receives the forward receipts an Exit sent for an outgoing Session.

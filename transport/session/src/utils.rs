@@ -24,7 +24,7 @@ use hopr_utils::runtime::AbortHandle;
 use tracing::{Instrument, debug, instrument, warn};
 
 use crate::{
-    AtomicSurbFlowEstimator, SessionId,
+    AtomicSurbFlowEstimator, SessionId, SetAsideRelayer,
     balancer::{BalancerStateValues, RateController, RateLimitStreamExt, SurbFlowEstimator},
     errors::TransportSessionError,
     types::HoprStartProtocol,
@@ -236,6 +236,132 @@ where
     }
 }
 
+/// The relayers set aside that cost one Session SURBs, asked at the moment they are needed.
+#[derive(Clone)]
+pub(crate) struct SetAsideSource {
+    relayers: Arc<dyn Fn() -> Vec<SetAsideRelayer> + Send + Sync>,
+    capable: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl SetAsideSource {
+    /// A source of `relayers`, for a node that sets relayers aside when `capable` says so.
+    pub(crate) fn new(
+        relayers: impl Fn() -> Vec<SetAsideRelayer> + Send + Sync + 'static,
+        capable: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            relayers: Arc::new(relayers),
+            capable: Arc::new(capable),
+        }
+    }
+
+    /// A source that never has anything to say, and a node that does not set relayers aside.
+    #[cfg(test)]
+    pub(crate) fn nothing() -> Self {
+        Self::new(Vec::new, || false)
+    }
+
+    /// Whether the node sets silent first relayers aside, so that its level reports carry the capability mark.
+    pub(crate) fn capable(&self) -> bool {
+        (self.capable)()
+    }
+
+    /// The relayers set aside that cost the Session SURBs, as of now.
+    pub(crate) fn get(&self) -> Vec<SetAsideRelayer> {
+        (self.relayers)()
+    }
+}
+
+impl std::fmt::Debug for SetAsideSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SetAsideSource")
+    }
+}
+
+/// How long the Exit names a relayer to a Session after the relayer first cost it a SURB in its current set-aside:
+/// 45 s, one window per (Session, relayer, set-aside).
+///
+/// It has to outlast the Entry's own verdict on the relayer, which comes 6 to 14 s after the Exit set the relayer aside
+/// when the Session is idle, and up to about 40 s in scenarios where the relayer stalls rather than dies. Under load
+/// the verdict often comes first, 1 to 7 s after the fault against 2 to 3 s for the Exit; an Entry that reads notices
+/// then waits for the notice instead. Nothing restarts it while
+/// the relayer stays set aside, the refusal of a probation probe included. Taking the relayer back inside the Exit's
+/// hold ends it at the next slot; after the hold the Exit has given the relayer up, and it names it to the end of the
+/// window also when the relayer answers again (and also with a hold of zero). While it runs the Session reports at the
+/// degraded period, so a window costs at most 45 keep-alives.
+pub(crate) const SET_ASIDE_NOTICE_WINDOW: Duration = Duration::from_secs(45);
+
+/// The least time between two set-aside notices of one Session: 2 s. The slots in between carry level reports, so the
+/// two alternate at the degraded period of 1 s. A degraded period above 2 s leaves gaps between notices longer than
+/// the 5 s an Entry that reads notices believes one for, and such an Entry then sees the streak end early.
+pub const SET_ASIDE_NOTICE_SPACING: Duration = Duration::from_secs(2);
+
+/// The relayers of `relayers` still inside their window at `now`, oldest-named first.
+pub(crate) fn set_aside_due_at(mut relayers: Vec<SetAsideRelayer>, now: Instant) -> Vec<SetAsideRelayer> {
+    relayers.retain(|relayer| now.saturating_duration_since(relayer.since) < SET_ASIDE_NOTICE_WINDOW);
+    relayers.sort_by_key(|relayer| relayer.since);
+    relayers
+}
+
+/// When a Session's stream sends a set-aside notice instead of a level report, and which relayers it names.
+///
+/// A notice takes a slot of the stream, and never two in a row: the slot after a notice that was sent is a level
+/// report, whatever the slot period. A stream whose period is the normal one (15 s) or more, or the idle backoff, would
+/// otherwise send nothing but notices for as long as a relayer is due (45 s), and the Entry would get no level report
+/// meanwhile. At the degraded period of 1 s that rule is an alternation, a notice every 2 s.
+///
+/// The schedule moves only when a message was really sent ([`notice_sent`](Self::notice_sent),
+/// [`report_sent`](Self::report_sent)): a slot the admission predicate drops leaves it as it was, so a dropped notice
+/// does not delay the next one.
+///
+/// Each notice names two relayers, and an Entry that reads notices believes a notice for 5 s only. With
+/// one to four relayers due every one is named at least every 4 s, without a gap (two relayers: every 2 s). With more,
+/// the rotation names each of them less often than that (five relayers: every 4 to 6 s, six: every 6 s), and the Entry
+/// then treats the unnamed ones as unnamed: it waits for a notice or bumps, as it would without notices. That is
+/// accepted: a Session with five relayers set aside at once is not the case the notice is for.
+#[derive(Debug, Default)]
+pub(crate) struct NoticeSchedule {
+    last: Option<Instant>,
+    next: usize,
+    after_notice: bool,
+}
+
+impl NoticeSchedule {
+    /// The two key ids the notice released at `now` names, if the slot is one: some relayer is due (`due`, oldest
+    /// first), the last slot was not a notice that was sent, and at least [`SET_ASIDE_NOTICE_SPACING`] has passed since
+    /// the last notice sent. With more than two due, the notices rotate through them two at a time; with one, it is
+    /// named in both halves. Moves nothing: see [`notice_sent`](Self::notice_sent).
+    pub(crate) fn notice_at(&self, due: &[SetAsideRelayer], now: Instant) -> Option<(u32, u32)> {
+        if due.is_empty()
+            || self.after_notice
+            || self
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) < SET_ASIDE_NOTICE_SPACING)
+        {
+            return None;
+        }
+        let first = due[self.next % due.len()];
+        let second = if due.len() > 1 {
+            due[(self.next + 1) % due.len()]
+        } else {
+            first
+        };
+        Some((first.key_id, second.key_id))
+    }
+
+    /// Records that the notice [`notice_at`](Self::notice_at) planned was sent at `now`.
+    pub(crate) fn notice_sent(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.next = self.next.wrapping_add(2);
+        self.after_notice = true;
+    }
+
+    /// Records that a level report was sent: the slot after a notice has been used for one.
+    pub(crate) fn report_sent(&mut self) {
+        self.after_notice = false;
+    }
+}
+
 /// Indicates whether the [keep-alive stream](spawn_keep_alive_stream) should notify the Session counterparty
 /// about the SURB target (Entry) or SURB level (Exit).
 #[derive(Debug, Clone)]
@@ -245,7 +371,16 @@ pub(crate) enum SurbNotificationMode {
     /// Session initiator notifies the Session recipient about the desired SURB target level.
     Target,
     /// Session recipient notifies the Session initiator about the current SURB level.
-    Level(AtomicSurbFlowEstimator),
+    ///
+    /// `set_aside` tells, when each slot is released, the relayers set aside that cost this Session SURBs: while
+    /// one is inside its window (see [`SET_ASIDE_NOTICE_WINDOW`]) a slot at least [`SET_ASIDE_NOTICE_SPACING`] after
+    /// the last notice is a set-aside notice (`KeepAliveFlag::SettingRelayersAside`) naming them instead of a level
+    /// report. Level reports carry the bit beside `BalancerState` while the node sets relayers aside
+    /// ([`SetAsideSource::capable`]), naming nobody.
+    Level {
+        estimator: AtomicSurbFlowEstimator,
+        set_aside: SetAsideSource,
+    },
 }
 
 /// How often a stream reports keep-alives it could not send: at most once per this.
@@ -333,15 +468,20 @@ where
     // is sent. Measured after a SURB generation bump: the Entry read the Exit's pre-refill level
     // 15 s late, took it for a deficit, burst to its ceiling and opened its organic gate, and the Exit
     // ended up holding twice its target (three times at production dimensions).
+    let schedule = Arc::new(parking_lot::Mutex::new(NoticeSchedule::default()));
+    let schedule_for_admission = schedule.clone();
     let (ka_stream, abort_handle) = futures::stream::abortable(
         futures::stream::repeat_with(|| ())
             .rate_limit_with_controller(controller)
             .map(move |_| match &notification_mode {
-                SurbNotificationMode::Target => HoprStartProtocol::KeepAlive(KeepAliveMessage {
-                    session_id,
-                    flags: KeepAliveFlag::BalancerTarget.into(),
-                    additional_data: cfg.target_surb_buffer_size.load(std::sync::atomic::Ordering::Relaxed),
-                }),
+                SurbNotificationMode::Target => (
+                    HoprStartProtocol::KeepAlive(KeepAliveMessage {
+                        session_id,
+                        flags: KeepAliveFlag::BalancerTarget.into(),
+                        additional_data: cfg.target_surb_buffer_size.load(std::sync::atomic::Ordering::Relaxed),
+                    }),
+                    None,
+                ),
                 // Report the level this side holds, read at the moment the keep-alive goes out.
                 //
                 // With a balancer running, that is its accumulator, fed by
@@ -352,22 +492,62 @@ where
                 // SURBs the Exit holds. The estimator is the same count the balancer's accumulator
                 // is built from, so it is the figure to report there. It already subtracts evicted
                 // SURBs and counts a wiped generation as gone, so it needs no clamp of its own.
-                SurbNotificationMode::Level(estimator) => HoprStartProtocol::KeepAlive(KeepAliveMessage {
-                    session_id,
-                    flags: KeepAliveFlag::BalancerState.into(),
-                    additional_data: if cfg.is_disabled() {
-                        estimator.saturating_diff()
-                    } else {
-                        cfg.buffer_level()
-                    },
-                }),
-                SurbNotificationMode::DoNotNotify => HoprStartProtocol::KeepAlive(KeepAliveMessage {
-                    session_id,
-                    flags: None.into(),
-                    additional_data: 0,
-                }),
+                SurbNotificationMode::Level { estimator, set_aside } => {
+                    let now = Instant::now();
+                    // A notice takes the slot of a report, and spends a SURB like it. It counts as sent only if
+                    // `admit` lets it through (see the filter below); a slot it drops leaves the schedule as it was.
+                    match schedule.lock().notice_at(&set_aside_due_at(set_aside.get(), now), now) {
+                        Some((first, second)) => (
+                            HoprStartProtocol::KeepAlive(KeepAliveMessage::set_aside_notice(session_id, first, second)),
+                            Some((first, second)),
+                        ),
+                        None => (
+                            HoprStartProtocol::KeepAlive(KeepAliveMessage {
+                                session_id,
+                                // The capability mark rides on every level report while the node sets relayers
+                                // aside, and names nobody: `additional_data` stays the level.
+                                flags: if set_aside.capable() {
+                                    KeepAliveFlag::BalancerState | KeepAliveFlag::SettingRelayersAside
+                                } else {
+                                    KeepAliveFlag::BalancerState.into()
+                                },
+                                additional_data: if cfg.is_disabled() {
+                                    estimator.saturating_diff()
+                                } else {
+                                    cfg.buffer_level()
+                                },
+                            }),
+                            None,
+                        ),
+                    }
+                }
+                SurbNotificationMode::DoNotNotify => (
+                    HoprStartProtocol::KeepAlive(KeepAliveMessage {
+                        session_id,
+                        flags: None.into(),
+                        additional_data: 0,
+                    }),
+                    None,
+                ),
             })
-            .filter(move |_| futures::future::ready(admit())),
+            .filter(move |(_, notice)| {
+                let admitted = admit();
+                if admitted {
+                    let mut schedule = schedule_for_admission.lock();
+                    if let Some((first, second)) = notice {
+                        schedule.notice_sent(Instant::now());
+                        // One line per notice that goes out, for measuring the gaps between them.
+                        debug!(
+                            target: "hopr_transport_session::set_aside_notice",
+                            %session_id, first, second, "set-aside notice sent"
+                        );
+                    } else {
+                        schedule.report_sent();
+                    }
+                }
+                futures::future::ready(admitted)
+            })
+            .map(|(msg, _)| msg),
     );
 
     let sender_clone = sender.clone();

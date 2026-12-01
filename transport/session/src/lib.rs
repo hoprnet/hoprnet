@@ -64,7 +64,7 @@ pub use types::{
     DEFAULT_PIX_SSA_QUOTA, DEFAULT_PIX_SURPLUS_SHARES, ForwardReceiptSink, HoprSession, HoprSessionCapabilities,
     HoprSessionConfig, HoprSessionInPixEvent, HoprSessionOutPixEvent, HoprStartProtocol, IncomingSession,
     LOCAL_PIX_SUITE, PIX_QUOTA_BYTES_PER_SHARE, ServiceId, SessionAdmissionReply, SessionAdmissionSink, SessionId,
-    SessionTarget, SurbAdmissionControl,
+    SessionTarget, SetAsideRelayer, SurbAdmissionControl,
 };
 #[cfg(feature = "runtime-tokio")]
 pub use utils::{transfer_session, transfer_session_datagram};
