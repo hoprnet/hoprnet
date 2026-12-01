@@ -102,6 +102,9 @@ pub enum ReinstateReason {
 pub enum SetAsideAction {
     /// Stop spending SURBs through the peer and drop the ones held.
     SetAside(OffchainPublicKey),
+    /// As [`SetAside`](Self::SetAside), for a peer the store called uncorroborated and is asked again: one pass of the
+    /// repeated kind, limited like a refresh.
+    Retry(OffchainPublicKey),
     /// Spend SURBs through the peer again.
     Reinstate {
         peer: OffchainPublicKey,
@@ -571,7 +574,11 @@ impl SetAsidePolicy {
                 && now >= state.retry_at
                 && !actions.contains(&SetAsideAction::SetAside(*peer))
             {
-                actions.push(SetAsideAction::SetAside(*peer));
+                actions.push(if state.waiting {
+                    SetAsideAction::Retry(*peer)
+                } else {
+                    SetAsideAction::SetAside(*peer)
+                });
             }
         }
 
@@ -1066,6 +1073,11 @@ fn sum_held(held: &[(HoprPseudonym, hopr_protocol_hopr::DiscardedSurbs)]) -> (us
 /// *hold* the SURBs, unused and **unbooked**; [`SetAsideAction::GiveUp`] runs the *refuse* pass that drops and books
 /// them, and [`SetAsideAction::Reinstate`] returns held SURBs to service. A ring is marked, and the relayer refused
 /// there, only at the end of the pass and only if the ring is corroborated.
+///
+/// The first pass of a verdict ([`SetAsideAction::SetAside`]) always runs, so that the peer is confirmed in the tick of
+/// its verdict. Of the repeated passes ([`SetAsideAction::Refresh`], [`SetAsideAction::GiveUp`] and
+/// [`SetAsideAction::Retry`]) at most one runs per call; the others stay due and are asked for again at the next steps,
+/// in order. Take-backs are not limited.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_actions<S: SurbStore + Clone + Send + 'static>(
     actions: &[SetAsideAction],
@@ -1109,9 +1121,12 @@ where
     Fut: std::future::Future<Output = Offloaded>,
 {
     let mut applied = Applied::default();
+    // At most one repeated store pass per call (first passes and take-backs apart): the others are asked for again at
+    // the next steps, in order.
+    let mut passes = 0;
     for action in actions {
         match action {
-            SetAsideAction::SetAside(peer) => {
+            SetAsideAction::SetAside(peer) | SetAsideAction::Retry(peer) => {
                 let Some(relayer) = silenced_ids.get(peer).copied().or_else(|| key_to_id(peer)) else {
                     // Asked again at every tick until the mapping appears: said once, then once a minute.
                     if silenced_ids.should_log_unresolved(peer, now) {
@@ -1120,6 +1135,12 @@ where
                     continue;
                 };
                 silenced_ids.unresolved_logged.remove(peer);
+                if matches!(action, SetAsideAction::Retry(_)) {
+                    if passes > 0 {
+                        continue;
+                    }
+                    passes += 1;
+                }
                 let answering_ids = answering_key_ids(answering, peer, relayer, &key_to_id);
                 let stance = silenced_ids.stance_of(peer);
                 let outcome = set_aside_pass(
@@ -1181,6 +1202,10 @@ where
                 let Some(relayer) = silenced_ids.get(peer).copied() else {
                     continue;
                 };
+                if passes > 0 {
+                    continue;
+                }
+                passes += 1;
                 let giving_up = matches!(action, SetAsideAction::GiveUp(_));
                 let answering_ids = answering_key_ids(answering, peer, relayer, &key_to_id);
                 let stance = if giving_up {
@@ -2746,6 +2771,149 @@ mod tests {
         Ok(())
     }
 
+    /// Several repeated passes are due in one tick: one runs, in order, and the others stay due for the next steps.
+    /// Take-backs and a peer without a key id use none up.
+    #[tokio::test]
+    async fn one_repeated_store_pass_runs_per_call_in_order() {
+        let (mut policy, t0) = (policy(), Instant::now());
+        let (a, b, c, d, e) = (peer(), peer(), peer(), peer(), peer());
+        let mut ids = SilencedIds::default();
+        for (n, peer) in [a, b, c, d].into_iter().enumerate() {
+            ids.ids.insert(peer, HoprKeyIdent::from(n as u32 + 1));
+        }
+        for peer in [a, b, c] {
+            step(&mut policy, t0, &[silent(peer)], true, false);
+        }
+        let passes = std::sync::atomic::AtomicUsize::new(0);
+        let later = t0 + REFRESH_EVERY;
+        let applied = apply_actions_with(
+            &[
+                SetAsideAction::Reinstate {
+                    peer: d,
+                    reason: ReinstateReason::Answered,
+                    set_aside_for: ms(1),
+                },
+                SetAsideAction::SetAside(e),
+                SetAsideAction::Refresh(a),
+                SetAsideAction::Refresh(b),
+                SetAsideAction::GiveUp(c),
+            ],
+            later,
+            &MemorySurbStore::default(),
+            |p| (*p != e).then(|| HoprKeyIdent::from(9u32)),
+            &HashSet::new(),
+            &mut ids,
+            |_, _| true,
+            &mut |_| false,
+            |_, _, _, _| {
+                passes.fetch_add(1, Ordering::Relaxed);
+                async { Offloaded::Done(SetAsideOutcome::Uncorroborated { stock_rings: 0 }) }
+            },
+        )
+        .await;
+        assert_eq!(None, ids.get(&d), "the take-back ran");
+        assert_eq!(
+            1,
+            passes.load(Ordering::Relaxed),
+            "the unresolved peer and the take-back use none up"
+        );
+        assert_eq!(vec![a], applied.refreshed);
+        assert!(applied.gave_up.is_empty());
+
+        // The others are asked for again at the next step.
+        policy.refreshed(&a, later);
+        let refresh_due = policy.refresh_due(later);
+        assert!(refresh_due.contains(&b) && !refresh_due.contains(&a));
+        assert_eq!(
+            HashSet::from([a, b, c]),
+            policy.give_up_due(later).into_iter().collect()
+        );
+    }
+
+    /// `apply_actions_with` on an empty store, every pass counted into `passes` and found uncorroborated.
+    async fn run_counting(
+        actions: &[SetAsideAction],
+        ids: &mut SilencedIds,
+        passes: &std::sync::atomic::AtomicUsize,
+    ) -> Applied {
+        apply_actions_with(
+            actions,
+            Instant::now(),
+            &MemorySurbStore::default(),
+            |_| Some(HoprKeyIdent::from(9u32)),
+            &HashSet::new(),
+            ids,
+            |_, _| true,
+            &mut |_| false,
+            |_, _, _, _| {
+                passes.fetch_add(1, Ordering::Relaxed);
+                async { Offloaded::Done(SetAsideOutcome::Uncorroborated { stock_rings: 0 }) }
+            },
+        )
+        .await
+    }
+
+    /// The first passes of verdicts are not limited; the retries and the other repeated passes take one turn per call.
+    #[tokio::test]
+    async fn the_first_passes_of_verdicts_all_run_and_the_retries_wait_their_turn() {
+        let (a, b, c, d, e) = (peer(), peer(), peer(), peer(), peer());
+        let mut ids = SilencedIds::default();
+        ids.ids.insert(c, HoprKeyIdent::from(3u32));
+        let passes = std::sync::atomic::AtomicUsize::new(0);
+        let applied = run_counting(
+            &[SetAsideAction::SetAside(a), SetAsideAction::SetAside(b)],
+            &mut ids,
+            &passes,
+        )
+        .await;
+        assert_eq!(2, passes.load(Ordering::Relaxed), "both first passes ran");
+        assert_eq!(2, applied.uncorroborated.len());
+
+        passes.store(0, Ordering::Relaxed);
+        let actions = [
+            SetAsideAction::Retry(a),
+            SetAsideAction::Retry(b),
+            SetAsideAction::Refresh(c),
+            SetAsideAction::SetAside(d),
+            SetAsideAction::SetAside(e),
+        ];
+        run_counting(&actions, &mut ids, &passes).await;
+        assert_eq!(
+            3,
+            passes.load(Ordering::Relaxed),
+            "one repeated pass, and two first passes"
+        );
+    }
+
+    /// Two peers that were waiting for corroboration, answered (the policy drops them without an action) and are judged
+    /// silent again soon after get a first pass each, and both run in the tick.
+    #[tokio::test]
+    async fn two_waiting_peers_that_answered_and_are_judged_again_both_get_their_first_pass() {
+        let (mut policy, t0, a, b) = (policy(), Instant::now(), peer(), peer());
+        policy.step(t0, &[silent(a), silent(b)], |_| true, |_| false, |_| false);
+        policy.uncorroborated(&a, t0);
+        policy.uncorroborated(&b, t0);
+        policy.step(
+            t0 + ms(500),
+            &[answering(a), answering(b)],
+            |_| false,
+            |_| true,
+            |_| false,
+        );
+        assert!(!policy.is_set_aside(&a) && !policy.is_set_aside(&b));
+
+        let actions = policy.step(t0 + secs(20), &[silent(a), silent(b)], |_| true, |_| false, |_| false);
+        assert_eq!(2, actions.len());
+        assert!(
+            actions
+                .iter()
+                .all(|action| matches!(action, SetAsideAction::SetAside(_)))
+        );
+        let passes = std::sync::atomic::AtomicUsize::new(0);
+        run_counting(&actions, &mut SilencedIds::default(), &passes).await;
+        assert_eq!(2, passes.load(Ordering::Relaxed));
+    }
+
     /// A pool that refuses the task (`QueueFull`, not provokable from one test) is stood in for by a refusing offload:
     /// the purge runs inline and is booked.
     #[tokio::test]
@@ -3000,7 +3168,7 @@ mod tests {
                 "nothing before {wait} s"
             );
             assert_eq!(
-                vec![SetAsideAction::SetAside(a)],
+                vec![SetAsideAction::Retry(a)],
                 policy.step(due, &[], |_| true, |_| false, |_| false),
                 "asked again {wait} s after the last answer"
             );
@@ -3018,7 +3186,7 @@ mod tests {
             let now = t0 + secs(k);
             let actions = policy.step(now, &[], |_| true, |_| false, |_| false);
             assert!(
-                actions.iter().all(|a| matches!(a, SetAsideAction::SetAside(_))),
+                actions.iter().all(|a| matches!(a, SetAsideAction::Retry(_))),
                 "at {k} s: {actions:?}"
             );
             if !actions.is_empty() {
@@ -3770,7 +3938,7 @@ mod tests {
         );
         policy.retry_now(&a, t0 + ms(250));
         assert_eq!(
-            vec![SetAsideAction::SetAside(a)],
+            vec![SetAsideAction::Retry(a)],
             policy.step(t0 + ms(250), &[], |_| true, |_| false, |_| false)
         );
     }
@@ -3885,16 +4053,16 @@ mod tests {
         let b = m.introduce();
         // `b` is introduced at the next tick and is fresh from the one after: a witness for the first time.
         let first = m.run(2, &[c, b]);
-        assert!(first.contains(&SetAsideAction::SetAside(a)), "{first:?}");
+        assert!(first.contains(&SetAsideAction::Retry(a)), "{first:?}");
         m.attempt(a, 3);
 
         m.run(3, &[c]);
         let again = m.run(3, &[c, b]);
-        assert!(!again.contains(&SetAsideAction::SetAside(a)), "{again:?}");
+        assert!(!again.contains(&SetAsideAction::Retry(a)), "{again:?}");
 
         let d = m.introduce();
         let third = m.run(2, &[c, b, d]);
-        assert!(third.contains(&SetAsideAction::SetAside(a)), "{third:?}");
+        assert!(third.contains(&SetAsideAction::Retry(a)), "{third:?}");
     }
 
     #[test]
@@ -3905,11 +4073,11 @@ mod tests {
         let b = m.introduce();
         let early = m.run(5, &[c, b]);
         assert!(
-            !early.contains(&SetAsideAction::SetAside(a)),
+            !early.contains(&SetAsideAction::Retry(a)),
             "no extra attempt for a relayer with no SURB at all: {early:?}"
         );
         let later = m.run(30, &[c, b]);
-        assert!(later.contains(&SetAsideAction::SetAside(a)));
+        assert!(later.contains(&SetAsideAction::Retry(a)));
     }
 
     /// An episode that ended because the relayer answered is over: the next one is counted again, however soon.

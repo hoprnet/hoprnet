@@ -1373,10 +1373,13 @@ impl MemorySurbStore {
     ) -> Option<SurbInsertOutcome> {
         // Its marks go with it, but only those of relayers in the node-wide list (read-locked) and the naming-only
         // ones: a reinstatement before this has left the list, and one after walks the admitted ring (see `admit`).
-        {
+        // The list is not touched when there are no marks, so an `admit` of an unmarked ring never waits for a
+        // take-back walk.
+        let marks = quarantined.marks();
+        if !marks.is_empty() {
             let set = self.silenced_relayers.read();
             admitted.merge_marks(
-                &quarantined.marks(),
+                &marks,
                 |relayer, stance| matches!(stance, RelayerStance::Named { .. }) || set.contains(relayer),
                 is_through,
             );
@@ -2760,6 +2763,10 @@ fn merge_by_arrival<S>(queue: &mut VecDeque<Entry<S>>, returned: Vec<Entry<S>>) 
 
 /// Splits `queue` into what `through` holds for and the rest, each in its order.
 fn extract_where<S>(queue: &mut VecDeque<Entry<S>>, through: impl Fn(&S) -> bool) -> Vec<Entry<S>> {
+    // Nothing to take: the queue is left as it is, not rebuilt.
+    if !queue.iter().any(|entry| through(&entry.1)) {
+        return Vec::new();
+    }
     let mut taken = Vec::new();
     let mut kept = VecDeque::with_capacity(queue.len());
     for entry in queue.drain(..) {
@@ -8327,6 +8334,35 @@ mod tests {
         let returned = store.unsilence_relayer(&dead);
         assert_eq!(1, returned.len());
         assert_eq!(Some((1, 2)), store.tier_lens(&p));
+        Ok(())
+    }
+
+    /// An `admit` of an unmarked quarantine ring does not wait for the take-back walk that holds the list.
+    #[test]
+    fn a_promotion_without_marks_does_not_wait_for_a_take_back() -> anyhow::Result<()> {
+        let store = MemorySurbStore::default();
+        let pseudonym = HoprPseudonym::random();
+        store.insert_surbs(
+            pseudonym,
+            vec![([1u8; 8], surb_via(HoprKeyIdent::from(1u32), TWO_HOP)?)],
+        );
+
+        // A take-back walk holds this lock for its whole length.
+        let walk = store.silenced_relayers.write();
+        let (done, admitted) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                store.admit(&pseudonym, 100);
+                let _ = done.send(());
+            });
+            let finished = admitted.recv_timeout(Duration::from_secs(10));
+            drop(walk);
+            assert!(
+                finished.is_ok(),
+                "an unmarked quarantine ring must not wait for the walk"
+            );
+        });
+        assert_eq!(vec![1], pop_ids(&store, pseudonym));
         Ok(())
     }
 
