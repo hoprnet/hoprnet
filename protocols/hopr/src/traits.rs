@@ -119,8 +119,8 @@ pub trait SurbStore {
     /// * not corroborated: the SURBs stay. A marked ring keeps its mark, an unmarked ring stays unmarked and uses them
     ///   (a relayer that is not corroborated is not refused, not even for a moment).
     ///
-    /// A ring with no SURB through `relayer` is not touched. A pass never clears a mark (a healthy
-    /// relayer that is sent few packets is a fresh witness only part of the time); only
+    /// A ring with no SURB through `relayer` is not touched. A pass never clears a mark (a healthy relayer that is sent
+    /// few packets is a fresh witness only part of the time); only
     /// [`unsilence_relayer`](Self::unsilence_relayer) (a refusal then becomes a naming-only stance, a hold goes) and
     /// [`clear_stale_marks`](Self::clear_stale_marks) do, and a mark goes with its ring. A witness must be fresh at the
     /// pass. The mark belongs to the ring: a SURB through `relayer` is refused only in a ring marked for it, and used

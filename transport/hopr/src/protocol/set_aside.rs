@@ -19,7 +19,7 @@
 //! give-up is given up when somebody does. An expiry of `set_aside_max` returns what is still held to service.
 //!
 //! The log has one line per event: `return relayer held aside`, `return relayer taken back` (with `held_for_ms`),
-//! `return relayer given up` and, with the hold off, `return relayer set aside`.
+//! `return relayer given up` and, with the hold off or for a relayer purged at once, `return relayer set aside`.
 //!
 //! # The common-mode guard
 //!
@@ -29,9 +29,8 @@
 //! does the purge, against the key ids of `AckSilenceStep::answering_peers`: the judge's witnesses
 //! (`AckSilenceJudge::witnesses`: fresh, and not just out of a silence of their own) less the peers set aside or
 //! waiting. The mark is a property of the ring, not of the node (a ring that is not corroborated keeps using the
-//! relayer's SURBs while others refuse them), and is set at the end of the pass, so a relayer that
-//! is not corroborated is never refused, not even for a moment; the refusal starts after the pool's queue delay plus
-//! one pass.
+//! relayer's SURBs while others refuse them), and is set at the end of the pass, so a relayer that is not corroborated
+//! is never refused, not even for a moment; the refusal starts after the pool's queue delay plus one pass.
 //!
 //! A relayer the store sets aside in no ring for want of a witness is *waiting*: nothing is refused, probed or booked
 //! and no reinstatement follows. The store is asked again after 1 s, then 2 s, 4 s and so on up to 30 s, and at the
@@ -51,15 +50,15 @@
 //!
 //! # Taking back, expiry, probes
 //!
-//! A set-aside ends in exactly two ways: the judge counts the peer as a witness again (`AckSilenceJudge::witnesses`:
-//! fresh, and out of its silence for `2 * silence_after`), or it expires after `set_aside_max` (doubled by every expiry
-//! without an answer, up to 8 x `set_aside_max`, so that a peer that is gone for good costs ever fewer purge cycles). A
-//! lapsed verdict (the node went blind, or the judge dropped the peer as idle) says nothing about a confirmed set-aside
-//! and ends nothing. The first answer after a silence does not end it either, since it may answer only what was sent
-//! before the silence; it only makes the probes fast. An unconfirmed peer (waiting for corroboration or a key id) is
-//! dropped at its first answer. After a give-up a returning relayer is reinstated by the same rule, `2 * silence_after`
-//! after its last late answer; the SURBs through it that reach the head of a ring meanwhile are discarded, and the ring
-//! keeps naming it to the end of its notice window.
+//! A confirmed set-aside ends in exactly two ways: the judge counts the peer as a witness again
+//! (`AckSilenceJudge::witnesses`: fresh, and out of its silence for `2 * silence_after`), or it expires after
+//! `set_aside_max` (doubled by every expiry without an answer, up to 8 x `set_aside_max`, so that a peer that is gone
+//! for good costs ever fewer purge cycles). A lapsed verdict (the node went blind, or the judge dropped the peer as
+//! idle) says nothing about the peer and does not end it, nor does the first answer after a silence, which may answer
+//! only what was sent before the silence; that answer only makes the probes fast. An unconfirmed peer (waiting for
+//! corroboration or a key id) is dropped at its first answer or a lapsed verdict. After a give-up a returning relayer
+//! is reinstated by the same rule, `2 * silence_after` after its last late answer; the SURBs through it that reach the
+//! head of a ring meanwhile are discarded, and the ring keeps naming it to the end of its notice window.
 //!
 //! A relayer judged silent again within `cooldown` of its take-back is one that answers probes and drops what it
 //! relays. With the hold on, its first pass purges, as with the hold off, and only the expiry ends that set-aside: its
@@ -105,13 +104,14 @@ pub enum ReinstateReason {
 /// What the policy asks the node to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetAsideAction {
-    /// Hold the SURBs through the peer: spent last, and dropped when the hold runs out.
+    /// Set the peer aside: with the hold on, hold its SURBs (spent last, and dropped when the hold runs out); with the
+    /// hold off, purge them.
     SetAside(OffchainPublicKey),
     /// As [`SetAside`](Self::SetAside), for a peer the store called uncorroborated and is asked again: one pass of the
     /// repeated kind, limited like a refresh.
     Retry(OffchainPublicKey),
     /// As [`SetAside`](Self::SetAside), but the first pass refuses and purges, as with the hold off: the peer was
-    /// judged silent again inside the cooldown of its take-back.
+    /// judged silent again inside the cooldown of its take-back, or of the expiry of such a set-aside.
     SetAsideAtOnce(OffchainPublicKey),
     /// As [`Retry`](Self::Retry), for a peer whose first pass purges ([`SetAsideAtOnce`](Self::SetAsideAtOnce)).
     RetryAtOnce(OffchainPublicKey),
@@ -173,8 +173,8 @@ pub struct SetAsidePolicy {
     quiet: Duration,
     /// Peers set aside.
     set_aside: HashMap<OffchainPublicKey, SetAside>,
-    /// Peers whose last set-aside expired without an answer, and what the next lasts. Forgotten once the peer was
-    /// not set aside again within twice that lifetime after the expiry.
+    /// Peers whose last set-aside expired without an answer (or was purged at once), and what the next lasts.
+    /// Forgotten once the peer was not set aside again within twice that lifetime after the expiry.
     escalation: HashMap<OffchainPublicKey, Escalation>,
     /// When peers were last reinstated by an answer, or a no-hold set-aside of them expired; kept for `cooldown`. With
     /// the hold off it defers a verdict; with it on, a verdict inside it is purged at once.
@@ -1117,10 +1117,10 @@ fn sum_held(held: &[(HoprPseudonym, hopr_protocol_hopr::DiscardedSurbs)]) -> (us
 /// books them, and [`SetAsideAction::Reinstate`] returns held SURBs to service. A ring is marked, and the relayer
 /// refused there, only at the end of the pass and only if the ring is corroborated.
 ///
-/// The first pass of a verdict ([`SetAsideAction::SetAside`]) always runs, so that the peer is confirmed in the tick of
-/// its verdict. Of the repeated passes ([`SetAsideAction::Refresh`], [`SetAsideAction::GiveUp`] and
-/// [`SetAsideAction::Retry`]) at most one runs per call; the others stay due and are asked for again at the next steps,
-/// in order. Take-backs are not limited.
+/// The first pass of a verdict ([`SetAsideAction::SetAside`], [`SetAsideAction::SetAsideAtOnce`]) always runs, so that
+/// the peer is confirmed in the tick of its verdict. Of the repeated passes ([`SetAsideAction::Refresh`],
+/// [`SetAsideAction::GiveUp`] and [`SetAsideAction::Retry`], [`SetAsideAction::RetryAtOnce`]) at most one runs per
+/// call; the others stay due and are asked for again at the next steps, in order. Take-backs are not limited.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_actions<S: SurbStore + Clone + Send + 'static>(
     actions: &[SetAsideAction],

@@ -3299,7 +3299,7 @@ impl<S> SurbRingBuffer<S> {
         }
     }
 
-    /// Number of SURBs currently held, across both tiers.
+    /// Number of SURBs held, in both tiers and the held sets: what the capacity bounds.
     fn len(&self) -> usize {
         self.inner.lock().len()
     }
