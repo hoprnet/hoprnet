@@ -313,8 +313,7 @@ pub(crate) fn set_aside_due_at(mut relayers: Vec<SetAsideRelayer>, now: Instant)
 /// Each notice names two relayers, rotating through those due, and an Entry that reads notices believes a notice for 5
 /// s only. With one to four relayers due every one is named at least every 4 s; with more, each is named less often and
 /// the Entry may see a relayer's streak end between its notices (it then waits for a notice or bumps, as without
-/// notices). That is accepted: five relayers set aside at once is not the case the
-/// notice is for.
+/// notices). That is accepted: five relayers set aside at once is not the case the notice is for.
 #[derive(Debug, Default)]
 pub(crate) struct NoticeSchedule {
     last: Option<Instant>,
