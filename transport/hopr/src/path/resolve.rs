@@ -81,13 +81,11 @@ pub(crate) fn surb_resolution_wait(configured: Option<std::time::Duration>) -> s
 /// [`DEFAULT_SURB_RESOLUTION_WAIT`] for why that bound has to exist.
 /// A pong is the exception: its SURB came with its ping, so it gets one attempt.
 ///
-/// `take_discarded` is asked, after every attempt on a return route, how many SURBs the store discarded for the
-/// pseudonym since it was last asked (in production
-/// [`SurbStore::take_discarded_surbs`](hopr_protocol_hopr::SurbStore::take_discarded_surbs)). They are booked on the
-/// packet's [`SurbRefund`], if its sender wants them: a pop that discards the SURBs it cannot use may find no SURB
-/// at all, and no resolved route would then carry the news back. Asking after the attempt, and not only after a
-/// success, is what lets the packet that times out book them, and the zero a later ask returns is what keeps each
-/// from being booked twice.
+/// When the packet's sender books evictions, `take_discarded` is asked after every attempt on a return route how many
+/// SURBs the store discarded for the pseudonym since it was last asked (in production
+/// [`SurbStore::take_discarded_surbs`](hopr_protocol_hopr::SurbStore::take_discarded_surbs)); they are booked on the
+/// packet's [`SurbRefund`]. Asking after every attempt, not only a success, lets a packet that times out book them; the
+/// zero a later ask returns keeps each from being booked twice.
 ///
 /// Ordering is deliberate: out-of-order delivery to the entry's reassembler makes the sequencer
 /// discard frames that arrive after `frame_timeout`. Forward routes are resolved concurrently in a
@@ -147,9 +145,8 @@ where
                         unresolved.clone(),
                     )
                     .await;
-                    // The attempt may have discarded SURBs on its way to the one it took, or to none: book
-                    // them now, before the packet is resolved or dropped. A packet whose sender has no use
-                    // for them leaves them where they are, for one that has.
+                    // Book what the attempt discarded now, before the packet is resolved or dropped; a packet whose
+                    // sender has no use for them leaves them for one that has.
                     if let DestinationRouting::Return(matcher) = &unresolved
                         && data.surb_refund.books_evictions()
                     {
@@ -887,12 +884,12 @@ mod tests {
         Ok(())
     }
 
-    /// The SURBs a store discards while a return packet is resolved are booked on that packet's handle, once,
-    /// whether the packet finds a SURB or starves, and only if its sender asked to hear of them.
+    /// The SURBs a store discards while a return packet is resolved are booked on its handle once, found or starved,
+    /// and only if its sender asked.
     #[test_log::test(tokio::test)]
     async fn discarded_surbs_should_be_booked_once_for_the_packet_whose_resolution_discarded_them() -> anyhow::Result<()>
     {
-        // What the store has discarded and nobody has taken yet, as the planner's store keeps it.
+        // What the store discarded and nobody has taken yet.
         let pending = Arc::new(AtomicU64::new(0));
         let (refunds, evicted) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let booking = |marker| {
@@ -904,7 +901,7 @@ mod tests {
         let input = futures::stream::iter(vec![
             (return_routing(served), booking(0)),
             (return_routing(starved), booking(1)),
-            // A packet whose sender does not book leaves what its attempt discarded for the next one that does.
+            // A packet whose sender does not book leaves its discards for the next one that does.
             (return_routing(starved), packet(2)),
             (return_routing(starved), booking(3)),
         ]);
@@ -917,12 +914,12 @@ mod tests {
                 let discards = discards.clone();
                 async move {
                     match &routing {
-                        // This attempt discards three SURBs, then takes a fourth.
+                        // Discards three SURBs, then takes a fourth.
                         DestinationRouting::Return(matcher) if matcher.pseudonym() == served => {
                             discards.fetch_add(3, Ordering::Relaxed);
                             Ok((resolved(), Some(5), None))
                         }
-                        // This one discards two and finds none.
+                        // Discards two and finds none.
                         _ => {
                             discards.fetch_add(2, Ordering::Relaxed);
                             Err(no_surb(&routing))
@@ -945,8 +942,7 @@ mod tests {
             vec![0],
             emitted.iter().map(|(_, data)| marker_of(data)).collect::<Vec<_>>()
         );
-        // 3 for the packet that took a SURB, 2 for the first starved packet, and the 2 the unbooking packet's
-        // attempt discarded plus the 2 of the last packet's own: nothing is lost and nothing counted twice.
+        // 3 for the packet that took a SURB, 2 for the first starved one, and 2 + 2 for the last: none lost or doubled.
         assert_eq!(
             3 + 2 + 2 + 2,
             evicted.load(Ordering::Relaxed),
