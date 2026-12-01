@@ -1120,8 +1120,8 @@ impl SurbRoundTripRegistry {
                             "dead relayer verdict: waiting for the counterparty's set-aside notice"
                         );
                         // The session mints only for distress and a silence while its pair waits (what is minted
-                        // meanwhile is wiped if the wait ends in a bump); the last pair of the
-                        // session settled ends the pause.
+                        // meanwhile is wiped if the wait ends in a bump); the last pair of the session settled ends the
+                        // pause.
                         self.pause_events.lock().push(PauseEvent::Pause {
                             session: *pseudonym,
                             until: first_ready + self.notice_wait,

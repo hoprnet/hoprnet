@@ -178,8 +178,8 @@ pub struct BalancerStateValues {
     /// while the refill is paced.)
     counterparty_wiped: AtomicBool,
     /// Entry-side: until when the Session produces no SURBs but the distress and silence ones, in the unit of
-    /// [`last_heard`](Self::last_heard),
-    /// or `0` when it is not paused. See [`pause_production_until`](Self::pause_production_until).
+    /// [`last_heard`](Self::last_heard), or `0` when it is not paused. See
+    /// [`pause_production_until`](Self::pause_production_until).
     production_paused_until: AtomicU64,
     /// Paces the refill after a wipe: the rate in SURBs per second in the high 32 bits and the
     /// milliseconds it still holds for in the low 32 bits, so both are read together. Zero is
@@ -895,7 +895,7 @@ impl BalancerStateValues {
     }
 
     /// Makes the Session produce no SURBs by keep-alive, and in data packets only what a counterparty in distress gets
-    /// as usual (below its target) and the one SURB of a silence, until `until`, whatever the level is: for the Entry's
+    /// as usual and the one SURB of a silence, until `until`, whatever the level is: for the Entry's
     /// wait for a notice, during which a wipe may still come. It ends at `until`, or sooner by
     /// [`resume_production`](Self::resume_production) or [`on_counterparty_wiped`](Self::on_counterparty_wiped). A
     /// second call keeps the later instant. A Session without rate control (a disabled balancer) has nothing to pause.
@@ -1243,7 +1243,7 @@ where
         // full error for the whole window, and when the window ends it would answer a level at or past
         // the target with the ceiling. The refill stops by itself the moment the target is reached. The
         // controller's bounds are not touched.
-        // While production is paused the window does not run down: the refill it paces has not started.
+        // While production is paused the window does not run down: the refill it paces is held.
         let paused = self.state.production_paused();
         let refill_cap = self.state.pace_refill(if paused { Duration::ZERO } else { dt });
         let output = match refill_cap {
