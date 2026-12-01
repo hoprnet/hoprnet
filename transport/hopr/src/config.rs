@@ -360,7 +360,7 @@ pub struct ReturnRelayerSilenceConfig {
     /// acknowledging (the corroborated time of its loaded gap, as for the judge's `GapCrossed` at this length). It is
     /// a threshold, not a deadline: a verdict also needs the gap loaded (see `min_unacked`), so it comes at
     /// `silence_after` when `silence_after / 2` plus `ack_grace` is at most `silence_after` (the defaults), later
-    /// otherwise, and not at all without traffic to the peer or another peer answering. It must outlast ack buffering,
+    /// otherwise, and never while the peer is sent nothing or no other peer answers. It must outlast ack buffering,
     /// the mixer delay and a cold burst's lag (hoprnet#8484). Between 100 ms and 60 s. Defaults to 2 s.
     #[default(default_return_relayer_silence_after())]
     #[validate(custom(function = "validate_return_relayer_silence_after"))]
