@@ -828,8 +828,11 @@ impl SurbRoundTripRegistry {
         // SURBs now, before the cover moves any.
         let mut stock_of: HashMap<HoprPseudonym, u64> = HashMap::new();
         if !covered_now.is_empty() {
+            let mut sessions: Vec<HoprPseudonym> = covered_now.keys().map(|(session, _)| *session).collect();
+            sessions.sort_unstable();
+            sessions.dedup();
             self.pending.for_each(|_, pending| {
-                if covered_now.keys().any(|(session, _)| *session == pending.pseudonym) {
+                if sessions.binary_search(&pending.pseudonym).is_ok() {
                     *stock_of.entry(pending.pseudonym).or_default() += 1;
                 }
             });
@@ -9144,6 +9147,39 @@ mod tests {
             "no resume: the wipe ends the pause"
         );
         Ok(())
+    }
+
+    /// Two sessions covered in one pass each get their own share of the stock.
+    #[test]
+    fn each_session_covered_in_one_pass_gets_its_own_stock_share() {
+        let registry = SurbRoundTripRegistry::default();
+        let [dead, alive] = [(); 2].map(|_| key());
+        let other = HoprPseudonym::random();
+        let mut seed = 0;
+        for (session, through, others) in [(*SESSION, 4, 6), (other, 2, 8)] {
+            for (relayer, count) in [(dead, through), (alive, others)] {
+                for _ in 0..count {
+                    seed += 1;
+                    registry.pending.insert(
+                        surb_id(seed),
+                        PendingSurb {
+                            pseudonym: session,
+                            ..pending_through(&[relayer])
+                        },
+                    );
+                }
+            }
+        }
+        judge_dead(&registry.relayer_health(), dead);
+        assert!(write_off_with_cover(&registry, names(vec![(dead, onset_after_the_stock())])).is_empty());
+        let share = |session: HoprPseudonym| {
+            registry
+                .covered_pairs
+                .get(&(session, dead))
+                .map(|lease| (lease.through, lease.stock))
+        };
+        assert_eq!(Some((4, 10)), share(*SESSION));
+        assert_eq!(Some((2, 10)), share(other));
     }
 
     // -- two-hop return paths: the relayer first on some stock SURBs and deeper on others
