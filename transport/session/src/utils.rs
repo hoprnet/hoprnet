@@ -1266,6 +1266,12 @@ mod tests {
                     .filter(|(_, slot)| slot.is_some_and(|(a, b)| a == *id || b == *id))
                     .map(|(n, _)| n as u64)
                     .collect();
+                assert!(
+                    times.len() >= 2,
+                    "relayer {id} is named {} times in {} slots",
+                    times.len(),
+                    slots.len()
+                );
                 worst = worst.max(Duration::from_secs(
                     times.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0),
                 ));
