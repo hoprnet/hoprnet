@@ -236,7 +236,8 @@ struct CoverLease {
     /// instant), or of an ended streak. Starts at the last notice the covering pass found.
     last_named: Instant,
     /// A pass found the notices absent for longer than `SET_ASIDE_ABSENCE_DELAY` while the lease was undecided: a
-    /// streak that is named again after it is a new set-aside.
+    /// streak that is named again after it is a new set-aside (so is one whose first notice is that long after the
+    /// last notice the lease saw, whether or not a pass found the gap).
     absent: bool,
     /// The pair's SURBs the cover moved, and the session's pending SURBs at the cover: the relayer's share of its
     /// stock.
@@ -1259,9 +1260,9 @@ impl SurbRoundTripRegistry {
     ///   enough replies on the session's other SURBs since the pass that last found the relayer named (four through the
     ///   relayer due at its share of the stock, at least eight) with none through it. A quiet session is waited for;
     ///   the lease is given up without a bump once `WRITE_OFF_HORIZON` has passed since the last notice.
-    /// * A streak named again after the notices were absent longer than that delay, the lease undecided, is a new
-    ///   set-aside: the onset moves and the snapshot of other replies is retaken. Resumed within the delay, it moves
-    ///   nothing.
+    /// * A streak named again after the notices were absent longer than that delay, the lease undecided (found by a
+    ///   pass, or as a first notice that long after the last one the lease saw), is a new set-aside: the onset moves
+    ///   and the snapshot of other replies is retaken. Resumed within the delay, it moves nothing.
     /// * No record: as ended, from the last instant the lease saw the relayer named.
     ///
     /// A streak that never breaks keeps its first onset: the cover is final from the first `LEASE_FINAL_AFTER`, a
@@ -1297,9 +1298,9 @@ impl SurbRoundTripRegistry {
             }
             let last = match says {
                 Cover::Named { first, last } => {
-                    if lease.absent {
-                        // Named again after the notices were absent for longer than the delay, the lease undecided: a
-                        // new set-aside.
+                    if lease.absent || first.saturating_duration_since(lease.last_named) >= SET_ASIDE_ABSENCE_DELAY {
+                        // Named again after the notices were absent for longer than the delay, the lease undecided
+                        // (seen by a pass, or by the gap to the last notice the lease saw): a new set-aside.
                         lease.onset = first;
                         lease.absent = false;
                         lease.others_mark = lease.others;
@@ -8850,6 +8851,28 @@ mod tests {
             vec![*SESSION],
             lease.pass(21, lease.ended(6)),
             "twelve more after the end: withdrawn"
+        );
+        Ok(())
+    }
+
+    /// A new streak whose first notice comes 9 s or more after the last one the lease saw is a new set-aside, though
+    /// no pass saw the notices absent: the onset moves, and the lease is not final at once.
+    #[test]
+    fn a_new_streak_after_a_gap_no_pass_saw_is_a_new_set_aside() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 12)?;
+        assert!(lease.pass(8, lease.named(0, 8)).is_empty());
+        assert!(
+            lease.pass(16, lease.ended(8)).is_empty(),
+            "eight seconds: nothing decided"
+        );
+        assert!(lease.pass(19, lease.named(19, 19)).is_empty());
+        assert!(!lease.settled(), "a new set-aside, not the old streak's cap");
+        assert_eq!(lease.at(19), lease.read(|l| l.onset));
+        lease.others_replied(100);
+        assert_eq!(
+            vec![*SESSION],
+            lease.pass(30, lease.ended(21)),
+            "taken back in the new streak: withdrawn"
         );
         Ok(())
     }
