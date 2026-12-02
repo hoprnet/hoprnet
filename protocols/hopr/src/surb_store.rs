@@ -2396,9 +2396,10 @@ fn is_through(surb: &HoprSurb, relayer: &HoprKeyIdent) -> bool {
     surb.first_relayer == *relayer && surb.additional_data_receiver.proof_of_relay_values().chain_length() != 1
 }
 
-/// Whether `surb`'s return path starts at one of `relayers` (a direct path never does, see [`is_through`]).
+/// Whether `surb`'s return path is a relayed one that starts at one of `relayers`: a direct path never does (see
+/// [`is_through`]), and a malformed chain length 0, which a pop refuses, does not vouch for a relayer either.
 fn is_through_any(surb: &HoprSurb, relayers: &HashSet<HoprKeyIdent>) -> bool {
-    relayers.contains(&surb.first_relayer) && surb.additional_data_receiver.proof_of_relay_values().chain_length() != 1
+    relayers.contains(&surb.first_relayer) && surb.additional_data_receiver.proof_of_relay_values().chain_length() > 1
 }
 
 /// What [`SurbRingBuffer::set_aside_scan`] found in a ring.
@@ -7247,6 +7248,29 @@ mod tests {
             let left = store.tier_lens(&pseudonym).map(|(s, p)| s + p).unwrap_or(0);
             assert_eq!(total, purged + tally + popped + left);
         }
+        Ok(())
+    }
+
+    /// A SURB a pop refuses as malformed (chain length 0) does not vouch for a relayer.
+    #[test]
+    fn a_malformed_surb_does_not_corroborate() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let p = HoprPseudonym::random();
+        store.admit(&p, 100);
+        store.insert_surbs(
+            p,
+            vec![
+                ([1u8; 8], surb_via(dead, TWO_HOP)?),
+                ([2u8; 8], surb_via(alive, 0)?),
+            ],
+        );
+        assert!(matches!(
+            store.set_aside_relayer(&dead, &answering_set(&[alive])),
+            SetAsideOutcome::Uncorroborated { stock_rings: 1 }
+        ));
+        assert_eq!(Some((0, 2)), store.tier_lens(&p));
+        assert!(marked_relayers_of(&store, &p).is_empty());
         Ok(())
     }
 
