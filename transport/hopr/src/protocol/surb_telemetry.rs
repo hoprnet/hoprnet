@@ -9575,7 +9575,7 @@ mod tests {
     /// A1. Cover, settled lease, revival, dead again inside the cooldown with new stock, named: covered again with a
     /// new lease, nothing counted, no session reached.
     #[test]
-    fn a_pair_covered_before_is_covered_again_at_a_new_death() {
+    fn a_pair_covered_before_is_covered_again_at_a_new_death() -> anyhow::Result<()> {
         let case = Again::new(TwoHop::named(), Duration::ZERO);
         case.revive();
         assert!(case.lease().is_none(), "the lease went with the death");
@@ -9587,7 +9587,7 @@ mod tests {
 
         assert!(case.pass().is_empty(), "no session reached");
         assert_eq!(0, case.counted(), "nothing counted");
-        let lease = case.lease().expect("a new lease");
+        let lease = case.lease().context("a new lease")?;
         assert!(!lease.settled);
         assert_eq!(
             Some(lease.death),
@@ -9601,6 +9601,7 @@ mod tests {
             "the mark is renewed"
         );
         assert_eq!(10, case.pending_of(100..110), "the healthy stock stays");
+        Ok(())
     }
 
     /// A2. As A1 with a counterparty that has shown the capability only: the pair waits (SURBs pending, one `Pause`),
@@ -9764,9 +9765,9 @@ mod tests {
     /// A8. The death rule: a relayer revived and judged again before `age_write_offs` runs does not keep its old
     /// lease, though it is known dead all the time; the pair is then asked again.
     #[test]
-    fn a_relayer_judged_again_between_two_passes_does_not_keep_the_old_lease() {
+    fn a_relayer_judged_again_between_two_passes_does_not_keep_the_old_lease() -> anyhow::Result<()> {
         let case = Again::new(TwoHop::named(), Duration::ZERO);
-        let old = case.lease().expect("a lease").death;
+        let old = case.lease().context("a lease")?.death;
         case.take_down(case.dead);
         case.die_again(4, 0);
         let health = case.registry.relayer_health();
@@ -9783,6 +9784,7 @@ mod tests {
             Some(old + Duration::from_secs(1)),
             case.lease().map(|lease| lease.death)
         );
+        Ok(())
     }
 
     /// A9. No cover flag is left after a bump of the session (also for its other relayer's pair), after the mark ages
