@@ -162,8 +162,8 @@ pub trait SurbStore {
     /// the head of the ring comes up first, a run as long as what the tiers spent during the hold, so the caller
     /// takes the relayer back only when it answers promptly again. A ring that had refused the relayer (a purge
     /// happened there) keeps *naming* it with the mark's instant, as a stance that refuses nothing, until two
-    /// minutes after the mark (the Entry's notice window starts there too): the Entry reads an end of the notices before their window is over as "the kept SURBs are back in
-    /// service", which must not happen after a purge.
+    /// minutes after the mark (the Entry's notice window starts there too): the Entry reads an end of the notices
+    /// before their window is over as "the kept SURBs are back in service", which must not happen after a purge.
     ///
     /// Does not touch [`invalidate_relayer`](Self::invalidate_relayer): a relayer whose channel is closed stays
     /// unusable. Defaults to a no-op.
@@ -181,9 +181,9 @@ pub trait SurbStore {
 
     /// The relayers `pseudonym`'s ring is marked for, each with the instant of the pass that marked it (see
     /// [`SetAsideRelayer`]), oldest first: the relayers set aside that cost this pseudonym SURBs (held or purged), in
-    /// their current set-aside, and, until two minutes after the mark, the ones reinstated after a purge (naming only). A ring that
-    /// no pass found corroborated names none, also while the relayer is set aside for other pseudonyms. Reading it
-    /// must not change the rings. Defaults to nothing.
+    /// their current set-aside, and, until two minutes after the mark, the ones reinstated after a purge (naming only).
+    /// A ring that no pass found corroborated names none, also while the relayer is set aside for other pseudonyms.
+    /// Reading it must not change the rings. Defaults to nothing.
     fn set_aside_relayers(&self, _pseudonym: &HoprPseudonym) -> Vec<SetAsideRelayer> {
         Vec::new()
     }

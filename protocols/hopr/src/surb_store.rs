@@ -7291,7 +7291,13 @@ mod tests {
 
         // Control: a newcomer the ring does not refuse still evicts the oldest share-less SURB.
         let ring = SurbRingBuffer::<HoprSurb>::new(2);
-        ring.push([([1u8; 8], surb_via(alive, TWO_HOP)?), ([2u8; 8], surb_via(alive, TWO_HOP)?)], 0);
+        ring.push(
+            [
+                ([1u8; 8], surb_via(alive, TWO_HOP)?),
+                ([2u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+            0,
+        );
         ring.force_silence(&dead, |s| is_through(s, &dead));
         let outcome = ring.push([([3u8; 8], surb_via(alive, TWO_HOP)?)], 0);
         assert_eq!((1, 0, 2), (outcome.evicted, outcome.evicted_shares, outcome.retained));
@@ -7311,10 +7317,7 @@ mod tests {
         store.admit(&p, 100);
         store.insert_surbs(
             p,
-            vec![
-                ([1u8; 8], surb_via(dead, TWO_HOP)?),
-                ([2u8; 8], surb_via(alive, 0)?),
-            ],
+            vec![([1u8; 8], surb_via(dead, TWO_HOP)?), ([2u8; 8], surb_via(alive, 0)?)],
         );
         assert!(matches!(
             store.set_aside_relayer(&dead, &answering_set(&[alive])),
@@ -7354,14 +7357,32 @@ mod tests {
         );
         assert_eq!(3, store.quarantine_budget.load(Ordering::Relaxed));
 
-        assert_eq!(Some(2), store.find_surb(SurbMatcher::Pseudonym(p)).map(|f| f.sender_id.surb_id()[0]));
+        assert_eq!(
+            Some(2),
+            store
+                .find_surb(SurbMatcher::Pseudonym(p))
+                .map(|f| f.sender_id.surb_id()[0])
+        );
         assert_eq!(2, store.quarantine_budget.load(Ordering::Relaxed));
-        assert_eq!(Some(4), store.find_surb(SurbMatcher::Pseudonym(p)).map(|f| f.sender_id.surb_id()[0]));
-        assert_eq!(0, store.quarantine_budget.load(Ordering::Relaxed), "the discard is refunded too");
+        assert_eq!(
+            Some(4),
+            store
+                .find_surb(SurbMatcher::Pseudonym(p))
+                .map(|f| f.sender_id.surb_id()[0])
+        );
+        assert_eq!(
+            0,
+            store.quarantine_budget.load(Ordering::Relaxed),
+            "the discard is refunded too"
+        );
 
         store.insert_surbs(p, vec![([5u8; 8], surb_via(alive, TWO_HOP)?)]);
         assert!(store.find_surb(exact(p, 9)).is_none());
-        assert_eq!(1, store.quarantine_budget.load(Ordering::Relaxed), "a miss refunds nothing");
+        assert_eq!(
+            1,
+            store.quarantine_budget.load(Ordering::Relaxed),
+            "a miss refunds nothing"
+        );
         Ok(())
     }
 
@@ -7379,7 +7400,12 @@ mod tests {
             store.insert_surbs(
                 p,
                 (0..400usize)
-                    .map(|n| Ok(([(n % 250) as u8 + 1; 8], surb_via(if n % 2 == 0 { dead } else { alive }, TWO_HOP)?)))
+                    .map(|n| {
+                        Ok((
+                            [(n % 250) as u8 + 1; 8],
+                            surb_via(if n % 2 == 0 { dead } else { alive }, TWO_HOP)?,
+                        ))
+                    })
                     .collect::<anyhow::Result<Vec<_>>>()?,
             );
             std::thread::scope(|scope| {
