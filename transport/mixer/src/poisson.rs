@@ -200,6 +200,7 @@ impl<T> futures::sink::Sink<T> for Sender<T> {
         // A slot is already promised to this sender and is what the next `start_send` will use;
         // checking again would park on the sender's own reservation.
         if this.reserved {
+            // Defensive: `reserved` and `parked` are never both set (see below).
             if this.parked {
                 pool.sender_wakers.unpark(this.id);
                 this.parked = false;
@@ -213,6 +214,9 @@ impl<T> futures::sink::Sink<T> for Sender<T> {
             return Poll::Pending;
         }
 
+        // Defensive: an entry only exists while no slot is free, and every path that frees a slot
+        // drains all entries. What matters here is clearing the flag, so `Drop` does not lock for
+        // nothing.
         if this.parked {
             pool.sender_wakers.unpark(this.id);
             this.parked = false;
@@ -264,10 +268,6 @@ impl<T: Unpin> Stream for Receiver<T> {
             }
 
             let now = Instant::now();
-            // `Acquire` pairs with the sender's `AcqRel` decrement so observing `0` guarantees
-            // every pushed entry is visible below.
-            let no_senders = this.shared.sender_count.load(Ordering::Acquire) == 0;
-
             // Sweep outcome, decided under the lock and acted on after it drops.
             enum Next {
                 Released,
@@ -283,6 +283,13 @@ impl<T: Unpin> Stream for Receiver<T> {
                 // See the matching comment in `Sender::send`: split-borrowing `entries` and
                 // `clock` needs one concrete `&mut Pool<T>`, not two separate derefs of the guard.
                 let pool: &mut Pool<T> = &mut pool;
+
+                // Read under the lock: whichever side takes it first decides. Every wake takes
+                // `pool.waker`, so a last drop landing between an unlocked load and the
+                // registration below would find none, and the stream would only end on the next
+                // idle heartbeat. `Acquire` pairs with the sender's `AcqRel` decrement so observing
+                // `0` guarantees every pushed entry is visible below.
+                let no_senders = this.shared.sender_count.load(Ordering::Acquire) == 0;
 
                 let earliest_v_release = pool::sweep(
                     &mut pool.entries,
@@ -677,11 +684,13 @@ mod tests {
             "an empty channel with live senders must park the receiver"
         );
 
+        // Assert on the registration, not the wake count: the idle-heartbeat timer also holds this
+        // waker and may fire it at any time. Only a push or the last sender's `Drop` takes
+        // `pool.waker`.
         drop(other);
-        assert_eq!(
-            counter.count(),
-            0,
-            "dropping a non-last sender must not wake the receiver"
+        assert!(
+            rx.shared.pool.lock().waker.is_some(),
+            "dropping a non-last sender must leave the receiver's waker registered"
         );
         assert!(
             rx.poll_next_unpin(&mut cx).is_pending(),
@@ -689,6 +698,10 @@ mod tests {
         );
 
         drop(tx);
+        assert!(
+            rx.shared.pool.lock().waker.is_none(),
+            "dropping the last sender must take the receiver's waker"
+        );
         assert!(
             counter.count() > 0,
             "dropping the last sender must wake the parked receiver"

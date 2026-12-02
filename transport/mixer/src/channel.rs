@@ -50,7 +50,7 @@ use crate::{
 struct Channel<T> {
     /// Buffer holding the data with a timestamp ordering to ensure the min heap behavior.
     buffer: BinaryHeap<Reverse<DelayedData<T>>>,
-    /// Waker for the receiver — signalled by `push_item` when a new item is added.
+    /// Waker for the receiver — signalled by `push_item` when a new item is added and by the last sender's `Drop`.
     waker: Option<std::task::Waker>,
     /// Wakers for senders blocked by capacity — signalled by the receiver after a pop and on drop,
     /// and by a sender that gives back an unused reservation (its `Drop`, or a `start_send` that
@@ -234,6 +234,7 @@ impl<T> futures::sink::Sink<T> for Sender<T> {
         // A slot is already promised to this sender and is what the next `start_send` will use;
         // checking again would park on the sender's own reservation.
         if this.reserved {
+            // Defensive: `reserved` and `parked` are never both set (see below).
             if this.parked {
                 channel.sender_wakers.unpark(this.id);
                 this.parked = false;
@@ -247,6 +248,9 @@ impl<T> futures::sink::Sink<T> for Sender<T> {
             return Poll::Pending;
         }
 
+        // Defensive: an entry only exists while no slot is free, and every path that frees a slot
+        // drains all entries. What matters here is clearing the flag, so `Drop` does not lock for
+        // nothing.
         if this.parked {
             channel.sender_wakers.unpark(this.id);
             this.parked = false;
@@ -315,10 +319,10 @@ impl<T> Stream for Receiver<T> {
         let sleep_for = {
             let mut channel = self.channel.channel.lock();
 
-            // Read under the lock: the last sender's `Drop` takes it before waking the receiver, so
-            // either it has not decremented yet and its wake finds the waker registered below, or
-            // we see zero here. `Acquire` pairs with the `AcqRel` decrement, making every push that
-            // preceded the drop visible.
+            // Read under the lock: whichever side takes it first decides. If the receiver goes
+            // first, it registers its waker below before the last sender's `Drop` locks and wakes
+            // it; otherwise the decrement (done before that `Drop` locks) is visible here. `Acquire` pairs with the
+            // `AcqRel` decrement, making every push that preceded the drop visible.
             let no_senders = self.channel.sender_count.load(Ordering::Acquire) == 0;
 
             if channel.buffer.peek().map(|x| x.0.release_at < now).unwrap_or(false) {
