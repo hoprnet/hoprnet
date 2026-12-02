@@ -404,6 +404,8 @@ pub struct AckSilenceJudge {
     heard_anybody: bool,
     /// The first blind tick of the current blind stretch.
     blind_since: Option<Instant>,
+    /// Whether the tick last observed was blind, late ticks included.
+    blind: bool,
     /// Peers that are not dropped as idle (see [`retain_peers`](Self::retain_peers)).
     retained: HashSet<OffchainPublicKey>,
     /// `unacked_since` of peers whose state was dropped or forgotten with packets waiting, for the state they get
@@ -423,6 +425,7 @@ impl AckSilenceJudge {
             last_tick: None,
             heard_anybody: false,
             blind_since: None,
+            blind: false,
             retained: HashSet::new(),
             carried: HashMap::new(),
         }
@@ -469,9 +472,10 @@ impl AckSilenceJudge {
     /// before it (the notion of corroboration in the module doc). Empty before the first tick and at a blind tick.
     pub fn fresh_peers(&self) -> impl Iterator<Item = &OffchainPublicKey> {
         let (now, window) = (self.last_tick, self.fresh_window());
+        let blind = self.blind;
         self.peers
             .iter()
-            .filter(move |(_, state)| now.is_some_and(|now| state.is_fresh(now, window)))
+            .filter(move |(_, state)| !blind && now.is_some_and(|now| state.is_fresh(now, window)))
             .map(|(peer, _)| peer)
     }
 
@@ -586,7 +590,7 @@ impl AckSilenceJudge {
                 }
                 state.restart_gap(now, true);
             }
-            self.check_blindness(now, &mut events);
+            self.blind = self.check_blindness(now, &mut events);
             return events;
         }
 
@@ -617,7 +621,8 @@ impl AckSilenceJudge {
             state.restart_gap(now, false);
         }
 
-        if self.check_blindness(now, &mut events) {
+        self.blind = self.check_blindness(now, &mut events);
+        if self.blind {
             return events;
         }
 
@@ -1268,6 +1273,61 @@ mod tests {
             silent_verdicts(&events).as_slice(),
             [(_, AckSilenceEvent::BecameSilent { sent_in_gap: 70, .. })]
         ));
+    }
+
+    #[test]
+    fn a_blind_tick_has_no_fresh_peers_and_no_witnesses_whatever_the_fresh_window() {
+        // The fresh window (1.75 s + half of the 1 s tick) reaches `silence_after`, so an answer 2 s old is fresh but
+        // blind.
+        let cfg = ReturnRelayerSilenceConfig {
+            tick: Duration::from_secs(1),
+            ack_grace: Duration::from_millis(1750),
+            silence_after: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let mut sim = Sim::with_config(2, cfg);
+        sim.run(ms(1000), &[10, 10], &[true, true]);
+        assert_eq!(2, sim.judge.fresh_peers().count());
+        let events = sim.run(ms(3000), &[10, 10], &[false, false]);
+        assert!(
+            events
+                .iter()
+                .any(|(at, e)| *at == ms(3000) && matches!(e, AckSilenceEvent::WentBlind))
+        );
+        assert_eq!(0, sim.judge.fresh_peers().count());
+        assert_eq!(0, sim.judge.witnesses().count());
+    }
+
+    #[test]
+    fn a_late_tick_that_ends_a_blind_stretch_has_fresh_peers() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[10, 10], &[true, true]);
+        sim.run(ms(3500), &[10, 10], &[false, false]);
+        assert_eq!(0, sim.judge.fresh_peers().count(), "blind");
+        // One second after the last tick: late, and peer 0 answers.
+        sim.peers[0].2 += 10;
+        let events = sim.judge.observe(sim.start + ms(4500), sim.peers.clone());
+        assert!(events.iter().any(|e| matches!(e, AckSilenceEvent::TickLate { .. })));
+        assert!(sim.judge.fresh_peers().any(|p| *p == a));
+    }
+
+    #[test]
+    fn a_late_blind_tick_has_no_fresh_peers_whatever_the_fresh_window() {
+        let cfg = ReturnRelayerSilenceConfig {
+            tick: ms(100),
+            ack_grace: Duration::from_secs(1),
+            silence_after: ms(1040),
+            ..Default::default()
+        };
+        let mut sim = Sim::with_config(2, cfg);
+        sim.run(ms(1000), &[10, 10], &[true, true]);
+        // A single late tick, 1.04 s later: nobody was heard within `silence_after`, but both answers are within
+        // the 1.05 s fresh window.
+        let events = sim.judge.observe(sim.start + ms(2040), sim.peers.clone());
+        assert!(events.iter().any(|e| matches!(e, AckSilenceEvent::TickLate { .. })));
+        assert!(events.iter().any(|e| matches!(e, AckSilenceEvent::WentBlind)));
+        assert_eq!(0, sim.judge.fresh_peers().count());
     }
 
     #[test]
