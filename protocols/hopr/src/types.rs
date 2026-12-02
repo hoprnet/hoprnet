@@ -284,7 +284,8 @@ pub enum SetAsideOutcome {
         /// How many rings (admitted and quarantine) hold SURBs through the relayer; zero if it has none at all.
         stock_rings: usize,
     },
-    /// At least one ring is marked for the relayer (held or refused), so that it does not spend its SURBs.
+    /// At least one ring is marked for the relayer: it keeps the relayer's SURBs aside and spends them only when it
+    /// has nothing else (held), or has dropped them and refuses new ones (refused).
     SetAside {
         /// What the pass removed, per pseudonym, for the caller to book: the SURBs through the relayer in corroborated
         /// rings, held ones included. Empty for a hold pass, except for rings that refused the relayer already.
@@ -304,7 +305,8 @@ pub enum SetAsideOutcome {
 /// What a pass of the store does with the SURBs of a relayer in a ring that is corroborated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetAsideStance {
-    /// Keep them aside in the ring, unused and unbooked, until the relayer is taken back or given up.
+    /// Keep them aside in the ring, unbooked, and spend them only when its tiers are empty, until the relayer is
+    /// taken back or given up.
     Hold,
     /// Drop them (they are returned for booking), and refuse the ones that arrive later.
     Refuse,

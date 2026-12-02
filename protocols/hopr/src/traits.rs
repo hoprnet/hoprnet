@@ -56,7 +56,9 @@ pub trait SurbStore {
     ///
     /// For observability only (it feeds a trace line), so it may take a lock and need not be cheap.
     /// The two numbers add up to [`SurbInsertOutcome::retained`] as of the last insert, unless a pop
-    /// or another insert got in between.
+    /// or another insert got in between. SURBs a store keeps aside for a set-aside relayer (see
+    /// [`hold_relayer_aside`](Self::hold_relayer_aside)) are in neither number but are in `retained`; a set-aside
+    /// pass, a take-back or the sweep of stale marks can change the numbers without an insert or a pop.
     ///
     /// Defaults to `None`, for stores that keep no such tiers.
     fn tier_lens(&self, _pseudonym: &HoprPseudonym) -> Option<(usize, usize)> {
@@ -159,8 +161,8 @@ pub trait SurbStore {
     /// SURBs); they are returned (nothing was ever booked for them). Every returned SURB older than what is left at
     /// the head of the ring comes up first, a run as long as what the tiers spent during the hold, so the caller
     /// takes the relayer back only when it answers promptly again. A ring that had refused the relayer (a purge
-    /// happened there) keeps *naming* it with the mark's instant, as a stance that refuses nothing, for two
-    /// minutes: the Entry reads an end of the notices before their window is over as "the kept SURBs are back in
+    /// happened there) keeps *naming* it with the mark's instant, as a stance that refuses nothing, until two
+    /// minutes after the mark (the Entry's notice window starts there too): the Entry reads an end of the notices before their window is over as "the kept SURBs are back in
     /// service", which must not happen after a purge.
     ///
     /// Does not touch [`invalidate_relayer`](Self::invalidate_relayer): a relayer whose channel is closed stays
@@ -171,7 +173,7 @@ pub trait SurbStore {
 
     /// Clears the marks of relayers that are no longer set aside (a race between a promotion and a reinstatement can
     /// leave one): a hold returns its SURBs to the tiers and goes, a refusal becomes a naming-only stance; the naming
-    /// of relayers reinstated more than two minutes ago is forgotten. Meant to run at least every refresh interval.
+    /// of relayers marked more than two minutes ago is forgotten. Meant to run at least every refresh interval.
     /// Returns what it put back. Defaults to nothing.
     fn clear_stale_marks(&self) -> Vec<ReturnedSurbs> {
         Vec::new()
@@ -179,7 +181,7 @@ pub trait SurbStore {
 
     /// The relayers `pseudonym`'s ring is marked for, each with the instant of the pass that marked it (see
     /// [`SetAsideRelayer`]), oldest first: the relayers set aside that cost this pseudonym SURBs (held or purged), in
-    /// their current set-aside, and, for two minutes, the ones reinstated after a purge (naming only). A ring that
+    /// their current set-aside, and, until two minutes after the mark, the ones reinstated after a purge (naming only). A ring that
     /// no pass found corroborated names none, also while the relayer is set aside for other pseudonyms. Reading it
     /// must not change the rings. Defaults to nothing.
     fn set_aside_relayers(&self, _pseudonym: &HoprPseudonym) -> Vec<SetAsideRelayer> {
