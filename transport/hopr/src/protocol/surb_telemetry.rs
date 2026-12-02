@@ -1360,7 +1360,11 @@ impl SurbRoundTripRegistry {
             let needed =
                 LEASE_MIN_OTHERS.max((LEASE_DUE_THROUGH * lease.stock.saturating_sub(through)).div_ceil(through));
             if others_after >= needed {
-                withdrawn.push(pair);
+                // A revival since the pairs were collected (a probe's reply) ended the death this lease covered:
+                // `age_write_offs` drops the lease, with no advance.
+                if health.is_confirmed_dead(relayer) && health.known_dead_since(relayer) == Some(lease.death) {
+                    withdrawn.push(pair);
+                }
             } else if now.saturating_duration_since(last) > WRITE_OFF_HORIZON {
                 tracing::debug!(
                     %pseudonym,
@@ -8841,6 +8845,31 @@ mod tests {
         assert_eq!(1, lease.registry().take_covered_withdrawals());
         assert!(lease.pass(16, lease.ended(6)).is_empty(), "and not again");
         assert_eq!(0, lease.registry().take_covered_withdrawals());
+        Ok(())
+    }
+
+    /// A relayer revived while its lease is checked (a probe's reply lands after the pairs were collected) is not
+    /// withdrawn: its death ended, and the lease goes with it, with no advance.
+    #[test]
+    fn a_relayer_revived_while_its_lease_is_checked_is_not_withdrawn() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 12)?;
+        assert!(lease.pass_named(5, 0).is_empty());
+        lease.others_replied(12);
+        let health = lease.registry().relayer_health();
+        let ended = lease.at(6);
+        let reviving = move |_: &HoprPseudonym, relayer: &OffchainPublicKey| {
+            health.dead.remove(relayer);
+            health.confirmed.remove(relayer);
+            health.known_dead_since.remove(relayer);
+            Cover::Ended { last: ended }
+        };
+        assert!(lease.registry().check_leases(&reviving, lease.at(15)).is_empty());
+        assert_eq!(0, lease.registry().take_covered_withdrawals());
+        lease.registry().age_write_offs();
+        assert!(
+            lease.registry().covered_pairs.is_empty(),
+            "the lease went with the death"
+        );
         Ok(())
     }
 
