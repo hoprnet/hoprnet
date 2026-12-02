@@ -517,7 +517,7 @@ pub struct ReturnRelayerSilenceConfig {
     /// acknowledgments are what the judge counts, and reinstate the relayer once they make it a witness again (see
     /// `hold`). While the relayer is held, and for `2 * silence_after` plus a second after an answer of it, probes go
     /// out every second (not for one purged at once: see `cooldown`); otherwise every probe doubles the wait up to
-    /// `probe_backoff_max`. A ping that could not be sent is retried at the next tick. Between 100 ms and 10 min.
+    /// `probe_backoff_max`. A ping that could not be queued is retried at the next tick. Between 100 ms and 10 min.
     /// Only with `set_aside` on. Defaults to 2 s.
     #[default(default_return_relayer_probe_backoff_initial())]
     #[validate(custom(function = "validate_return_relayer_probe_or_cooldown"))]

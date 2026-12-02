@@ -428,7 +428,7 @@ impl SetAsidePolicy {
         })
     }
 
-    /// Records that a probe ping to `peer` went out at `now`: the next one is due after a doubled wait.
+    /// Records that a probe ping to `peer` was queued at `now`: the next one is due after a doubled wait.
     pub fn probe_sent(&mut self, peer: &OffchainPublicKey, now: Instant) {
         let held = !self.hold.is_zero();
         let max = self.probe_backoff_max;
@@ -914,7 +914,7 @@ impl SilencedIds {
 /// What [`apply_actions`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Applied {
-    /// The peers a probe ping went out to.
+    /// The peers a probe ping was queued for.
     pub probed: Vec<OffchainPublicKey>,
     /// The peers the store now refuses.
     pub silenced: Vec<OffchainPublicKey>,
@@ -1114,9 +1114,9 @@ fn sum_held(held: &[(HoprPseudonym, hopr_protocol_hopr::DiscardedSurbs)]) -> (us
 ///
 /// `key_to_id` maps a peer to the identifier its SURBs carry as first relayer (a peer it does not know is left for the
 /// next step); `answering` holds the peers whose answers vouch for a stock, mapped the same way; `silenced_ids` the
-/// identifier each peer was silenced by, which a reinstatement un-silences by; `ping` sends a probe ping and says
-/// whether it went out; `book_evicted` books dropped SURBs as evicted in the pseudonym's Session and says whether there
-/// was one.
+/// identifier each peer was silenced by, which a reinstatement un-silences by; `ping` queues a probe ping and says
+/// whether it was accepted; `book_evicted` books dropped SURBs as evicted in the pseudonym's Session and says whether
+/// there was one.
 ///
 /// A set-aside is one pass over every ring, on the blocking pool. With the hold on, the passes before the give-up
 /// *hold* the SURBs, spent last and **unbooked**; [`SetAsideAction::GiveUp`] runs the *refuse* pass that drops and
@@ -1448,7 +1448,7 @@ impl ProbePinger {
             self.pending.remove(0);
         }
         self.pending.push((*peer, now, rx));
-        tracing::debug!(target: LOG_TARGET, %peer, "return relayer probe sent");
+        tracing::debug!(target: LOG_TARGET, %peer, "return relayer probe queued");
         true
     }
 
