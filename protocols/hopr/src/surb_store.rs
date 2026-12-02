@@ -47,7 +47,7 @@ pub const DEFAULT_PENDING_SURB_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAXIMUM_PENDING_SURB_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Subtracts `n` from the quarantine SURB budget, clamping at zero instead of wrapping.
 ///
-/// Every refund site reads a ring length outside the ring's own lock, so a stale reader can subtract
+/// A refund site that reads a ring length outside the ring's own lock (a take, an eviction) can subtract
 /// SURBs that another site already accounted: with a bare `fetch_sub`, that interleaving drives the
 /// counter past zero and wraps it to near `usize::MAX`, after which `counter + len > budget` holds for
 /// every quarantine insert and the store refuses unadmitted ingress for good — a self-inflicted
@@ -540,13 +540,13 @@ pub struct MemorySurbStore {
     /// drift between a `ring.len()` read and the listener cannot exceed it.
     ///
     /// A purge for a silenced relayer ([`SurbStore::set_aside_relayer`]) refunds what it removed from a quarantine
-    /// ring the same way. A pop refunds what it removed itself, so it cannot double a purge. A pop between a
-    /// promotion's take and its merge, or a purge of a ring a promotion has just taken, can still refund SURBs the
-    /// promotion already refunded, so the counter may read lower than the quarantine holds, by at most what was
-    /// removed in that window. That is harmless: the counter only backstops the cap that `max_capacity` ×
-    /// `quarantine_rb_capacity` enforces.
+    /// ring the same way. A pop and an insert book what they did themselves, so they cannot double a purge. A pop
+    /// or a purge of a ring the quarantine has just let go (a promotion's or a drain's take, up to the promotion's
+    /// `take_all`; an eviction), whose length was refunded with it, refunds those SURBs again, so the counter may
+    /// read lower than the quarantine holds, by at most what was removed that way. That is harmless: the counter only
+    /// backstops the cap that `max_capacity` × `quarantine_rb_capacity` enforces.
     ///
-    /// Refunds saturate at zero rather than wrapping: the refund sites read ring lengths without the
+    /// Refunds saturate at zero rather than wrapping: the take and eviction sites read ring lengths without the
     /// ring lock, so a stale reader could otherwise drive the counter past zero and permanently lock
     /// out every quarantine insert — see [`refund_quarantine_budget`].
     quarantine_budget: Arc<std::sync::atomic::AtomicUsize>,
@@ -842,7 +842,8 @@ struct EvictionCounts {
     /// SURBs a pop discarded for an invalidated first relayer; not a moka cause, see
     /// [`EvictionStats::record_discarded`].
     discarded: u64,
-    /// SURBs of a set-aside relayer, purged or refused at pop time; see [`EvictionStats::record_silenced`].
+    /// SURBs of a set-aside relayer, purged, refused at pop time or turned away by a full ring; see
+    /// [`EvictionStats::record_silenced`].
     silenced: u64,
 }
 
@@ -1303,8 +1304,9 @@ impl MemorySurbStore {
     }
 
     /// Books what a ring-buffer push dropped into the eviction summary, split by what it cost, and the
-    /// `replaced_shares` a generation change took out of play.
-    fn record_ring_overflow(&self, outcome: &SurbInsertOutcome, replaced_shares: usize) {
+    /// `replaced_shares` a generation change took out of play. `turned_away`, the part of `evicted` that a full ring
+    /// turned away for a relayer it refuses, is a set-aside loss, not overflow.
+    fn record_ring_overflow(&self, outcome: &SurbInsertOutcome, replaced_shares: usize, turned_away: DiscardedSurbs) {
         // The total that `num_evicted_surbs` carries upwards, and the Exit books into its flow
         // estimate, cannot tell a lost share from a lost return path, and only the former always
         // warrants a warning. Recording a count of zero is free, so the usual push, which overflows
@@ -1312,13 +1314,20 @@ impl MemorySurbStore {
         self.stats.record_many(
             EvictedCache::RingPlain,
             RemovalCause::Size,
-            outcome.evicted.saturating_sub(outcome.evicted_shares) as u64,
+            outcome
+                .evicted
+                .saturating_sub(outcome.evicted_shares)
+                .saturating_sub(turned_away.plain) as u64,
         );
         self.stats.record_many(
             EvictedCache::RingShare,
             RemovalCause::Size,
-            outcome.evicted_shares as u64,
+            outcome.evicted_shares.saturating_sub(turned_away.shares) as u64,
         );
+        self.stats
+            .record_silenced(EvictedCache::RingPlain, turned_away.plain as u64);
+        self.stats
+            .record_silenced(EvictedCache::RingShare, turned_away.shares as u64);
         self.stats
             .record_many(EvictedCache::RingShare, RemovalCause::Replaced, replaced_shares as u64);
     }
@@ -1400,8 +1409,8 @@ impl MemorySurbStore {
         // cache holds; `move_discards_of_admitted_quarantine_pop` re-checks and moves it across. `admit` installs the
         // entry before this swap, so one of the two moves each unit, exactly once.
         admitted.add_unbooked_discards(quarantined.take_unbooked_discards());
-        let (outcome, replaced_shares) = admitted.push_counting(held, generation?);
-        self.record_ring_overflow(&outcome, replaced_shares);
+        let (outcome, replaced_shares, turned_away) = admitted.push_counting(held, generation?);
+        self.record_ring_overflow(&outcome, replaced_shares, turned_away);
         Some(outcome)
     }
 
@@ -1430,8 +1439,8 @@ impl MemorySurbStore {
     ) -> SurbInsertOutcome {
         let folded = self.fold_quarantine_into(pseudonym, admitted).unwrap_or_default();
 
-        let (outcome, replaced_shares) = admitted.push_counting(surbs, generation);
-        self.record_ring_overflow(&outcome, replaced_shares);
+        let (outcome, replaced_shares, turned_away) = admitted.push_counting(surbs, generation);
+        self.record_ring_overflow(&outcome, replaced_shares, turned_away);
         SurbInsertOutcome {
             retained: outcome.retained,
             evicted: outcome.evicted + folded.evicted,
@@ -1447,8 +1456,9 @@ impl MemorySurbStore {
     /// [`take_quarantine_ring`](Self::take_quarantine_ring) — see there for the batch a plain lookup
     /// would lose. The budget is booked inside the compute too: a promotion queued behind this push
     /// refunds what the ring holds as soon as the compute ends, and an increment landing after that
-    /// refund would count SURBs the quarantine no longer holds. The delta is taken against this
-    /// ring's own length, read in the same compute, so a push that evicted and re-inserted nets out.
+    /// refund would count SURBs the quarantine no longer holds. The change is what the push itself did under the
+    /// ring's lock (the batch less what it evicted and superseded), not a length delta that a pop or a purge
+    /// between two reads would skew.
     fn push_into_quarantine(
         &self,
         pseudonym: &HoprPseudonym,
@@ -1457,6 +1467,7 @@ impl MemorySurbStore {
     ) -> SurbInsertOutcome {
         let mut pushed = SurbInsertOutcome::default();
         let mut replaced_shares = 0;
+        let mut turned_away = DiscardedSurbs::default();
         self.quarantine_surbs.entry_by_ref(pseudonym).and_compute_with(
             |entry: Option<moka::Entry<HoprPseudonym, SurbRingBuffer<HoprSurb>>>| {
                 // The entry's value shares its buffer with the cache's, so a push through it lands in
@@ -1470,20 +1481,24 @@ impl MemorySurbStore {
                     }
                 };
 
-                let before = ring.len();
-                (pushed, replaced_shares) = ring.push_counting(surbs, generation);
-                match pushed.retained.checked_sub(before) {
+                let incoming = surbs.len();
+                (pushed, replaced_shares, turned_away) = ring.push_counting(surbs, generation);
+                // What the push did to the ring, from its own counts: each newcomer either grew the ring or added
+                // one to `evicted`; a newer generation's clear and an older generation's whole batch are in
+                // `superseded`.
+                let left = pushed.evicted + pushed.superseded;
+                match incoming.checked_sub(left) {
                     Some(grown) => {
                         self.quarantine_budget
                             .fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
                     }
-                    None => refund_quarantine_budget(&self.quarantine_budget, before - pushed.retained),
+                    None => refund_quarantine_budget(&self.quarantine_budget, left - incoming),
                 }
                 op
             },
         );
 
-        self.record_ring_overflow(&pushed, replaced_shares);
+        self.record_ring_overflow(&pushed, replaced_shares, turned_away);
         pushed
     }
 
@@ -2930,11 +2945,14 @@ impl<S> SurbRingBuffer<S> {
     ///
     /// Also returns how many share-carrying SURBs the generation rule took out of play: the shares a newer
     /// generation cleared, or those of an older-generation batch it refused.
+    ///
+    /// And, by class, what a full ring turned away for a relayer it refuses: part of `evicted`, booked as a set-aside
+    /// loss.
     fn push_counting<I: IntoIterator<Item = (HoprSurbId, S)>>(
         &self,
         surbs: I,
         generation: u8,
-    ) -> (SurbInsertOutcome, usize)
+    ) -> (SurbInsertOutcome, usize, DiscardedSurbs)
     where
         S: SurbShareInfo,
     {
@@ -2964,7 +2982,7 @@ impl<S> SurbRingBuffer<S> {
                     evicted_shares: 0,
                     superseded: refused,
                 };
-                return (outcome, shares);
+                return (outcome, shares, DiscardedSurbs::default());
             }
             None => inner.generation = Some(generation),
         }
@@ -2975,6 +2993,7 @@ impl<S> SurbRingBuffer<S> {
 
         let mut evicted = 0;
         let mut evicted_shares = 0;
+        let mut turned_away = DiscardedSurbs::default();
         for (id, surb) in surbs {
             let carries_share = surb.ssa_index().is_some();
 
@@ -2989,7 +3008,12 @@ impl<S> SurbRingBuffer<S> {
                         .through_relayer()
                         .is_some_and(|relayer| inner.marks.refuses(&relayer))
                 {
-                    evicted_shares += usize::from(carries_share);
+                    if carries_share {
+                        evicted_shares += 1;
+                        turned_away.shares += 1;
+                    } else {
+                        turned_away.plain += 1;
+                    }
                     continue;
                 }
                 match inner.make_room_for(carries_share) {
@@ -3019,7 +3043,7 @@ impl<S> SurbRingBuffer<S> {
             evicted_shares,
             superseded,
         };
-        (outcome, replaced_shares)
+        (outcome, replaced_shares, turned_away)
     }
 
     /// [`push_counting`](Self::push_counting) without the share count, for tests.
@@ -4246,14 +4270,14 @@ mod tests {
         let rb = SurbRingBuffer::new(8);
         rb.push([share_surb(1)?, plain_surb(2)?, share_surb(3)?], 3);
 
-        let (outcome, replaced_shares) = rb.push_counting([plain_surb(4)?, share_surb(5)?, share_surb(6)?], 2);
+        let (outcome, replaced_shares, _) = rb.push_counting([plain_surb(4)?, share_surb(5)?, share_surb(6)?], 2);
         assert_eq!(
             (3, 2),
             (outcome.superseded, replaced_shares),
             "the late batch is refused"
         );
 
-        let (outcome, replaced_shares) = rb.push_counting([share_surb(7)?], 4);
+        let (outcome, replaced_shares, _) = rb.push_counting([share_surb(7)?], 4);
         assert_eq!(
             (3, 2),
             (outcome.superseded, replaced_shares),
@@ -7308,6 +7332,43 @@ mod tests {
         Ok(())
     }
 
+    /// What a full ring turns away for a relayer it refuses is booked as a set-aside loss, once, and not as overflow.
+    #[test]
+    fn a_full_ring_books_the_surb_it_turns_away_as_silenced() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let p = HoprPseudonym::random();
+        store.admit(&p, 10);
+        assert_eq!(Some(16), store.admitted_ring_ceiling(&p));
+        store.insert_surbs(p, vec![([0u8; 8], surb_via(dead, TWO_HOP)?)]);
+        let fill = (1..16u8)
+            .map(|n| Ok(([n; 8], surb_via(alive, TWO_HOP)?)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        assert_eq!(0, store.insert_surbs(p, fill).evicted);
+        assert!(matches!(
+            store.set_aside_relayer(&dead, &answering_set(&[alive])),
+            SetAsideOutcome::SetAside { .. }
+        ));
+        assert_eq!(
+            0,
+            store
+                .insert_surbs(p, vec![([20u8; 8], surb_via(alive, TWO_HOP)?)])
+                .evicted
+        );
+
+        let purged = silenced_counts(&store, EvictedCache::RingPlain);
+        let outcome = store.insert_surbs(p, vec![([21u8; 8], surb_via(dead, TWO_HOP)?)]);
+        assert_eq!((1, 0, 16), (outcome.evicted, outcome.evicted_shares, outcome.retained));
+        assert_eq!(purged + 1, silenced_counts(&store, EvictedCache::RingPlain));
+        let counts = store.stats.state.lock().counts;
+        assert_eq!(
+            0,
+            counts[EvictedCache::RingPlain as usize].size + counts[EvictedCache::RingShare as usize].size,
+            "not overflow"
+        );
+        Ok(())
+    }
+
     /// A SURB a pop refuses as malformed (chain length 0) does not vouch for a relayer.
     #[test]
     fn a_malformed_surb_does_not_corroborate() -> anyhow::Result<()> {
@@ -7386,7 +7447,7 @@ mod tests {
         Ok(())
     }
 
-    /// Purges racing quarantine pops never leave the budget below what the ring holds.
+    /// Purges and inserts racing quarantine pops never leave the budget below what the ring holds.
     #[test]
     fn a_purge_racing_quarantine_pops_keeps_the_budget_exact() -> anyhow::Result<()> {
         use std::sync::atomic::Ordering;
@@ -7408,6 +7469,9 @@ mod tests {
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?,
             );
+            let later = (0..50u8)
+                .map(|n| Ok(([n.wrapping_add(7); 8], surb_via(alive, TWO_HOP)?)))
+                .collect::<anyhow::Result<Vec<_>>>()?;
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     for _ in 0..100 {
@@ -7415,6 +7479,11 @@ mod tests {
                     }
                 });
                 scope.spawn(|| store.set_aside_relayer(&dead, &answering_set(&[alive])));
+                scope.spawn(|| {
+                    for surb in later {
+                        store.insert_surbs(p, vec![surb]);
+                    }
+                });
             });
             let held = store.quarantine_surbs.get(&p).map_or(0, |ring| ring.len());
             assert_eq!(held, store.quarantine_budget.load(Ordering::Relaxed));
@@ -8673,7 +8742,7 @@ mod tests {
         assert_eq!(Some((0, 0)), store.held_lens(&p));
         assert_eq!(Some((2, 2)), store.tier_lens(&p));
 
-        // A name outlives the set-aside for two minutes only.
+        // A name lasts two minutes from the mark.
         pass(&store, dead, &[alive], t0, SetAsideStance::Refuse);
         store.unsilence_relayer(&dead);
         assert_eq!(vec![(dead, t0)], marked_relayers_of(&store, &p));

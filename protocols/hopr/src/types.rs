@@ -234,11 +234,13 @@ pub struct SurbInsertOutcome {
     pub retained: usize,
     /// Number of SURBs that left, or never entered, the buffer to make room during this insert:
     /// share-less ones first, oldest first, and the oldest share-bearing one only once none remain. A
-    /// share-less SURB turned away because the buffer held nothing but shares counts as well.
+    /// share-less SURB turned away because the buffer held nothing but shares counts as well, and so does a SURB
+    /// through a relayer the ring refuses, turned away by a full ring.
     pub evicted: usize,
     /// Of [`evicted`](Self::evicted), how many carried a PIX share: the exact number of shares this
     /// insert lost to overflow, each of them for good. It is zero for as long as the buffer still has
-    /// share-less SURBs to give up, and for every refused share-less newcomer.
+    /// share-less SURBs to give up (a share-bearing SURB a full ring turns away for its relayer excepted), and for
+    /// every refused share-less newcomer.
     ///
     /// `evicted - evicted_shares` is the number of share-less SURBs dropped or refused, which cost a
     /// return path and nothing more.

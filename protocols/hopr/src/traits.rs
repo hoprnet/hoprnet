@@ -44,7 +44,8 @@ pub trait SurbStore {
     /// ones, along with how many had to be dropped to make room. The eviction count must not be
     /// discarded lightly: it is the only evidence that the sender is over-producing. Evictions fall on
     /// share-less SURBs first, so an evicted SURB takes an undelivered PIX share with it only once the
-    /// buffer holds nothing but share-bearing ones; [`SurbInsertOutcome::evicted_shares`] is the exact
+    /// buffer holds nothing but share-bearing ones (or when a full ring turns away a share-bearing SURB through a
+    /// relayer it refuses); [`SurbInsertOutcome::evicted_shares`] is the exact
     /// number of shares lost that way. SURBs that a change of SURB generation took out of play (the
     /// stock a newer generation cleared, or an older-generation batch that was refused) are not
     /// evictions; they are reported apart, as [`SurbInsertOutcome::superseded`].
@@ -55,10 +56,10 @@ pub trait SurbStore {
     /// way.
     ///
     /// For observability only (it feeds a trace line), so it may take a lock and need not be cheap.
-    /// The two numbers add up to [`SurbInsertOutcome::retained`] as of the last insert, unless a pop
-    /// or another insert got in between. SURBs a store keeps aside for a set-aside relayer (see
-    /// [`hold_relayer_aside`](Self::hold_relayer_aside)) are in neither number but are in `retained`; a set-aside
-    /// pass, a take-back or the sweep of stale marks can change the numbers without an insert or a pop.
+    /// With the SURBs a store keeps aside for a set-aside relayer (see
+    /// [`hold_relayer_aside`](Self::hold_relayer_aside)), which are in neither number, they add up to
+    /// [`SurbInsertOutcome::retained`] as of the last insert, unless a pop, another insert, an admission, a
+    /// set-aside pass, a take-back or the sweep of stale marks got in between.
     ///
     /// Defaults to `None`, for stores that keep no such tiers.
     fn tier_lens(&self, _pseudonym: &HoprPseudonym) -> Option<(usize, usize)> {
