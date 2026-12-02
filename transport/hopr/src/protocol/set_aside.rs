@@ -339,22 +339,24 @@ impl SetAsidePolicy {
             .collect()
     }
 
-    /// The confirmed peers whose hold is over at `now` (`hold` after confirmation) and that are not given up yet; none
-    /// with the hold off.
+    /// The confirmed peers whose hold is over at `now` (`hold` after confirmation) and that are not given up yet,
+    /// oldest confirmation first; none with the hold off.
     pub fn give_up_due(&self, now: Instant) -> Vec<OffchainPublicKey> {
         if self.hold.is_zero() {
             return Vec::new();
         }
-        self.set_aside
+        let mut due = self
+            .set_aside
             .iter()
-            .filter(|(_, state)| {
-                !state.given_up
-                    && state
-                        .confirmed_at
-                        .is_some_and(|at| now.saturating_duration_since(at) >= self.hold)
+            .filter_map(|(peer, state)| {
+                state
+                    .confirmed_at
+                    .filter(|at| !state.given_up && now.saturating_duration_since(*at) >= self.hold)
+                    .map(|at| (at, *peer))
             })
-            .map(|(peer, _)| *peer)
-            .collect()
+            .collect::<Vec<_>>();
+        due.sort_by_key(|(at, _)| *at);
+        due.into_iter().map(|(_, peer)| peer).collect()
     }
 
     /// Records that the store was told to give up the SURBs of `peer`: from now on its passes refuse.
@@ -426,7 +428,7 @@ impl SetAsidePolicy {
         })
     }
 
-    /// Records that a probe ping to `peer` went out at `now`: the next one is due after a doubled wait.
+    /// Records that a probe ping to `peer` was queued at `now`: the next one is due after a doubled wait.
     pub fn probe_sent(&mut self, peer: &OffchainPublicKey, now: Instant) {
         let held = !self.hold.is_zero();
         let max = self.probe_backoff_max;
@@ -752,7 +754,8 @@ impl AckSilenceStep {
             }
             None => Vec::new(),
         };
-        // Repeated whether or not somebody answers: a pass without a witness changes nothing.
+        // Repeated whether or not somebody answers: a pass without a witness changes nothing. Only one repeated pass
+        // runs per tick, so the give-ups go first: refreshes and retries must not push one past its hold.
         if let Some(policy) = self.policy.as_ref() {
             let give_up = policy.give_up_due(now);
             actions.extend(
@@ -762,7 +765,7 @@ impl AckSilenceStep {
                     .filter(|peer| !give_up.contains(peer))
                     .map(SetAsideAction::Refresh),
             );
-            actions.extend(give_up.into_iter().map(SetAsideAction::GiveUp));
+            actions.splice(0..0, give_up.into_iter().map(SetAsideAction::GiveUp));
         }
         // An episode that ended with an answer is over: the next is counted again. After a lapse, a drop or a re-judge
         // it stays counted for `set_aside_max`.
@@ -911,7 +914,7 @@ impl SilencedIds {
 /// What [`apply_actions`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Applied {
-    /// The peers a probe ping went out to.
+    /// The peers a probe ping was queued for.
     pub probed: Vec<OffchainPublicKey>,
     /// The peers the store now refuses.
     pub silenced: Vec<OffchainPublicKey>,
@@ -1111,9 +1114,9 @@ fn sum_held(held: &[(HoprPseudonym, hopr_protocol_hopr::DiscardedSurbs)]) -> (us
 ///
 /// `key_to_id` maps a peer to the identifier its SURBs carry as first relayer (a peer it does not know is left for the
 /// next step); `answering` holds the peers whose answers vouch for a stock, mapped the same way; `silenced_ids` the
-/// identifier each peer was silenced by, which a reinstatement un-silences by; `ping` sends a probe ping and says
-/// whether it went out; `book_evicted` books dropped SURBs as evicted in the pseudonym's Session and says whether there
-/// was one.
+/// identifier each peer was silenced by, which a reinstatement un-silences by; `ping` queues a probe ping and says
+/// whether it was accepted; `book_evicted` books dropped SURBs as evicted in the pseudonym's Session and says whether
+/// there was one.
 ///
 /// A set-aside is one pass over every ring, on the blocking pool. With the hold on, the passes before the give-up
 /// *hold* the SURBs, spent last and **unbooked**; [`SetAsideAction::GiveUp`] runs the *refuse* pass that drops and
@@ -1123,7 +1126,8 @@ fn sum_held(held: &[(HoprPseudonym, hopr_protocol_hopr::DiscardedSurbs)]) -> (us
 /// The first pass of a verdict ([`SetAsideAction::SetAside`], [`SetAsideAction::SetAsideAtOnce`]) always runs, so that
 /// the peer is confirmed in the tick of its verdict. Of the repeated passes ([`SetAsideAction::Refresh`],
 /// [`SetAsideAction::GiveUp`] and [`SetAsideAction::Retry`], [`SetAsideAction::RetryAtOnce`]) at most one runs per
-/// call; the others stay due and are asked for again at the next steps, in order. Take-backs are not limited.
+/// call, the first in the list that has a key id; the others stay due and are asked for again at the next steps. A step
+/// lists give-ups first (oldest confirmation first), then retries and refreshes. Take-backs are not limited.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_actions<S: SurbStore + Clone + Send + 'static>(
     actions: &[SetAsideAction],
@@ -1168,7 +1172,7 @@ where
 {
     let mut applied = Applied::default();
     // At most one repeated store pass per call (first passes and take-backs apart): the others are asked for again at
-    // the next steps, in order.
+    // the next steps.
     let mut passes = 0;
     for action in actions {
         match action {
@@ -1444,7 +1448,7 @@ impl ProbePinger {
             self.pending.remove(0);
         }
         self.pending.push((*peer, now, rx));
-        tracing::debug!(target: LOG_TARGET, %peer, "return relayer probe sent");
+        tracing::debug!(target: LOG_TARGET, %peer, "return relayer probe queued");
         true
     }
 
@@ -2922,6 +2926,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn give_ups_due_together_come_oldest_confirmation_first() {
+        let (mut policy, t0) = (policy(), Instant::now());
+        let peers = [peer(), peer(), peer(), peer()];
+        for (n, peer) in peers.iter().enumerate() {
+            policy.step(t0, &[silent(*peer)], |_| true, |_| false, |_| false);
+            policy.silenced(peer, t0 + ms(100 * (3 - n as u64)));
+        }
+        let due = policy.give_up_due(t0 + ms(100) + policy.hold + ms(300));
+        assert_eq!(vec![peers[3], peers[2], peers[1], peers[0]], due);
+    }
+
+    /// A give-up that is due takes the tick's one repeated pass, ahead of due retries and refreshes.
+    #[tokio::test]
+    async fn a_hold_that_ran_out_takes_the_repeated_pass_ahead_of_due_refreshes_and_retries() -> anyhow::Result<()> {
+        let mut step = AckSilenceStep::new(ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        });
+        let (t0, a, b, c) = (Instant::now(), peer(), peer(), peer());
+        let policy = step.policy.as_mut().context("policy")?;
+        let hold = policy.hold;
+        for peer in [a, b, c] {
+            policy.step(t0, &[silent(peer)], |_| true, |_| false, |_| false);
+        }
+        // a is held, b was given up (its refresh is due with the hold), c waits for corroboration.
+        policy.silenced(&a, t0);
+        policy.silenced(&b, t0);
+        policy.gave_up(&b);
+        policy.uncorroborated(&c, t0 + hold - ms(1000));
+        let (_, actions) = step.tick(t0 + hold, []);
+        assert!(
+            matches!(actions.first(), Some(SetAsideAction::GiveUp(peer)) if *peer == a),
+            "{actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, SetAsideAction::Refresh(_) | SetAsideAction::Retry(_)))
+        );
+
+        let mut ids = SilencedIds::default();
+        for (n, peer) in [a, b, c].into_iter().enumerate() {
+            ids.ids.insert(peer, HoprKeyIdent::from(n as u32 + 1));
+        }
+        let passes = std::sync::atomic::AtomicUsize::new(0);
+        let applied = apply_actions_with(
+            &actions,
+            t0 + hold,
+            &MemorySurbStore::default(),
+            |_| Some(HoprKeyIdent::from(9u32)),
+            &HashSet::new(),
+            &mut ids,
+            |_, _| true,
+            &mut |_| false,
+            |_, _, _, _| {
+                passes.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Offloaded::Done(SetAsideOutcome::SetAside {
+                        purged: Vec::new(),
+                        held: Vec::new(),
+                        marked_rings: 1,
+                        kept_rings: 0,
+                    })
+                }
+            },
+        )
+        .await;
+        assert_eq!(1, passes.load(Ordering::Relaxed));
+        assert_eq!(vec![a], applied.gave_up);
+        assert!(applied.refreshed.is_empty());
+        Ok(())
+    }
+
     /// `apply_actions_with` on an empty store, every pass counted into `passes` and found uncorroborated.
     async fn run_counting(
         actions: &[SetAsideAction],
@@ -3006,7 +3084,7 @@ mod tests {
         assert_eq!(2, passes.load(Ordering::Relaxed));
     }
 
-    type Recorded<T> = std::sync::Mutex<Vec<T>>;
+    type Recorded<T> = parking_lot::Mutex<Vec<T>>;
 
     /// `apply_actions_with` on a real store with the real passes, recording each pass's stance and each booking. `a`
     /// maps to `dead`, anything else to `alive`; `b` is the answering peer.
@@ -3026,12 +3104,12 @@ mod tests {
             &HashSet::from([b]),
             ids,
             |pseudonym, count| {
-                booked.lock().expect("lock").push((*pseudonym, count));
+                booked.lock().push((*pseudonym, count));
                 true
             },
             &mut |_| false,
             |store: MemorySurbStore, relayer, answering, stance| {
-                stances.lock().expect("lock").push(stance);
+                stances.lock().push(stance);
                 async move {
                     Offloaded::Done(match stance {
                         SetAsideStance::Hold => store.hold_relayer_aside(&relayer, &answering),
@@ -3060,8 +3138,8 @@ mod tests {
                 ([3u8; 8], surb_via(alive, 2)?),
             ],
         );
-        let stances = std::sync::Mutex::new(Vec::new());
-        let booked = std::sync::Mutex::new(Vec::new());
+        let stances = parking_lot::Mutex::new(Vec::new());
+        let booked = parking_lot::Mutex::new(Vec::new());
         let mut ids = SilencedIds::with_hold(true);
         let applied = run_recording(
             &[SetAsideAction::SetAsideAtOnce(a)],
@@ -3073,8 +3151,8 @@ mod tests {
         )
         .await;
         assert_eq!(vec![a], applied.silenced);
-        assert_eq!(vec![SetAsideStance::Refuse], *stances.lock().expect("lock"));
-        assert_eq!(vec![(first, 2)], *booked.lock().expect("lock"), "the purge is booked");
+        assert_eq!(vec![SetAsideStance::Refuse], *stances.lock());
+        assert_eq!(vec![(first, 2)], *booked.lock(), "the purge is booked");
         assert_eq!(Some((0, 0)), store.held_lens(&first), "nothing is held");
         assert!(store.is_relayer_silenced(&dead));
         assert!(ids.given_up.contains(&a));
@@ -3094,12 +3172,9 @@ mod tests {
             (&stances, &booked),
         )
         .await;
-        assert_eq!(
-            vec![SetAsideStance::Refuse, SetAsideStance::Refuse],
-            *stances.lock().expect("lock")
-        );
+        assert_eq!(vec![SetAsideStance::Refuse, SetAsideStance::Refuse], *stances.lock());
         assert_eq!(Some((0, 0)), store.held_lens(&second));
-        assert_eq!(vec![(first, 2), (second, 1)], *booked.lock().expect("lock"));
+        assert_eq!(vec![(first, 2), (second, 1)], *booked.lock());
         Ok(())
     }
 
@@ -3117,7 +3192,7 @@ mod tests {
                 ([2u8; 8], surb_via(HoprKeyIdent::from(8u32), 2)?),
             ],
         );
-        let booked = std::sync::Mutex::new(Vec::new());
+        let booked = parking_lot::Mutex::new(Vec::new());
         let mut ids = SilencedIds::default();
         let b = peer();
         let applied = apply_actions_with(
@@ -3128,7 +3203,7 @@ mod tests {
             &HashSet::from([b]),
             &mut ids,
             |pseudonym, count| {
-                booked.lock().expect("lock").push((*pseudonym, count));
+                booked.lock().push((*pseudonym, count));
                 true
             },
             &mut |_| false,
@@ -3136,7 +3211,7 @@ mod tests {
         )
         .await;
         assert_eq!(vec![a], applied.silenced);
-        assert_eq!(vec![(pseudonym, 1)], *booked.lock().expect("lock"));
+        assert_eq!(vec![(pseudonym, 1)], *booked.lock());
         assert_eq!(Some((0, 1)), store.tier_lens(&pseudonym));
         Ok(())
     }
@@ -4193,27 +4268,27 @@ mod tests {
     /// No stock at all is no waiting episode worth an info line and a count; stock that is not corroborated is, once,
     /// also when the waiting lapses and starts again within `set_aside_max`.
     #[test]
-    fn only_stock_that_is_not_corroborated_is_counted_once_per_episode_across_a_lapse() {
+    fn only_stock_that_is_not_corroborated_is_counted_once_per_episode_across_a_lapse() -> anyhow::Result<()> {
         let cfg = ReturnRelayerSilenceConfig {
             set_aside: true,
             ..Default::default()
         };
         let (mut step, t0, a) = (AckSilenceStep::new(cfg), Instant::now(), peer());
-        let wait = |step: &mut AckSilenceStep, at: Instant, stock: usize| {
-            let policy = step.policy.as_mut().expect("policy");
+        let wait = |step: &mut AckSilenceStep, at: Instant, stock: usize| -> anyhow::Result<usize> {
+            let policy = step.policy.as_mut().context("policy")?;
             policy.step(at, &[silent(a)], |_| true, |_| false, |_| false);
-            step.applied(
+            Ok(step.applied(
                 &Applied {
                     uncorroborated: vec![(a, stock)],
                     ..Default::default()
                 },
                 at,
-            )
+            ))
         };
-        assert_eq!(0, wait(&mut step, t0, 0), "no SURB held through it: not counted");
-        assert_eq!(1, wait(&mut step, t0 + secs(1), 3), "stock appears: counted");
-        assert_eq!(0, wait(&mut step, t0 + secs(2), 3), "same episode");
-        let policy = step.policy.as_mut().expect("policy");
+        assert_eq!(0, wait(&mut step, t0, 0)?, "no SURB held through it: not counted");
+        assert_eq!(1, wait(&mut step, t0 + secs(1), 3)?, "stock appears: counted");
+        assert_eq!(0, wait(&mut step, t0 + secs(2), 3)?, "same episode");
+        let policy = step.policy.as_mut().context("policy")?;
         policy.step(
             t0 + secs(3),
             &[lapsed(a, LapseReason::Blind)],
@@ -4224,11 +4299,12 @@ mod tests {
         assert!(!policy.is_set_aside(&a));
         assert_eq!(
             0,
-            wait(&mut step, t0 + secs(5), 3),
+            wait(&mut step, t0 + secs(5), 3)?,
             "within set_aside_max of the first: counted once"
         );
         let later = t0 + cfg.set_aside_max + secs(2);
-        assert_eq!(1, wait(&mut step, later, 3), "a new episode much later counts again");
+        assert_eq!(1, wait(&mut step, later, 3)?, "a new episode much later counts again");
+        Ok(())
     }
 
     /// The step driven by hand: peers are introduced one by one (so that each can become a witness for the first
@@ -4335,31 +4411,32 @@ mod tests {
 
     /// An episode that ended because the relayer answered is over: the next one is counted again, however soon.
     #[test]
-    fn an_answer_ends_the_episode_for_the_count() {
+    fn an_answer_ends_the_episode_for_the_count() -> anyhow::Result<()> {
         let cfg = ReturnRelayerSilenceConfig {
             set_aside: true,
             ..Default::default()
         };
         let (mut step, t0, a) = (AckSilenceStep::new(cfg), Instant::now(), peer());
-        let wait = |step: &mut AckSilenceStep, at: Instant| {
+        let wait = |step: &mut AckSilenceStep, at: Instant| -> anyhow::Result<usize> {
             step.policy
                 .as_mut()
-                .expect("policy")
+                .context("policy")?
                 .step(at, &[silent(a)], |_| true, |_| false, |_| false);
-            step.applied(
+            Ok(step.applied(
                 &Applied {
                     uncorroborated: vec![(a, 3)],
                     ..Default::default()
                 },
                 at,
-            )
+            ))
         };
-        assert_eq!(1, wait(&mut step, t0));
+        assert_eq!(1, wait(&mut step, t0)?);
         step.tick(t0 + secs(30), [(a, 10, 10)]);
         step.tick(t0 + secs(30) + ms(250), [(a, 20, 20)]);
         assert!(step.judge().answered_now(&a));
-        assert!(!step.policy().expect("policy").is_set_aside(&a), "the waiting ended");
-        assert_eq!(1, wait(&mut step, t0 + secs(200)), "a new episode is counted again");
+        assert!(!step.policy().context("policy")?.is_set_aside(&a), "the waiting ended");
+        assert_eq!(1, wait(&mut step, t0 + secs(200))?, "a new episode is counted again");
+        Ok(())
     }
 
     /// The per-ring rule: Session A holds SURBs through R0 and a healthy relayer, B through R0 to R3 only, and R0 to R3

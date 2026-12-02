@@ -190,7 +190,7 @@ lazy_static::lazy_static! {
     static ref METRIC_ACK_SILENCE_PROBES: hopr_api::types::telemetry::SimpleCounter =
         hopr_api::types::telemetry::SimpleCounter::new(
             "hopr_ack_silence_probes_total",
-            "Probe pings sent to next hops that are set aside for silence, to see whether they acknowledge again",
+            "Probe pings queued for next hops set aside for silence, to see whether they acknowledge again; counted when the node's ping queue accepts one, which does not show that it left the node",
         )
         .unwrap();
     static ref METRIC_ACK_SILENCE_UNCORROBORATED: hopr_api::types::telemetry::SimpleCounter =

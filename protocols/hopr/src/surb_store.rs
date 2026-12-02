@@ -47,7 +47,7 @@ pub const DEFAULT_PENDING_SURB_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAXIMUM_PENDING_SURB_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Subtracts `n` from the quarantine SURB budget, clamping at zero instead of wrapping.
 ///
-/// Every refund site reads a ring length outside the ring's own lock, so a stale reader can subtract
+/// A refund site that reads a ring length outside the ring's own lock (a take, an eviction) can subtract
 /// SURBs that another site already accounted: with a bare `fetch_sub`, that interleaving drives the
 /// counter past zero and wraps it to near `usize::MAX`, after which `counter + len > budget` holds for
 /// every quarantine insert and the store refuses unadmitted ingress for good — a self-inflicted
@@ -540,11 +540,13 @@ pub struct MemorySurbStore {
     /// drift between a `ring.len()` read and the listener cannot exceed it.
     ///
     /// A purge for a silenced relayer ([`SurbStore::set_aside_relayer`]) refunds what it removed from a quarantine
-    /// ring the same way. It can race a pop's or a promotion's length reads and refund the same SURBs twice, so the
-    /// counter may read lower than the quarantine holds, by at most what was purged in that window. That is
-    /// harmless: the counter only backstops the cap that `max_capacity` × `quarantine_rb_capacity` enforces.
+    /// ring the same way. A pop and an insert book what they did themselves, so they cannot double a purge. A pop
+    /// or a purge of a ring the quarantine has just let go (a promotion's or a drain's take, up to the promotion's
+    /// `take_all`; an eviction), whose length was refunded with it, refunds those SURBs again, so the counter may
+    /// read lower than the quarantine holds, by at most what was removed that way. That is harmless: the counter only
+    /// backstops the cap that `max_capacity` × `quarantine_rb_capacity` enforces.
     ///
-    /// Refunds saturate at zero rather than wrapping: the refund sites read ring lengths without the
+    /// Refunds saturate at zero rather than wrapping: the take and eviction sites read ring lengths without the
     /// ring lock, so a stale reader could otherwise drive the counter past zero and permanently lock
     /// out every quarantine insert — see [`refund_quarantine_budget`].
     quarantine_budget: Arc<std::sync::atomic::AtomicUsize>,
@@ -610,7 +612,7 @@ lazy_static::lazy_static! {
     .unwrap();
     static ref METRIC_SURB_STORE_SILENCED_RELAYERS: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
         "hopr_surb_store_silenced_relayers",
-        "Return relayers currently set aside because they stopped acknowledging: stored SURBs through them are held aside during the hold (config `hold`) and spent last, and dropped after it; once given up, no new ones are spent",
+        "Return relayers set aside for silence: marked in at least one SURB ring and not taken back. Only a ring in which another first relayer of its stock answers sets one aside: it holds the relayer's SURBs, spent last, for `hold`, then drops them and refuses new ones at the first pass after that finds such a relayer; other rings keep spending them",
     )
     .unwrap();
 }
@@ -820,12 +822,12 @@ impl RingMarks {
         matches!(self.stances.get(relayer), Some(RelayerStance::Hold { .. }))
     }
 
-    /// Adds the marks of `other` for which `keep` holds (a quarantine ring promoted into this one).
-    fn union(&mut self, other: &RingMarks, keep: impl Fn(&HoprKeyIdent, &RelayerStance) -> bool) {
+    /// Adds the marks of `other` as `map` turns them, `None` dropping one (a quarantine ring promoted into this one).
+    fn union(&mut self, other: &RingMarks, map: impl Fn(&HoprKeyIdent, &RelayerStance) -> Option<RelayerStance>) {
         for (relayer, stance) in &other.stances {
             // The ring's own mark wins; the promoted ring's mark counts only where it has none.
-            if keep(relayer, stance) {
-                self.stances.entry(*relayer).or_insert(*stance);
+            if let Some(stance) = map(relayer, stance) {
+                self.stances.entry(*relayer).or_insert(stance);
             }
         }
     }
@@ -840,7 +842,8 @@ struct EvictionCounts {
     /// SURBs a pop discarded for an invalidated first relayer; not a moka cause, see
     /// [`EvictionStats::record_discarded`].
     discarded: u64,
-    /// SURBs of a set-aside relayer, purged or refused at pop time; see [`EvictionStats::record_silenced`].
+    /// SURBs of a set-aside relayer, purged, refused at pop time or turned away by a full ring; see
+    /// [`EvictionStats::record_silenced`].
     silenced: u64,
 }
 
@@ -1301,8 +1304,9 @@ impl MemorySurbStore {
     }
 
     /// Books what a ring-buffer push dropped into the eviction summary, split by what it cost, and the
-    /// `replaced_shares` a generation change took out of play.
-    fn record_ring_overflow(&self, outcome: &SurbInsertOutcome, replaced_shares: usize) {
+    /// `replaced_shares` a generation change took out of play. `turned_away`, the part of `evicted` that a full ring
+    /// turned away for a relayer it refuses, is a set-aside loss, not overflow.
+    fn record_ring_overflow(&self, outcome: &SurbInsertOutcome, replaced_shares: usize, turned_away: DiscardedSurbs) {
         // The total that `num_evicted_surbs` carries upwards, and the Exit books into its flow
         // estimate, cannot tell a lost share from a lost return path, and only the former always
         // warrants a warning. Recording a count of zero is free, so the usual push, which overflows
@@ -1310,13 +1314,20 @@ impl MemorySurbStore {
         self.stats.record_many(
             EvictedCache::RingPlain,
             RemovalCause::Size,
-            outcome.evicted.saturating_sub(outcome.evicted_shares) as u64,
+            outcome
+                .evicted
+                .saturating_sub(outcome.evicted_shares)
+                .saturating_sub(turned_away.plain) as u64,
         );
         self.stats.record_many(
             EvictedCache::RingShare,
             RemovalCause::Size,
-            outcome.evicted_shares as u64,
+            outcome.evicted_shares.saturating_sub(turned_away.shares) as u64,
         );
+        self.stats
+            .record_silenced(EvictedCache::RingPlain, turned_away.plain as u64);
+        self.stats
+            .record_silenced(EvictedCache::RingShare, turned_away.shares as u64);
         self.stats
             .record_many(EvictedCache::RingShare, RemovalCause::Replaced, replaced_shares as u64);
     }
@@ -1371,16 +1382,21 @@ impl MemorySurbStore {
         quarantined: SurbRingBuffer<HoprSurb>,
         admitted: &SurbRingBuffer<HoprSurb>,
     ) -> Option<SurbInsertOutcome> {
-        // Its marks go with it, but only those of relayers in the node-wide list (read-locked) and the naming-only
-        // ones: a reinstatement before this has left the list, and one after walks the admitted ring (see `admit`).
-        // The list is not touched when there are no marks, so an `admit` of an unmarked ring never waits for a
-        // take-back walk.
+        // Its marks go with it, by the sweep's rule for a relayer no longer in the node-wide list (read-locked): a
+        // refusal becomes a name, a hold is dropped. A reinstatement before this has left the list, and one after
+        // walks the admitted ring (see `admit`). The list is not touched when there are no marks, so an `admit` of an
+        // unmarked ring never waits for a take-back walk.
         let marks = quarantined.marks();
         if !marks.is_empty() {
             let set = self.silenced_relayers.read();
             admitted.merge_marks(
                 &marks,
-                |relayer, stance| matches!(stance, RelayerStance::Named { .. }) || set.contains(relayer),
+                |relayer, stance| match *stance {
+                    RelayerStance::Named { .. } => Some(*stance),
+                    _ if set.contains(relayer) => Some(*stance),
+                    RelayerStance::Refuse { since } => Some(RelayerStance::Named { since }),
+                    RelayerStance::Hold { .. } => None,
+                },
                 is_through,
             );
         }
@@ -1393,8 +1409,8 @@ impl MemorySurbStore {
         // cache holds; `move_discards_of_admitted_quarantine_pop` re-checks and moves it across. `admit` installs the
         // entry before this swap, so one of the two moves each unit, exactly once.
         admitted.add_unbooked_discards(quarantined.take_unbooked_discards());
-        let (outcome, replaced_shares) = admitted.push_counting(held, generation?);
-        self.record_ring_overflow(&outcome, replaced_shares);
+        let (outcome, replaced_shares, turned_away) = admitted.push_counting(held, generation?);
+        self.record_ring_overflow(&outcome, replaced_shares, turned_away);
         Some(outcome)
     }
 
@@ -1423,8 +1439,8 @@ impl MemorySurbStore {
     ) -> SurbInsertOutcome {
         let folded = self.fold_quarantine_into(pseudonym, admitted).unwrap_or_default();
 
-        let (outcome, replaced_shares) = admitted.push_counting(surbs, generation);
-        self.record_ring_overflow(&outcome, replaced_shares);
+        let (outcome, replaced_shares, turned_away) = admitted.push_counting(surbs, generation);
+        self.record_ring_overflow(&outcome, replaced_shares, turned_away);
         SurbInsertOutcome {
             retained: outcome.retained,
             evicted: outcome.evicted + folded.evicted,
@@ -1440,8 +1456,9 @@ impl MemorySurbStore {
     /// [`take_quarantine_ring`](Self::take_quarantine_ring) — see there for the batch a plain lookup
     /// would lose. The budget is booked inside the compute too: a promotion queued behind this push
     /// refunds what the ring holds as soon as the compute ends, and an increment landing after that
-    /// refund would count SURBs the quarantine no longer holds. The delta is taken against this
-    /// ring's own length, read in the same compute, so a push that evicted and re-inserted nets out.
+    /// refund would count SURBs the quarantine no longer holds. The change is what the push itself did under the
+    /// ring's lock (the batch less what it evicted and superseded), not a length delta that a pop or a purge
+    /// between two reads would skew.
     fn push_into_quarantine(
         &self,
         pseudonym: &HoprPseudonym,
@@ -1450,6 +1467,7 @@ impl MemorySurbStore {
     ) -> SurbInsertOutcome {
         let mut pushed = SurbInsertOutcome::default();
         let mut replaced_shares = 0;
+        let mut turned_away = DiscardedSurbs::default();
         self.quarantine_surbs.entry_by_ref(pseudonym).and_compute_with(
             |entry: Option<moka::Entry<HoprPseudonym, SurbRingBuffer<HoprSurb>>>| {
                 // The entry's value shares its buffer with the cache's, so a push through it lands in
@@ -1463,20 +1481,24 @@ impl MemorySurbStore {
                     }
                 };
 
-                let before = ring.len();
-                (pushed, replaced_shares) = ring.push_counting(surbs, generation);
-                match pushed.retained.checked_sub(before) {
+                let incoming = surbs.len();
+                (pushed, replaced_shares, turned_away) = ring.push_counting(surbs, generation);
+                // What the push did to the ring, from its own counts: each newcomer either grew the ring or added
+                // one to `evicted`; a newer generation's clear and an older generation's whole batch are in
+                // `superseded`.
+                let left = pushed.evicted + pushed.superseded;
+                match incoming.checked_sub(left) {
                     Some(grown) => {
                         self.quarantine_budget
                             .fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
                     }
-                    None => refund_quarantine_budget(&self.quarantine_budget, before - pushed.retained),
+                    None => refund_quarantine_budget(&self.quarantine_budget, left - incoming),
                 }
                 op
             },
         );
 
-        self.record_ring_overflow(&pushed, replaced_shares);
+        self.record_ring_overflow(&pushed, replaced_shares, turned_away);
         pushed
     }
 
@@ -1688,7 +1710,9 @@ impl MemorySurbStore {
     /// purged (refuse) or moved to its held set (hold), and the ring is marked. Otherwise the SURBs stay, and so does
     /// the ring's mark if it has one. A ring with no SURB through `relayer` is not touched.
     ///
-    /// Witnesses are `answering` without `relayer` and without relayers whose channel is invalidated.
+    /// Witnesses are `answering` without `relayer` and without relayers whose channel is invalidated, taken as of the
+    /// start of the pass: a witness whose channel closes during the walk still counts for the rings after it, as it
+    /// would for a close just after a ring's decision.
     ///
     /// A ring that `admit` folds into an admitted ring between the quarantine and the admitted pass can be missed (or
     /// marked after its marks were carried over); the next pass sets it right.
@@ -1968,9 +1992,7 @@ impl SurbStore for MemorySurbStore {
             // not touch it — a pop must not disturb the guard the deferred retire checks.
             self.admitted_surbs_per_pseudonym.get(&pseudonym)?.ring
         };
-        let held_before = surbs_for_pseudonym.len();
-
-        let pop = match matcher {
+        let (pop, removed) = match matcher {
             // SURBs whose return path no longer has a usable first edge are dropped on the way,
             // rather than handed out only to have the reply fail to be paid for. They are counted like evictions and
             // held for the caller to take (`take_discarded_surbs`): a pop that discards them all has no `FoundSurb`
@@ -1984,7 +2006,11 @@ impl SurbStore for MemorySurbStore {
                 if is_quarantine {
                     self.move_discards_of_admitted_quarantine_pop(&pseudonym, &surbs_for_pseudonym);
                 }
-                popped.map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining))
+                let removed = discarded.total() + usize::from(popped.is_some());
+                (
+                    popped.map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining)),
+                    removed,
+                )
             }
             // The following code intentionally only checks the oldest SURB of the tier that would be
             // consumed next (share-bearing SURBs first, share-less ones once none are left) and does
@@ -2001,20 +2027,19 @@ impl SurbStore for MemorySurbStore {
                 if is_quarantine {
                     self.move_discards_of_admitted_quarantine_pop(&pseudonym, &surbs_for_pseudonym);
                 }
-                popped.map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining)) // = likely 0
+                let removed = discarded.total() + usize::from(popped.is_some());
+                (
+                    popped.map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining)), // = likely 0
+                    removed,
+                )
             }
         };
 
         if is_quarantine {
-            // A pop is a removal as far as the quarantine budget is concerned, and `pop_next_valid_counting`
-            // discards rather than skips the SURBs failing the usability test, so the whole delta
-            // between the lengths before and after is unadmitted SURBs that left the store. The
-            // accounting must precede the `pop` short-circuit below: a lookup whose SURBs are all
-            // discarded empties the ring and yields `None`, and those SURBs left the store all the
-            // same — skipping the decrement there would pin the budget at its cap and refuse every
-            // later fresh SURB.
-            let dropped = held_before.saturating_sub(surbs_for_pseudonym.len());
-            refund_quarantine_budget(&self.quarantine_budget, dropped);
+            // Refund what this pop removed (its discards and the SURB it returns), not a length delta that
+            // a racing purge or insert would skew. It must precede the `pop?` below: a lookup that discards
+            // everything yields `None`, and those SURBs left the store all the same.
+            refund_quarantine_budget(&self.quarantine_budget, removed);
         }
 
         let (id, surb, remaining) = pop?;
@@ -2388,9 +2413,10 @@ fn is_through(surb: &HoprSurb, relayer: &HoprKeyIdent) -> bool {
     surb.first_relayer == *relayer && surb.additional_data_receiver.proof_of_relay_values().chain_length() != 1
 }
 
-/// Whether `surb`'s return path starts at one of `relayers` (a direct path never does, see [`is_through`]).
+/// Whether `surb`'s return path is a relayed one that starts at one of `relayers`: a direct path never does (see
+/// [`is_through`]), and a malformed chain length 0, which a pop refuses, does not vouch for a relayer either.
 fn is_through_any(surb: &HoprSurb, relayers: &HashSet<HoprKeyIdent>) -> bool {
-    relayers.contains(&surb.first_relayer) && surb.additional_data_receiver.proof_of_relay_values().chain_length() != 1
+    relayers.contains(&surb.first_relayer) && surb.additional_data_receiver.proof_of_relay_values().chain_length() > 1
 }
 
 /// What [`SurbRingBuffer::set_aside_scan`] found in a ring.
@@ -2427,8 +2453,10 @@ pub struct PoppedSurb<S> {
     pub id: HoprSurbId,
     /// The popped SURB.
     pub surb: S,
-    /// SURBs left in the two tiers after the pop, the ones a reply can use; SURBs kept aside for a held relayer are
-    /// not counted, as the distress and out-of-SURBs signals are about usable stock (the capacity counts them).
+    /// SURBs left in the two tiers after the pop: an upper bound on what a reply can use, since SURBs a later pop
+    /// discards (through a relayer the ring refuses or whose channel is invalidated) count until a pop reaches them.
+    /// SURBs kept aside for a held relayer are not counted, as the distress and out-of-SURBs signals are about usable
+    /// stock (the capacity counts them).
     pub remaining: usize,
 }
 
@@ -2656,8 +2684,9 @@ impl<S> GenerationalBuffer<S> {
         self.shares.len() + self.plain.len() + self.held_len()
     }
 
-    /// SURBs a pop can hand out before it falls back on the held ones: the two tiers. This is what `remaining` reports;
-    /// `len()` stays the capacity measure.
+    /// SURBs in the two tiers: an upper bound on what a pop can hand out before it falls back on the held ones, since
+    /// SURBs a later pop discards (through a relayer the ring refuses or whose channel is invalidated) count until a
+    /// pop reaches them. This is what `remaining` reports; `len()` stays the capacity measure.
     fn usable_len(&self) -> usize {
         self.shares.len() + self.plain.len()
     }
@@ -2902,6 +2931,9 @@ impl<S> SurbRingBuffer<S> {
     ///   share nothing can replace;
     /// - else, only shares are held and the newcomer carries one too, so the oldest share-bearing SURB is evicted.
     ///
+    /// A newcomer through a relayer the ring refuses is turned away at capacity too, rather than evicting a SURB the
+    /// ring can use; below capacity it enters and is discarded at its pop.
+    ///
     /// A refused newcomer counts as `evicted` all the same: it is a SURB the buffer had no room for. Under
     /// PIX an evicted share-bearing SURB is a lost SSA share, not merely a lost SURB — see
     /// [`SurbStoreConfig::rb_capacity`] — so those are counted on their own, as `evicted_shares`: the
@@ -2918,11 +2950,14 @@ impl<S> SurbRingBuffer<S> {
     ///
     /// Also returns how many share-carrying SURBs the generation rule took out of play: the shares a newer
     /// generation cleared, or those of an older-generation batch it refused.
+    ///
+    /// And, by class, what a full ring turned away for a relayer it refuses: part of `evicted`, booked as a set-aside
+    /// loss.
     fn push_counting<I: IntoIterator<Item = (HoprSurbId, S)>>(
         &self,
         surbs: I,
         generation: u8,
-    ) -> (SurbInsertOutcome, usize)
+    ) -> (SurbInsertOutcome, usize, DiscardedSurbs)
     where
         S: SurbShareInfo,
     {
@@ -2952,7 +2987,7 @@ impl<S> SurbRingBuffer<S> {
                     evicted_shares: 0,
                     superseded: refused,
                 };
-                return (outcome, shares);
+                return (outcome, shares, DiscardedSurbs::default());
             }
             None => inner.generation = Some(generation),
         }
@@ -2963,6 +2998,7 @@ impl<S> SurbRingBuffer<S> {
 
         let mut evicted = 0;
         let mut evicted_shares = 0;
+        let mut turned_away = DiscardedSurbs::default();
         for (id, surb) in surbs {
             let carries_share = surb.ssa_index().is_some();
 
@@ -2971,6 +3007,20 @@ impl<S> SurbRingBuffer<S> {
             // way or the newcomer is turned away; both are one SURB dropped for want of room.
             if inner.len() >= capacity {
                 evicted += 1;
+                // A SURB the ring refuses is turned away rather than evict one it can use.
+                if !inner.marks.is_empty()
+                    && surb
+                        .through_relayer()
+                        .is_some_and(|relayer| inner.marks.refuses(&relayer))
+                {
+                    if carries_share {
+                        evicted_shares += 1;
+                        turned_away.shares += 1;
+                    } else {
+                        turned_away.plain += 1;
+                    }
+                    continue;
+                }
                 match inner.make_room_for(carries_share) {
                     MadeRoom::EvictedPlain => {}
                     MadeRoom::EvictedShare => evicted_shares += 1,
@@ -2998,7 +3048,7 @@ impl<S> SurbRingBuffer<S> {
             evicted_shares,
             superseded,
         };
-        (outcome, replaced_shares)
+        (outcome, replaced_shares, turned_away)
     }
 
     /// [`push_counting`](Self::push_counting) without the share count, for tests.
@@ -3259,14 +3309,14 @@ impl<S> SurbRingBuffer<S> {
     fn merge_marks(
         &self,
         marks: &RingMarks,
-        keep: impl Fn(&HoprKeyIdent, &RelayerStance) -> bool,
+        map: impl Fn(&HoprKeyIdent, &RelayerStance) -> Option<RelayerStance>,
         through: impl Fn(&S, &HoprKeyIdent) -> bool,
     ) {
         if marks.is_empty() {
             return;
         }
         let mut inner = self.inner.lock();
-        inner.marks.union(marks, keep);
+        inner.marks.union(marks, map);
         let holding: Vec<HoprKeyIdent> = inner
             .marks
             .stances
@@ -4225,14 +4275,14 @@ mod tests {
         let rb = SurbRingBuffer::new(8);
         rb.push([share_surb(1)?, plain_surb(2)?, share_surb(3)?], 3);
 
-        let (outcome, replaced_shares) = rb.push_counting([plain_surb(4)?, share_surb(5)?, share_surb(6)?], 2);
+        let (outcome, replaced_shares, _) = rb.push_counting([plain_surb(4)?, share_surb(5)?, share_surb(6)?], 2);
         assert_eq!(
             (3, 2),
             (outcome.superseded, replaced_shares),
             "the late batch is refused"
         );
 
-        let (outcome, replaced_shares) = rb.push_counting([share_surb(7)?], 4);
+        let (outcome, replaced_shares, _) = rb.push_counting([share_surb(7)?], 4);
         assert_eq!(
             (3, 2),
             (outcome.superseded, replaced_shares),
@@ -7242,6 +7292,210 @@ mod tests {
         Ok(())
     }
 
+    /// At capacity, a SURB through a relayer the ring refuses is turned away instead of evicting a usable one.
+    #[test]
+    fn a_full_ring_turns_away_a_surb_it_refuses() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        for shares in [true, false] {
+            let surb = |n: u8, relayer| {
+                if shares {
+                    surb_share(relayer, u32::from(n))
+                } else {
+                    surb_via(relayer, TWO_HOP)
+                }
+            };
+            let ring = SurbRingBuffer::<HoprSurb>::new(2);
+            ring.push([([1u8; 8], surb(1, alive)?), ([2u8; 8], surb(2, alive)?)], 0);
+            ring.force_silence(&dead, |s| is_through(s, &dead));
+
+            let outcome = ring.push([([3u8; 8], surb(3, dead)?)], 0);
+            assert_eq!(1, outcome.evicted);
+            assert_eq!(usize::from(shares), outcome.evicted_shares);
+            assert_eq!(2, outcome.retained);
+            let ids: Vec<u8> = std::iter::from_fn(|| ring.pop_next_valid(|_, _| true))
+                .map(|popped| popped.id[0])
+                .collect();
+            assert_eq!(vec![1, 2], ids, "shares: {shares}");
+        }
+
+        // Control: a newcomer the ring does not refuse still evicts the oldest share-less SURB.
+        let ring = SurbRingBuffer::<HoprSurb>::new(2);
+        ring.push(
+            [
+                ([1u8; 8], surb_via(alive, TWO_HOP)?),
+                ([2u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+            0,
+        );
+        ring.force_silence(&dead, |s| is_through(s, &dead));
+        let outcome = ring.push([([3u8; 8], surb_via(alive, TWO_HOP)?)], 0);
+        assert_eq!((1, 0, 2), (outcome.evicted, outcome.evicted_shares, outcome.retained));
+        let ids: Vec<u8> = std::iter::from_fn(|| ring.pop_next_valid(|_, _| true))
+            .map(|popped| popped.id[0])
+            .collect();
+        assert_eq!(vec![2, 3], ids);
+        Ok(())
+    }
+
+    /// What a full ring turns away for a relayer it refuses is booked as a set-aside loss, once, and not as overflow.
+    #[test]
+    fn a_full_ring_books_the_surb_it_turns_away_as_silenced() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let p = HoprPseudonym::random();
+        store.admit(&p, 10);
+        assert_eq!(Some(16), store.admitted_ring_ceiling(&p));
+        store.insert_surbs(p, vec![([0u8; 8], surb_via(dead, TWO_HOP)?)]);
+        let fill = (1..16u8)
+            .map(|n| Ok(([n; 8], surb_via(alive, TWO_HOP)?)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        assert_eq!(0, store.insert_surbs(p, fill).evicted);
+        assert!(matches!(
+            store.set_aside_relayer(&dead, &answering_set(&[alive])),
+            SetAsideOutcome::SetAside { .. }
+        ));
+        assert_eq!(
+            0,
+            store
+                .insert_surbs(p, vec![([20u8; 8], surb_via(alive, TWO_HOP)?)])
+                .evicted
+        );
+
+        let purged = silenced_counts(&store, EvictedCache::RingPlain);
+        let outcome = store.insert_surbs(p, vec![([21u8; 8], surb_via(dead, TWO_HOP)?)]);
+        assert_eq!((1, 0, 16), (outcome.evicted, outcome.evicted_shares, outcome.retained));
+        assert_eq!(purged + 1, silenced_counts(&store, EvictedCache::RingPlain));
+        let counts = store.stats.state.lock().counts;
+        assert_eq!(
+            0,
+            counts[EvictedCache::RingPlain as usize].size + counts[EvictedCache::RingShare as usize].size,
+            "not overflow"
+        );
+        Ok(())
+    }
+
+    /// A SURB a pop refuses as malformed (chain length 0) does not vouch for a relayer.
+    #[test]
+    fn a_malformed_surb_does_not_corroborate() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let p = HoprPseudonym::random();
+        store.admit(&p, 100);
+        store.insert_surbs(
+            p,
+            vec![([1u8; 8], surb_via(dead, TWO_HOP)?), ([2u8; 8], surb_via(alive, 0)?)],
+        );
+        assert!(matches!(
+            store.set_aside_relayer(&dead, &answering_set(&[alive])),
+            SetAsideOutcome::Uncorroborated { stock_rings: 1 }
+        ));
+        assert_eq!(Some((0, 2)), store.tier_lens(&p));
+        assert!(marked_relayers_of(&store, &p).is_empty());
+        Ok(())
+    }
+
+    /// A quarantine pop refunds the SURBs it removed (discards and the one it returns), and an exact-ID miss none.
+    #[test]
+    fn a_quarantine_pop_refunds_what_it_removed() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let p = HoprPseudonym::random();
+        store.insert_surbs(
+            p,
+            vec![
+                ([1u8; 8], surb_via(dead, TWO_HOP)?),
+                ([2u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        assert!(matches!(
+            store.set_aside_relayer(&dead, &answering_set(&[alive])),
+            SetAsideOutcome::SetAside { .. }
+        ));
+        assert_eq!(1, store.quarantine_budget.load(Ordering::Relaxed));
+
+        store.insert_surbs(
+            p,
+            vec![
+                ([3u8; 8], surb_via(dead, TWO_HOP)?),
+                ([4u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        assert_eq!(3, store.quarantine_budget.load(Ordering::Relaxed));
+
+        assert_eq!(
+            Some(2),
+            store
+                .find_surb(SurbMatcher::Pseudonym(p))
+                .map(|f| f.sender_id.surb_id()[0])
+        );
+        assert_eq!(2, store.quarantine_budget.load(Ordering::Relaxed));
+        assert_eq!(
+            Some(4),
+            store
+                .find_surb(SurbMatcher::Pseudonym(p))
+                .map(|f| f.sender_id.surb_id()[0])
+        );
+        assert_eq!(
+            0,
+            store.quarantine_budget.load(Ordering::Relaxed),
+            "the discard is refunded too"
+        );
+
+        store.insert_surbs(p, vec![([5u8; 8], surb_via(alive, TWO_HOP)?)]);
+        assert!(store.find_surb(exact(p, 9)).is_none());
+        assert_eq!(
+            1,
+            store.quarantine_budget.load(Ordering::Relaxed),
+            "a miss refunds nothing"
+        );
+        Ok(())
+    }
+
+    /// Purges and inserts racing quarantine pops never leave the budget below what the ring holds.
+    #[test]
+    fn a_purge_racing_quarantine_pops_keeps_the_budget_exact() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        for _ in 0..200 {
+            let store = MemorySurbStore::new(SurbStoreConfig {
+                quarantine_rb_capacity: 1000,
+                ..Default::default()
+            });
+            let p = HoprPseudonym::random();
+            store.insert_surbs(
+                p,
+                (0..400usize)
+                    .map(|n| {
+                        Ok((
+                            [(n % 250) as u8 + 1; 8],
+                            surb_via(if n % 2 == 0 { dead } else { alive }, TWO_HOP)?,
+                        ))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            );
+            let later = (0..50u8)
+                .map(|n| Ok(([n.wrapping_add(7); 8], surb_via(alive, TWO_HOP)?)))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        let _ = store.find_surb(SurbMatcher::Pseudonym(p));
+                    }
+                });
+                scope.spawn(|| store.set_aside_relayer(&dead, &answering_set(&[alive])));
+                scope.spawn(|| {
+                    for surb in later {
+                        store.insert_surbs(p, vec![surb]);
+                    }
+                });
+            });
+            let held = store.quarantine_surbs.get(&p).map_or(0, |ring| ring.len());
+            assert_eq!(held, store.quarantine_budget.load(Ordering::Relaxed));
+        }
+        Ok(())
+    }
+
     /// What the Session books from a purge is what leaves the store: with the level kept as the manager keeps it
     /// (`produced - consumed - evicted`), it equals what the store holds.
     #[test]
@@ -7730,7 +7984,7 @@ mod tests {
         };
 
         // The fold reads the marks (none), a pass marks and purges the quarantine ring, the fold takes what is left.
-        target.merge_marks(&quarantine.marks(), |_, _| true, is_through);
+        target.merge_marks(&quarantine.marks(), |_, stance| Some(*stance), is_through);
         let RingScan::Purged(first) = scan(&quarantine) else {
             anyhow::bail!("the quarantine ring is corroborated");
         };
@@ -8368,7 +8622,7 @@ mod tests {
 
     /// A promotion races a reinstatement: the promotion has taken the quarantine ring out of its cache, the
     /// reinstatement walks the rings and misses it. The reinstatement left the node-wide list first, so the
-    /// promotion merges no mark for the relayer and pushes the held SURBs it carries into the tiers.
+    /// promotion merges no hold for the relayer and pushes the held SURBs it carries into the tiers.
     #[test]
     fn a_reinstatement_between_the_take_and_the_merge_of_a_promotion_leaves_no_mark() -> anyhow::Result<()> {
         let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
@@ -8412,6 +8666,37 @@ mod tests {
             "the held SURB went back into the tiers"
         );
         assert_eq!(Some((0, 0)), store.held_lens(&q));
+        Ok(())
+    }
+
+    /// The same race with a refusal: the merge keeps the name of the purged relayer, as the sweep would, and refuses
+    /// nothing.
+    #[test]
+    fn a_reinstatement_between_the_take_and_the_merge_of_a_promotion_keeps_naming_a_purged_relayer()
+    -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let q = HoprPseudonym::random();
+        store.insert_surbs(
+            q,
+            vec![
+                ([11u8; 8], surb_via(dead, TWO_HOP)?),
+                ([13u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        let t0 = Instant::now();
+        pass(&store, dead, &[alive], t0, SetAsideStance::Refuse);
+        let admitted = AdmittedRing::new(SurbRingBuffer::new(100), 1);
+        store.admitted_surbs_per_pseudonym.insert(q, admitted.clone());
+        let taken = store.take_quarantine_ring(&q).context("the quarantine ring")?;
+        store.unsilence_relayer(&dead);
+        store.fold_taken_into(taken, &admitted.ring);
+
+        assert_eq!(vec![(dead, t0)], marked_relayers_of(&store, &q));
+        store.insert_surbs(q, vec![([15u8; 8], surb_via(dead, TWO_HOP)?)]);
+        assert_eq!(vec![13, 15], pop_ids(&store, q), "the name refuses nothing");
+        store.sweep_stale_marks(t0 + NAMED_FOR + Duration::from_secs(1));
+        assert!(marked_relayers_of(&store, &q).is_empty());
         Ok(())
     }
 
@@ -8462,7 +8747,7 @@ mod tests {
         assert_eq!(Some((0, 0)), store.held_lens(&p));
         assert_eq!(Some((2, 2)), store.tier_lens(&p));
 
-        // A name outlives the set-aside for two minutes only.
+        // A name lasts two minutes from the mark.
         pass(&store, dead, &[alive], t0, SetAsideStance::Refuse);
         store.unsilence_relayer(&dead);
         assert_eq!(vec![(dead, t0)], marked_relayers_of(&store, &p));

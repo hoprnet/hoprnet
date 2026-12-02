@@ -472,8 +472,8 @@ pub struct ReturnRelayerSilenceConfig {
     #[default(true)]
     pub enabled: bool,
 
-    /// How often the totals are sampled and judged: the resolution of every reported duration and the delay of a
-    /// verdict beyond `silence_after`. Between 10 ms and 5 s, not above `silence_after`, at least a thousandth of
+    /// How often the totals are sampled and judged: the resolution of every reported duration and of a verdict,
+    /// which comes at a tick. Between 10 ms and 5 s, not above `silence_after`, at least a thousandth of
     /// `ack_grace`. Defaults to 250 ms.
     #[default(default_return_relayer_silence_tick())]
     #[validate(custom(function = "validate_return_relayer_silence_tick"))]
@@ -485,10 +485,13 @@ pub struct ReturnRelayerSilenceConfig {
 
     /// How long, from its first unanswered packet, a peer must go without any acknowledgment while others are
     /// acknowledging (the corroborated time of its loaded gap, as for the judge's `GapCrossed` at this length). It is
-    /// a threshold, not a deadline: a verdict also needs the gap loaded (see `min_unacked`), so it comes at
-    /// `silence_after` when `silence_after / 2` plus `ack_grace` is at most `silence_after` (the defaults), later
-    /// otherwise, and never while the peer is sent nothing or no other peer answers. It must outlast ack buffering,
-    /// the mixer delay and a cold burst's lag (hoprnet#8484). Between 100 ms and 60 s. Defaults to 2 s.
+    /// a threshold, not a deadline: a verdict also needs the gap loaded (see `min_unacked`). With steady traffic and
+    /// another peer answering throughout, the earliest verdict is the larger of `silence_after` and
+    /// `silence_after / 2 + ack_grace` after the tick at which the gap arms (`silence_after` at the defaults). A pause
+    /// in sending that runs past the middle of the gap puts it no earlier than `ack_grace` after the next send (a send
+    /// 3 s into the gap: 3.5 s at the defaults). Sparse corroboration delays it too, and there is none while the peer
+    /// is sent nothing or no other peer answers. It must outlast ack buffering, the mixer delay and a cold burst's lag
+    /// (hoprnet#8484). Between 100 ms and 60 s. Defaults to 2 s.
     #[default(default_return_relayer_silence_after())]
     #[validate(custom(function = "validate_return_relayer_silence_after"))]
     #[cfg_attr(
@@ -523,13 +526,15 @@ pub struct ReturnRelayerSilenceConfig {
     #[cfg_attr(feature = "serde", serde(default = "default_return_relayer_set_aside"))]
     pub set_aside: bool,
 
-    /// How long after a relayer is set aside the first probe ping is queued to it.
+    /// The first wait before a probe ping to a set-aside relayer that is not held: with the hold off (`hold` zero)
+    /// or for one purged at once (see `cooldown`). A held relayer is probed every second from its set-aside, and
+    /// after the give-up the waits double from this value, so the first is twice it.
     ///
     /// A set-aside relayer gets no SURB traffic, so it is pinged (a zero-hop packet that spends no SURB); its
     /// acknowledgments are what the judge counts, and reinstate the relayer once they make it a witness again (see
     /// `hold`). While the relayer is held, and for `2 * silence_after` plus a second after an answer of it, probes go
     /// out every second (not for one purged at once: see `cooldown`); otherwise every probe doubles the wait up to
-    /// `probe_backoff_max`. A ping that could not be sent is retried at the next tick. Between 100 ms and 10 min.
+    /// `probe_backoff_max`. A ping that could not be queued is retried at the next tick. Between 100 ms and 10 min.
     /// Only with `set_aside` on. Defaults to 2 s.
     #[default(default_return_relayer_probe_backoff_initial())]
     #[validate(custom(function = "validate_return_relayer_probe_or_cooldown"))]

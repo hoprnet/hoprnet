@@ -72,8 +72,9 @@
 //! # Memory
 //!
 //! Per peer: the samples of the last G and the newest older one, and a few scalars (the two instants of the witness
-//! rule among them; a dropped peer's is kept in a map bounded with its dropped totals). A peer whose totals stay
-//! unchanged for [`idle_retention`] is dropped, verdict and all ([`LapseReason::IdleDrop`]), unless it is retained
+//! rule among them; a dropped peer's unanswered stretch, and its end of a silence while that still counts, are kept
+//! in a map bounded with its dropped totals). A peer whose totals stay unchanged for [`idle_retention`] is dropped,
+//! verdict and all ([`LapseReason::IdleDrop`]), unless it is retained
 //! ([`AckSilenceJudge::retain_peers`]); its last totals are kept so unchanged totals do not bring it back.
 
 use std::{
@@ -404,11 +405,13 @@ pub struct AckSilenceJudge {
     heard_anybody: bool,
     /// The first blind tick of the current blind stretch.
     blind_since: Option<Instant>,
+    /// Whether the tick last observed was blind, late ticks included.
+    blind: bool,
     /// Peers that are not dropped as idle (see [`retain_peers`](Self::retain_peers)).
     retained: HashSet<OffchainPublicKey>,
-    /// `unacked_since` of peers whose state was dropped or forgotten with packets waiting, for the state they get
-    /// when they are tracked again. Bounded with `dropped`, whose peers it is a subset of.
-    carried: HashMap<OffchainPublicKey, Instant>,
+    /// `unacked_since` and `out_of_silence` of peers whose state was dropped or forgotten, for the state they get when
+    /// they are tracked again. Bounded with `dropped`, whose peers it is a subset of.
+    carried: HashMap<OffchainPublicKey, (Option<Instant>, Option<Instant>)>,
 }
 
 impl AckSilenceJudge {
@@ -423,6 +426,7 @@ impl AckSilenceJudge {
             last_tick: None,
             heard_anybody: false,
             blind_since: None,
+            blind: false,
             retained: HashSet::new(),
             carried: HashMap::new(),
         }
@@ -434,7 +438,8 @@ impl AckSilenceJudge {
         self.retained = peers.into_iter().collect();
     }
 
-    /// Forgets the peer, verdict included, without an event; it is tracked afresh when its totals change.
+    /// Forgets the peer, verdict included, without an event; it is tracked afresh when its totals change. What the
+    /// witness rule needs is carried over (see `carry`).
     pub fn forget(&mut self, peer: &OffchainPublicKey) {
         if let Some(state) = self.peers.remove(peer) {
             self.dropped.insert(*peer, state.last_totals);
@@ -442,10 +447,17 @@ impl AckSilenceJudge {
         }
     }
 
-    /// Remembers how long packets have been waiting at a peer whose state goes: the silence it is in goes on.
+    /// Remembers how long packets have been waiting at a peer whose state goes, and when an answer last ended a
+    /// silence while that still counts (less than `2 * silence_after` before the last tick): the silence it is in, or
+    /// has just left, goes on.
     fn carry(&mut self, peer: &OffchainPublicKey, state: &PeerState) {
-        if let Some(since) = state.unacked_since {
-            self.carried.insert(*peer, since);
+        let quiet = self.cfg.silence_after.saturating_mul(2);
+        let now = self.last_tick;
+        let out_of_silence = state
+            .out_of_silence
+            .filter(|at| now.is_some_and(|now| now.saturating_duration_since(*at) < quiet));
+        if state.unacked_since.is_some() || out_of_silence.is_some() {
+            self.carried.insert(*peer, (state.unacked_since, out_of_silence));
         }
     }
 
@@ -469,9 +481,10 @@ impl AckSilenceJudge {
     /// before it (the notion of corroboration in the module doc). Empty before the first tick and at a blind tick.
     pub fn fresh_peers(&self) -> impl Iterator<Item = &OffchainPublicKey> {
         let (now, window) = (self.last_tick, self.fresh_window());
+        let blind = self.blind;
         self.peers
             .iter()
-            .filter(move |(_, state)| now.is_some_and(|now| state.is_fresh(now, window)))
+            .filter(move |(_, state)| !blind && now.is_some_and(|now| state.is_fresh(now, window)))
             .map(|(peer, _)| peer)
     }
 
@@ -536,9 +549,13 @@ impl AckSilenceJudge {
                 Entry::Vacant(slot) => {
                     // Not a peer that never had traffic, nor one whose unchanged totals the counters keep reporting.
                     if (sent > 0 || acked > 0) && self.dropped.get(&peer) != Some(&(sent, acked)) {
-                        self.dropped.remove(&peer);
                         let mut state = PeerState::new(now, sent, acked);
-                        state.unacked_since = self.carried.remove(&peer);
+                        // Compared with the totals it was dropped with, as `ingest` does against its last ones.
+                        let (was_sent, was_acked) = self.dropped.remove(&peer).unwrap_or((0, 0));
+                        let (unacked_since, out_of_silence) = self.carried.remove(&peer).unwrap_or_default();
+                        state.out_of_silence = out_of_silence;
+                        state.unacked_since =
+                            unacked_since.or_else(|| (sent > was_sent && acked <= was_acked).then_some(now));
                         slot.insert(state);
                     }
                 }
@@ -586,7 +603,7 @@ impl AckSilenceJudge {
                 }
                 state.restart_gap(now, true);
             }
-            self.check_blindness(now, &mut events);
+            self.blind = self.check_blindness(now, &mut events);
             return events;
         }
 
@@ -617,7 +634,8 @@ impl AckSilenceJudge {
             state.restart_gap(now, false);
         }
 
-        if self.check_blindness(now, &mut events) {
+        self.blind = self.check_blindness(now, &mut events);
+        if self.blind {
             return events;
         }
 
@@ -1268,6 +1286,116 @@ mod tests {
             silent_verdicts(&events).as_slice(),
             [(_, AckSilenceEvent::BecameSilent { sent_in_gap: 70, .. })]
         ));
+    }
+
+    #[test]
+    fn a_blind_tick_has_no_fresh_peers_and_no_witnesses_whatever_the_fresh_window() {
+        // The fresh window (1.75 s + half of the 1 s tick) reaches `silence_after`, so an answer 2 s old is fresh but
+        // blind.
+        let cfg = ReturnRelayerSilenceConfig {
+            tick: Duration::from_secs(1),
+            ack_grace: Duration::from_millis(1750),
+            silence_after: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let mut sim = Sim::with_config(2, cfg);
+        sim.run(ms(1000), &[10, 10], &[true, true]);
+        assert_eq!(2, sim.judge.fresh_peers().count());
+        let events = sim.run(ms(3000), &[10, 10], &[false, false]);
+        assert!(
+            events
+                .iter()
+                .any(|(at, e)| *at == ms(3000) && matches!(e, AckSilenceEvent::WentBlind))
+        );
+        assert_eq!(0, sim.judge.fresh_peers().count());
+        assert_eq!(0, sim.judge.witnesses().count());
+    }
+
+    #[test]
+    fn a_late_tick_that_ends_a_blind_stretch_has_fresh_peers() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[10, 10], &[true, true]);
+        sim.run(ms(3500), &[10, 10], &[false, false]);
+        assert_eq!(0, sim.judge.fresh_peers().count(), "blind");
+        // One second after the last tick: late, and peer 0 answers.
+        sim.peers[0].2 += 10;
+        let events = sim.judge.observe(sim.start + ms(4500), sim.peers.clone());
+        assert!(events.iter().any(|e| matches!(e, AckSilenceEvent::TickLate { .. })));
+        assert!(sim.judge.fresh_peers().any(|p| *p == a));
+    }
+
+    #[test]
+    fn a_late_blind_tick_has_no_fresh_peers_whatever_the_fresh_window() {
+        let cfg = ReturnRelayerSilenceConfig {
+            tick: ms(100),
+            ack_grace: Duration::from_secs(1),
+            silence_after: ms(1040),
+            ..Default::default()
+        };
+        let mut sim = Sim::with_config(2, cfg);
+        sim.run(ms(1000), &[10, 10], &[true, true]);
+        // A single late tick, 1.04 s later: nobody was heard within `silence_after`, but both answers are within
+        // the 1.05 s fresh window.
+        let events = sim.judge.observe(sim.start + ms(2040), sim.peers.clone());
+        assert!(events.iter().any(|e| matches!(e, AckSilenceEvent::TickLate { .. })));
+        assert!(events.iter().any(|e| matches!(e, AckSilenceEvent::WentBlind)));
+        assert_eq!(0, sim.judge.fresh_peers().count());
+    }
+
+    #[test]
+    fn a_peer_first_seen_with_its_packets_unanswered_is_no_witness_for_two_silence_afters_after_a_late_answer() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[0, 10], &[false, true]);
+        // First sent to at 1.25 s, nothing more after it; its first answer comes at 3.75 s.
+        sim.run(ms(1250), &[20, 10], &[false, true]);
+        sim.run(ms(3500), &[0, 10], &[false, true]);
+        sim.run(ms(3750), &[0, 10], &[true, true]);
+        assert!(sim.judge.fresh_peers().any(|p| *p == a));
+        assert!(!sim.judge.witnesses().any(|p| *p == a));
+        sim.run(ms(7500), &[0, 10], &[true, true]);
+        assert!(!sim.judge.witnesses().any(|p| *p == a));
+        sim.run(ms(7750), &[0, 10], &[true, true]);
+        assert!(sim.judge.witnesses().any(|p| *p == a));
+
+        // Control: answered at once, it is no silence.
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[0, 10], &[false, true]);
+        sim.run(ms(1250), &[20, 10], &[false, true]);
+        sim.run(ms(1500), &[0, 10], &[true, true]);
+        assert!(sim.judge.witnesses().any(|p| *p == a));
+    }
+
+    #[test]
+    fn a_peer_tracked_again_after_an_idle_drop_is_judged_against_the_totals_it_was_dropped_with() {
+        // Unanswered packets after the drop start the stretch; with the baseline at zero they would not.
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[10, 10], &[true, true]);
+        sim.run(ms(62_000), &[0, 10], &[false, true]);
+        assert_eq!(1, sim.judge.tracked_peers(), "peer 0 was dropped as idle");
+        sim.run(ms(62_250), &[20, 10], &[false, true]);
+        sim.run(ms(64_500), &[0, 10], &[false, true]);
+        sim.run(ms(64_750), &[0, 10], &[true, true]);
+        assert!(sim.judge.fresh_peers().any(|p| *p == a));
+        assert!(!sim.judge.witnesses().any(|p| *p == a));
+    }
+
+    #[test]
+    fn a_peer_tracked_again_with_sent_and_acked_both_up_starts_no_stretch() {
+        // It has old losses (sent above acked), but this answer came with the new packets.
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(250), &[10, 10], &[false, true]);
+        sim.run(ms(1000), &[10, 10], &[true, true]);
+        sim.run(ms(62_000), &[0, 10], &[false, true]);
+        assert_eq!(1, sim.judge.tracked_peers(), "peer 0 was dropped as idle");
+        sim.run(ms(62_250), &[20, 10], &[true, true]);
+        sim.run(ms(64_500), &[0, 10], &[false, true]);
+        sim.run(ms(64_750), &[0, 10], &[true, true]);
+        assert!(sim.judge.witnesses().any(|p| *p == a));
     }
 
     #[test]
@@ -2032,6 +2160,35 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn a_forgotten_peer_that_just_left_a_silence_is_no_witness_when_tracked_again() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(2750), &[10, 10], &[false, true]);
+        sim.run(ms(3000), &[0, 10], &[true, true]);
+        assert!(!sim.judge.witnesses().any(|p| *p == a));
+        sim.judge.forget(&a);
+        sim.run(ms(3500), &[0, 10], &[true, true]);
+        assert!(sim.judge.fresh_peers().any(|p| *p == a));
+        assert!(
+            !sim.judge.witnesses().any(|p| *p == a),
+            "twice `silence_after` after its answer"
+        );
+        sim.run(ms(7000), &[0, 10], &[true, true]);
+        assert!(sim.judge.witnesses().any(|p| *p == a));
+    }
+
+    #[test]
+    fn a_peer_dropped_as_idle_carries_no_end_of_silence() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(2750), &[10, 10], &[false, true]);
+        sim.run(ms(3000), &[0, 10], &[true, true]);
+        sim.run(ms(70_000), &[0, 10], &[false, true]);
+        assert_eq!(1, sim.judge.tracked_peers(), "peer 0 was dropped as idle");
+        assert!(!sim.judge.carried.contains_key(&a));
     }
 
     #[test]

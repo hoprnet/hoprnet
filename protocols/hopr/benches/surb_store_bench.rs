@@ -114,30 +114,23 @@ fn purge_bench(c: &mut Criterion) {
             continue;
         }
         let t = Templates::new(k);
-        // Report the purged count once, outside the timing.
-        {
-            let (store, _) = build_store(sessions, n, k, &t);
-            let answering = HashSet::from([HoprKeyIdent::from(2u32)]);
-            let SetAsideOutcome::SetAside { purged, .. } =
-                store.set_aside_relayer(&HoprKeyIdent::from(1u32), &answering)
-            else {
-                panic!("fixture: the rings are corroborated");
-            };
-            let purged: usize = purged.iter().map(|(_, d)| d.shares + d.plain).sum();
-            eprintln!("{label}: purged {purged} of {total} SURBs");
-        }
         group.sample_size(samples);
         // `set_aside_relayer`, one pass: corroborated (relayer 2 answers, so the SURBs of relayer 1 are purged) and
         // uncorroborated (nobody who holds SURBs answers: every ring is scanned, nothing is removed or marked).
+        // The store is built on the first run of the closure, so a filtered run of other benchmarks builds none.
         {
-            let (store, _) = build_store(sessions, n, k, &t);
+            let mut fixture = None;
             let none = HashSet::from([HoprKeyIdent::from(9_999u32)]);
             let relayer = HoprKeyIdent::from(1u32);
-            let outcome = store.set_aside_relayer(&relayer, &none);
-            assert_eq!(SetAsideOutcome::Uncorroborated { stock_rings: sessions }, outcome);
-            assert_eq!(0, store.silenced_relayer_count());
-            // Nothing is marked, so a second pass finds the same.
             group.bench_function(format!("{label}/set_aside_uncorroborated"), |b| {
+                let (store, _) = fixture.get_or_insert_with(|| {
+                    let (store, pseudonyms) = build_store(sessions, n, k, &t);
+                    let outcome = store.set_aside_relayer(&relayer, &none);
+                    assert_eq!(SetAsideOutcome::Uncorroborated { stock_rings: sessions }, outcome);
+                    assert_eq!(0, store.silenced_relayer_count());
+                    (store, pseudonyms)
+                });
+                // Nothing is marked, so every pass finds the same.
                 b.iter(|| store.set_aside_relayer(&relayer, &none))
             });
         }
@@ -182,12 +175,21 @@ fn purge_bench(c: &mut Criterion) {
                 BatchSize::PerIteration,
             )
         });
+        // The purged count is reported once, from the first run.
+        let mut reported = false;
         group.bench_function(format!("{label}/set_aside_corroborated"), |b| {
             b.iter_batched(
                 || build_store(sessions, n, k, &t),
                 |(store, pseudonyms)| {
                     let answering = HashSet::from([HoprKeyIdent::from(2u32)]);
                     let outcome = store.set_aside_relayer(&HoprKeyIdent::from(1u32), &answering);
+                    if !std::mem::replace(&mut reported, true) {
+                        let SetAsideOutcome::SetAside { purged, .. } = &outcome else {
+                            panic!("fixture: the rings are corroborated");
+                        };
+                        let purged: usize = purged.iter().map(|(_, d)| d.shares + d.plain).sum();
+                        eprintln!("{label}: purged {purged} of {total} SURBs");
+                    }
                     (outcome, store, pseudonyms)
                 },
                 BatchSize::PerIteration,
@@ -238,7 +240,8 @@ fn mark_ring(
 /// Time of `POPS` successful pops from the single ring of `store`.
 fn pop_bench_case(c: &mut Criterion, name: &str, silence_other: bool, lazy: bool, hold: bool) {
     let (n, k) = (20_000usize, 3usize);
-    let t = Templates::new(k);
+    // One relayer more than the fill uses: `pop_other_silenced` marks it, so none of what is popped is refused.
+    let t = Templates::new(k + 1);
     let mut group = c.benchmark_group(name);
     group.sample_size(30);
     group.throughput(criterion::Throughput::Elements(POPS as u64));
@@ -249,9 +252,9 @@ fn pop_bench_case(c: &mut Criterion, name: &str, silence_other: bool, lazy: bool
                 let store = MemorySurbStore::new(SurbStoreConfig::default());
                 let pseudonym = HoprPseudonym::random();
                 if silence_other {
-                    // A relayer that is set aside in the ring but whose SURBs no longer come up much: the pop pays the
-                    // lookup of the ring's marks for every SURB, the ones through relayer 1 are not refused.
-                    mark_ring(&store, pseudonym, n, 3, 2, &t, hold);
+                    // A relayer that is set aside in the ring but has no SURB in the fill (the held case needs one for
+                    // its held set): the pop pays the lookup of the ring's marks for every SURB, none is refused.
+                    mark_ring(&store, pseudonym, n, if hold { 3 } else { k + 1 }, 2, &t, hold);
                 }
                 if lazy {
                     // Marked while the ring holds only a few SURBs: everything inserted below through relayer 1 is
@@ -266,6 +269,13 @@ fn pop_bench_case(c: &mut Criterion, name: &str, silence_other: bool, lazy: bool
                     assert!(found.is_some(), "ring ran dry");
                 }
                 total += start.elapsed();
+                if silence_other && !hold {
+                    assert_eq!(
+                        0,
+                        store.take_discarded_surbs(&pseudonym).total(),
+                        "the pops refused SURBs"
+                    );
+                }
             }
             total
         })

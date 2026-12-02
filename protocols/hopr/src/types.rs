@@ -234,11 +234,13 @@ pub struct SurbInsertOutcome {
     pub retained: usize,
     /// Number of SURBs that left, or never entered, the buffer to make room during this insert:
     /// share-less ones first, oldest first, and the oldest share-bearing one only once none remain. A
-    /// share-less SURB turned away because the buffer held nothing but shares counts as well.
+    /// share-less SURB turned away because the buffer held nothing but shares counts as well, and so does a SURB
+    /// through a relayer the ring refuses, turned away by a full ring.
     pub evicted: usize,
     /// Of [`evicted`](Self::evicted), how many carried a PIX share: the exact number of shares this
     /// insert lost to overflow, each of them for good. It is zero for as long as the buffer still has
-    /// share-less SURBs to give up, and for every refused share-less newcomer.
+    /// share-less SURBs to give up (a share-bearing SURB a full ring turns away for its relayer excepted), and for
+    /// every refused share-less newcomer.
     ///
     /// `evicted - evicted_shares` is the number of share-less SURBs dropped or refused, which cost a
     /// return path and nothing more.
@@ -284,7 +286,8 @@ pub enum SetAsideOutcome {
         /// How many rings (admitted and quarantine) hold SURBs through the relayer; zero if it has none at all.
         stock_rings: usize,
     },
-    /// At least one ring is marked for the relayer (held or refused), so that it does not spend its SURBs.
+    /// At least one ring is marked for the relayer: it keeps the relayer's SURBs aside and spends them only when it
+    /// has nothing else (held), or has dropped them and refuses new ones (refused).
     SetAside {
         /// What the pass removed, per pseudonym, for the caller to book: the SURBs through the relayer in corroborated
         /// rings, held ones included. Empty for a hold pass, except for rings that refused the relayer already.
@@ -304,7 +307,8 @@ pub enum SetAsideOutcome {
 /// What a pass of the store does with the SURBs of a relayer in a ring that is corroborated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetAsideStance {
-    /// Keep them aside in the ring, unused and unbooked, until the relayer is taken back or given up.
+    /// Keep them aside in the ring, unbooked, and spend them only when its tiers are empty, until the relayer is
+    /// taken back or given up.
     Hold,
     /// Drop them (they are returned for booking), and refuse the ones that arrive later.
     Refuse,

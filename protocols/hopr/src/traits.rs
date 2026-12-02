@@ -44,7 +44,8 @@ pub trait SurbStore {
     /// ones, along with how many had to be dropped to make room. The eviction count must not be
     /// discarded lightly: it is the only evidence that the sender is over-producing. Evictions fall on
     /// share-less SURBs first, so an evicted SURB takes an undelivered PIX share with it only once the
-    /// buffer holds nothing but share-bearing ones; [`SurbInsertOutcome::evicted_shares`] is the exact
+    /// buffer holds nothing but share-bearing ones (or when a full ring turns away a share-bearing SURB through a
+    /// relayer it refuses); [`SurbInsertOutcome::evicted_shares`] is the exact
     /// number of shares lost that way. SURBs that a change of SURB generation took out of play (the
     /// stock a newer generation cleared, or an older-generation batch that was refused) are not
     /// evictions; they are reported apart, as [`SurbInsertOutcome::superseded`].
@@ -55,8 +56,10 @@ pub trait SurbStore {
     /// way.
     ///
     /// For observability only (it feeds a trace line), so it may take a lock and need not be cheap.
-    /// The two numbers add up to [`SurbInsertOutcome::retained`] as of the last insert, unless a pop
-    /// or another insert got in between.
+    /// With the SURBs a store keeps aside for a set-aside relayer (see
+    /// [`hold_relayer_aside`](Self::hold_relayer_aside)), which are in neither number, they add up to
+    /// [`SurbInsertOutcome::retained`] as of the last insert, unless a pop, another insert, an admission, a
+    /// set-aside pass, a take-back or the sweep of stale marks got in between.
     ///
     /// Defaults to `None`, for stores that keep no such tiers.
     fn tier_lens(&self, _pseudonym: &HoprPseudonym) -> Option<(usize, usize)> {
@@ -115,7 +118,7 @@ pub trait SurbStore {
     ///   the tally of [`take_discarded_surbs`](Self::take_discarded_surbs): the caller books them against the Sessions
     ///   of those pseudonyms, once. The SURBs a hold kept aside for `relayer` in the ring are dropped and counted with
     ///   them. The ring is *marked*: SURBs through `relayer` that arrive later are refused at its pops, and booked
-    ///   through that tally;
+    ///   through that tally (a full ring turns such an arrival away at once instead, counted as evicted);
     /// * not corroborated: the SURBs stay. A marked ring keeps its mark, an unmarked ring stays unmarked and uses them
     ///   (a relayer that is not corroborated is not refused, not even for a moment).
     ///
@@ -159,9 +162,9 @@ pub trait SurbStore {
     /// SURBs); they are returned (nothing was ever booked for them). Every returned SURB older than what is left at
     /// the head of the ring comes up first, a run as long as what the tiers spent during the hold, so the caller
     /// takes the relayer back only when it answers promptly again. A ring that had refused the relayer (a purge
-    /// happened there) keeps *naming* it with the mark's instant, as a stance that refuses nothing, for two
-    /// minutes: the Entry reads an end of the notices before their window is over as "the kept SURBs are back in
-    /// service", which must not happen after a purge.
+    /// happened there) keeps *naming* it with the mark's instant, as a stance that refuses nothing, until two
+    /// minutes after the mark (the Entry's notice window starts there too): the Entry reads an end of the notices
+    /// before their window is over as "the kept SURBs are back in service", which must not happen after a purge.
     ///
     /// Does not touch [`invalidate_relayer`](Self::invalidate_relayer): a relayer whose channel is closed stays
     /// unusable. Defaults to a no-op.
@@ -171,7 +174,7 @@ pub trait SurbStore {
 
     /// Clears the marks of relayers that are no longer set aside (a race between a promotion and a reinstatement can
     /// leave one): a hold returns its SURBs to the tiers and goes, a refusal becomes a naming-only stance; the naming
-    /// of relayers reinstated more than two minutes ago is forgotten. Meant to run at least every refresh interval.
+    /// of relayers marked more than two minutes ago is forgotten. Meant to run at least every refresh interval.
     /// Returns what it put back. Defaults to nothing.
     fn clear_stale_marks(&self) -> Vec<ReturnedSurbs> {
         Vec::new()
@@ -179,9 +182,9 @@ pub trait SurbStore {
 
     /// The relayers `pseudonym`'s ring is marked for, each with the instant of the pass that marked it (see
     /// [`SetAsideRelayer`]), oldest first: the relayers set aside that cost this pseudonym SURBs (held or purged), in
-    /// their current set-aside, and, for two minutes, the ones reinstated after a purge (naming only). A ring that
-    /// no pass found corroborated names none, also while the relayer is set aside for other pseudonyms. Reading it
-    /// must not change the rings. Defaults to nothing.
+    /// their current set-aside, and, until two minutes after the mark, the ones reinstated after a purge (naming only).
+    /// A ring that no pass found corroborated names none, also while the relayer is set aside for other pseudonyms.
+    /// Reading it must not change the rings. Defaults to nothing.
     fn set_aside_relayers(&self, _pseudonym: &HoprPseudonym) -> Vec<SetAsideRelayer> {
         Vec::new()
     }
