@@ -104,10 +104,9 @@ impl<T> Clone for Sender<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        // `AcqRel` so the receiver's `Acquire` load of a zero count synchronizes-with this
-        // decrement (and thus with the push that preceded the sender's drop): without it, on a
-        // weak memory model the receiver could observe `0`, find the pool empty, and close one
-        // packet short.
+        // The receiver reads the count under the pool lock, which already orders it after every
+        // push. `AcqRel` (paired with the receiver's `Acquire`) is kept so the count stays correct
+        // on its own.
         let last_sender = self.shared.sender_count.fetch_sub(1, Ordering::AcqRel) == 1;
         if !last_sender && !self.reserved && !self.parked {
             return;
@@ -286,7 +285,7 @@ impl<T: Unpin> Stream for Receiver<T> {
 
                 // Read under the lock: whichever side takes it first decides. Every wake takes
                 // `pool.waker`, so a last drop landing between an unlocked load and the
-                // registration below would find none, and the stream would only end on the next
+                // registration below could find none, and the stream would only end on the next
                 // idle heartbeat. `Acquire` pairs with the sender's `AcqRel` decrement so observing
                 // `0` guarantees every pushed entry is visible below.
                 let no_senders = this.shared.sender_count.load(Ordering::Acquire) == 0;
@@ -686,7 +685,8 @@ mod tests {
 
         // Assert on the registration, not the wake count: the idle-heartbeat timer also holds this
         // waker and may fire it at any time. Only a push or the last sender's `Drop` takes
-        // `pool.waker`.
+        // `pool.waker`. The `is_none()` check below pins this engine's take-on-wake (`wake()`
+        // takes `pool.waker`), which keeps the test independent of the heartbeat timer.
         drop(other);
         assert!(
             rx.shared.pool.lock().waker.is_some(),
