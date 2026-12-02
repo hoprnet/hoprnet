@@ -31,7 +31,8 @@ struct Pool<T> {
     entries: Vec<Entry<T>>,
     waker: Option<Waker>,
     /// Wakers for senders parked on the capacity bound — signalled by the receiver whenever a
-    /// sweep releases items, when it observes closure, and on drop.
+    /// sweep releases items, when it observes closure, and on drop, and by a sender that gives
+    /// back an unused reservation (its `Drop`, or a `start_send` that finds the channel closed).
     sender_wakers: Vec<Waker>,
     /// Slots promised by a `poll_ready` that returned `Ready` and not yet used by a `start_send`.
     /// The capacity bound applies to `entries.len() + reserved`; a reservation is given back on
@@ -282,8 +283,9 @@ impl<T: Unpin> Stream for Receiver<T> {
                 }
 
                 if !this.scratch.is_empty() {
-                    // A release batch is the only event that frees slots, so wake any sender parked
-                    // on the capacity bound while the lock is still held.
+                    // A release batch frees slots, so wake any sender parked on the capacity bound
+                    // while the lock is still held. (A sender that gives back an unused
+                    // reservation frees a slot too; that path wakes the parked senders itself.)
                     pool.wake_sender_wakers();
                     Next::Released
                 } else if pool.entries.is_empty() && no_senders {
@@ -605,12 +607,13 @@ mod tests {
             "another sender must not take the slot a ready poll_ready promised"
         );
         tx_a.start_send_unpin(2)
-            .expect("the slot promised by poll_ready must still be free in start_send");
+            .context("the slot promised by poll_ready must still be free in start_send")?;
         Ok(())
     }
 
-    /// A sender dropped between `poll_ready` and `start_send` must hand its slot back, or the
-    /// reservation would shrink capacity until the receiver releases an item.
+    /// A sender dropped between `poll_ready` and `start_send` must hand its slot back: nothing
+    /// else releases a reservation, so a leaked one would shrink the capacity for the lifetime of
+    /// the pool.
     #[tokio::test]
     async fn dropping_a_sender_should_release_its_reserved_slot() -> anyhow::Result<()> {
         let (mut tx_a, _rx) = poisson_channel::<u32>(cfg_with_capacity(1));

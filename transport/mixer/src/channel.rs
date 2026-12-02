@@ -36,9 +36,10 @@ use crate::{
 /// 2. Data is stored in the heap with its release timestamp
 /// 3. The heap maintains ordering so items with earliest release time are at the top
 ///
-/// This channel is bounded by `capacity` in the configuration. When the heap holds
-/// `capacity` items, `poll_ready` returns `Pending` and registers a sender waker so the
-/// sender is notified once the receiver pops an item and frees a slot.
+/// This channel is bounded by `capacity` in the configuration. When the heap's items plus the
+/// slots reserved by senders (see below) reach `capacity`, `poll_ready` returns `Pending` and
+/// registers a sender waker, so the sender is notified once a slot frees: the receiver pops an
+/// item, or a sender gives back an unused reservation.
 ///
 /// A `poll_ready` that returns `Ready` reserves the slot, so the `start_send` that follows it
 /// cannot fail with [`SenderError::Full`] because a concurrent sender used the slot first.
@@ -51,9 +52,12 @@ struct Channel<T> {
     buffer: BinaryHeap<Reverse<DelayedData<T>>>,
     /// Waker for the receiver — signalled by `push_item` when a new item is added.
     waker: Option<std::task::Waker>,
-    /// Wakers for senders blocked by capacity — signalled by the receiver after a pop.
+    /// Wakers for senders blocked by capacity — signalled by the receiver after a pop and on drop,
+    /// and by a sender that gives back an unused reservation (its `Drop`, or a `start_send` that
+    /// finds the channel closed).
     sender_wakers: Vec<Waker>,
-    /// Hard bound: concurrent senders block (poll_ready → Pending) when the heap hits this size.
+    /// Hard bound: senders block (poll_ready → Pending) when the buffered items plus the reserved
+    /// slots reach this size.
     capacity: usize,
     /// Slots promised by a `poll_ready` that returned `Ready` and not yet used by a `start_send`.
     /// The bound applies to `buffer.len() + reserved`; a reservation is given back on the
@@ -846,12 +850,13 @@ mod tests {
             "another sender must not take the slot a ready poll_ready promised"
         );
         tx_a.start_send_unpin(2)
-            .expect("the slot promised by poll_ready must still be free in start_send");
+            .context("the slot promised by poll_ready must still be free in start_send")?;
         Ok(())
     }
 
-    /// A sender dropped between `poll_ready` and `start_send` must hand its slot back, or the
-    /// reservation would shrink capacity until the receiver releases an item.
+    /// A sender dropped between `poll_ready` and `start_send` must hand its slot back: nothing
+    /// else releases a reservation, so a leaked one would shrink the capacity for the lifetime of
+    /// the channel.
     #[tokio::test]
     async fn dropping_a_sender_should_release_its_reserved_slot() -> anyhow::Result<()> {
         let cfg = MixerConfig {
