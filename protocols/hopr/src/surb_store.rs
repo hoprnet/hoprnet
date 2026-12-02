@@ -1710,7 +1710,9 @@ impl MemorySurbStore {
     /// purged (refuse) or moved to its held set (hold), and the ring is marked. Otherwise the SURBs stay, and so does
     /// the ring's mark if it has one. A ring with no SURB through `relayer` is not touched.
     ///
-    /// Witnesses are `answering` without `relayer` and without relayers whose channel is invalidated.
+    /// Witnesses are `answering` without `relayer` and without relayers whose channel is invalidated, taken as of the
+    /// start of the pass: a witness whose channel closes during the walk still counts for the rings after it, as it
+    /// would for a close just after a ring's decision.
     ///
     /// A ring that `admit` folds into an admitted ring between the quarantine and the admitted pass can be missed (or
     /// marked after its marks were carried over); the next pass sets it right.
@@ -2451,8 +2453,10 @@ pub struct PoppedSurb<S> {
     pub id: HoprSurbId,
     /// The popped SURB.
     pub surb: S,
-    /// SURBs left in the two tiers after the pop, the ones a reply can use; SURBs kept aside for a held relayer are
-    /// not counted, as the distress and out-of-SURBs signals are about usable stock (the capacity counts them).
+    /// SURBs left in the two tiers after the pop: an upper bound on what a reply can use, since SURBs a later pop
+    /// discards (through a relayer the ring refuses or whose channel is invalidated) count until a pop reaches them.
+    /// SURBs kept aside for a held relayer are not counted, as the distress and out-of-SURBs signals are about usable
+    /// stock (the capacity counts them).
     pub remaining: usize,
 }
 
@@ -2680,8 +2684,9 @@ impl<S> GenerationalBuffer<S> {
         self.shares.len() + self.plain.len() + self.held_len()
     }
 
-    /// SURBs a pop can hand out before it falls back on the held ones: the two tiers. This is what `remaining` reports;
-    /// `len()` stays the capacity measure.
+    /// SURBs in the two tiers: an upper bound on what a pop can hand out before it falls back on the held ones, since
+    /// SURBs a later pop discards (through a relayer the ring refuses or whose channel is invalidated) count until a
+    /// pop reaches them. This is what `remaining` reports; `len()` stays the capacity measure.
     fn usable_len(&self) -> usize {
         self.shares.len() + self.plain.len()
     }
