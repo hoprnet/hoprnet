@@ -210,9 +210,10 @@ pub enum Cover {
     /// It has set exactly this relayer aside, and said so within the freshness: `first` is the first notice of the
     /// streak, `last` the latest.
     Named { first: Instant, last: Instant },
-    /// Its notices naming the relayer stopped (none within the freshness); `last` is the last one. A streak also breaks
-    /// on lost notices, so the lease judges whether this is a take-back (see `check_leases`).
-    Ended { last: Instant },
+    /// Its notices naming the relayer stopped (none within the freshness); `first` and `last` are the first and the
+    /// last notice of the streak. A streak also breaks on lost notices, so the lease judges whether this is a take-back
+    /// (see `check_leases`).
+    Ended { first: Instant, last: Instant },
     /// It has said nothing about this relayer, but has shown that it sends notices: one may be on its way.
     Capable,
     /// It has said nothing and sends no notices.
@@ -254,6 +255,34 @@ struct CoverLease {
     /// at any more, and the pair stays covered (and in `bumped`) for the rest of the death, or until the session's
     /// generation advances.
     settled: bool,
+}
+
+impl CoverLease {
+    /// Takes in a notice newer than the last one the lease saw, or the notices a pass reads as still named: a streak
+    /// that is named again after `absent`, or whose first notice is `SET_ASIDE_ABSENCE_DELAY` or more after the last
+    /// notice the lease saw, is a new set-aside (the onset moves, and finality counts from it).
+    ///
+    /// The snapshot of other replies moves with it, up to the freshness after the last notice: the take-back lies
+    /// between that notice and the next slot, so the replies of those seconds are left out, the safe side. A pass that
+    /// learns of a later notice only after its streak ended moves it at that pass: the replies until then are left out
+    /// too, so after a stall of 5 s or more a withdrawal waits for replies after it (the safe side; a session that
+    /// then goes quiet is given up at `WRITE_OFF_HORIZON`).
+    fn see_streak(&mut self, first: Instant, last: Instant, pair: &SessionRelayer) {
+        if self.absent || first.saturating_duration_since(self.last_named) >= SET_ASIDE_ABSENCE_DELAY {
+            self.onset = first;
+            self.absent = false;
+            self.last_named = first;
+            tracing::debug!(
+                pseudonym = %pair.0,
+                relayer = %pair.1,
+                "the counterparty names the relayer again: a new set-aside"
+            );
+        }
+        self.others_mark = self.others;
+        // The relayer is known to have been named at its last notice, not at the pass: the record says `Named` for
+        // the freshness after it.
+        self.last_named = self.last_named.max(last);
+    }
 }
 
 /// A change of a session's production the registry wants the transport to make (see
@@ -1262,10 +1291,11 @@ impl SurbRoundTripRegistry {
     /// * A reply through the relayer after the last notice **settles** the pair at once. The verdict is not touched
     ///   (only a probe lifts a confirmed verdict, `RelayerHealth::is_fresh_for`).
     /// * A **withdrawal** needs the notices absent for `SET_ASIDE_ABSENCE_DELAY` (9 s) after the last one, and then
-    ///   enough replies on the session's other SURBs since the pass that last found the relayer named (four through the
-    ///   relayer due at its share of the stock, at least eight) with none through it. Replies before that pass, up to
-    ///   the freshness after the last notice, are not counted: the relayer's head start, the safe side. A quiet session
-    ///   is waited for; the lease is given up without a bump once `WRITE_OFF_HORIZON` has passed since the last notice.
+    ///   enough replies on the session's other SURBs since the pass that last took in a newer notice, named or first
+    ///   read as ended (four through the relayer due at its share of the stock, at least eight) with none through it.
+    ///   Replies before that pass are not counted (up to the freshness after the last notice when it read the notice
+    ///   named: the relayer's head start, the safe side; longer after a stall, see `see_streak`). A quiet session is
+    ///   waited for; the lease is given up without a bump once `WRITE_OFF_HORIZON` has passed since the last notice.
     /// * A streak named again after the notices were absent longer than that delay, the lease undecided (found by a
     ///   pass, or as a first notice that long after the last one the lease saw), is a new set-aside: the onset moves
     ///   and the snapshot of other replies is retaken. Resumed within the delay, it moves nothing.
@@ -1304,31 +1334,19 @@ impl SurbRoundTripRegistry {
             }
             let last = match says {
                 Cover::Named { first, last } => {
-                    if lease.absent || first.saturating_duration_since(lease.last_named) >= SET_ASIDE_ABSENCE_DELAY {
-                        // Named again after the notices were absent for longer than the delay, the lease undecided
-                        // (seen by a pass, or by the gap to the last notice the lease saw): a new set-aside.
-                        lease.onset = first;
-                        lease.absent = false;
-                        lease.others_mark = lease.others;
-                        lease.last_named = first;
-                        tracing::debug!(%pseudonym, %relayer, "the counterparty names the relayer again: a new set-aside");
-                    }
-                    // The snapshot moves with every pass that reads the relayer named, up to the freshness after its
-                    // last notice: the take-back lies between that notice and the next slot, so the replies of those
-                    // seconds are left out, the safe side. A pass that first learns of a later notice only once its
-                    // streak has ended keeps the earlier snapshot.
-                    lease.others_mark = lease.others;
-                    // The relayer is known to have been named at its last notice, not at the pass: the record says
-                    // `Named` for the freshness after it.
-                    lease.last_named = lease.last_named.max(last);
+                    lease.see_streak(first, last, &pair);
                     if lease.last_named.saturating_duration_since(lease.onset) >= LEASE_FINAL_AFTER {
                         lease.settled = true;
                         decided = true;
                     }
                     continue;
                 }
-                Cover::Ended { last } => {
-                    lease.last_named = lease.last_named.max(last);
+                Cover::Ended { first, last } => {
+                    // A notice newer than the last one the lease saw (no pass while the record read it named) counts
+                    // as it does there: the new-set-aside rule, and the replies before this pass are left out.
+                    if last > lease.last_named {
+                        lease.see_streak(first, last, &pair);
+                    }
                     if lease.last_named.saturating_duration_since(lease.onset) >= LEASE_FINAL_AFTER {
                         // Named after the hold could have ended: the relayer was given up, the cover is final.
                         lease.settled = true;
@@ -8579,9 +8597,18 @@ mod tests {
             self.pass(secs, self.named(first, secs))
         }
 
-        /// What the counterparty says: its notices ended, the last `last` seconds after the cover.
+        /// What the counterparty says: its notices ended, the streak's last `last` seconds after the cover and its
+        /// first at the cover.
         fn ended(&self, last: u64) -> Cover {
-            Cover::Ended { last: self.at(last) }
+            self.ended_from(0, last)
+        }
+
+        /// As `ended`, for the streak that began `first` seconds after the cover.
+        fn ended_from(&self, first: u64, last: u64) -> Cover {
+            Cover::Ended {
+                first: self.at(first),
+                last: self.at(last),
+            }
         }
 
         /// One pass of the lease check `secs` after the cover with what the counterparty says then.
@@ -8638,7 +8665,7 @@ mod tests {
             let t = ms / 1000;
             lease.others_replied(28 + t * 3);
             let says = says(ms);
-            saw_ended |= matches!(says, Cover::Ended { last } if last == lease.at(lost - 2));
+            saw_ended |= matches!(says, Cover::Ended { last, .. } if last == lease.at(lost - 2));
             let withdrawn = lease
                 .registry()
                 .check_leases(&move |_, _| says, lease.t0 + Duration::from_millis(ms));
@@ -8768,7 +8795,7 @@ mod tests {
         // Sparse passes: the one that sees it ended finds its last notice at the cap.
         assert!(lease.pass_named(5, 0).is_empty());
         let cap = LEASE_FINAL_AFTER.as_secs();
-        assert!(lease.pass(200, Cover::Ended { last: lease.at(cap) }).is_empty());
+        assert!(lease.pass(cap + 13, lease.ended(cap)).is_empty());
         assert!(
             lease.settled(),
             "named the cap after the onset: given up by the Exit, not taken back"
@@ -8779,7 +8806,7 @@ mod tests {
         // Just short of the cap it is an early end, decided as usual.
         let lease = Lease::new(4, 28)?;
         lease.others_replied(1_000);
-        assert!(lease.pass_named(5, 0).is_empty());
+        assert!(lease.pass_named(LEASE_FINAL_AFTER.as_secs() - 1, 0).is_empty());
         lease.others_replied(2_000);
         assert_eq!(
             vec![*SESSION],
@@ -8813,7 +8840,7 @@ mod tests {
         let lease = Lease::new(4, 28)?;
         lease.edit(|l| l.last_home = Some(lease.at(3)));
         lease.others_replied(100);
-        assert!(lease.pass_named(5, 0).is_empty());
+        assert!(lease.pass_named(6, 0).is_empty());
         lease.others_replied(200);
         assert_eq!(
             vec![*SESSION],
@@ -8829,7 +8856,7 @@ mod tests {
     fn replies_on_other_surbs_without_one_through_the_relayer_withdraw_the_cover_once_after_the_delay()
     -> anyhow::Result<()> {
         let lease = Lease::new(4, 12)?;
-        assert!(lease.pass_named(5, 0).is_empty());
+        assert!(lease.pass_named(6, 0).is_empty());
         lease.others_replied(12);
         assert!(
             lease.pass(14, lease.ended(6)).is_empty(),
@@ -8853,15 +8880,15 @@ mod tests {
     #[test]
     fn a_relayer_revived_while_its_lease_is_checked_is_not_withdrawn() -> anyhow::Result<()> {
         let lease = Lease::new(4, 12)?;
-        assert!(lease.pass_named(5, 0).is_empty());
+        assert!(lease.pass_named(6, 0).is_empty());
         lease.others_replied(12);
         let health = lease.registry().relayer_health();
-        let ended = lease.at(6);
+        let (first, last) = (lease.at(0), lease.at(6));
         let reviving = move |_: &HoprPseudonym, relayer: &OffchainPublicKey| {
             health.dead.remove(relayer);
             health.confirmed.remove(relayer);
             health.known_dead_since.remove(relayer);
-            Cover::Ended { last: ended }
+            Cover::Ended { first, last }
         };
         assert!(lease.registry().check_leases(&reviving, lease.at(15)).is_empty());
         assert_eq!(0, lease.registry().take_covered_withdrawals());
@@ -8907,11 +8934,55 @@ mod tests {
         assert!(lease.pass(19, lease.named(19, 19)).is_empty());
         assert!(!lease.settled(), "a new set-aside, not the old streak's cap");
         assert_eq!(lease.at(19), lease.read(|l| l.onset));
+        assert!(lease.pass(21, lease.named(19, 21)).is_empty());
         lease.others_replied(100);
         assert_eq!(
             vec![*SESSION],
-            lease.pass(30, lease.ended(21)),
+            lease.pass(30, lease.ended_from(19, 21)),
             "taken back in the new streak: withdrawn"
+        );
+        Ok(())
+    }
+
+    /// A new streak that the lease first reads as ended (no pass saw it named) is a new set-aside, as one read as
+    /// named is: the onset moves and the lease is not final across the gap.
+    #[test]
+    fn a_new_streak_first_read_as_ended_is_a_new_set_aside() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 12)?;
+        assert!(lease.pass(8, lease.named(0, 8)).is_empty());
+        assert!(
+            lease.pass(16, lease.ended(8)).is_empty(),
+            "eight seconds: nothing decided"
+        );
+        assert!(lease.pass(25, lease.ended_from(19, 19)).is_empty());
+        assert!(!lease.settled(), "a new set-aside, not the old streak's cap");
+        assert_eq!(lease.at(19), lease.read(|l| l.onset));
+        lease.others_replied(100);
+        assert_eq!(
+            vec![*SESSION],
+            lease.pass(29, lease.ended_from(19, 19)),
+            "taken back in the new streak: withdrawn"
+        );
+        Ok(())
+    }
+
+    /// Replies from before a notice that the lease first reads as ended do not count towards a withdrawal.
+    #[test]
+    fn replies_before_a_notice_first_read_as_ended_do_not_count() -> anyhow::Result<()> {
+        let lease = Lease::new(4, 12)?;
+        assert!(lease.pass_named(5, 0).is_empty());
+        lease.others_replied(12);
+        assert!(lease.pass(15, lease.ended(8)).is_empty());
+        assert!(
+            lease.pass(17, lease.ended(8)).is_empty(),
+            "nine seconds, but no reply since the notice"
+        );
+        assert!(lease.registry().covered_pairs.contains_key(&(*SESSION, lease.dead)));
+        lease.others_replied(24);
+        assert_eq!(
+            vec![*SESSION],
+            lease.pass(18, lease.ended(8)),
+            "twelve more after it: withdrawn"
         );
         Ok(())
     }
@@ -8975,7 +9046,7 @@ mod tests {
         // A quarter: eleven do not, twelve do. An eighth: twenty-seven do not, twenty-eight do. A large share: eight.
         for (through, others, needed) in [(4_u8, 12_u8, 12_u64), (4, 28, 28), (12, 8, 8)] {
             let lease = Lease::new(through, others)?;
-            assert!(lease.pass_named(5, 0).is_empty());
+            assert!(lease.pass_named(6, 0).is_empty());
             lease.others_replied(needed - 1);
             assert!(
                 lease.pass(20, lease.ended(6)).is_empty(),
@@ -10121,6 +10192,7 @@ mod tests {
         case.say(
             case.dead,
             Cover::Ended {
+                first: ago(Duration::from_secs(1))?,
                 last: ago(Duration::from_secs(1))?,
             },
         );
@@ -10136,6 +10208,7 @@ mod tests {
         case.say(
             case.dead,
             Cover::Ended {
+                first: ago(Duration::from_secs(10))?,
                 last: ago(Duration::from_secs(10))?,
             },
         );

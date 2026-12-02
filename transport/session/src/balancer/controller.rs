@@ -275,9 +275,13 @@ pub enum SetAsideNaming {
         first: std::time::Instant,
         last: std::time::Instant,
     },
-    /// The notices that named the relayer stopped (none within the freshness); `last` is the last one. A streak breaks
-    /// on lost notices too, so this alone does not say the Exit stopped naming.
-    Ended { last: std::time::Instant },
+    /// The notices that named the relayer stopped (none within the freshness); `first` and `last` are the first and the
+    /// last notice of the streak. A streak breaks on lost notices too, so this alone does not say the Exit stopped
+    /// naming.
+    Ended {
+        first: std::time::Instant,
+        last: std::time::Instant,
+    },
     /// Nothing is known: the counterparty never named the relayer to this Session, or the record was dropped (the
     /// Entry keeps a bounded number).
     Unknown,
@@ -694,7 +698,10 @@ impl BalancerStateValues {
                     last: streak.last,
                 }
             }
-            Some(streak) => SetAsideNaming::Ended { last: streak.last },
+            Some(streak) => SetAsideNaming::Ended {
+                first: streak.first,
+                last: streak.last,
+            },
         }
     }
 
@@ -1516,7 +1523,10 @@ mod tests {
             state.counterparty_set_aside_naming_at(1, at(12))
         );
         assert_eq!(
-            SetAsideNaming::Ended { last: at(10) },
+            SetAsideNaming::Ended {
+                first: t0,
+                last: at(10)
+            },
             state.counterparty_set_aside_naming_at(1, at(16))
         );
         // Two notices lost in a row (at 12 and 14, then 16, 18, 20 as well): the streak breaks, and the one that

@@ -1466,7 +1466,7 @@ where
                                 });
                             match naming {
                                 SetAsideNaming::Named { first, last } => Cover::Named { first, last },
-                                SetAsideNaming::Ended { last } => Cover::Ended { last },
+                                SetAsideNaming::Ended { first, last } => Cover::Ended { first, last },
                                 SetAsideNaming::Unknown if covered_smgr.counterparty_shows_set_aside_capability(pseudonym) => {
                                     Cover::Capable
                                 }
