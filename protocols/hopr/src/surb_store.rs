@@ -822,12 +822,12 @@ impl RingMarks {
         matches!(self.stances.get(relayer), Some(RelayerStance::Hold { .. }))
     }
 
-    /// Adds the marks of `other` for which `keep` holds (a quarantine ring promoted into this one).
-    fn union(&mut self, other: &RingMarks, keep: impl Fn(&HoprKeyIdent, &RelayerStance) -> bool) {
+    /// Adds the marks of `other` as `map` turns them, `None` dropping one (a quarantine ring promoted into this one).
+    fn union(&mut self, other: &RingMarks, map: impl Fn(&HoprKeyIdent, &RelayerStance) -> Option<RelayerStance>) {
         for (relayer, stance) in &other.stances {
             // The ring's own mark wins; the promoted ring's mark counts only where it has none.
-            if keep(relayer, stance) {
-                self.stances.entry(*relayer).or_insert(*stance);
+            if let Some(stance) = map(relayer, stance) {
+                self.stances.entry(*relayer).or_insert(stance);
             }
         }
     }
@@ -1373,16 +1373,21 @@ impl MemorySurbStore {
         quarantined: SurbRingBuffer<HoprSurb>,
         admitted: &SurbRingBuffer<HoprSurb>,
     ) -> Option<SurbInsertOutcome> {
-        // Its marks go with it, but only those of relayers in the node-wide list (read-locked) and the naming-only
-        // ones: a reinstatement before this has left the list, and one after walks the admitted ring (see `admit`).
-        // The list is not touched when there are no marks, so an `admit` of an unmarked ring never waits for a
-        // take-back walk.
+        // Its marks go with it, by the sweep's rule for a relayer no longer in the node-wide list (read-locked): a
+        // refusal becomes a name, a hold is dropped. A reinstatement before this has left the list, and one after
+        // walks the admitted ring (see `admit`). The list is not touched when there are no marks, so an `admit` of an
+        // unmarked ring never waits for a take-back walk.
         let marks = quarantined.marks();
         if !marks.is_empty() {
             let set = self.silenced_relayers.read();
             admitted.merge_marks(
                 &marks,
-                |relayer, stance| matches!(stance, RelayerStance::Named { .. }) || set.contains(relayer),
+                |relayer, stance| match *stance {
+                    RelayerStance::Named { .. } => Some(*stance),
+                    _ if set.contains(relayer) => Some(*stance),
+                    RelayerStance::Refuse { since } => Some(RelayerStance::Named { since }),
+                    RelayerStance::Hold { .. } => None,
+                },
                 is_through,
             );
         }
@@ -3262,14 +3267,14 @@ impl<S> SurbRingBuffer<S> {
     fn merge_marks(
         &self,
         marks: &RingMarks,
-        keep: impl Fn(&HoprKeyIdent, &RelayerStance) -> bool,
+        map: impl Fn(&HoprKeyIdent, &RelayerStance) -> Option<RelayerStance>,
         through: impl Fn(&S, &HoprKeyIdent) -> bool,
     ) {
         if marks.is_empty() {
             return;
         }
         let mut inner = self.inner.lock();
-        inner.marks.union(marks, keep);
+        inner.marks.union(marks, map);
         let holding: Vec<HoprKeyIdent> = inner
             .marks
             .stances
@@ -7804,7 +7809,7 @@ mod tests {
         };
 
         // The fold reads the marks (none), a pass marks and purges the quarantine ring, the fold takes what is left.
-        target.merge_marks(&quarantine.marks(), |_, _| true, is_through);
+        target.merge_marks(&quarantine.marks(), |_, stance| Some(*stance), is_through);
         let RingScan::Purged(first) = scan(&quarantine) else {
             anyhow::bail!("the quarantine ring is corroborated");
         };
@@ -8442,7 +8447,7 @@ mod tests {
 
     /// A promotion races a reinstatement: the promotion has taken the quarantine ring out of its cache, the
     /// reinstatement walks the rings and misses it. The reinstatement left the node-wide list first, so the
-    /// promotion merges no mark for the relayer and pushes the held SURBs it carries into the tiers.
+    /// promotion merges no hold for the relayer and pushes the held SURBs it carries into the tiers.
     #[test]
     fn a_reinstatement_between_the_take_and_the_merge_of_a_promotion_leaves_no_mark() -> anyhow::Result<()> {
         let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
@@ -8486,6 +8491,37 @@ mod tests {
             "the held SURB went back into the tiers"
         );
         assert_eq!(Some((0, 0)), store.held_lens(&q));
+        Ok(())
+    }
+
+    /// The same race with a refusal: the merge keeps the name of the purged relayer, as the sweep would, and refuses
+    /// nothing.
+    #[test]
+    fn a_reinstatement_between_the_take_and_the_merge_of_a_promotion_keeps_naming_a_purged_relayer()
+    -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let q = HoprPseudonym::random();
+        store.insert_surbs(
+            q,
+            vec![
+                ([11u8; 8], surb_via(dead, TWO_HOP)?),
+                ([13u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        let t0 = Instant::now();
+        pass(&store, dead, &[alive], t0, SetAsideStance::Refuse);
+        let admitted = AdmittedRing::new(SurbRingBuffer::new(100), 1);
+        store.admitted_surbs_per_pseudonym.insert(q, admitted.clone());
+        let taken = store.take_quarantine_ring(&q).context("the quarantine ring")?;
+        store.unsilence_relayer(&dead);
+        store.fold_taken_into(taken, &admitted.ring);
+
+        assert_eq!(vec![(dead, t0)], marked_relayers_of(&store, &q));
+        store.insert_surbs(q, vec![([15u8; 8], surb_via(dead, TWO_HOP)?)]);
+        assert_eq!(vec![13, 15], pop_ids(&store, q), "the name refuses nothing");
+        store.sweep_stale_marks(t0 + NAMED_FOR + Duration::from_secs(1));
+        assert!(marked_relayers_of(&store, &q).is_empty());
         Ok(())
     }
 
