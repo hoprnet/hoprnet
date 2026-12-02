@@ -168,7 +168,7 @@ lazy_static::lazy_static! {
     static ref METRIC_SURB_COVER_WITHDRAWN: hopr_api::types::telemetry::SimpleCounter =
         hopr_api::types::telemetry::SimpleCounter::new(
             "hopr_surb_cover_withdrawn_total",
-            "Covers withdrawn: (session, relayer) pairs the Entry had covered by a notice, bumped after all because the counterparty took the relayer back and nothing came home through it",
+            "Cover leases withdrawn: (session, relayer) pairs the Entry had covered by a notice and then withdrew, because the counterparty took the relayer back and nothing came home through it. A decision, counted per pair: the flush then advances each such session's SURB generation once, unless the session has closed (see hopr_surb_generation_bumps_total for the advances)",
         )
         .unwrap();
     static ref METRIC_SURB_PENDING_LOST: hopr_api::types::telemetry::SimpleCounter =
