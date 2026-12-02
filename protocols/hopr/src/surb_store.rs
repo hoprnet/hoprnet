@@ -2911,6 +2911,9 @@ impl<S> SurbRingBuffer<S> {
     ///   share nothing can replace;
     /// - else, only shares are held and the newcomer carries one too, so the oldest share-bearing SURB is evicted.
     ///
+    /// A newcomer through a relayer the ring refuses is turned away at capacity too, rather than evicting a SURB the
+    /// ring can use; below capacity it enters and is discarded at its pop.
+    ///
     /// A refused newcomer counts as `evicted` all the same: it is a SURB the buffer had no room for. Under
     /// PIX an evicted share-bearing SURB is a lost SSA share, not merely a lost SURB — see
     /// [`SurbStoreConfig::rb_capacity`] — so those are counted on their own, as `evicted_shares`: the
@@ -2980,6 +2983,15 @@ impl<S> SurbRingBuffer<S> {
             // way or the newcomer is turned away; both are one SURB dropped for want of room.
             if inner.len() >= capacity {
                 evicted += 1;
+                // A SURB the ring refuses is turned away rather than evict one it can use.
+                if !inner.marks.is_empty()
+                    && surb
+                        .through_relayer()
+                        .is_some_and(|relayer| inner.marks.refuses(&relayer))
+                {
+                    evicted_shares += usize::from(carries_share);
+                    continue;
+                }
                 match inner.make_room_for(carries_share) {
                     MadeRoom::EvictedPlain => {}
                     MadeRoom::EvictedShare => evicted_shares += 1,
@@ -7248,6 +7260,45 @@ mod tests {
             let left = store.tier_lens(&pseudonym).map(|(s, p)| s + p).unwrap_or(0);
             assert_eq!(total, purged + tally + popped + left);
         }
+        Ok(())
+    }
+
+    /// At capacity, a SURB through a relayer the ring refuses is turned away instead of evicting a usable one.
+    #[test]
+    fn a_full_ring_turns_away_a_surb_it_refuses() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        for shares in [true, false] {
+            let surb = |n: u8, relayer| {
+                if shares {
+                    surb_share(relayer, u32::from(n))
+                } else {
+                    surb_via(relayer, TWO_HOP)
+                }
+            };
+            let ring = SurbRingBuffer::<HoprSurb>::new(2);
+            ring.push([([1u8; 8], surb(1, alive)?), ([2u8; 8], surb(2, alive)?)], 0);
+            ring.force_silence(&dead, |s| is_through(s, &dead));
+
+            let outcome = ring.push([([3u8; 8], surb(3, dead)?)], 0);
+            assert_eq!(1, outcome.evicted);
+            assert_eq!(usize::from(shares), outcome.evicted_shares);
+            assert_eq!(2, outcome.retained);
+            let ids: Vec<u8> = std::iter::from_fn(|| ring.pop_next_valid(|_, _| true))
+                .map(|popped| popped.id[0])
+                .collect();
+            assert_eq!(vec![1, 2], ids, "shares: {shares}");
+        }
+
+        // Control: a newcomer the ring does not refuse still evicts the oldest share-less SURB.
+        let ring = SurbRingBuffer::<HoprSurb>::new(2);
+        ring.push([([1u8; 8], surb_via(alive, TWO_HOP)?), ([2u8; 8], surb_via(alive, TWO_HOP)?)], 0);
+        ring.force_silence(&dead, |s| is_through(s, &dead));
+        let outcome = ring.push([([3u8; 8], surb_via(alive, TWO_HOP)?)], 0);
+        assert_eq!((1, 0, 2), (outcome.evicted, outcome.evicted_shares, outcome.retained));
+        let ids: Vec<u8> = std::iter::from_fn(|| ring.pop_next_valid(|_, _| true))
+            .map(|popped| popped.id[0])
+            .collect();
+        assert_eq!(vec![2, 3], ids);
         Ok(())
     }
 

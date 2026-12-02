@@ -115,7 +115,7 @@ pub trait SurbStore {
     ///   the tally of [`take_discarded_surbs`](Self::take_discarded_surbs): the caller books them against the Sessions
     ///   of those pseudonyms, once. The SURBs a hold kept aside for `relayer` in the ring are dropped and counted with
     ///   them. The ring is *marked*: SURBs through `relayer` that arrive later are refused at its pops, and booked
-    ///   through that tally;
+    ///   through that tally (a full ring turns such an arrival away at once instead, counted as evicted);
     /// * not corroborated: the SURBs stay. A marked ring keeps its mark, an unmarked ring stays unmarked and uses them
     ///   (a relayer that is not corroborated is not refused, not even for a moment).
     ///
