@@ -452,6 +452,10 @@ impl BalancerStateValues {
     /// the stock it had before it saw the new SURB generation, and one below it is the stock it had
     /// before the refill in flight reached it, thousands short at the pacing rate. The level believed
     /// here during the window is the production since the reset, which is the truth by construction.
+    ///
+    /// While production is paused nothing is minted toward the target, so a level that does not rise says nothing
+    /// about the counterparty's store: the report is adopted as the level but takes no plateau step (it resets the
+    /// count, as distress does).
     pub fn observe_reported_level(&self, new_level: u64) {
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -474,13 +478,14 @@ impl BalancerStateValues {
         let target = self.target_surb_buffer_size.load(Relaxed);
         let distress = self.counterparty_in_surb_distress.load(Relaxed);
         let inferred = self.observed_counterparty_capacity.load(Relaxed);
+        let paused = self.production_paused();
 
         if inferred != 0 && level > inferred {
             // The counterparty is holding more than we inferred, so the store is larger than the
             // plateau suggested (or has grown). Forget the guess and probe again.
             self.observed_counterparty_capacity.store(0, Relaxed);
             self.capacity_plateau_count.store(0, Relaxed);
-        } else if inferred == 0 && !distress && level > 0 && level < target && level <= prev {
+        } else if inferred == 0 && !distress && level > 0 && level < target && level <= prev && !paused {
             // Below target with no distress, yet the level is not rising: the Entry is minting toward
             // the target but the counterparty is not accepting more, so its store is full at a level
             // below the target. Require several consecutive such reports before acting.
@@ -489,7 +494,7 @@ impl BalancerStateValues {
                 self.observed_counterparty_capacity.store(level, Relaxed);
             }
         } else {
-            // Rising, at/above target, in distress, or refilling below an inferred cap: not a plateau.
+            // Rising, at/above target, in distress, paused or refilling below an inferred cap: not a plateau.
             self.capacity_plateau_count.store(0, Relaxed);
         }
 
@@ -2257,6 +2262,32 @@ mod tests {
             state.organic_surbs_per_packet(),
             "production stops at the real capacity, not the unreachable target"
         );
+    }
+
+    /// While production is paused nothing is minted, so a level that does not rise is no plateau: the report is
+    /// adopted, the count reset; inference while minting is unchanged.
+    #[test]
+    fn a_report_while_production_is_paused_infers_no_capacity() {
+        use std::sync::atomic::Ordering;
+
+        let state = capacity_probe_state(2_000);
+        // The first rises from 0, the next two make the count 2.
+        for _ in 0..3 {
+            state.observe_reported_level(500);
+        }
+        assert_eq!(2, state.capacity_plateau_count.load(Ordering::Relaxed));
+
+        state.pause_production_until(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        state.observe_reported_level(450);
+        assert_eq!(0, state.observed_counterparty_capacity.load(Ordering::Relaxed));
+        assert_eq!(0, state.capacity_plateau_count.load(Ordering::Relaxed));
+        assert_eq!(450, state.buffer_level(), "the level is still adopted");
+
+        state.resume_production();
+        for _ in 0..CAPACITY_PLATEAU_THRESHOLD {
+            state.observe_reported_level(450);
+        }
+        assert_eq!(450, state.observed_counterparty_capacity.load(Ordering::Relaxed));
     }
 
     /// One flat report is churn, not a plateau: the capacity must not be inferred from it.
