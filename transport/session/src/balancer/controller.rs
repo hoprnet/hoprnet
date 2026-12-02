@@ -904,7 +904,12 @@ impl BalancerStateValues {
     /// wait for a notice, during which a wipe may still come. It ends at `until`, or sooner by
     /// [`resume_production`](Self::resume_production) or [`on_counterparty_wiped`](Self::on_counterparty_wiped). A
     /// second call keeps the later instant. A Session without rate control (a disabled balancer) has nothing to pause.
+    ///
+    /// The plateau count restarts: flat reports from before the pause and ones written during it are not a run of
+    /// minting.
     pub fn pause_production_until(&self, until: std::time::Instant) {
+        self.capacity_plateau_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         let ms = u64::try_from(until.saturating_duration_since(self.epoch.0).as_millis()).unwrap_or(u64::MAX - 1);
         self.production_paused_until
             .fetch_max(ms.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
@@ -2288,6 +2293,30 @@ mod tests {
             state.observe_reported_level(450);
         }
         assert_eq!(450, state.observed_counterparty_capacity.load(Ordering::Relaxed));
+    }
+
+    /// A plateau count built before a pause does not carry across it: a flat report that is handled after the resume
+    /// opens a new run instead of completing the old one.
+    #[test]
+    fn a_plateau_count_does_not_carry_across_a_pause() {
+        use std::sync::atomic::Ordering;
+
+        let state = capacity_probe_state(2_000);
+        for _ in 0..3 {
+            state.observe_reported_level(500);
+        }
+        assert_eq!(2, state.capacity_plateau_count.load(Ordering::Relaxed));
+
+        state.pause_production_until(std::time::Instant::now() + std::time::Duration::from_secs(3));
+        assert_eq!(
+            0,
+            state.capacity_plateau_count.load(Ordering::Relaxed),
+            "restarted by the pause"
+        );
+        state.resume_production();
+        state.observe_reported_level(500);
+        assert_eq!(0, state.observed_counterparty_capacity.load(Ordering::Relaxed));
+        assert_eq!(1, state.capacity_plateau_count.load(Ordering::Relaxed));
     }
 
     /// One flat report is churn, not a plateau: the capacity must not be inferred from it.
