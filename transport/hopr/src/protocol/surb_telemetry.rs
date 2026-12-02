@@ -367,8 +367,8 @@ pub struct SurbRoundTripRegistry {
     /// subset of `bumped`; dropped with the mark, a withdrawn lease, a bump of the session and the session.
     cover_marks: Arc<DashSet<SessionRelayer>>,
     /// The SURBs a cover moved out of `pending`, with their session, so that a reply on one counts as a reply through
-    /// the relayer for the lease. Removed with the reply or when no pair of its session is covered; bounded by the
-    /// covered stock. Empty, with no work on the reply path, while no lease is undecided.
+    /// the relayer for the lease. Removed with the reply, with its leg and when no pair of its session is covered;
+    /// bounded by the covered stock. Empty, with no work on the reply path, while no lease is undecided.
     covered_ids: Arc<DashMap<HoprSurbId, HoprPseudonym>>,
     /// How many leases are undecided: the one load the reply path makes while none is.
     unsettled_leases: Arc<AtomicUsize>,
@@ -558,6 +558,9 @@ impl SurbRoundTripRegistry {
     fn remember_written_off(&self, surb_id: HoprSurbId, leg: ReturnRelayers, minted_at: Instant) {
         if let Some((evicted_id, (evicted, _))) = self.written_off_legs.insert(surb_id, (leg, minted_at)) {
             self.relayer_health.discard_race(&evicted, &evicted_id);
+            if self.unsettled_leases.load(Ordering::Relaxed) > 0 {
+                self.covered_ids.remove(&evicted_id);
+            }
         }
     }
 
@@ -924,6 +927,7 @@ impl SurbRoundTripRegistry {
                 self.remember_written_off(id, return_relayers, minted_at);
                 if self.pending.remove(&id).is_none() {
                     self.written_off_legs.remove(&id);
+                    self.covered_ids.remove(&id);
                 } else {
                     *covered_written_off.entry((pseudonym, dead)).or_default() += 1;
                 }
@@ -936,6 +940,7 @@ impl SurbRoundTripRegistry {
                 // Its reply came home in between and settled it normally: the counterparty no longer
                 // holds this SURB, so it is no part of the write-off.
                 self.written_off_legs.remove(&id);
+                self.covered_ids.remove(&id);
                 continue;
             }
             let mut session = self.written_off.entry(pseudonym).or_default();
@@ -9180,6 +9185,55 @@ mod tests {
         };
         assert_eq!(Some((4, 10)), share(*SESSION));
         assert_eq!(Some((2, 10)), share(other));
+    }
+
+    /// A covered SURB whose record is gone when the write-off moves it leaves no attribution behind with its leg,
+    /// whether the cover moves it or counts it.
+    #[test]
+    fn a_covered_surb_gone_before_the_write_off_leaves_no_attribution() {
+        for onset in [onset_after_the_stock(), Instant::now()] {
+            let registry = SurbRoundTripRegistry::default();
+            let dead = key();
+            for seed in 1..=4 {
+                registry.pending.insert(surb_id(seed), pending_through(&[dead]));
+            }
+            judge_dead(&registry.relayer_health(), dead);
+            registry.age_write_offs();
+            let stock = registry.dead_stock();
+            assert_eq!(4, stock.len());
+            registry.pending.remove(&surb_id(1));
+            let covered = names(vec![(dead, onset)]);
+            assert!(registry.write_off(stock, &covered).is_empty());
+            assert!(!registry.written_off_legs.contains_key(&surb_id(1)));
+            assert!(!registry.covered_ids.contains_key(&surb_id(1)));
+            for seed in 2..=4 {
+                assert!(registry.written_off_legs.contains_key(&surb_id(seed)));
+                assert!(registry.covered_ids.contains_key(&surb_id(seed)));
+            }
+        }
+    }
+
+    /// A covered leg the written-off map evicts takes its attribution with it.
+    #[test]
+    fn an_evicted_covered_leg_takes_its_attribution_with_it() {
+        let registry = SurbRoundTripRegistry::with_records(8, SEED);
+        let dead = key();
+        for seed in 1..=4 {
+            registry.pending.insert(surb_id(seed), pending_through(&[dead]));
+        }
+        judge_dead(&registry.relayer_health(), dead);
+        assert!(write_off_with_cover(&registry, names(vec![(dead, onset_after_the_stock())])).is_empty());
+        assert_eq!(4, registry.covered_ids.len());
+        for seed in 50..70 {
+            registry.remember_written_off(surb_id(seed), leg(&[dead]), Instant::now());
+        }
+        assert!(
+            (1..=4).any(|seed| !registry.written_off_legs.contains_key(&surb_id(seed))),
+            "the eviction took a covered leg"
+        );
+        for entry in registry.covered_ids.iter() {
+            assert!(registry.written_off_legs.contains_key(entry.key()));
+        }
     }
 
     // -- two-hop return paths: the relayer first on some stock SURBs and deeper on others
