@@ -540,9 +540,11 @@ pub struct MemorySurbStore {
     /// drift between a `ring.len()` read and the listener cannot exceed it.
     ///
     /// A purge for a silenced relayer ([`SurbStore::set_aside_relayer`]) refunds what it removed from a quarantine
-    /// ring the same way. It can race a pop's or a promotion's length reads and refund the same SURBs twice, so the
-    /// counter may read lower than the quarantine holds, by at most what was purged in that window. That is
-    /// harmless: the counter only backstops the cap that `max_capacity` × `quarantine_rb_capacity` enforces.
+    /// ring the same way. A pop refunds what it removed itself, so it cannot double a purge. A pop between a
+    /// promotion's take and its merge, or a purge of a ring a promotion has just taken, can still refund SURBs the
+    /// promotion already refunded, so the counter may read lower than the quarantine holds, by at most what was
+    /// removed in that window. That is harmless: the counter only backstops the cap that `max_capacity` ×
+    /// `quarantine_rb_capacity` enforces.
     ///
     /// Refunds saturate at zero rather than wrapping: the refund sites read ring lengths without the
     /// ring lock, so a stale reader could otherwise drive the counter past zero and permanently lock
@@ -1968,9 +1970,7 @@ impl SurbStore for MemorySurbStore {
             // not touch it — a pop must not disturb the guard the deferred retire checks.
             self.admitted_surbs_per_pseudonym.get(&pseudonym)?.ring
         };
-        let held_before = surbs_for_pseudonym.len();
-
-        let pop = match matcher {
+        let (pop, removed) = match matcher {
             // SURBs whose return path no longer has a usable first edge are dropped on the way,
             // rather than handed out only to have the reply fail to be paid for. They are counted like evictions and
             // held for the caller to take (`take_discarded_surbs`): a pop that discards them all has no `FoundSurb`
@@ -1984,7 +1984,11 @@ impl SurbStore for MemorySurbStore {
                 if is_quarantine {
                     self.move_discards_of_admitted_quarantine_pop(&pseudonym, &surbs_for_pseudonym);
                 }
-                popped.map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining))
+                let removed = discarded.total() + usize::from(popped.is_some());
+                (
+                    popped.map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining)),
+                    removed,
+                )
             }
             // The following code intentionally only checks the oldest SURB of the tier that would be
             // consumed next (share-bearing SURBs first, share-less ones once none are left) and does
@@ -2001,20 +2005,19 @@ impl SurbStore for MemorySurbStore {
                 if is_quarantine {
                     self.move_discards_of_admitted_quarantine_pop(&pseudonym, &surbs_for_pseudonym);
                 }
-                popped.map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining)) // = likely 0
+                let removed = discarded.total() + usize::from(popped.is_some());
+                (
+                    popped.map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining)), // = likely 0
+                    removed,
+                )
             }
         };
 
         if is_quarantine {
-            // A pop is a removal as far as the quarantine budget is concerned, and `pop_next_valid_counting`
-            // discards rather than skips the SURBs failing the usability test, so the whole delta
-            // between the lengths before and after is unadmitted SURBs that left the store. The
-            // accounting must precede the `pop` short-circuit below: a lookup whose SURBs are all
-            // discarded empties the ring and yields `None`, and those SURBs left the store all the
-            // same — skipping the decrement there would pin the budget at its cap and refuse every
-            // later fresh SURB.
-            let dropped = held_before.saturating_sub(surbs_for_pseudonym.len());
-            refund_quarantine_budget(&self.quarantine_budget, dropped);
+            // Refund what this pop removed (its discards and the SURB it returns), not a length delta that
+            // a racing purge or insert would skew. It must precede the `pop?` below: a lookup that discards
+            // everything yields `None`, and those SURBs left the store all the same.
+            refund_quarantine_budget(&self.quarantine_budget, removed);
         }
 
         let (id, surb, remaining) = pop?;
@@ -7238,6 +7241,77 @@ mod tests {
             let tally = store.take_discarded_surbs(&pseudonym).total();
             let left = store.tier_lens(&pseudonym).map(|(s, p)| s + p).unwrap_or(0);
             assert_eq!(total, purged + tally + popped + left);
+        }
+        Ok(())
+    }
+
+    /// A quarantine pop refunds the SURBs it removed (discards and the one it returns), and an exact-ID miss none.
+    #[test]
+    fn a_quarantine_pop_refunds_what_it_removed() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let store = MemorySurbStore::default();
+        let p = HoprPseudonym::random();
+        store.insert_surbs(
+            p,
+            vec![
+                ([1u8; 8], surb_via(dead, TWO_HOP)?),
+                ([2u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        assert!(matches!(
+            store.set_aside_relayer(&dead, &answering_set(&[alive])),
+            SetAsideOutcome::SetAside { .. }
+        ));
+        assert_eq!(1, store.quarantine_budget.load(Ordering::Relaxed));
+
+        store.insert_surbs(
+            p,
+            vec![
+                ([3u8; 8], surb_via(dead, TWO_HOP)?),
+                ([4u8; 8], surb_via(alive, TWO_HOP)?),
+            ],
+        );
+        assert_eq!(3, store.quarantine_budget.load(Ordering::Relaxed));
+
+        assert_eq!(Some(2), store.find_surb(SurbMatcher::Pseudonym(p)).map(|f| f.sender_id.surb_id()[0]));
+        assert_eq!(2, store.quarantine_budget.load(Ordering::Relaxed));
+        assert_eq!(Some(4), store.find_surb(SurbMatcher::Pseudonym(p)).map(|f| f.sender_id.surb_id()[0]));
+        assert_eq!(0, store.quarantine_budget.load(Ordering::Relaxed), "the discard is refunded too");
+
+        store.insert_surbs(p, vec![([5u8; 8], surb_via(alive, TWO_HOP)?)]);
+        assert!(store.find_surb(exact(p, 9)).is_none());
+        assert_eq!(1, store.quarantine_budget.load(Ordering::Relaxed), "a miss refunds nothing");
+        Ok(())
+    }
+
+    /// Purges racing quarantine pops never leave the budget below what the ring holds.
+    #[test]
+    fn a_purge_racing_quarantine_pops_keeps_the_budget_exact() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        for _ in 0..200 {
+            let store = MemorySurbStore::new(SurbStoreConfig {
+                quarantine_rb_capacity: 1000,
+                ..Default::default()
+            });
+            let p = HoprPseudonym::random();
+            store.insert_surbs(
+                p,
+                (0..400usize)
+                    .map(|n| Ok(([(n % 250) as u8 + 1; 8], surb_via(if n % 2 == 0 { dead } else { alive }, TWO_HOP)?)))
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            );
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        let _ = store.find_surb(SurbMatcher::Pseudonym(p));
+                    }
+                });
+                scope.spawn(|| store.set_aside_relayer(&dead, &answering_set(&[alive])));
+            });
+            let held = store.quarantine_surbs.get(&p).map_or(0, |ring| ring.len());
+            assert_eq!(held, store.quarantine_budget.load(Ordering::Relaxed));
         }
         Ok(())
     }
