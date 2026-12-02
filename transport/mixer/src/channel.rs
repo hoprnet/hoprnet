@@ -4,11 +4,10 @@ use std::{
     future::poll_fn,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Poll, Waker},
+    task::Poll,
     time::Duration,
-    vec::Vec,
 };
 
 use futures::{FutureExt, Stream, StreamExt};
@@ -22,6 +21,7 @@ use crate::metrics::METRIC_QUEUE_SIZE;
 use crate::{
     config::{MixerConfig, UniformConfig},
     data::DelayedData,
+    parked::ParkedSenders,
 };
 
 /// Mixing and delaying channel using random delay function.
@@ -36,9 +36,10 @@ use crate::{
 /// 2. Data is stored in the heap with its release timestamp
 /// 3. The heap maintains ordering so items with earliest release time are at the top
 ///
-/// This channel is bounded by `capacity` in the configuration. When the heap holds
-/// `capacity` items, `poll_ready` returns `Pending` and registers a sender waker so the
-/// sender is notified once the receiver pops an item and frees a slot.
+/// This channel is bounded by `capacity` in the configuration. When the heap's items plus the
+/// slots reserved by senders (see below) reach `capacity`, `poll_ready` returns `Pending` and
+/// registers a sender waker, so the sender is notified once a slot frees: the receiver pops an
+/// item, or a sender gives back an unused reservation.
 ///
 /// A `poll_ready` that returns `Ready` reserves the slot, so the `start_send` that follows it
 /// cannot fail with [`SenderError::Full`] because a concurrent sender used the slot first.
@@ -49,11 +50,15 @@ use crate::{
 struct Channel<T> {
     /// Buffer holding the data with a timestamp ordering to ensure the min heap behavior.
     buffer: BinaryHeap<Reverse<DelayedData<T>>>,
-    /// Waker for the receiver — signalled by `push_item` when a new item is added.
+    /// Waker for the receiver — signalled by `push_item` when a new item is added and by the last sender's `Drop`.
     waker: Option<std::task::Waker>,
-    /// Wakers for senders blocked by capacity — signalled by the receiver after a pop.
-    sender_wakers: Vec<Waker>,
-    /// Hard bound: concurrent senders block (poll_ready → Pending) when the heap hits this size.
+    /// Wakers for senders blocked by capacity — signalled by the receiver after a pop and on drop,
+    /// and by a sender that gives back an unused reservation (its `Drop`, or a `start_send` that
+    /// finds the channel closed). At most one per sender: a re-poll replaces its entry, and a
+    /// sender that is dropped removes it.
+    sender_wakers: ParkedSenders,
+    /// Hard bound: senders block (poll_ready → Pending) when the buffered items plus the reserved
+    /// slots reach this size.
     capacity: usize,
     /// Slots promised by a `poll_ready` that returned `Ready` and not yet used by a `start_send`.
     /// The bound applies to `buffer.len() + reserved`; a reservation is given back on the
@@ -66,15 +71,6 @@ struct Channel<T> {
 }
 
 impl<T> Channel<T> {
-    /// Wake all senders blocked on capacity and clear the waker list.
-    /// Safe to call with an empty list — it is a no-op.
-    fn wake_sender_wakers(&mut self) {
-        for waker in &self.sender_wakers {
-            waker.wake_by_ref();
-        }
-        self.sender_wakers.clear();
-    }
-
     /// Whether a further item can be accepted: buffered plus already-promised slots.
     fn has_free_slot(&self) -> bool {
         self.buffer.len() + self.reserved < self.capacity
@@ -85,6 +81,8 @@ impl<T> Channel<T> {
 struct TrackedChannel<T> {
     channel: Arc<Mutex<Channel<T>>>,
     sender_count: Arc<AtomicUsize>,
+    /// Next sender id to hand out; ids only need to be unique within the channel.
+    next_sender_id: Arc<AtomicU64>,
     receiver_active: Arc<AtomicBool>,
 }
 
@@ -93,6 +91,7 @@ impl<T> Clone for TrackedChannel<T> {
         Self {
             channel: self.channel.clone(),
             sender_count: self.sender_count.clone(),
+            next_sender_id: self.next_sender_id.clone(),
             receiver_active: self.receiver_active.clone(),
         }
     }
@@ -104,36 +103,56 @@ pub struct Sender<T> {
     /// A capacity slot promised by this sender's last successful `poll_ready` and not yet used by
     /// `start_send`. Never carried over to a clone: a clone has not polled for readiness itself.
     reserved: bool,
+    /// Identifies this sender's entry in `sender_wakers`; unique within the channel.
+    id: u64,
+    /// Whether this sender has an entry in `sender_wakers`, so `Drop` knows it must remove it.
+    parked: bool,
 }
 
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
         let channel = self.channel.clone();
         channel.sender_count.fetch_add(1, Ordering::Relaxed);
+        let id = channel.next_sender_id.fetch_add(1, Ordering::Relaxed);
 
         Sender {
             channel,
             reserved: false,
+            id,
+            parked: false,
         }
     }
 }
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        let last_sender = self.channel.sender_count.fetch_sub(1, Ordering::Relaxed) == 1;
-        if !last_sender && !self.reserved {
+        // `AcqRel` so the receiver's `Acquire` load of a zero count synchronizes-with this
+        // decrement (and thus with the pushes that preceded the sender's drop).
+        let last_sender = self.channel.sender_count.fetch_sub(1, Ordering::AcqRel) == 1;
+        if !last_sender && !self.reserved && !self.parked {
             return;
         }
 
         let mut channel = self.channel.channel.lock();
-        if last_sender && !self.channel.receiver_active.load(Ordering::Relaxed) {
-            channel.waker = None;
+        if self.parked {
+            channel.sender_wakers.unpark(self.id);
+        }
+        if last_sender {
+            if self.channel.receiver_active.load(Ordering::Relaxed) {
+                // Wake the receiver so it observes the closure and drains; the waker stays
+                // registered, as in `push_item`.
+                if let Some(waker) = channel.waker.as_ref() {
+                    waker.wake_by_ref();
+                }
+            } else {
+                channel.waker = None;
+            }
         }
         // A slot promised to this sender but never used must go back, or it would be lost for the
         // lifetime of the channel.
         if self.reserved {
             channel.reserved -= 1;
-            channel.wake_sender_wakers();
+            channel.sender_wakers.wake_all();
         }
     }
 }
@@ -153,16 +172,17 @@ impl<T> Sender<T> {
     /// the caller guarantees this sender holds one.
     #[tracing::instrument(level = "trace", skip(self, item))]
     fn push_item(&self, item: T, reservation: bool) -> Result<(), SenderError> {
+        let mut channel = self.channel.channel.lock();
+
+        // Checked under the lock, which `Receiver::drop` holds while clearing the flag: a push
+        // either lands before the receiver is gone or returns `Closed`, never into a dead buffer.
         if !self.channel.receiver_active.load(Ordering::Relaxed) {
             if reservation {
-                let mut channel = self.channel.channel.lock();
                 channel.reserved -= 1;
-                channel.wake_sender_wakers();
+                channel.sender_wakers.wake_all();
             }
             return Err(SenderError::Closed);
         }
-
-        let mut channel = self.channel.channel.lock();
 
         let random_delay = channel.uniform.random_delay();
 
@@ -214,12 +234,26 @@ impl<T> futures::sink::Sink<T> for Sender<T> {
         // A slot is already promised to this sender and is what the next `start_send` will use;
         // checking again would park on the sender's own reservation.
         if this.reserved {
+            // Defensive: `reserved` and `parked` are never both set (see below).
+            if this.parked {
+                channel.sender_wakers.unpark(this.id);
+                this.parked = false;
+            }
             return Poll::Ready(Ok(()));
         }
 
         if !channel.has_free_slot() {
-            channel.sender_wakers.push(cx.waker().clone());
+            channel.sender_wakers.park(this.id, cx.waker());
+            this.parked = true;
             return Poll::Pending;
+        }
+
+        // Defensive: an entry only exists while no slot is free, and every path that frees a slot
+        // drains all entries. What matters here is clearing the flag, so `Drop` does not lock for
+        // nothing.
+        if this.parked {
+            channel.sender_wakers.unpark(this.id);
+            this.parked = false;
         }
 
         // Take the slot now: another sender can fill the buffer before this one's `start_send`.
@@ -260,10 +294,11 @@ pub struct Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
+        // Cleared under the lock so it orders against the check in `push_item`.
+        let mut channel = self.channel.channel.lock();
         self.channel.receiver_active.store(false, Ordering::Relaxed);
         // Wake blocked senders so they observe the closed channel on their next poll.
-        let mut channel = self.channel.channel.lock();
-        channel.wake_sender_wakers();
+        channel.sender_wakers.wake_all();
     }
 }
 
@@ -273,7 +308,6 @@ impl<T> Stream for Receiver<T> {
     #[tracing::instrument(level = "trace", skip(self, cx))]
     fn poll_next(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Option<Self::Item>> {
         let now = std::time::Instant::now();
-        let no_senders = self.channel.sender_count.load(Ordering::Relaxed) == 0;
 
         // Phase 1: under lock, try to pop a due item; otherwise register the waker and
         // capture the duration to sleep. Drop the lock before touching the timer.
@@ -284,6 +318,12 @@ impl<T> Stream for Receiver<T> {
         // enqueued before closing.
         let sleep_for = {
             let mut channel = self.channel.channel.lock();
+
+            // Read under the lock: whichever side takes it first decides. If the receiver goes
+            // first, it registers its waker below before the last sender's `Drop` locks and wakes
+            // it; otherwise the decrement (done before that `Drop` locks) is visible here. `Acquire` pairs with the
+            // `AcqRel` decrement, making every push that preceded the drop visible.
+            let no_senders = self.channel.sender_count.load(Ordering::Acquire) == 0;
 
             if channel.buffer.peek().map(|x| x.0.release_at < now).unwrap_or(false) {
                 let data = channel
@@ -299,7 +339,7 @@ impl<T> Stream for Receiver<T> {
                 METRIC_QUEUE_SIZE.decrement(1.0f64);
 
                 // Wake any blocked senders now that a slot is free.
-                channel.wake_sender_wakers();
+                channel.sender_wakers.wake_all();
 
                 return Poll::Ready(Some(data));
             }
@@ -347,7 +387,7 @@ impl<T> Stream for Receiver<T> {
                 #[cfg(all(feature = "telemetry", not(test)))]
                 METRIC_QUEUE_SIZE.decrement(1.0f64);
 
-                channel.wake_sender_wakers();
+                channel.sender_wakers.wake_all();
 
                 Poll::Ready(Some(entry.0.item))
             }
@@ -385,19 +425,23 @@ pub fn channel<T>(cfg: MixerConfig) -> (Sender<T>, Receiver<T>) {
         channel: Arc::new(Mutex::new(Channel::<T> {
             buffer,
             waker: None,
-            sender_wakers: Vec::new(),
+            sender_wakers: ParkedSenders::default(),
             capacity: cfg.capacity,
             reserved: 0,
             uniform,
             metric_delay_window,
         })),
         sender_count: Arc::new(AtomicUsize::new(1)),
+        // Id 0 is the first sender's.
+        next_sender_id: Arc::new(AtomicU64::new(1)),
         receiver_active: Arc::new(AtomicBool::new(true)),
     };
     (
         Sender {
             channel: channel.clone(),
             reserved: false,
+            id: 0,
+            parked: false,
         },
         Receiver {
             channel,
@@ -409,14 +453,23 @@ pub fn channel<T>(cfg: MixerConfig) -> (Sender<T>, Receiver<T>) {
 #[cfg(test)]
 mod tests {
     use anyhow::Context;
-    use futures::{SinkExt, StreamExt};
+    use futures::{SinkExt, StreamExt, task::Context as TaskContext};
     use tokio::time::timeout;
 
     use super::*;
+    use crate::parked::testing::counting_waker;
     const PROCESSING_LEEWAY: Duration = Duration::from_millis(250);
     const MAXIMUM_SINGLE_DELAY_DURATION: Duration = Duration::from_millis(
         crate::config::HOPR_MIXER_MINIMUM_DEFAULT_DELAY_IN_MS + crate::config::HOPR_MIXER_DEFAULT_DELAY_RANGE_IN_MS,
     );
+
+    /// A uniform config bounded to `capacity` items that releases them immediately.
+    fn cfg_with_capacity(capacity: usize) -> MixerConfig {
+        MixerConfig {
+            capacity,
+            ..MixerConfig::new_uniform(Duration::ZERO, Duration::ZERO)
+        }
+    }
 
     /// Uniform config with the crate's default delay span (0–20 ms).
     fn uniform_default() -> MixerConfig {
@@ -846,12 +899,13 @@ mod tests {
             "another sender must not take the slot a ready poll_ready promised"
         );
         tx_a.start_send_unpin(2)
-            .expect("the slot promised by poll_ready must still be free in start_send");
+            .context("the slot promised by poll_ready must still be free in start_send")?;
         Ok(())
     }
 
-    /// A sender dropped between `poll_ready` and `start_send` must hand its slot back, or the
-    /// reservation would shrink capacity until the receiver releases an item.
+    /// A sender dropped between `poll_ready` and `start_send` must hand its slot back: nothing
+    /// else releases a reservation, so a leaked one would shrink the capacity for the lifetime of
+    /// the channel.
     #[tokio::test]
     async fn dropping_a_sender_should_release_its_reserved_slot() -> anyhow::Result<()> {
         let cfg = MixerConfig {
@@ -879,6 +933,206 @@ mod tests {
         )
         .await
         .context("dropping a sender must release its reservation")??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_sender_should_wake_a_parked_receiver() -> anyhow::Result<()> {
+        const CAPACITY: usize = 4;
+        let (tx, mut rx) = channel::<u32>(cfg_with_capacity(CAPACITY));
+        let other = tx.clone();
+
+        let (counter, waker) = counting_waker();
+        let mut cx = TaskContext::from_waker(&waker);
+        assert!(
+            rx.poll_next_unpin(&mut cx).is_pending(),
+            "an empty channel with live senders must park the receiver"
+        );
+
+        drop(other);
+        assert_eq!(
+            counter.count(),
+            0,
+            "dropping a non-last sender must not wake the receiver"
+        );
+        assert!(
+            rx.poll_next_unpin(&mut cx).is_pending(),
+            "the channel must stay open while a sender lives"
+        );
+
+        drop(tx);
+        assert!(
+            counter.count() > 0,
+            "dropping the last sender must wake the parked receiver"
+        );
+        assert!(
+            matches!(rx.poll_next_unpin(&mut cx), Poll::Ready(None)),
+            "the woken receiver must observe the closure"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sending_after_the_receiver_dropped_should_return_closed_and_give_back_the_reservation()
+    -> anyhow::Result<()> {
+        const CAPACITY: usize = 4;
+        let (mut tx, rx) = channel::<u32>(cfg_with_capacity(CAPACITY));
+        let (_counter, waker) = counting_waker();
+        let mut cx = TaskContext::from_waker(&waker);
+
+        assert!(
+            tx.poll_ready_unpin(&mut cx).is_ready(),
+            "a channel with free slots must be ready"
+        );
+        assert_eq!(
+            tx.channel.channel.lock().reserved,
+            1,
+            "a ready poll must reserve a slot"
+        );
+
+        drop(rx);
+
+        let result = tx.start_send_unpin(1);
+        assert!(
+            matches!(result, Err(SenderError::Closed)),
+            "start_send after the receiver dropped should return Closed, got {result:?}"
+        );
+        assert_eq!(
+            tx.channel.channel.lock().reserved,
+            0,
+            "the reservation must be given back"
+        );
+
+        let result = tx.send(2);
+        assert!(
+            matches!(result, Err(SenderError::Closed)),
+            "send after the receiver dropped should return Closed, got {result:?}"
+        );
+        assert_eq!(tx.channel.channel.lock().reserved, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repolling_a_full_sender_should_keep_one_parked_waker() -> anyhow::Result<()> {
+        const CAPACITY: usize = 2;
+        // The receiver is never polled, so nothing frees a slot.
+        let (mut tx, _rx) = channel::<u32>(cfg_with_capacity(CAPACITY));
+        for item in 0..CAPACITY as u32 {
+            tx.send(item)?;
+        }
+
+        let (_counter, waker) = counting_waker();
+        let mut cx = TaskContext::from_waker(&waker);
+        for _ in 0..5 {
+            assert!(
+                tx.poll_ready_unpin(&mut cx).is_pending(),
+                "a full channel must park the sender"
+            );
+        }
+        assert_eq!(
+            tx.channel.channel.lock().sender_wakers.len(),
+            1,
+            "one sender must hold at most one parked waker"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_parked_senders_should_remove_their_wakers() -> anyhow::Result<()> {
+        const CAPACITY: usize = 2;
+        let (tx, mut rx) = channel::<u32>(cfg_with_capacity(CAPACITY));
+        for item in 0..CAPACITY as u32 {
+            tx.send(item)?;
+        }
+
+        let mut parked = Vec::new();
+        for _ in 0..3 {
+            let mut sender = tx.clone();
+            let (counter, waker) = counting_waker();
+            assert!(
+                sender
+                    .poll_ready_unpin(&mut TaskContext::from_waker(&waker))
+                    .is_pending(),
+                "a full channel must park the sender"
+            );
+            parked.push((sender, counter));
+        }
+        assert_eq!(
+            tx.channel.channel.lock().sender_wakers.len(),
+            3,
+            "every distinct sender parks once"
+        );
+
+        let (survivor, survivor_counter) = parked.remove(2);
+        let dropped_counters = parked.iter().map(|(_, counter)| counter.clone()).collect::<Vec<_>>();
+        drop(parked);
+        assert_eq!(
+            tx.channel.channel.lock().sender_wakers.len(),
+            1,
+            "dropped senders must remove their wakers"
+        );
+
+        timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .context("the receiver should release an item")?
+            .context("the channel should still be open")?;
+
+        assert_eq!(
+            survivor_counter.count(),
+            1,
+            "a release must wake the remaining parked sender"
+        );
+        assert!(
+            dropped_counters.iter().all(|counter| counter.count() == 0),
+            "dropped senders must not be woken"
+        );
+        assert_eq!(
+            tx.channel.channel.lock().sender_wakers.len(),
+            0,
+            "a release drains the parked wakers"
+        );
+        drop(survivor);
+        Ok(())
+    }
+
+    /// The production pattern: many short-lived sender clones, each timing out on a full channel.
+    #[tokio::test]
+    async fn timed_out_sends_on_a_full_channel_should_not_leave_parked_wakers() -> anyhow::Result<()> {
+        const CAPACITY: usize = 2;
+        const ITEMS: u32 = 64;
+        const CONCURRENCY: usize = 8;
+        // The receiver is never polled, so nothing frees a slot.
+        let (tx, _rx) = channel::<u32>(cfg_with_capacity(CAPACITY));
+        for item in 0..CAPACITY as u32 {
+            tx.send(item)?;
+        }
+
+        let timed_out = Arc::new(AtomicUsize::new(0));
+        futures::stream::iter(0..ITEMS)
+            .for_each_concurrent(CONCURRENCY, |item| {
+                let mut sender = tx.clone();
+                let timed_out = timed_out.clone();
+                async move {
+                    if timeout(Duration::from_millis(2), SinkExt::send(&mut sender, item))
+                        .await
+                        .is_err()
+                    {
+                        timed_out.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            })
+            .await;
+
+        assert_eq!(
+            timed_out.load(Ordering::SeqCst),
+            ITEMS as usize,
+            "every send must time out on a full channel"
+        );
+        assert_eq!(
+            tx.channel.channel.lock().sender_wakers.len(),
+            0,
+            "no sender is left, so no waker may be parked"
+        );
         Ok(())
     }
 
