@@ -540,9 +540,13 @@ impl AckSilenceJudge {
                 Entry::Vacant(slot) => {
                     // Not a peer that never had traffic, nor one whose unchanged totals the counters keep reporting.
                     if (sent > 0 || acked > 0) && self.dropped.get(&peer) != Some(&(sent, acked)) {
-                        self.dropped.remove(&peer);
                         let mut state = PeerState::new(now, sent, acked);
-                        state.unacked_since = self.carried.remove(&peer);
+                        // Compared with the totals it was dropped with, as `ingest` does against its last ones.
+                        let (was_sent, was_acked) = self.dropped.remove(&peer).unwrap_or((0, 0));
+                        state.unacked_since = self
+                            .carried
+                            .remove(&peer)
+                            .or_else(|| (sent > was_sent && acked <= was_acked).then_some(now));
                         slot.insert(state);
                     }
                 }
@@ -1328,6 +1332,61 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, AckSilenceEvent::TickLate { .. })));
         assert!(events.iter().any(|e| matches!(e, AckSilenceEvent::WentBlind)));
         assert_eq!(0, sim.judge.fresh_peers().count());
+    }
+
+    #[test]
+    fn a_peer_first_seen_with_its_packets_unanswered_is_no_witness_for_two_silence_afters_after_a_late_answer() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[0, 10], &[false, true]);
+        // First sent to at 1.25 s, nothing more after it; its first answer comes at 3.75 s.
+        sim.run(ms(1250), &[20, 10], &[false, true]);
+        sim.run(ms(3500), &[0, 10], &[false, true]);
+        sim.run(ms(3750), &[0, 10], &[true, true]);
+        assert!(sim.judge.fresh_peers().any(|p| *p == a));
+        assert!(!sim.judge.witnesses().any(|p| *p == a));
+        sim.run(ms(7500), &[0, 10], &[true, true]);
+        assert!(!sim.judge.witnesses().any(|p| *p == a));
+        sim.run(ms(7750), &[0, 10], &[true, true]);
+        assert!(sim.judge.witnesses().any(|p| *p == a));
+
+        // Control: answered at once, it is no silence.
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[0, 10], &[false, true]);
+        sim.run(ms(1250), &[20, 10], &[false, true]);
+        sim.run(ms(1500), &[0, 10], &[true, true]);
+        assert!(sim.judge.witnesses().any(|p| *p == a));
+    }
+
+    #[test]
+    fn a_peer_tracked_again_after_an_idle_drop_is_judged_against_the_totals_it_was_dropped_with() {
+        // Unanswered packets after the drop start the stretch; with the baseline at zero they would not.
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(1000), &[10, 10], &[true, true]);
+        sim.run(ms(62_000), &[0, 10], &[false, true]);
+        assert_eq!(1, sim.judge.tracked_peers(), "peer 0 was dropped as idle");
+        sim.run(ms(62_250), &[20, 10], &[false, true]);
+        sim.run(ms(64_500), &[0, 10], &[false, true]);
+        sim.run(ms(64_750), &[0, 10], &[true, true]);
+        assert!(sim.judge.fresh_peers().any(|p| *p == a));
+        assert!(!sim.judge.witnesses().any(|p| *p == a));
+    }
+
+    #[test]
+    fn a_peer_tracked_again_with_sent_and_acked_both_up_starts_no_stretch() {
+        // It has old losses (sent above acked), but this answer came with the new packets.
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(250), &[10, 10], &[false, true]);
+        sim.run(ms(1000), &[10, 10], &[true, true]);
+        sim.run(ms(62_000), &[0, 10], &[false, true]);
+        assert_eq!(1, sim.judge.tracked_peers(), "peer 0 was dropped as idle");
+        sim.run(ms(62_250), &[20, 10], &[true, true]);
+        sim.run(ms(64_500), &[0, 10], &[false, true]);
+        sim.run(ms(64_750), &[0, 10], &[true, true]);
+        assert!(sim.judge.witnesses().any(|p| *p == a));
     }
 
     #[test]
