@@ -72,8 +72,9 @@
 //! # Memory
 //!
 //! Per peer: the samples of the last G and the newest older one, and a few scalars (the two instants of the witness
-//! rule among them; a dropped peer's is kept in a map bounded with its dropped totals). A peer whose totals stay
-//! unchanged for [`idle_retention`] is dropped, verdict and all ([`LapseReason::IdleDrop`]), unless it is retained
+//! rule among them; a dropped peer's unanswered stretch, and its end of a silence while that still counts, are kept
+//! in a map bounded with its dropped totals). A peer whose totals stay unchanged for [`idle_retention`] is dropped,
+//! verdict and all ([`LapseReason::IdleDrop`]), unless it is retained
 //! ([`AckSilenceJudge::retain_peers`]); its last totals are kept so unchanged totals do not bring it back.
 
 use std::{
@@ -408,9 +409,9 @@ pub struct AckSilenceJudge {
     blind: bool,
     /// Peers that are not dropped as idle (see [`retain_peers`](Self::retain_peers)).
     retained: HashSet<OffchainPublicKey>,
-    /// `unacked_since` of peers whose state was dropped or forgotten with packets waiting, for the state they get
-    /// when they are tracked again. Bounded with `dropped`, whose peers it is a subset of.
-    carried: HashMap<OffchainPublicKey, Instant>,
+    /// `unacked_since` and `out_of_silence` of peers whose state was dropped or forgotten, for the state they get when
+    /// they are tracked again. Bounded with `dropped`, whose peers it is a subset of.
+    carried: HashMap<OffchainPublicKey, (Option<Instant>, Option<Instant>)>,
 }
 
 impl AckSilenceJudge {
@@ -437,7 +438,8 @@ impl AckSilenceJudge {
         self.retained = peers.into_iter().collect();
     }
 
-    /// Forgets the peer, verdict included, without an event; it is tracked afresh when its totals change.
+    /// Forgets the peer, verdict included, without an event; it is tracked afresh when its totals change. What the
+    /// witness rule needs is carried over (see `carry`).
     pub fn forget(&mut self, peer: &OffchainPublicKey) {
         if let Some(state) = self.peers.remove(peer) {
             self.dropped.insert(*peer, state.last_totals);
@@ -445,10 +447,17 @@ impl AckSilenceJudge {
         }
     }
 
-    /// Remembers how long packets have been waiting at a peer whose state goes: the silence it is in goes on.
+    /// Remembers how long packets have been waiting at a peer whose state goes, and when an answer last ended a
+    /// silence while that still counts (less than `2 * silence_after` before the last tick): the silence it is in, or
+    /// has just left, goes on.
     fn carry(&mut self, peer: &OffchainPublicKey, state: &PeerState) {
-        if let Some(since) = state.unacked_since {
-            self.carried.insert(*peer, since);
+        let quiet = self.cfg.silence_after.saturating_mul(2);
+        let now = self.last_tick;
+        let out_of_silence = state
+            .out_of_silence
+            .filter(|at| now.is_some_and(|now| now.saturating_duration_since(*at) < quiet));
+        if state.unacked_since.is_some() || out_of_silence.is_some() {
+            self.carried.insert(*peer, (state.unacked_since, out_of_silence));
         }
     }
 
@@ -543,10 +552,10 @@ impl AckSilenceJudge {
                         let mut state = PeerState::new(now, sent, acked);
                         // Compared with the totals it was dropped with, as `ingest` does against its last ones.
                         let (was_sent, was_acked) = self.dropped.remove(&peer).unwrap_or((0, 0));
-                        state.unacked_since = self
-                            .carried
-                            .remove(&peer)
-                            .or_else(|| (sent > was_sent && acked <= was_acked).then_some(now));
+                        let (unacked_since, out_of_silence) = self.carried.remove(&peer).unwrap_or_default();
+                        state.out_of_silence = out_of_silence;
+                        state.unacked_since =
+                            unacked_since.or_else(|| (sent > was_sent && acked <= was_acked).then_some(now));
                         slot.insert(state);
                     }
                 }
@@ -2151,6 +2160,35 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn a_forgotten_peer_that_just_left_a_silence_is_no_witness_when_tracked_again() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(2750), &[10, 10], &[false, true]);
+        sim.run(ms(3000), &[0, 10], &[true, true]);
+        assert!(!sim.judge.witnesses().any(|p| *p == a));
+        sim.judge.forget(&a);
+        sim.run(ms(3500), &[0, 10], &[true, true]);
+        assert!(sim.judge.fresh_peers().any(|p| *p == a));
+        assert!(
+            !sim.judge.witnesses().any(|p| *p == a),
+            "twice `silence_after` after its answer"
+        );
+        sim.run(ms(7000), &[0, 10], &[true, true]);
+        assert!(sim.judge.witnesses().any(|p| *p == a));
+    }
+
+    #[test]
+    fn a_peer_dropped_as_idle_carries_no_end_of_silence() {
+        let mut sim = Sim::new(2);
+        let a = sim.peer(0);
+        sim.run(ms(2750), &[10, 10], &[false, true]);
+        sim.run(ms(3000), &[0, 10], &[true, true]);
+        sim.run(ms(70_000), &[0, 10], &[false, true]);
+        assert_eq!(1, sim.judge.tracked_peers(), "peer 0 was dropped as idle");
+        assert!(!sim.judge.carried.contains_key(&a));
     }
 
     #[test]
