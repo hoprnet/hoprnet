@@ -610,7 +610,7 @@ lazy_static::lazy_static! {
     .unwrap();
     static ref METRIC_SURB_STORE_SILENCED_RELAYERS: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
         "hopr_surb_store_silenced_relayers",
-        "Return relayers currently set aside because they stopped acknowledging: stored SURBs through them are held aside during the hold (config `hold`) and spent last, and dropped after it; once given up, no new ones are spent",
+        "Return relayers set aside for silence: marked in at least one SURB ring and not taken back. Only a ring in which another first relayer of its stock answers sets one aside: it holds the relayer's SURBs, spent last, for `hold`, then drops them and refuses new ones at the first pass after that finds such a relayer; other rings keep spending them",
     )
     .unwrap();
 }
