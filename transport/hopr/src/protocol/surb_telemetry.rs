@@ -1039,13 +1039,16 @@ impl SurbRoundTripRegistry {
     /// that the counterparty has covered, each with the first and the last notice of its streak; and the pairs left
     /// alone this pass while a notice is awaited.
     ///
-    /// A pair is asked about only when the relayer is first on every stock SURB of the session written off for it,
-    /// whatever hop the verdict is about (see `write_off`); it qualifies when `covered` names THAT relayer. A
-    /// session is covered in this pass only if every pair a verdict reaches for it qualifies or waits.
+    /// A pair is asked about only when the relayer is first on every stock SURB of the session through it (on any
+    /// leg that holds it, whichever dead relayer the SURB is written off under), whatever hop the verdict is about
+    /// (see `write_off`); it qualifies when `covered` names THAT relayer. A session is covered in this pass only if
+    /// every pair a verdict reaches for it qualifies or waits.
     ///
     /// A pair marked in `bumped` is skipped unless asked again (see `asked_again`): one then holding the relayer deeper
-    /// on some stock SURB makes the session bump (its marks are dropped here), and one neither named nor waiting is
-    /// left out of the result and of the session's decision, and counted as inside the cooldown.
+    /// on some stock SURB makes the session advance: its marks are dropped here when it owns a stock SURB (the
+    /// write-off loop then reports the session); one that owns none keeps them, and only the owners' SURBs can report
+    /// the session. A pair neither named nor waiting is left out of the result and of the session's decision, and
+    /// counted as inside the cooldown.
     ///
     /// A pair not named, whose counterparty has shown it sends notices, waits for [`notice_wait`](Self::notice_wait)
     /// from the flush that first found it ready (an asked-again pair anew at every death): neither covered nor
@@ -1060,35 +1063,50 @@ impl SurbRoundTripRegistry {
         std::collections::HashSet<SessionRelayer>,
     ) {
         let health = &self.relayer_health;
-        // For each pair a verdict would reach: whether the relayer is first on all its stock SURBs.
-        let mut reached: HashMap<(HoprPseudonym, OffchainPublicKey), bool> = HashMap::new();
+        // For each pair a verdict would reach: whether the relayer is first on all its stock SURBs, and whether it owns
+        // one (the SURB is written off under it).
+        let mut reached: HashMap<(HoprPseudonym, OffchainPublicKey), (bool, bool)> = HashMap::new();
         for item in stock {
-            let since = match health.known_dead_since(&item.dead) {
-                Some(since) if health.is_confirmed_dead(&item.dead) => since,
-                _ => continue,
-            };
-            let pair = (item.pseudonym, item.dead);
-            // A probe, or a pair already handled (an asked-again pair is not): not what this pass reports.
-            if item.minted_at >= since || (self.bumped.contains_key(&pair) && !self.asked_again(&pair)) {
-                continue;
+            // Every confirmed dead relayer on the leg, not only the one the SURB is written off under: a relayer
+            // behind another dead one is deeper on this SURB, each judged against its own death.
+            for (position, relayer) in relayers_of(&item.return_relayers).enumerate() {
+                let since = match health.known_dead_since(&relayer) {
+                    Some(since) if health.is_confirmed_dead(&relayer) => since,
+                    _ => continue,
+                };
+                let pair = (item.pseudonym, relayer);
+                // A probe, or a pair already handled (an asked-again pair is not): not what this pass reports.
+                if item.minted_at >= since || (self.bumped.contains_key(&pair) && !self.asked_again(&pair)) {
+                    continue;
+                }
+                let first = position == 0;
+                let owns = relayer == item.dead;
+                reached
+                    .entry(pair)
+                    .and_modify(|(all, owned)| {
+                        *all &= first;
+                        *owned |= owns;
+                    })
+                    .or_insert((first, owns));
             }
-            let first = is_first_on(&item.return_relayers, &item.dead);
-            reached.entry(pair).and_modify(|all| *all &= first).or_insert(first);
         }
         let now = Instant::now();
         let mut named: HashMap<SessionRelayer, NamedPair> = HashMap::new();
         let mut waiting: std::collections::HashSet<(HoprPseudonym, OffchainPublicKey)> = Default::default();
         // Per session: whether every pair a verdict reaches for it is covered or waiting.
         let mut sessions: HashMap<HoprPseudonym, bool> = HashMap::new();
-        for ((pseudonym, relayer), all_first) in &reached {
+        for ((pseudonym, relayer), (all_first, owns)) in &reached {
             let pair = (*pseudonym, *relayer);
             let again = self.asked_again(&pair);
-            // An asked-again pair that holds the relayer deeper on some stock SURB does not qualify: the generation
-            // advances. Its marks go first, or the write-off loop would read "already bumped for" and
-            // report nothing.
+            // An asked-again pair that holds the relayer deeper on some stock SURB does not qualify. If it owns a stock
+            // SURB its marks go first, or the write-off loop would read "already bumped for" and report nothing, and
+            // the session advances. A pair that owns none keeps them: the loop reaches the session only through the
+            // SURBs of the relayers that own them.
             if again && !*all_first {
-                self.cover_marks.remove(&pair);
-                self.bumped.remove(&pair);
+                if *owns {
+                    self.cover_marks.remove(&pair);
+                    self.bumped.remove(&pair);
+                }
                 sessions.insert(*pseudonym, false);
                 continue;
             }
@@ -9236,6 +9254,98 @@ mod tests {
         }
     }
 
+    /// A relayer deeper behind another dead relayer makes the session advance, whatever the counterparty says of the
+    /// one that owns the SURB's write-off.
+    #[test]
+    fn a_relayer_deeper_behind_another_dead_relayer_bumps_the_session() {
+        for b_named in [false, true] {
+            let registry = registry_waiting(THE_WAIT);
+            let [a, b, alive] = [(); 3].map(|_| key());
+            registry.pending.insert(surb_id(1), pending_through(&[a]));
+            registry.pending.insert(surb_id(2), pending_through(&[b, a]));
+            registry.pending.insert(surb_id(3), pending_through(&[alive]));
+            let health = registry.relayer_health();
+            judge_dead(&health, a);
+            judge_dead(&health, b);
+            let onset = onset_after_the_stock();
+            let covered = move |_: &HoprPseudonym, relayer: &OffchainPublicKey| {
+                if *relayer == a || (b_named && *relayer == b) {
+                    Cover::Named {
+                        first: onset,
+                        last: onset,
+                    }
+                } else {
+                    Cover::Capable
+                }
+            };
+            assert_eq!(
+                vec![*SESSION],
+                write_off_with_cover(&registry, covered),
+                "b named: {b_named}"
+            );
+            assert!(registry.covered_pairs.is_empty(), "b named: {b_named}: no lease");
+            assert_eq!(0, registry.take_covered_write_offs(), "b named: {b_named}");
+            assert!(
+                registry.pending.is_empty(),
+                "b named: {b_named}: the wipe took the stock"
+            );
+        }
+    }
+
+    /// Each relayer on a leg is judged against its own death: a SURB minted after A died and before B did is a probe
+    /// of A and stock of B, so a counterparty naming both covers both.
+    #[test]
+    fn a_probe_of_the_deeper_relayer_does_not_bump_the_session() {
+        let registry = registry_waiting(THE_WAIT);
+        let [a, b] = [(); 2].map(|_| key());
+        registry.pending.insert(surb_id(1), pending_through(&[a]));
+        let health = registry.relayer_health();
+        judge_dead(&health, a);
+        registry.pending.insert(surb_id(2), pending_through(&[b, a]));
+        judge_dead(&health, b);
+        let onset = onset_after_the_stock();
+        assert!(write_off_with_cover(&registry, names(vec![(a, onset), (b, onset)])).is_empty());
+        assert!(registry.covered_pairs.contains_key(&(*SESSION, a)));
+        assert!(registry.covered_pairs.contains_key(&(*SESSION, b)));
+    }
+
+    /// Each relayer on a leg is judged against its own mark: A in its cooldown (not asked again) does not make the
+    /// session bump for a SURB that B owns.
+    #[test]
+    fn a_relayer_deeper_in_its_cooldown_does_not_bump_a_covered_session() {
+        let registry = registry_waiting(THE_WAIT);
+        let [a, b] = [(); 2].map(|_| key());
+        registry.pending.insert(surb_id(1), pending_through(&[b, a]));
+        registry.pending.insert(surb_id(2), pending_through(&[b, a]));
+        let health = registry.relayer_health();
+        judge_dead(&health, a);
+        judge_dead(&health, b);
+        registry.bumped.insert((*SESSION, a), Instant::now());
+        assert!(write_off_with_cover(&registry, names(vec![(b, onset_after_the_stock())])).is_empty());
+        assert!(registry.covered_pairs.contains_key(&(*SESSION, b)));
+    }
+
+    /// An asked-again pair that owns no stock SURB keeps its marks when the relayer is deeper behind another dead one
+    /// whose pair is bumped: the write-off loop would not report the session for it, and the next death must still
+    /// count as inside the cooldown.
+    #[test]
+    fn an_asked_again_pair_without_stock_of_its_own_keeps_its_marks() {
+        let registry = registry_waiting(THE_WAIT);
+        let [a, b, alive] = [(); 3].map(|_| key());
+        registry.pending.insert(surb_id(1), pending_through(&[b, a]));
+        registry.pending.insert(surb_id(2), pending_through(&[b, a]));
+        registry.pending.insert(surb_id(3), pending_through(&[alive]));
+        let health = registry.relayer_health();
+        judge_dead(&health, a);
+        judge_dead(&health, b);
+        registry.bumped.insert((*SESSION, a), Instant::now());
+        registry.cover_marks.insert((*SESSION, a));
+        registry.bumped.insert((*SESSION, b), Instant::now());
+        assert!(write_off_with_cover(&registry, |_: &HoprPseudonym, _: &OffchainPublicKey| Cover::Unknown).is_empty());
+        assert!(registry.cover_marks.contains(&(*SESSION, a)));
+        assert!(registry.bumped.contains_key(&(*SESSION, a)));
+    }
+
     // -- two-hop return paths: the relayer first on some stock SURBs and deeper on others
 
     /// A two-hop stock of one session: `first` SURBs with the relayer first (seeds from 1), `deeper` with it second
@@ -10010,8 +10120,9 @@ mod tests {
     /// session is reached and a second named pair loses its cover.
     #[test]
     fn an_asked_again_pair_with_deeper_stock_bumps_the_session() {
-        // Alone, and with a second pair of the session that is named in the same pass.
-        for with_second in [false, true] {
+        // Alone, and with a second pair of the session that is named in the same pass; with the pair first on some new
+        // SURBs as well, and with it deeper only.
+        for (with_second, first_stock) in [(false, 3), (true, 3), (false, 0), (true, 0)] {
             let case = Again::new(TwoHop::named(), Duration::from_secs(3));
             let second = key();
             if with_second {
@@ -10022,7 +10133,7 @@ mod tests {
                 }
             }
             case.revive();
-            case.die_again(3, 1);
+            case.die_again(first_stock, 1);
             if with_second {
                 judge_dead(&case.registry.relayer_health(), second);
                 case.say(second, TwoHop::named());
