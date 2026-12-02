@@ -339,22 +339,24 @@ impl SetAsidePolicy {
             .collect()
     }
 
-    /// The confirmed peers whose hold is over at `now` (`hold` after confirmation) and that are not given up yet; none
-    /// with the hold off.
+    /// The confirmed peers whose hold is over at `now` (`hold` after confirmation) and that are not given up yet,
+    /// oldest confirmation first; none with the hold off.
     pub fn give_up_due(&self, now: Instant) -> Vec<OffchainPublicKey> {
         if self.hold.is_zero() {
             return Vec::new();
         }
-        self.set_aside
+        let mut due = self
+            .set_aside
             .iter()
-            .filter(|(_, state)| {
-                !state.given_up
-                    && state
-                        .confirmed_at
-                        .is_some_and(|at| now.saturating_duration_since(at) >= self.hold)
+            .filter_map(|(peer, state)| {
+                state
+                    .confirmed_at
+                    .filter(|at| !state.given_up && now.saturating_duration_since(*at) >= self.hold)
+                    .map(|at| (at, *peer))
             })
-            .map(|(peer, _)| *peer)
-            .collect()
+            .collect::<Vec<_>>();
+        due.sort_by_key(|(at, _)| *at);
+        due.into_iter().map(|(_, peer)| peer).collect()
     }
 
     /// Records that the store was told to give up the SURBs of `peer`: from now on its passes refuse.
@@ -752,7 +754,8 @@ impl AckSilenceStep {
             }
             None => Vec::new(),
         };
-        // Repeated whether or not somebody answers: a pass without a witness changes nothing.
+        // Repeated whether or not somebody answers: a pass without a witness changes nothing. Only one repeated pass
+        // runs per tick, so the give-ups go first: refreshes and retries must not push one past its hold.
         if let Some(policy) = self.policy.as_ref() {
             let give_up = policy.give_up_due(now);
             actions.extend(
@@ -762,7 +765,7 @@ impl AckSilenceStep {
                     .filter(|peer| !give_up.contains(peer))
                     .map(SetAsideAction::Refresh),
             );
-            actions.extend(give_up.into_iter().map(SetAsideAction::GiveUp));
+            actions.splice(0..0, give_up.into_iter().map(SetAsideAction::GiveUp));
         }
         // An episode that ended with an answer is over: the next is counted again. After a lapse, a drop or a re-judge
         // it stays counted for `set_aside_max`.
@@ -1123,7 +1126,8 @@ fn sum_held(held: &[(HoprPseudonym, hopr_protocol_hopr::DiscardedSurbs)]) -> (us
 /// The first pass of a verdict ([`SetAsideAction::SetAside`], [`SetAsideAction::SetAsideAtOnce`]) always runs, so that
 /// the peer is confirmed in the tick of its verdict. Of the repeated passes ([`SetAsideAction::Refresh`],
 /// [`SetAsideAction::GiveUp`] and [`SetAsideAction::Retry`], [`SetAsideAction::RetryAtOnce`]) at most one runs per
-/// call; the others stay due and are asked for again at the next steps, in order. Take-backs are not limited.
+/// call, the first in the list that has a key id; the others stay due and are asked for again at the next steps. A step
+/// lists give-ups first (oldest confirmation first), then retries and refreshes. Take-backs are not limited.
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_actions<S: SurbStore + Clone + Send + 'static>(
     actions: &[SetAsideAction],
@@ -1168,7 +1172,7 @@ where
 {
     let mut applied = Applied::default();
     // At most one repeated store pass per call (first passes and take-backs apart): the others are asked for again at
-    // the next steps, in order.
+    // the next steps.
     let mut passes = 0;
     for action in actions {
         match action {
@@ -2920,6 +2924,79 @@ mod tests {
             HashSet::from([a, b, c]),
             policy.give_up_due(later).into_iter().collect()
         );
+    }
+
+    #[test]
+    fn give_ups_due_together_come_oldest_confirmation_first() {
+        let (mut policy, t0) = (policy(), Instant::now());
+        let peers = [peer(), peer(), peer(), peer()];
+        for (n, peer) in peers.iter().enumerate() {
+            policy.step(t0, &[silent(*peer)], |_| true, |_| false, |_| false);
+            policy.silenced(peer, t0 + ms(100 * (3 - n as u64)));
+        }
+        let due = policy.give_up_due(t0 + ms(100) + policy.hold + ms(300));
+        assert_eq!(vec![peers[3], peers[2], peers[1], peers[0]], due);
+    }
+
+    /// A give-up that is due takes the tick's one repeated pass, ahead of due retries and refreshes.
+    #[tokio::test]
+    async fn a_hold_that_ran_out_takes_the_repeated_pass_ahead_of_due_refreshes_and_retries() {
+        let mut step = AckSilenceStep::new(ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..Default::default()
+        });
+        let (t0, a, b, c) = (Instant::now(), peer(), peer(), peer());
+        let policy = step.policy.as_mut().expect("policy");
+        let hold = policy.hold;
+        for peer in [a, b, c] {
+            policy.step(t0, &[silent(peer)], |_| true, |_| false, |_| false);
+        }
+        // a is held, b was given up (its refresh is due with the hold), c waits for corroboration.
+        policy.silenced(&a, t0);
+        policy.silenced(&b, t0);
+        policy.gave_up(&b);
+        policy.uncorroborated(&c, t0 + hold - ms(1000));
+        let (_, actions) = step.tick(t0 + hold, []);
+        assert!(
+            matches!(actions.first(), Some(SetAsideAction::GiveUp(peer)) if *peer == a),
+            "{actions:?}"
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, SetAsideAction::Refresh(_) | SetAsideAction::Retry(_)))
+        );
+
+        let mut ids = SilencedIds::default();
+        for (n, peer) in [a, b, c].into_iter().enumerate() {
+            ids.ids.insert(peer, HoprKeyIdent::from(n as u32 + 1));
+        }
+        let passes = std::sync::atomic::AtomicUsize::new(0);
+        let applied = apply_actions_with(
+            &actions,
+            t0 + hold,
+            &MemorySurbStore::default(),
+            |_| Some(HoprKeyIdent::from(9u32)),
+            &HashSet::new(),
+            &mut ids,
+            |_, _| true,
+            &mut |_| false,
+            |_, _, _, _| {
+                passes.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Offloaded::Done(SetAsideOutcome::SetAside {
+                        purged: Vec::new(),
+                        held: Vec::new(),
+                        marked_rings: 1,
+                        kept_rings: 0,
+                    })
+                }
+            },
+        )
+        .await;
+        assert_eq!(1, passes.load(Ordering::Relaxed));
+        assert_eq!(vec![a], applied.gave_up);
+        assert!(applied.refreshed.is_empty());
     }
 
     /// `apply_actions_with` on an empty store, every pass counted into `passes` and found uncorroborated.
