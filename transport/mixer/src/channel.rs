@@ -40,6 +40,9 @@ use crate::{
 /// `capacity` items, `poll_ready` returns `Pending` and registers a sender waker so the
 /// sender is notified once the receiver pops an item and frees a slot.
 ///
+/// A `poll_ready` that returns `Ready` reserves the slot, so the `start_send` that follows it
+/// cannot fail with [`SenderError::Full`] because a concurrent sender used the slot first.
+///
 /// The timer used by the receiver to wait for the next release deadline is **not** stored
 /// behind this mutex — it lives on the [`Receiver`] itself. Keeping it out of the shared
 /// state is what lets the receiver poll the timer without blocking senders.
@@ -52,6 +55,10 @@ struct Channel<T> {
     sender_wakers: Vec<Waker>,
     /// Hard bound: concurrent senders block (poll_ready → Pending) when the heap hits this size.
     capacity: usize,
+    /// Slots promised by a `poll_ready` that returned `Ready` and not yet used by a `start_send`.
+    /// The bound applies to `buffer.len() + reserved`; a reservation is given back on the
+    /// sender's `start_send` or `Drop`.
+    reserved: usize,
     uniform: UniformConfig,
     // Read only by the telemetry path, so it is dead in non-telemetry / test builds.
     #[allow(dead_code)]
@@ -66,6 +73,11 @@ impl<T> Channel<T> {
             waker.wake_by_ref();
         }
         self.sender_wakers.clear();
+    }
+
+    /// Whether a further item can be accepted: buffered plus already-promised slots.
+    fn has_free_slot(&self) -> bool {
+        self.buffer.len() + self.reserved < self.capacity
     }
 }
 
@@ -89,6 +101,9 @@ impl<T> Clone for TrackedChannel<T> {
 /// Sender object interacting with the mixing channel.
 pub struct Sender<T> {
     channel: TrackedChannel<T>,
+    /// A capacity slot promised by this sender's last successful `poll_ready` and not yet used by
+    /// `start_send`. Never carried over to a clone: a clone has not polled for readiness itself.
+    reserved: bool,
 }
 
 impl<T> Clone for Sender<T> {
@@ -96,30 +111,54 @@ impl<T> Clone for Sender<T> {
         let channel = self.channel.clone();
         channel.sender_count.fetch_add(1, Ordering::Relaxed);
 
-        Sender { channel }
+        Sender {
+            channel,
+            reserved: false,
+        }
     }
 }
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        if self.channel.sender_count.fetch_sub(1, Ordering::Relaxed) == 1
-            && !self.channel.receiver_active.load(Ordering::Relaxed)
-        {
-            self.channel.channel.lock().waker = None;
+        let last_sender = self.channel.sender_count.fetch_sub(1, Ordering::Relaxed) == 1;
+        if !last_sender && !self.reserved {
+            return;
+        }
+
+        let mut channel = self.channel.channel.lock();
+        if last_sender && !self.channel.receiver_active.load(Ordering::Relaxed) {
+            channel.waker = None;
+        }
+        // A slot promised to this sender but never used must go back, or it would be lost for the
+        // lifetime of the channel.
+        if self.reserved {
+            channel.reserved -= 1;
+            channel.wake_sender_wakers();
         }
     }
 }
 
 impl<T> Sender<T> {
     /// Send one item to the mixing channel.
+    ///
+    /// Fails with [`SenderError::Full`] when no slot is free. A slot reserved by this sender's own
+    /// `Sink::poll_ready` still counts against the bound; use `Sink::start_send` to consume it.
     pub fn send(&self, item: T) -> Result<(), SenderError> {
-        self.push_item(item)
+        self.push_item(item, false)
     }
 
     /// Locked critical section shared between `Sink::start_send` and [`Sender::send`].
+    ///
+    /// With `reservation`, the slot taken by `Sink::poll_ready` is consumed instead of checked;
+    /// the caller guarantees this sender holds one.
     #[tracing::instrument(level = "trace", skip(self, item))]
-    fn push_item(&self, item: T) -> Result<(), SenderError> {
+    fn push_item(&self, item: T, reservation: bool) -> Result<(), SenderError> {
         if !self.channel.receiver_active.load(Ordering::Relaxed) {
+            if reservation {
+                let mut channel = self.channel.channel.lock();
+                channel.reserved -= 1;
+                channel.wake_sender_wakers();
+            }
             return Err(SenderError::Closed);
         }
 
@@ -127,7 +166,11 @@ impl<T> Sender<T> {
 
         let random_delay = channel.uniform.random_delay();
 
-        if channel.buffer.len() >= channel.capacity {
+        if reservation {
+            // `buffer.len() + reserved <= capacity` holds while the reservation is outstanding,
+            // so the buffered item fits even at full capacity.
+            channel.reserved -= 1;
+        } else if !channel.has_free_slot() {
             trace!("buffer at capacity — cannot push");
             return Err(SenderError::Full);
         }
@@ -155,28 +198,41 @@ impl<T> futures::sink::Sink<T> for Sender<T> {
     type Error = SenderError;
 
     fn poll_ready(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if !self.channel.receiver_active.load(Ordering::Relaxed) {
+        let this = self.get_mut();
+        if !this.channel.receiver_active.load(Ordering::Relaxed) {
             return Poll::Ready(Err(SenderError::Closed));
         }
 
-        let mut channel = self.channel.channel.lock();
+        let mut channel = this.channel.channel.lock();
 
         // Re-check under lock: receiver may have been dropped between the
         // fast-path read above and the lock acquisition.
-        if !self.channel.receiver_active.load(Ordering::Relaxed) {
+        if !this.channel.receiver_active.load(Ordering::Relaxed) {
             return Poll::Ready(Err(SenderError::Closed));
         }
 
-        if channel.buffer.len() >= channel.capacity {
+        // A slot is already promised to this sender and is what the next `start_send` will use;
+        // checking again would park on the sender's own reservation.
+        if this.reserved {
+            return Poll::Ready(Ok(()));
+        }
+
+        if !channel.has_free_slot() {
             channel.sender_wakers.push(cx.waker().clone());
             return Poll::Pending;
         }
+
+        // Take the slot now: another sender can fill the buffer before this one's `start_send`.
+        channel.reserved += 1;
+        this.reserved = true;
 
         Poll::Ready(Ok(()))
     }
 
     fn start_send(self: std::pin::Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
-        self.push_item(item)
+        let this = self.get_mut();
+        let reserved = std::mem::replace(&mut this.reserved, false);
+        this.push_item(item, reserved)
     }
 
     fn poll_flush(self: std::pin::Pin<&mut Self>, _cx: &mut std::task::Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -331,6 +387,7 @@ pub fn channel<T>(cfg: MixerConfig) -> (Sender<T>, Receiver<T>) {
             waker: None,
             sender_wakers: Vec::new(),
             capacity: cfg.capacity,
+            reserved: 0,
             uniform,
             metric_delay_window,
         })),
@@ -340,6 +397,7 @@ pub fn channel<T>(cfg: MixerConfig) -> (Sender<T>, Receiver<T>) {
     (
         Sender {
             channel: channel.clone(),
+            reserved: false,
         },
         Receiver {
             channel,
@@ -766,6 +824,61 @@ mod tests {
         let send_result = timeout(Duration::from_millis(100), send_task).await;
         assert!(send_result.is_ok(), "send task should complete after drain");
 
+        Ok(())
+    }
+
+    /// A `poll_ready` that returned `Ready` must keep its slot until `start_send`, even when
+    /// another sender tries to take it in between (#8802).
+    #[tokio::test]
+    async fn poll_ready_should_reserve_the_slot_it_promises_to_start_send() -> anyhow::Result<()> {
+        let cfg = MixerConfig {
+            capacity: 2,
+            ..MixerConfig::new_uniform(Duration::ZERO, Duration::ZERO)
+        };
+        let (mut tx_a, _rx) = channel::<u32>(cfg);
+        tx_a.send(0)?; // one of the two slots is taken
+
+        let tx_b = tx_a.clone();
+        futures::future::poll_fn(|cx| tx_a.poll_ready_unpin(cx)).await?;
+
+        assert!(
+            matches!(tx_b.send(1), Err(SenderError::Full)),
+            "another sender must not take the slot a ready poll_ready promised"
+        );
+        tx_a.start_send_unpin(2)
+            .expect("the slot promised by poll_ready must still be free in start_send");
+        Ok(())
+    }
+
+    /// A sender dropped between `poll_ready` and `start_send` must hand its slot back, or the
+    /// reservation would shrink capacity until the receiver releases an item.
+    #[tokio::test]
+    async fn dropping_a_sender_should_release_its_reserved_slot() -> anyhow::Result<()> {
+        let cfg = MixerConfig {
+            capacity: 1,
+            ..MixerConfig::new_uniform(Duration::ZERO, Duration::ZERO)
+        };
+        let (mut tx_a, _rx) = channel::<u32>(cfg);
+        futures::future::poll_fn(|cx| tx_a.poll_ready_unpin(cx)).await?;
+
+        let mut tx_b = tx_a.clone();
+        assert!(
+            timeout(
+                Duration::from_millis(30),
+                futures::future::poll_fn(|cx| tx_b.poll_ready_unpin(cx))
+            )
+            .await
+            .is_err(),
+            "the whole capacity is reserved, so a second sender must park"
+        );
+
+        drop(tx_a);
+        timeout(
+            Duration::from_millis(30),
+            futures::future::poll_fn(|cx| tx_b.poll_ready_unpin(cx)),
+        )
+        .await
+        .context("dropping a sender must release its reservation")??;
         Ok(())
     }
 

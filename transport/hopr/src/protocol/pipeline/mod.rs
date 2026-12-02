@@ -2694,4 +2694,107 @@ mod tests {
 
         Ok(())
     }
+
+    /// Regression test for #8802.
+    ///
+    /// The forwarded-packet and acknowledgement paths push into the same mixer as the egress. One
+    /// of them taking the last free slot between the egress's `poll_ready` and its `start_send`
+    /// used to make `start_send` return `Full`; `forward_to_timeout` propagated that error and the
+    /// egress of originated packets ended for good, so the node could never send again.
+    #[tokio::test]
+    async fn outgoing_pipeline_should_survive_a_mixer_slot_taken_after_poll_ready() -> anyhow::Result<()> {
+        use hopr_utils::network_types::timeout::TimeoutSink;
+
+        /// Wire sink that lets a competing mixer sender take the last free slot immediately before
+        /// `start_send` — what the forwarded and acknowledgement paths do in production.
+        struct RacingWire {
+            inner: TimeoutSink<crate::mixer::channel::Sender<(PeerId, Bytes)>>,
+            competitor: crate::mixer::channel::Sender<(PeerId, Bytes)>,
+        }
+
+        impl Clone for RacingWire {
+            fn clone(&self) -> Self {
+                Self {
+                    inner: self.inner.clone(),
+                    competitor: self.competitor.clone(),
+                }
+            }
+        }
+
+        impl futures::Sink<(PeerId, Bytes)> for RacingWire {
+            type Error = SinkTimeoutError<crate::mixer::SenderError>;
+
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_ready(cx)
+            }
+
+            fn start_send(self: std::pin::Pin<&mut Self>, item: (PeerId, Bytes)) -> Result<(), Self::Error> {
+                let this = self.get_mut();
+                // Competes for the slot exactly like a forwarded packet or an ack would. Tagged, so
+                // the assertion below cannot pass on this packet instead of the egress's own.
+                let _ = this.competitor.send((item.0, Bytes::from_static(b"competitor")));
+                std::pin::Pin::new(&mut this.inner).start_send(item)
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+            }
+
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_close(cx)
+            }
+        }
+
+        let (mixer_tx, mut mixer_rx) = crate::mixer::channel::<(PeerId, Bytes)>(crate::mixer::MixerConfig {
+            capacity: 1,
+            ..crate::mixer::MixerConfig::new_uniform(std::time::Duration::ZERO, std::time::Duration::ZERO)
+        });
+        let wire = RacingWire {
+            inner: mixer_tx.clone().with_timeout(QUEUE_SEND_TIMEOUT),
+            competitor: mixer_tx.clone(),
+        };
+        drop(mixer_tx);
+
+        let peer = *OffchainKeypair::random().public();
+        let data = ApplicationDataOut::with_no_packet_info(ApplicationData::new(1234u64, vec![9])?);
+        let path =
+            hopr_api::types::internal::path::ValidatedPath::direct(peer, ChainKeypair::random().public().to_address());
+
+        start_outgoing_packet_pipeline(
+            futures::stream::iter([WithContext::new(
+                (ResolvedTransportRouting::forward_only(path), data),
+                tracing::debug_span!("session"),
+            )]),
+            std::sync::Arc::new(ContextTestEncoder {
+                dispatch: tracing::dispatcher::get_default(Clone::clone),
+                next_hop: Some(peer),
+            }),
+            None::<NopExitAcknowledgementShareProcessor>,
+            wire,
+            PeerProtocolCounterRegistry::default(),
+            1,
+        )
+        .await;
+
+        // The receiver is only polled here, so every slot stays taken until it is drained below.
+        let mut delivered = Vec::new();
+        while let Ok(Some(item)) = tokio::time::timeout(std::time::Duration::from_secs(1), mixer_rx.next()).await {
+            delivered.push(item.1);
+        }
+        assert!(
+            delivered.iter().any(|data| data.last() == Some(&9)),
+            "the egress must still deliver its own packet when another sender takes a slot after its poll_ready \
+             (#8802); it ended with Full instead. Delivered: {delivered:?}"
+        );
+        Ok(())
+    }
 }

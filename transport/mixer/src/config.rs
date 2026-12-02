@@ -59,8 +59,9 @@ fn default_target_occupancy() -> usize {
 pub struct MixerConfig {
     /// Hard upper bound on the mixer heap size.
     ///
-    /// Items beyond this capacity are rejected via `SenderError::Full` or
-    /// cause `poll_ready` to return `Pending` (backpressure). Also used as a
+    /// A full heap makes `poll_ready` return `Pending` (backpressure). Only an immediate send that
+    /// does not poll for readiness is rejected outright with [`SenderError::Full`](crate::SenderError::Full); a
+    /// `start_send` after a successful `poll_ready` always has the slot it was promised. Also used as a
     /// pre-allocation hint via `BinaryHeap::reserve`.
     #[default(HOPR_MIXER_CAPACITY)]
     #[validate(range(min = 1))]
