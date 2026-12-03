@@ -1025,11 +1025,23 @@ fn validate_host_kind(cfg: &HostConfig) -> Result<(), ValidationError> {
         HostType::IPv4(ip) if ip.parse::<std::net::Ipv4Addr>().is_err() => Err(ValidationError::new(
             "host is typed as IPv4 but is not an IPv4 address; use the domain type for DNS names",
         )),
-        HostType::Domain(domain) if domain.parse::<std::net::IpAddr>().is_ok() => Err(ValidationError::new(
-            "host is typed as a domain but is an IP address; use the IPv4 type for IP addresses",
+        HostType::Domain(domain) if domain.is_empty() => Err(ValidationError::new("domain host must not be empty")),
+        HostType::Domain(domain) if looks_like_ip_literal(domain) => Err(ValidationError::new(
+            "host is typed as a domain but is an IP address; IP addresses must use the IPv4 type (IPv6 is not supported)",
         )),
         _ => Ok(()),
     }
+}
+
+/// Whether a domain-typed host is an IP address in disguise: exact, padded, bracketed, with a
+/// trailing dot, or any all-numeric dotted form such as `01.2.3.45`, which no resolver treats as a
+/// real DNS name.
+fn looks_like_ip_literal(s: &str) -> bool {
+    let core = s
+        .trim_matches(|c: char| c.is_whitespace() || c == '[' || c == ']')
+        .trim_end_matches('.');
+    core.parse::<std::net::IpAddr>().is_ok()
+        || (!core.is_empty() && core.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
 fn validate_dns_address(s: &str) -> Result<(), ValidationError> {
@@ -2724,6 +2736,12 @@ mod tests {
     #[case(HostType::Domain("1.2.3.45".into()))]
     #[case(HostType::Domain("34.12.9.101".into()))]
     #[case(HostType::Domain("::1".into()))]
+    #[case(HostType::Domain("1.2.3.4.".into()))]
+    #[case(HostType::Domain(" 1.2.3.4".into()))]
+    #[case(HostType::Domain("1.2.3.4\n".into()))]
+    #[case(HostType::Domain("[::1]".into()))]
+    #[case(HostType::Domain("01.2.3.45".into()))]
+    #[case(HostType::Domain("".into()))]
     #[case(HostType::IPv4("example.com".into()))]
     #[case(HostType::IPv4("not-an-ip".into()))]
     fn host_config_validation_rejects_prefix_content_mismatch(#[case] address: HostType) {
