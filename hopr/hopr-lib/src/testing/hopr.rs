@@ -28,7 +28,7 @@ pub struct NodeSafeConfig {
     reason = "test-only node config builder; each argument is a distinct per-node knob"
 )]
 pub fn create_hopr_instance_config(
-    host_port: u16,
+    host: crate::config::HostConfig,
     safe: NodeSafeConfig,
     winn_prob: f64,
     pix_config: Option<crate::exports::transport::session::IncomingSessionPixConfig>,
@@ -40,10 +40,7 @@ pub fn create_hopr_instance_config(
     establish_retry_timeout: Option<Duration>,
 ) -> HoprLibConfig {
     HoprLibConfig {
-        host: crate::config::HostConfig {
-            address: crate::config::HostType::default(),
-            port: host_port,
-        },
+        host,
         safe_module: crate::config::SafeModule {
             safe_address: safe.safe_address,
             module_address: safe.module_address,

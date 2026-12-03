@@ -82,7 +82,7 @@ where
                 let peer_discovery_rx = ctx
                     .take_peer_discovery_rx()
                     .ok_or(HoprLibError::BuilderError("peer_discovery_rx already taken"))?;
-                let multiaddresses = vec![(&ctx.cfg.host).try_into().map_err(HoprLibError::TransportError)?];
+                let multiaddresses = vec![ctx.host_multiaddr()?];
                 let nb = HoprLibp2pNetworkBuilder::new(
                     peer_discovery_rx.map(|(peer_id, addrs)| PeerDiscovery::Announce(peer_id, addrs)),
                 );
