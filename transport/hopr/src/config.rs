@@ -986,6 +986,10 @@ impl TryFrom<&HostConfig> for Multiaddr {
     type Error = HoprTransportError;
 
     fn try_from(value: &HostConfig) -> Result<Self, Self::Error> {
+        // Last line of defence: never build an announced address from a mismatched host,
+        // even when the caller skipped `validate()`.
+        validate_host_kind(value).map_err(|e| HoprTransportError::Api(e.to_string()))?;
+
         match &value.address {
             HostType::IPv4(ip) => Multiaddr::from_str(
                 format!("/ip4/{}/{}", ip.as_str(), default_multiaddr_transport(value.port)).as_str(),
@@ -2785,6 +2789,16 @@ mod tests {
         };
         let addr = Multiaddr::try_from(&cfg).unwrap();
         insta::assert_yaml_snapshot!(addr.to_string());
+    }
+
+    #[rstest::rstest]
+    #[case(HostType::Domain("1.2.3.45".into()))]
+    #[case(HostType::Domain("[::1]".into()))]
+    #[case(HostType::Domain("".into()))]
+    #[case(HostType::IPv4("example.com".into()))]
+    fn multiaddr_conversion_rejects_prefix_content_mismatch(#[case] address: HostType) {
+        let cfg = HostConfig { address, port: 9091 };
+        assert!(Multiaddr::try_from(&cfg).is_err(), "{cfg:?} must not convert");
     }
 
     #[test]
