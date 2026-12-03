@@ -1,8 +1,7 @@
 use std::{
-    cmp::Ordering,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     pin::Pin,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -10,50 +9,22 @@ use std::{
 use futures::FutureExt;
 use tracing::instrument;
 
-/// An internal type used by the [`SkipDelayQueue`].
-#[derive(Debug)]
-struct DelayedEntry<T> {
-    item: T,
-    at: Instant,
-    cancelled: AtomicBool,
-}
-
-// The entries are equal only if the items they carry are equal
-impl<T: PartialEq> PartialEq for DelayedEntry<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.item == other.item
-    }
-}
-
-impl<T: Eq> Eq for DelayedEntry<T> {}
-
-impl<T: Ord> Ord for DelayedEntry<T> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        if other.item != self.item {
-            // If items are not equal, the order is determined by the deadline
-            match self.at.cmp(&other.at) {
-                // If the deadlines are equal, use the natural order of the items.
-                // This should be presumably consistent with their PartialEq and won't
-                // therefore return Ordering::Equal.
-                Ordering::Equal => self.item.cmp(&other.item),
-                x => x,
-            }
-        } else {
-            // Be consistent with PartialEq
-            Ordering::Equal
-        }
-    }
-}
-
-impl<T: Ord> PartialOrd for DelayedEntry<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// Internal type used by the [`skip_delay_channel`].
+///
+/// The queue holds at most one deadline per item: `deadlines` is the source of truth and `order`
+/// indexes exactly those deadlines by release time. Re-arming an item therefore *replaces* its
+/// deadline instead of queueing a second entry for it, however often it is re-armed. (An earlier
+/// implementation kept a `BTreeSet` of entries ordered by deadline with an `Ord` that reported
+/// `Ordering::Equal` for equal items regardless of deadline; that ordering is intransitive, so
+/// `BTreeSet::replace` could insert a re-armed item next to its previous entry instead of
+/// replacing it, and every duplicate was later released as its own retry.)
+///
+/// `T` must be `Clone` because an item is a key in both containers.
 struct SkipDelayQueue<T> {
-    entries: BTreeSet<DelayedEntry<T>>,
+    /// The single deadline of every queued item.
+    deadlines: BTreeMap<T, Instant>,
+    /// Release order: `(deadline, item)` pairs, mirroring `deadlines`.
+    order: BTreeSet<(Instant, T)>,
     next_wakeup: Option<futures_time::task::SleepUntil>,
     rx_waker: Option<Waker>,
     is_closed: bool,
@@ -93,6 +64,31 @@ impl<T> From<(T, Skip)> for DelayedItem<T> {
     }
 }
 
+impl<T: Ord + Clone> SkipDelayQueue<T> {
+    /// Arms `item` for `at`, replacing any earlier deadline it had.
+    fn arm(&mut self, item: T, at: Instant) {
+        if let Some(old) = self.deadlines.insert(item.clone(), at) {
+            self.order.remove(&(old, item.clone()));
+        }
+        self.order.insert((at, item));
+    }
+
+    /// Drops `item`'s deadline, if it had one.
+    fn disarm(&mut self, item: &T) {
+        if let Some(old) = self.deadlines.remove(item) {
+            self.order.remove(&(old, item.clone()));
+        }
+    }
+
+    /// Cancels every item for which `matches` holds.
+    fn cancel_matching(&mut self, matches: impl Fn(&T) -> bool) {
+        let doomed: Vec<T> = self.deadlines.keys().filter(|item| matches(item)).cloned().collect();
+        for item in doomed {
+            self.disarm(&item);
+        }
+    }
+}
+
 impl<T> SkipDelayQueue<T> {
     const TOLERANCE: Duration = Duration::from_millis(5);
 
@@ -102,7 +98,8 @@ impl<T> SkipDelayQueue<T> {
     /// get separate sending and receiving part of the queue.
     pub fn new() -> Self {
         Self {
-            entries: BTreeSet::new(),
+            deadlines: BTreeMap::new(),
+            order: BTreeSet::new(),
             next_wakeup: None,
             rx_waker: None,
             is_closed: false,
@@ -146,24 +143,22 @@ impl<T: Ord> futures::Stream for SkipDelayReceiver<T> {
         tracing::trace!("timer finished");
 
         let now = Instant::now();
-        while let Some(e) = queue.entries.first() {
-            if !e.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                return if e.at.saturating_duration_since(now) < SkipDelayQueue::<T>::TOLERANCE {
-                    // If the item is already in the past, yield it
-                    tracing::trace!("ready");
-                    Poll::Ready(queue.entries.pop_first().map(|e| e.item))
-                } else {
-                    // The next item is in the future, set up the timer and wake us up to start it
-                    tracing::trace!("pending new timer");
-                    queue.next_wakeup = Some(futures_time::task::sleep_until(e.at.into()));
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                };
+        // A cancelled item no longer occupies the queue at all, so the first entry is always a
+        // live one and there is nothing to skip past.
+        if let Some((at, _)) = queue.order.first() {
+            return if at.saturating_duration_since(now) < SkipDelayQueue::<T>::TOLERANCE {
+                // If the item is already in the past, yield it
+                tracing::trace!("ready");
+                let (_, item) = queue.order.pop_first().expect("the entry was just observed");
+                queue.deadlines.remove(&item);
+                Poll::Ready(Some(item))
             } else {
-                // If the item has been canceled, remove it and continue
-                queue.entries.pop_first();
-                tracing::trace!("item cancelled");
-            }
+                // The next item is in the future, set up the timer and wake us up to start it
+                tracing::trace!("pending new timer");
+                queue.next_wakeup = Some(futures_time::task::sleep_until((*at).into()));
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            };
         }
 
         if !queue.is_closed {
@@ -220,22 +215,21 @@ impl<T> SkipDelaySender<T> {
     /// Cancels every item in the queue that satisfies `matches`, in one pass over the queue.
     ///
     /// This is the same as sending a [`Skip`] for each such item, except that the queue is locked and
-    /// scanned once, however many items match. The receiver drops a cancelled item when it reaches it,
-    /// so it does not need to be woken.
-    pub fn cancel_where(&mut self, matches: impl Fn(&T) -> bool) -> Result<(), std::io::Error> {
+    /// scanned once, however many items match. A cancelled item is removed from the queue outright, so
+    /// the receiver does not need to be woken.
+    pub fn cancel_where(&mut self, matches: impl Fn(&T) -> bool) -> Result<(), std::io::Error>
+    where
+        T: Ord + Clone,
+    {
         if let Some(queue) = self.0.as_ref() {
-            let queue = queue.lock().map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+            let mut queue = queue.lock().map_err(|_| std::io::ErrorKind::BrokenPipe)?;
 
             // This can happen only when the receiver was dropped.
             if queue.is_closed {
                 return Err(std::io::ErrorKind::BrokenPipe.into());
             }
 
-            queue
-                .entries
-                .iter()
-                .filter(|e| matches(&e.item))
-                .for_each(|e| e.cancelled.store(true, std::sync::atomic::Ordering::SeqCst));
+            queue.cancel_matching(matches);
 
             Ok(())
         } else {
@@ -244,7 +238,7 @@ impl<T> SkipDelaySender<T> {
     }
 }
 
-impl<T: Ord> SkipDelaySender<T> {
+impl<T: Ord + Clone> SkipDelaySender<T> {
     #[instrument(
         name = "SkipDelaySender::send_internal",
         level = "trace",
@@ -264,19 +258,11 @@ impl<T: Ord> SkipDelaySender<T> {
                 match item {
                     DelayedItem::New(item, at) => {
                         tracing::trace!(at =  ?at.saturating_duration_since(Instant::now()), "inserting");
-                        queue.entries.replace(DelayedEntry {
-                            item,
-                            at,
-                            cancelled: AtomicBool::new(false),
-                        });
+                        queue.arm(item, at);
                     }
                     DelayedItem::Cancel(item) => {
                         tracing::trace!("cancelling");
-                        queue
-                            .entries
-                            .iter()
-                            .filter(|e| item == e.item)
-                            .for_each(|e| e.cancelled.store(true, std::sync::atomic::Ordering::SeqCst));
+                        queue.disarm(&item);
                     }
                 }
             }
@@ -311,7 +297,7 @@ impl<T> Drop for SkipDelaySender<T> {
     }
 }
 
-impl<T: Ord> futures::Sink<DelayedItem<T>> for SkipDelaySender<T> {
+impl<T: Ord + Clone> futures::Sink<DelayedItem<T>> for SkipDelaySender<T> {
     type Error = std::io::Error;
 
     fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -364,8 +350,9 @@ impl<T: Ord> futures::Sink<DelayedItem<T>> for SkipDelaySender<T> {
 /// In a case when two items have equal deadlines, they are sorted according
 /// to their values; therefore, items must implement [`Ord`].
 ///
-/// If equal items are inserted, the deadline of the earlier one inserted is updated.
-pub fn skip_delay_channel<T: Ord>() -> (SkipDelaySender<T>, SkipDelayReceiver<T>) {
+/// If equal items are inserted, the deadline of the earlier one inserted is updated: an item is
+/// queued at most once, so re-arming it moves its deadline instead of queueing it twice.
+pub fn skip_delay_channel<T: Ord + Clone>() -> (SkipDelaySender<T>, SkipDelayReceiver<T>) {
     let queue = Arc::new(std::sync::Mutex::new(SkipDelayQueue::new()));
     (SkipDelaySender(Some(queue.clone())), SkipDelayReceiver(queue))
 }
@@ -375,6 +362,19 @@ mod tests {
     use futures::{SinkExt, StreamExt, pin_mut};
 
     use super::*;
+
+    /// The number of items currently queued, i.e. holding a deadline.
+    fn queue_len<T: Ord + Clone>(tx: &SkipDelaySender<T>) -> usize {
+        tx.0.as_ref()
+            .map(|queue| {
+                queue
+                    .lock()
+                    .expect("cannot panic because poison is cleared")
+                    .deadlines
+                    .len()
+            })
+            .unwrap_or(0)
+    }
 
     #[test_log::test(tokio::test)]
     async fn skip_delay_queue_should_yield_items() -> anyhow::Result<()> {
@@ -636,6 +636,79 @@ mod tests {
         }
 
         jh.await??;
+        Ok(())
+    }
+
+    /// Re-arming an item must replace its deadline instead of queueing a second entry for it.
+    ///
+    /// The retry pipelines re-arm the same frame over and over — the receiver on every arriving
+    /// segment of the frame, the sender on every elapsed retry round — so a queue that grows a
+    /// duplicate entry per re-arm releases one retry per duplicate.
+    #[test_log::test(tokio::test)]
+    async fn skip_delay_queue_should_not_duplicate_an_item_when_rearmed() -> anyhow::Result<()> {
+        let (mut tx, rx) = skip_delay_channel();
+        pin_mut!(rx);
+
+        let now = Instant::now();
+        for id in 0..12u32 {
+            tx.send((id, now + Duration::from_millis(u64::from(id) + 1)).into())
+                .await?;
+        }
+        // Re-arm the first item past all the others, as a retry does when its deadline moves out.
+        tx.send((0, now + Duration::from_millis(1000)).into()).await?;
+
+        assert_eq!(12, queue_len(&tx), "re-arming must replace the item's deadline");
+
+        // Everything but the re-armed item is due within 12 ms; the re-armed one is not.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        let mut seen = Vec::new();
+        while let Ok(Some(item)) = tokio::time::timeout_at(deadline, rx.next()).await {
+            seen.push(item);
+        }
+        seen.sort_unstable();
+        assert_eq!(
+            (1..12).collect::<Vec<_>>(),
+            seen,
+            "each item must be yielded exactly once"
+        );
+
+        Ok(())
+    }
+
+    /// Many frames re-armed on every arriving segment, as the incoming-retry queue is, must yield
+    /// each frame once however many of its segments arrive between its arming and its deadline.
+    #[test_log::test(tokio::test)]
+    async fn skip_delay_queue_should_yield_a_rearmed_item_exactly_once() -> anyhow::Result<()> {
+        const RTO_MS: u64 = 200;
+
+        let (mut tx, rx) = skip_delay_channel();
+        pin_mut!(rx);
+
+        let now = Instant::now();
+        let (frames, segments) = (30u32, 4u32);
+        let mut arrival = 0u64;
+        for _segment in 0..segments {
+            for frame in 0..frames {
+                tx.send((frame, now + Duration::from_millis(arrival + RTO_MS)).into())
+                    .await?;
+                arrival += 1;
+            }
+        }
+
+        assert_eq!(frames as usize, queue_len(&tx), "one entry per frame while queued");
+
+        let mut released = std::collections::BTreeMap::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(arrival + 3 * RTO_MS);
+        while let Ok(Some(frame)) = tokio::time::timeout_at(deadline, rx.next()).await {
+            *released.entry(frame).or_insert(0) += 1;
+        }
+
+        assert_eq!(frames as usize, released.len(), "every frame must be released");
+        assert!(
+            released.values().all(|count| *count == 1),
+            "each frame must be released once, got {released:?}"
+        );
+
         Ok(())
     }
 }
