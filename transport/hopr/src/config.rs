@@ -1031,7 +1031,8 @@ fn validate_host_kind(cfg: &HostConfig) -> Result<(), ValidationError> {
         )),
         HostType::Domain(domain) if domain.is_empty() => Err(ValidationError::new("domain host must not be empty")),
         HostType::Domain(domain) if looks_like_ip_literal(domain) => Err(ValidationError::new(
-            "host is typed as a domain but is an IP address; IP addresses must use the IPv4 type (IPv6 is not supported)",
+            "host is typed as a domain but is an IP address; IP addresses must use the IPv4 type (IPv6 is not \
+             supported)",
         )),
         _ => Ok(()),
     }
