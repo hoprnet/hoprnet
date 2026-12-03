@@ -560,6 +560,11 @@ impl<I, T, C, G, K, D> StartProtocol<I, T, C, G, K, D> {
             + size_of::<u16>()
             + 1,
     );
+    /// Maximum number of SSAs a received SsaRequest message may carry, see
+    /// [`ApplicationData::MAX_RECEIVED_PAYLOAD_SIZE`].
+    pub const MAX_RECEIVED_SSAS_PER_REQUEST: u16 = ((ApplicationData::MAX_RECEIVED_PAYLOAD_SIZE - 13)
+        / (size_of::<hopr_protocol_pix::SsaIndex>() + Self::PIX_COEFF_COMMITMENT_REPR_SIZE))
+        as u16;
     /// Maximum number of SSAs that can be requested in a single SsaRequest message.
     pub const MAX_SSAS_PER_REQUEST: u16 = ((ApplicationData::PAYLOAD_SIZE - 13)
         / (size_of::<hopr_protocol_pix::SsaIndex>() + Self::PIX_COEFF_COMMITMENT_REPR_SIZE))
@@ -1279,8 +1284,9 @@ where
                     // by serde rather than reaching the session layer — the same guard the
                     // commitment entries get below, for free.
                     let mut de = serde_cbor_2::Deserializer::from_slice(&body[size_of::<u32>()..]);
-                    let deposit_data = decode_deposit_data::<D, _>(&mut de, Self::MAX_SSAS_PER_REQUEST as usize)
-                        .map_err(|e| StartProtocolError::ParseError(format!("deposit_data: {e}")))?;
+                    let deposit_data =
+                        decode_deposit_data::<D, _>(&mut de, Self::MAX_RECEIVED_SSAS_PER_REQUEST as usize)
+                            .map_err(|e| StartProtocolError::ParseError(format!("deposit_data: {e}")))?;
                     let deposit_data_len = de.byte_offset();
                     let mut next_offset = size_of::<u32>() + deposit_data_len;
 
@@ -1293,7 +1299,7 @@ where
                             .try_into()
                             .map_err(|_| StartProtocolError::ParseError("num_commitments".into()))?,
                     );
-                    if num_commitments > Self::MAX_SSAS_PER_REQUEST {
+                    if num_commitments > Self::MAX_RECEIVED_SSAS_PER_REQUEST {
                         return Err(StartProtocolError::NumberOfCommitments);
                     }
                     next_offset += size_of::<u16>();
@@ -3073,6 +3079,28 @@ mod tests {
             matches!(decoded, Ok(StartProtocol::SsaRequest(ref req)) if req.deposit_data.len() == Decoder::MAX_SSAS_PER_REQUEST as usize),
             "a map at the bound must decode with all of its entries: {decoded:?}"
         );
+    }
+
+    #[test]
+    fn start_protocol_decode_should_accept_the_received_bound_of_ssas_and_commitments() -> anyhow::Result<()> {
+        let max = Decoder::MAX_RECEIVED_SSAS_PER_REQUEST;
+        assert!(max >= Decoder::MAX_SSAS_PER_REQUEST);
+
+        let deposit_data = serde_cbor_2::to_vec(
+            &(1..=max as u32)
+                .map(|i| (i, ()))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )?;
+        let entries = (1..=max as u32).map(|i| (i, [0u8; 33])).collect::<Vec<_>>();
+        let body = ssa_request_body_with_deposit_data(&deposit_data, max, &entries);
+
+        let Ok(StartProtocol::SsaRequest(req)) = decode_framed(StartProtocolDiscriminants::SsaRequest, &body) else {
+            anyhow::bail!("a request at the received bound must decode");
+        };
+        assert_eq!(max as usize, req.deposit_data.len());
+        assert_eq!(max as usize, req.commitments.len());
+
+        Ok(())
     }
 
     #[test]
