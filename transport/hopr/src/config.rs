@@ -2702,6 +2702,34 @@ mod tests {
         assert!(HostConfig::from_str("-invalid-.com:80").is_err());
     }
 
+    #[rstest::rstest]
+    #[case(HostType::Domain("1.2.3.45".into()))]
+    #[case(HostType::Domain("34.12.9.101".into()))]
+    #[case(HostType::Domain("::1".into()))]
+    #[case(HostType::IPv4("example.com".into()))]
+    #[case(HostType::IPv4("not-an-ip".into()))]
+    fn host_config_validation_rejects_prefix_content_mismatch(#[case] address: HostType) {
+        let cfg = HostConfig { address, port: 9091 };
+        assert!(cfg.validate().is_err(), "{cfg:?} must fail validation");
+    }
+
+    #[rstest::rstest]
+    #[case(HostType::IPv4("1.2.3.4".into()))]
+    #[case(HostType::IPv4("0.0.0.0".into()))]
+    #[case(HostType::IPv4("192.168.1.10".into()))]
+    #[case(HostType::Domain("example.com".into()))]
+    fn host_config_validation_accepts_matching_prefix(#[case] address: HostType) {
+        let cfg = HostConfig { address, port: 9091 };
+        assert!(cfg.validate().is_ok(), "{cfg:?} must pass validation");
+    }
+
+    #[test]
+    fn host_config_from_str_keeps_multi_digit_ipv4_as_ipv4() {
+        let cfg = HostConfig::from_str("1.2.3.45:9091").unwrap();
+        assert_eq!(cfg.address, HostType::IPv4("1.2.3.45".into()));
+        assert!(cfg.validate().is_ok());
+    }
+
     #[test]
     fn host_config_display_roundtrip() {
         let cfg = HostConfig {
