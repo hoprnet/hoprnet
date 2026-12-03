@@ -713,7 +713,11 @@ impl SurbRoundTripRegistry {
 
             // The counterparty drops its whole stock on the first batch of the new generation; taking these
             // SURBs out of `pending` keeps a later verdict from counting that stock again.
-            self.write_off_pending_where(|pseudonym, _| reached.contains(pseudonym));
+            // The walk looks every pending record up in the reached sessions: a sorted copy, searched by bisection.
+            let mut wiped = reached.clone();
+            wiped.sort_unstable();
+            wiped.dedup();
+            self.write_off_pending_where(|pseudonym, _| wiped.binary_search(pseudonym).is_ok());
             // The probes that were out went with that stock: the relayers waiting on one are probed again.
             health.probes_wiped();
         }
@@ -7130,6 +7134,45 @@ mod tests {
         );
         assert!(recorder.registry.pending.is_empty());
         assert_eq!(0, open_races_of(&health, &late));
+    }
+
+    /// A verdict that reaches several sessions writes off exactly their pending SURBs, those through other relayers
+    /// included, and keeps the SURBs of the sessions it did not reach.
+    #[test]
+    fn a_verdict_reaching_several_sessions_wipes_exactly_their_pending_surbs() {
+        let registry = SurbRoundTripRegistry::default();
+        let [dead, alive] = [(); 2].map(|_| key());
+        let (first, second, kept) = (*SESSION, HoprPseudonym::random(), HoprPseudonym::random());
+        let surb = |session: HoprPseudonym, through: OffchainPublicKey| PendingSurb {
+            pseudonym: session,
+            ..pending_to(&[through], None, 0)
+        };
+        for (seed, session, through) in [
+            (1, first, dead),
+            (2, first, alive),
+            (3, second, dead),
+            (4, second, alive),
+            (5, kept, alive),
+        ] {
+            registry.pending.insert(surb_id(seed), surb(session, through));
+        }
+        judge_dead(&registry.relayer_health, dead);
+
+        assert_eq!(
+            std::collections::HashSet::from([first, second]),
+            registry.write_off_dead().into_iter().collect(),
+            "the sessions with stock through the relayer are reached"
+        );
+        for seed in 1..=4 {
+            assert!(
+                !registry.pending.contains_key(&surb_id(seed)),
+                "SURB {seed} of a reached session is written off"
+            );
+        }
+        assert!(
+            registry.pending.contains_key(&surb_id(5)),
+            "the unreached session keeps its stock"
+        );
     }
 
     /// A reply may revive the relayer while the write-off works through the stock it found. The
