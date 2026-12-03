@@ -624,6 +624,11 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> MetaPacket<S, H, P> {
                     );
                 }
 
+                // Any modification of the LIONESS ciphertext randomizes the zero prefix.
+                if decrypted[..PaddedPayload::<P>::ZERO_PREFIX_LEN].iter().any(|b| *b != 0) {
+                    return Err(SphinxError::PayloadIntegrityError);
+                }
+
                 // The decrypted payload is a view into the packet buffer.
                 let mut payload = Bytes::from(self.packet);
                 payload.advance(<S::G as GroupElement<S::E>>::AlphaLen::USIZE + RoutingInfo::<H>::SIZE);
@@ -956,6 +961,137 @@ pub(crate) mod tests {
         assert_eq!(msg, received_plaintext.as_ref());
 
         Ok(())
+    }
+
+    /// How a payload is damaged before it enters the first hop.
+    enum Damage {
+        None,
+        FlippedByte,
+    }
+
+    /// Sends `payload` along `keypairs`, expecting every relay to forward it, and returns the error of the final hop.
+    fn final_hop_error<S>(
+        keypairs: Vec<S::P>,
+        reply: bool,
+        payload: PaddedPayload<PAYLOAD_SIZE>,
+        damage: Damage,
+    ) -> anyhow::Result<SphinxError>
+    where
+        S: SphinxSuite,
+        <S::P as Keypair>::Public: Eq + Hash,
+        for<'a> &'a Alpha<<S::G as GroupElement<S::E>>::AlphaLen>: From<&'a <S::P as Keypair>::Public>,
+    {
+        let pubkeys = keypairs.iter().map(|kp| kp.public().clone()).collect::<Vec<_>>();
+        let mapper = SimpleBiMapper::<S, TestHeader<S>>(
+            keypairs
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (KeyIdent::from(i as u32), k.public().clone()))
+                .collect::<BiHashMap<_, _>>(),
+        );
+
+        let shared_keys = S::new_shared_keys(&pubkeys)?;
+        let por_strings = vec![WrappedBytes::<53>::default(); shared_keys.secrets.len() - 1];
+        let pseudonym = SimplePseudonym::random();
+
+        let (mut mp, opener) = if reply {
+            let ids = mapper
+                .map_keys_to_ids(&pubkeys)
+                .into_iter()
+                .map(|v| v.ok_or_else(|| anyhow!("failed to map keys to ids")))
+                .collect::<anyhow::Result<Vec<KeyIdent>>>()?;
+            let (surb, opener) =
+                create_surb::<S, TestHeader<S>>(shared_keys, &ids, &por_strings, pseudonym, WrappedBytes::default())?;
+            let mp = MetaPacket::<S, TestHeader<S>, PAYLOAD_SIZE>::new(
+                payload,
+                MetaPacketRouting::Surb(surb, &pseudonym),
+                &mapper,
+            )?;
+            (mp, Some(opener))
+        } else {
+            let mp = MetaPacket::<S, TestHeader<S>, PAYLOAD_SIZE>::new(
+                payload,
+                MetaPacketRouting::ForwardPath {
+                    shared_keys,
+                    forward_path: &pubkeys,
+                    additional_data_relayer: &por_strings,
+                    receiver_data: &pseudonym,
+                    no_ack: false,
+                },
+                &mapper,
+            )?;
+            (mp, None)
+        };
+
+        if matches!(damage, Damage::FlippedByte) {
+            mp.payload_mut()[PAYLOAD_SIZE / 2] ^= 0x01;
+        }
+
+        let last = keypairs.len() - 1;
+        for (i, pair) in keypairs.iter().enumerate() {
+            let fwd = mp.clone().into_forwarded(pair, &mapper, |_| opener.clone());
+            if i < last {
+                match fwd.map_err(|e| anyhow!("relay {i} must forward the packet: {e}"))? {
+                    ForwardedMetaPacket::Relayed { packet, .. } => mp = packet,
+                    ForwardedMetaPacket::Final { .. } => anyhow::bail!("relay {i} must not be the final hop"),
+                }
+            } else {
+                return match fwd {
+                    Ok(_) => Err(anyhow!("the final hop must reject the payload")),
+                    Err(e) => Ok(e),
+                };
+            }
+        }
+
+        anyhow::bail!("the path must not be empty")
+    }
+
+    fn generic_payload_integrity_test<S>(keypairs: impl Fn() -> Vec<S::P>) -> anyhow::Result<()>
+    where
+        S: SphinxSuite,
+        <S::P as Keypair>::Public: Eq + Hash,
+        for<'a> &'a Alpha<<S::G as GroupElement<S::E>>::AlphaLen>: From<&'a <S::P as Keypair>::Public>,
+    {
+        for reply in [false, true] {
+            let payload = PaddedPayload::new(b"some random test message")?;
+            let error = final_hop_error::<S>(keypairs(), reply, payload, Damage::FlippedByte)?;
+            assert!(matches!(error, SphinxError::PayloadIntegrityError), "{error}");
+
+            // An old-style payload has no room for the zero prefix
+            let mut old_style = vec![0x42u8; PAYLOAD_SIZE + 1];
+            old_style[0] = PaddedPayload::<PAYLOAD_SIZE>::PADDING_TAG;
+            let payload = PaddedPayload::from_padded_bytes(Bytes::from(old_style))?;
+            let error = final_hop_error::<S>(keypairs(), reply, payload, Damage::None)?;
+            assert!(matches!(error, SphinxError::PayloadIntegrityError), "{error}");
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "ed25519")]
+    #[parameterized(amount = { 4, 3, 2, 1 })]
+    fn ed25519_final_hop_should_reject_payloads_without_the_zero_prefix(amount: usize) -> anyhow::Result<()> {
+        generic_payload_integrity_test::<crate::sphinx::ec_groups::Ed25519Suite>(|| {
+            (0..amount).map(|_| OffchainKeypair::random()).collect()
+        })
+    }
+
+    #[cfg(feature = "x25519")]
+    #[parameterized(amount = { 4, 3, 2, 1 })]
+    fn x25519_final_hop_should_reject_payloads_without_the_zero_prefix(amount: usize) -> anyhow::Result<()> {
+        generic_payload_integrity_test::<crate::sphinx::ec_groups::X25519Suite>(|| {
+            (0..amount).map(|_| OffchainKeypair::random()).collect()
+        })
+    }
+
+    #[cfg(feature = "secp256k1")]
+    #[parameterized(amount = { 4, 3, 2, 1 })]
+    fn secp256k1_final_hop_should_reject_payloads_without_the_zero_prefix(amount: usize) -> anyhow::Result<()> {
+        generic_payload_integrity_test::<crate::sphinx::ec_groups::Secp256k1Suite>(|| {
+            (0..amount)
+                .map(|_| hopr_types::crypto::keypairs::ChainKeypair::random())
+                .collect()
+        })
     }
 
     #[cfg(feature = "x25519")]

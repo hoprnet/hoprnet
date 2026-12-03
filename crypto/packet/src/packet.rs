@@ -1081,6 +1081,40 @@ mod tests {
     }
 
     #[parameterized(hops = { 0,1,2,3 })]
+    fn a_tampered_payload_should_be_relayed_and_rejected_at_the_final_hop(hops: usize) -> anyhow::Result<()> {
+        let (packet, _) = create_packet(hops, SimplePseudonym::random(), vec![], b"tampered forward message")?;
+
+        let mut wire = packet.to_bytes().into_vec();
+        let payload_start = MetaPacket::<HoprSphinxSuite, HoprSphinxHeaderSpec, PAYLOAD_SIZE_INT>::PACKET_LEN
+            - PaddedPayload::<PAYLOAD_SIZE_INT>::SIZE;
+        wire[payload_start + PAYLOAD_SIZE_INT / 2] ^= 0x01;
+
+        for hop in 1..=hops + 1 {
+            let incoming =
+                HoprPacket::from_incoming(&wire, &PEERS[hop].1, *PEERS[hop - 1].1.public(), &*MAPPER, |_| None);
+            if hop <= hops {
+                let relayed = incoming.with_context(|| format!("relay {hop} must forward the packet"))?;
+                let next_ticket = mock_ticket(PEERS[hop + 1].0.public(), hops + 1)?;
+                wire = forward(relayed, &PEERS[hop].0, next_ticket, &Hash::default())
+                    .to_bytes()
+                    .into_vec();
+            } else {
+                assert!(
+                    matches!(
+                        incoming,
+                        Err(crate::errors::PacketError::SphinxError(
+                            crate::sphinx::errors::SphinxError::PayloadIntegrityError
+                        ))
+                    ),
+                    "the final hop must reject the tampered payload"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[parameterized(hops = { 0,1,2,3 })]
     fn test_packet_forward_message_no_surb(hops: usize) -> anyhow::Result<()> {
         let msg = b"some testing forward message";
         let pseudonym = SimplePseudonym::random();

@@ -20,6 +20,10 @@ pub enum SphinxError {
     #[error("no reply opener stored for the reply's sender id (pseudonym {0})")]
     MissingReplyOpener(String),
 
+    /// The decrypted payload does not start with the zero prefix, so it was modified or is not a valid payload.
+    #[error("payload integrity check failed")]
+    PayloadIntegrityError,
+
     #[error(transparent)]
     CryptoError(#[from] hopr_types::crypto::errors::CryptoError),
 
