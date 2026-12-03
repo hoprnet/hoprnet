@@ -6,7 +6,7 @@ use bitvec::{BitArr, field::BitField, prelude::Msb0};
 
 use crate::{
     errors::SessionError,
-    protocol::{FrameId, SegmentId, SeqNum, SessionMessage},
+    protocol::{FrameId, PAYLOAD_SIZE_TOLERANCE, SegmentId, SeqNum, SessionMessage},
 };
 
 /// Holds the Segment Retransmission Request message.
@@ -92,7 +92,7 @@ impl<const C: usize> TryFrom<&[u8]> for SegmentRequest<C> {
     type Error = SessionError;
 
     fn try_from(value: &[u8]) -> Result<Self, Self::Error> {
-        if value.len() == Self::SIZE {
+        if value.len().abs_diff(Self::SIZE) <= PAYLOAD_SIZE_TOLERANCE {
             let mut ret = Self::default();
             for (frame_id, missing) in value
                 .as_chunks::<{ size_of::<FrameId>() + size_of::<SeqNum>() }>()
@@ -224,7 +224,7 @@ impl<'a, const C: usize> TryFrom<&'a [u8]> for FrameAcknowledgements<C> {
     type Error = SessionError;
 
     fn try_from(value: &'a [u8]) -> Result<Self, Self::Error> {
-        if value.len() == Self::SIZE {
+        if value.len().abs_diff(Self::SIZE) <= PAYLOAD_SIZE_TOLERANCE {
             Ok(Self(
                 // chunks_exact discards the remainder bytes
                 value
