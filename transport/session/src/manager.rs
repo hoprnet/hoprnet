@@ -51,7 +51,7 @@ use crate::telemetry::{
 };
 use crate::{
     AdmissionToken, AgreedSsaQuota, Capabilities, Capability, ForwardReceiptSink, HoprSession, HoprSessionOutPixEvent,
-    IncomingSession, SESSION_MTU, SessionClientConfig, SessionId, SessionTarget, SurbAdmissionControl,
+    IncomingSession, SESSION_MTU, SessionClientConfig, SessionId, SessionTarget, SetAsideNaming, SurbAdmissionControl,
     SurbBalancerConfig,
     balancer::{
         AtomicSurbFlowEstimator, BalancerStateValues, MAX_WAIT_CHUNK, RateController, RateLimitSinkExt, SurbBalancer,
@@ -6058,6 +6058,53 @@ where
         }
     }
 
+    /// What the counterparty of the Entry-side Session `session` says about the relayer with key id `key_id`: named
+    /// now, its notices ended (and when), or nothing known. See [`SetAsideNaming`].
+    pub fn counterparty_set_aside_naming(&self, session: &SessionId, key_id: u32) -> SetAsideNaming {
+        self.sessions.get(session).map_or(SetAsideNaming::Unknown, |slot| {
+            slot.surb_mgmt.counterparty_set_aside_naming(key_id)
+        })
+    }
+
+    /// Stops the Entry-side Session `session` from producing SURBs until `until`, by keep-alive and in data packets,
+    /// where only a counterparty in distress and a silence still get them (`pause_production_until` of its state).
+    /// Ends by itself at `until`, by [`resume_surb_production`](Self::resume_surb_production), or when the
+    /// counterparty's stock is wiped ([`on_counterparty_surbs_wiped`](Self::on_counterparty_surbs_wiped)). A
+    /// Session without rate control has nothing to pause. `false` if there is no such Session.
+    pub fn pause_surb_production(&self, session: &SessionId, until: Instant) -> bool {
+        self.sessions
+            .get(session)
+            .map(|slot| slot.surb_mgmt.pause_production_until(until))
+            .is_some()
+    }
+
+    /// Ends a pause of production ([`pause_surb_production`](Self::pause_surb_production)) now. `false` if there is no
+    /// such Session.
+    pub fn resume_surb_production(&self, session: &SessionId) -> bool {
+        self.sessions
+            .get(session)
+            .map(|slot| slot.surb_mgmt.resume_production())
+            .is_some()
+    }
+
+    /// Whether the counterparty of the Entry-side Session `session` has shown the capability mark on a level report (it
+    /// sends set-aside notices). Sticky for the Session. `false` for an unknown Session and for an older Exit.
+    pub fn counterparty_shows_set_aside_capability(&self, session: &SessionId) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|slot| slot.surb_mgmt.counterparty_shows_set_aside_capability())
+    }
+
+    /// When the counterparty of the Entry-side Session `session` first named the relayer with key id `key_id` in its
+    /// current streak of set-aside notices (`KeepAliveFlag::SettingRelayersAside`), if its last notice naming it is
+    /// at most `SET_ASIDE_REPORT_FRESHNESS` old. `None` for an unknown Session, a relayer not named, a streak that
+    /// went quiet, and an older Exit.
+    pub fn counterparty_set_aside_since(&self, session: &SessionId, key_id: u32) -> Option<Instant> {
+        self.sessions
+            .get(session)
+            .and_then(|slot| slot.surb_mgmt.counterparty_set_aside_since(key_id))
+    }
+
     /// Starts the instance with the given `msg_sender` `Sink`
     /// and a channel `new_session_notifier` used to notify when a new incoming session is opened to us.
     ///
@@ -11528,6 +11575,20 @@ where
             match &session_slot.routing_opts {
                 // Session is outgoing - keep-alive was received from the Exit
                 DestinationRouting::Forward { .. } => {
+                    // A set-aside notice: the relayers the Exit names, and nothing else (`set_aside_relayers` is `None`
+                    // beside a figure flag, whose figure owns the field). Counted as a keep-alive below, as it spent a
+                    // SURB.
+                    if msg.shows_set_aside_capability() {
+                        session_slot.surb_mgmt.note_set_aside_capability();
+                    }
+                    if let Some(named) = msg.set_aside_relayers() {
+                        session_slot.surb_mgmt.note_set_aside_notice_at(named, Instant::now());
+                        // One line per notice that arrives, for measuring the gaps between them.
+                        debug!(
+                            target: "hopr_transport_session::set_aside_notice",
+                            %session_id, first = named[0], second = named[1], "set-aside notice received"
+                        );
+                    }
                     if msg.flags.contains(KeepAliveFlag::BalancerState) && !session_slot.surb_mgmt.is_disabled() {
                         // Record the reported level and let it infer the counterparty's real store
                         // capacity from a plateau. Every report is fed in, including one that repeats
@@ -13366,6 +13427,35 @@ mod tests {
 
         assert_eq!(Some(1), data.packet_info.map(|i| i.max_surbs_in_packet));
         assert_eq!(1, data.estimate_surbs_with_msg());
+        Ok(())
+    }
+
+    /// A paused Session gives a data packet no SURB, except in distress (what fits, as when not paused) and in a
+    /// silence it must sustain (one).
+    #[test]
+    fn cap_organic_surbs_should_let_distress_and_a_silence_through_a_pause() -> anyhow::Result<()> {
+        let paused = |state: BalancerStateValues| {
+            state.pause_production_until(Instant::now() + Duration::from_secs(60));
+            state
+        };
+        let capped = |state: &BalancerStateValues| -> anyhow::Result<Option<usize>> {
+            let mut data = small_outgoing_packet()?;
+            cap_organic_surbs(&mut data, 3, state);
+            Ok(data.packet_info.map(|i| i.max_surbs_in_packet))
+        };
+
+        let state = paused(gate_state(100, 10));
+        assert_eq!(Some(0), capped(&state)?, "paused, below the target, neither");
+
+        state.observe_counterparty_signals(PacketSignal::SurbDistress.into());
+        assert_eq!(Some(3), capped(&state)?, "paused, in distress");
+
+        let state = paused(
+            gate_state(100, 200)
+                .last_heard_ago(Duration::from_secs(4))
+                .sending_since_ago(Duration::from_millis(3_500)),
+        );
+        assert_eq!(Some(1), capped(&state)?, "paused, in a silence");
         Ok(())
     }
 
@@ -15349,6 +15439,213 @@ mod tests {
         assert!(!control.is_degraded(), "a stock at the reserve is not spent faster");
 
         assert!(mgr.close_session(&pseudonym));
+        Ok(())
+    }
+
+    /// The Entry learns which relayers the Exit has set aside from its set-aside notices alone, and a notice beside a
+    /// figure flag is read for the figure.
+    #[test_log::test(tokio::test)]
+    async fn the_entry_knows_the_relayers_the_exit_names_in_its_notices_only() -> anyhow::Result<()> {
+        let pseudonym = HoprPseudonym::random();
+        let session_id = pseudonym;
+        let mgr = SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(Default::default());
+        let (new_session_tx, _) = futures::channel::mpsc::channel(1024);
+        let (mock_sender, _) = futures::channel::mpsc::unbounded();
+        let _ahs = mgr.start(mock_sender, new_session_tx, None, None)?;
+        let (dummy_tx, _) = crossfire::mpsc::bounded_blocking_async::<ApplicationDataIn>(SESSION_FORWARD_CAPACITY);
+        let peer_address: Address = (&ChainKeypair::random()).into();
+        mgr.sessions.insert(
+            session_id,
+            SessionSlot {
+                session_tx: dummy_tx,
+                routing_opts: DestinationRouting::Forward {
+                    destination: Box::new(peer_address.into()),
+                    pseudonym: Some(pseudonym),
+                    forward_options: RoutingOptions::Hops(hopr_api::types::primitive::bounded::BoundedSize::MIN),
+                    return_options: RoutingOptions::Hops(hopr_api::types::primitive::bounded::BoundedSize::MIN).into(),
+                },
+                abort_handles: Default::default(),
+                surb_mgmt: Arc::new(BalancerStateValues::from(SurbBalancerConfig {
+                    target_surb_buffer_size: 1000,
+                    max_surbs_per_sec: 100,
+                    ..Default::default()
+                })),
+                surb_estimator: Default::default(),
+                current_ssa_state: Default::default(),
+                pix_supervisor: Default::default(),
+                pix_egress_gate: Default::default(),
+                pix_fill: Default::default(),
+                exit_loss_signal: Default::default(),
+                returned_packets: Default::default(),
+                cycle_budget: None,
+                admission_token: Default::default(),
+                raised_surb_target: Default::default(),
+                forward_receipts: None,
+                exit_resume: Default::default(),
+                instance: SlotInstance::new(0),
+                opening: None,
+            },
+        );
+        let figure = |flags: KeepAliveFlags| KeepAliveMessage::<SessionId> {
+            session_id,
+            flags,
+            additional_data: 10,
+        };
+
+        assert_eq!(
+            None,
+            mgr.counterparty_set_aside_since(&session_id, 42),
+            "nothing named yet"
+        );
+        assert_eq!(
+            None,
+            mgr.counterparty_set_aside_since(&HoprPseudonym::random(), 42),
+            "unknown session"
+        );
+
+        // A notice names its relayers, with the moment of the first.
+        let before = Instant::now();
+        mgr.handle_keep_alive(pseudonym, KeepAliveMessage::set_aside_notice(session_id, 42, 43))
+            .await?;
+        let first = mgr
+            .counterparty_set_aside_since(&session_id, 42)
+            .context("the relayer the notice names")?;
+        assert!(first >= before);
+        assert!(mgr.counterparty_set_aside_since(&session_id, 43).is_some());
+        assert_eq!(
+            None,
+            mgr.counterparty_set_aside_since(&session_id, 44),
+            "not named: not covered"
+        );
+
+        // Another notice goes on with the streak.
+        mgr.handle_keep_alive(pseudonym, KeepAliveMessage::set_aside_notice(session_id, 42, 42))
+            .await?;
+        assert_eq!(Some(first), mgr.counterparty_set_aside_since(&session_id, 42));
+
+        // The capability mark is sticky, and a plain level report does not take it away.
+        assert!(!mgr.counterparty_shows_set_aside_capability(&session_id));
+        mgr.handle_keep_alive(
+            pseudonym,
+            figure(KeepAliveFlag::BalancerState | KeepAliveFlag::SettingRelayersAside),
+        )
+        .await?;
+        assert!(mgr.counterparty_shows_set_aside_capability(&session_id));
+        mgr.handle_keep_alive(pseudonym, figure(KeepAliveFlag::BalancerState.into()))
+            .await?;
+        assert!(
+            mgr.counterparty_shows_set_aside_capability(&session_id),
+            "sticky for the Session"
+        );
+        assert!(!mgr.counterparty_shows_set_aside_capability(&HoprPseudonym::random()));
+        assert_eq!(
+            None,
+            mgr.counterparty_set_aside_since(&session_id, 10),
+            "and it names nobody"
+        );
+
+        // Level reports say nothing of it, and the set-aside bit beside a figure is ignored.
+        mgr.handle_keep_alive(pseudonym, figure(KeepAliveFlag::BalancerState.into()))
+            .await?;
+        assert_eq!(Some(first), mgr.counterparty_set_aside_since(&session_id, 42));
+        mgr.handle_keep_alive(
+            pseudonym,
+            figure(KeepAliveFlag::BalancerState | KeepAliveFlag::SettingRelayersAside),
+        )
+        .await?;
+        assert_eq!(
+            None,
+            mgr.counterparty_set_aside_since(&session_id, 10),
+            "the figure owns the field: no relayer is named by it"
+        );
+        assert_eq!(
+            Some(10),
+            mgr.sessions.get(&session_id).map(|slot| slot.surb_mgmt.buffer_level()),
+            "and the figure is read"
+        );
+        Ok(())
+    }
+
+    /// The manager pauses a Session's production, resumes it, and a wipe of the counterparty's stock ends it; the
+    /// naming query tells a named relayer from an unknown one.
+    #[test_log::test(tokio::test)]
+    async fn the_manager_pauses_resumes_and_wipes_a_sessions_production_and_tells_the_naming() -> anyhow::Result<()> {
+        let pseudonym = HoprPseudonym::random();
+        let session_id = pseudonym;
+        let mgr = SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(Default::default());
+        let (new_session_tx, _) = futures::channel::mpsc::channel(1024);
+        let (mock_sender, _) = futures::channel::mpsc::unbounded();
+        let _ahs = mgr.start(mock_sender, new_session_tx, None, None)?;
+        let (dummy_tx, _) = crossfire::mpsc::bounded_blocking_async::<ApplicationDataIn>(SESSION_FORWARD_CAPACITY);
+        let peer_address: Address = (&ChainKeypair::random()).into();
+        mgr.sessions.insert(
+            session_id,
+            SessionSlot {
+                session_tx: dummy_tx,
+                routing_opts: DestinationRouting::Forward {
+                    destination: Box::new(peer_address.into()),
+                    pseudonym: Some(pseudonym),
+                    forward_options: RoutingOptions::Hops(hopr_api::types::primitive::bounded::BoundedSize::MIN),
+                    return_options: RoutingOptions::Hops(hopr_api::types::primitive::bounded::BoundedSize::MIN).into(),
+                },
+                abort_handles: Default::default(),
+                surb_mgmt: Arc::new(BalancerStateValues::from(SurbBalancerConfig {
+                    target_surb_buffer_size: 1000,
+                    max_surbs_per_sec: 100,
+                    ..Default::default()
+                })),
+                surb_estimator: Default::default(),
+                current_ssa_state: Default::default(),
+                pix_supervisor: Default::default(),
+                pix_egress_gate: Default::default(),
+                pix_fill: Default::default(),
+                exit_loss_signal: Default::default(),
+                returned_packets: Default::default(),
+                cycle_budget: None,
+                admission_token: Default::default(),
+                raised_surb_target: Default::default(),
+                forward_receipts: None,
+                exit_resume: Default::default(),
+                instance: SlotInstance::new(0),
+                opening: None,
+            },
+        );
+        let slot_paused = || {
+            mgr.sessions
+                .get(&session_id)
+                .map(|slot| slot.surb_mgmt.production_paused())
+        };
+
+        assert!(
+            !mgr.pause_surb_production(&HoprPseudonym::random(), Instant::now()),
+            "unknown session"
+        );
+        assert!(mgr.pause_surb_production(&session_id, Instant::now() + Duration::from_secs(60)));
+        assert_eq!(Some(true), slot_paused());
+        assert!(mgr.resume_surb_production(&session_id));
+        assert_eq!(Some(false), slot_paused(), "a resume ends it");
+        assert!(mgr.pause_surb_production(&session_id, Instant::now() + Duration::from_millis(150)));
+        assert_eq!(Some(true), slot_paused());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(Some(false), slot_paused(), "it ends at T by itself");
+        assert!(mgr.pause_surb_production(&session_id, Instant::now() + Duration::from_secs(60)));
+        assert!(mgr.on_counterparty_surbs_wiped(&session_id));
+        assert_eq!(Some(false), slot_paused(), "a wipe ends it");
+
+        assert_eq!(
+            SetAsideNaming::Unknown,
+            mgr.counterparty_set_aside_naming(&session_id, 42)
+        );
+        mgr.handle_keep_alive(pseudonym, KeepAliveMessage::set_aside_notice(session_id, 42, 42))
+            .await?;
+        assert!(matches!(
+            mgr.counterparty_set_aside_naming(&session_id, 42),
+            SetAsideNaming::Named { .. }
+        ));
+        assert_eq!(
+            SetAsideNaming::Unknown,
+            mgr.counterparty_set_aside_naming(&HoprPseudonym::random(), 42)
+        );
         Ok(())
     }
 
@@ -39648,83 +39945,5 @@ mod tests {
         assert_eq!(Some(10), mgr.last_challenges.get(&pseudonym));
         mgr.note_challenge(pseudonym, 12);
         assert_eq!(Some(12), mgr.last_challenges.get(&pseudonym));
-    }
-
-    // An Entry does not read set-aside notices or the capability mark. This pins what it does with them.
-
-    /// An Entry-side Session that receives a set-aside notice and a level report with the capability mark counts the
-    /// notice as a keep-alive and nothing else, and adopts the level of the report only.
-    #[test_log::test(tokio::test)]
-    async fn an_entry_session_takes_a_notice_as_a_keep_alive_and_a_marked_report_as_a_level_report()
-    -> anyhow::Result<()> {
-        let pseudonym = HoprPseudonym::random();
-        let session_id = pseudonym;
-        let mgr = SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(Default::default());
-        let (new_session_tx, _) = futures::channel::mpsc::channel(1024);
-        let (mock_sender, _) = futures::channel::mpsc::unbounded();
-        let _ahs = mgr.start(mock_sender, new_session_tx, None, None)?;
-        let (dummy_tx, _) = crossfire::mpsc::bounded_blocking_async::<ApplicationDataIn>(SESSION_FORWARD_CAPACITY);
-        let peer_address: Address = (&ChainKeypair::random()).into();
-        mgr.sessions.insert(
-            session_id,
-            SessionSlot {
-                session_tx: dummy_tx,
-                routing_opts: DestinationRouting::Forward {
-                    destination: Box::new(peer_address.into()),
-                    pseudonym: Some(pseudonym),
-                    forward_options: RoutingOptions::Hops(hopr_api::types::primitive::bounded::BoundedSize::MIN),
-                    return_options: RoutingOptions::Hops(hopr_api::types::primitive::bounded::BoundedSize::MIN).into(),
-                },
-                abort_handles: Default::default(),
-                surb_mgmt: Arc::new(BalancerStateValues::from(SurbBalancerConfig {
-                    target_surb_buffer_size: 1000,
-                    max_surbs_per_sec: 100,
-                    ..Default::default()
-                })),
-                surb_estimator: Default::default(),
-                current_ssa_state: Default::default(),
-                pix_supervisor: Default::default(),
-                pix_egress_gate: Default::default(),
-                pix_fill: Default::default(),
-                exit_loss_signal: Default::default(),
-                returned_packets: Default::default(),
-                cycle_budget: None,
-                admission_token: Default::default(),
-                raised_surb_target: Default::default(),
-                forward_receipts: None,
-                exit_resume: Default::default(),
-                instance: SlotInstance::new(0),
-                opening: None,
-            },
-        );
-        let state = || {
-            mgr.sessions
-                .get(&session_id)
-                .map(|slot| (slot.surb_mgmt.buffer_level(), slot.surb_mgmt.keep_alives_consumed()))
-        };
-        assert_eq!(Some((0, 0)), state());
-
-        // A notice (the flag without `BalancerState`) is a keep-alive that spent a SURB, and no level.
-        mgr.handle_keep_alive(pseudonym, KeepAliveMessage::set_aside_notice(session_id, 42, 43))
-            .await?;
-        assert_eq!(
-            Some((0, 1)),
-            state(),
-            "a notice is counted as a keep-alive and nothing else"
-        );
-
-        // A level report with the capability mark is a level report: its level is adopted, nothing else changes.
-        let marked = KeepAliveMessage::<SessionId> {
-            session_id,
-            flags: KeepAliveFlag::BalancerState | KeepAliveFlag::SettingRelayersAside,
-            additional_data: 10,
-        };
-        mgr.handle_keep_alive(pseudonym, marked).await?;
-        assert_eq!(
-            Some((10, 2)),
-            state(),
-            "a marked report is read for its level, and counted as a keep-alive"
-        );
-        Ok(())
     }
 }

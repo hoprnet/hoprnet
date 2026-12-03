@@ -7,7 +7,10 @@ mod rate_limiting;
 /// Contains a simple proportional output implementation of the [`SurbBalancerController`] trait.
 pub mod simple;
 
-pub use controller::{BalancerStateValues, SurbBalancer, SurbBalancerConfig};
+pub use controller::{
+    BalancerStateValues, SET_ASIDE_ABSENCE_DELAY, SET_ASIDE_REPORT_FRESHNESS, SetAsideNaming, SurbBalancer,
+    SurbBalancerConfig,
+};
 pub(crate) use rate_limiting::MAX_WAIT_CHUNK;
 pub use rate_limiting::{RateController, RateLimitSinkExt, RateLimitStreamExt};
 

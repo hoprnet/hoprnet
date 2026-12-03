@@ -177,6 +177,10 @@ pub struct BalancerStateValues {
     /// pre-wipe level; [`observe_reported_level`](Self::observe_reported_level) drops such a report
     /// while the refill is paced.)
     counterparty_wiped: AtomicBool,
+    /// Entry-side: until when the Session produces no SURBs but the distress and silence ones, in the unit of
+    /// [`last_heard`](Self::last_heard), or `0` when it is not paused. See
+    /// [`pause_production_until`](Self::pause_production_until).
+    production_paused_until: AtomicU64,
     /// Paces the refill after a wipe: the rate in SURBs per second in the high 32 bits and the
     /// milliseconds it still holds for in the low 32 bits, so both are read together. Zero is
     /// inactive. See `REFILL_PACING_SECS`.
@@ -219,6 +223,13 @@ pub struct BalancerStateValues {
     /// Exit-side: whether the Entry has shown that it refills this side's SURB stock. See
     /// [`counterparty_refills`](Self::counterparty_refills).
     counterparty_refills: AtomicBool,
+    /// Entry-side: the relayers the counterparty has named in its set-aside notices, by key id, with when each was
+    /// first and last named in its current streak. At most [`SET_ASIDE_NAMED_BOUND`]; see
+    /// [`counterparty_set_aside_since`](Self::counterparty_set_aside_since).
+    set_aside_notices: parking_lot::Mutex<std::collections::HashMap<u32, SetAsideStreak>>,
+    /// Entry-side: whether the counterparty has shown the capability mark on a level report (its node sets silent
+    /// first relayers aside and sends set-aside notices). Sticky for the Session.
+    set_aside_capable: AtomicBool,
 }
 
 /// The instant the activity stamps of a [`BalancerStateValues`] count from: when it was made.
@@ -230,6 +241,55 @@ impl Default for ActivityEpoch {
         Self(std::time::Instant::now())
     }
 }
+
+/// When the counterparty first and last named a relayer in a set-aside notice, within one streak of notices.
+#[derive(Debug, Clone, Copy)]
+struct SetAsideStreak {
+    first: std::time::Instant,
+    last: std::time::Instant,
+}
+
+/// How long a set-aside notice is believed, counted from when it arrived: 5 s.
+///
+/// The Exit sends a notice every other slot (every 2 s at the degraded period of 1 s), so with one or two relayers due
+/// one lost notice leaves a 4 s gap and the streak goes on; two leave 6 s and end it. A relayer is named every two
+/// periods (every four with three or four relayers due, where one lost notice ends the streak), so the gaps exceed
+/// this above a degraded period of 2.5 s (1.25 s with three or four relayers) and the streak breaks between notices. It
+/// is also how long the Entry goes on treating a relayer as named after the Exit stopped naming it: SURBs that reached
+/// the Exit after its purge may then be spent once it takes the relayer back, which is what the lease check of a streak
+/// that ended early is for (see [`SetAsideNaming`]).
+pub const SET_ASIDE_REPORT_FRESHNESS: Duration = Duration::from_secs(5);
+
+/// How long a relayer's notices must have been absent before the Entry reads it as the Exit having stopped naming it:
+/// the freshness plus two spacings, 9 s, so that up to three lost notices in a row decide nothing.
+pub const SET_ASIDE_ABSENCE_DELAY: Duration =
+    Duration::from_secs(SET_ASIDE_REPORT_FRESHNESS.as_secs() + 2 * crate::utils::SET_ASIDE_NOTICE_SPACING.as_secs());
+
+/// What the Entry knows about a counterparty naming one relayer, as of now: see
+/// [`counterparty_set_aside_naming`](BalancerStateValues::counterparty_set_aside_naming).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetAsideNaming {
+    /// A notice named the relayer at most [`SET_ASIDE_REPORT_FRESHNESS`] ago; `first` and `last` are the first and the
+    /// latest notice of the streak.
+    Named {
+        first: std::time::Instant,
+        last: std::time::Instant,
+    },
+    /// The notices that named the relayer stopped (none within the freshness); `first` and `last` are the first and the
+    /// last notice of the streak. A streak breaks on lost notices too, so this alone does not say the Exit stopped
+    /// naming.
+    Ended {
+        first: std::time::Instant,
+        last: std::time::Instant,
+    },
+    /// Nothing is known: the counterparty never named the relayer to this Session, or the record was dropped (the
+    /// Entry keeps a bounded number).
+    Unknown,
+}
+
+/// How many relayers an Entry remembers the counterparty naming, per Session. Beyond it, the one named longest ago
+/// is forgotten.
+const SET_ASIDE_NAMED_BOUND: usize = 8;
 
 /// How long data can go out with nothing at all coming back before the Entry sustains the
 /// counterparty's SURBs on its own: three seconds.
@@ -396,6 +456,10 @@ impl BalancerStateValues {
     /// the stock it had before it saw the new SURB generation, and one below it is the stock it had
     /// before the refill in flight reached it, thousands short at the pacing rate. The level believed
     /// here during the window is the production since the reset, which is the truth by construction.
+    ///
+    /// While production is paused nothing is minted toward the target, so a level that does not rise says nothing
+    /// about the counterparty's store: the report is adopted as the level but takes no plateau step (it resets the
+    /// count, as distress does).
     pub fn observe_reported_level(&self, new_level: u64) {
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -418,13 +482,14 @@ impl BalancerStateValues {
         let target = self.target_surb_buffer_size.load(Relaxed);
         let distress = self.counterparty_in_surb_distress.load(Relaxed);
         let inferred = self.observed_counterparty_capacity.load(Relaxed);
+        let paused = self.production_paused();
 
         if inferred != 0 && level > inferred {
             // The counterparty is holding more than we inferred, so the store is larger than the
             // plateau suggested (or has grown). Forget the guess and probe again.
             self.observed_counterparty_capacity.store(0, Relaxed);
             self.capacity_plateau_count.store(0, Relaxed);
-        } else if inferred == 0 && !distress && level > 0 && level < target && level <= prev {
+        } else if inferred == 0 && !distress && level > 0 && level < target && level <= prev && !paused {
             // Below target with no distress, yet the level is not rising: the Entry is minting toward
             // the target but the counterparty is not accepting more, so its store is full at a level
             // below the target. Require several consecutive such reports before acting.
@@ -433,7 +498,7 @@ impl BalancerStateValues {
                 self.observed_counterparty_capacity.store(level, Relaxed);
             }
         } else {
-            // Rising, at/above target, in distress, or refilling below an inferred cap: not a plateau.
+            // Rising, at/above target, in distress, paused or refilling below an inferred cap: not a plateau.
             self.capacity_plateau_count.store(0, Relaxed);
         }
 
@@ -518,6 +583,11 @@ impl BalancerStateValues {
             return 1;
         }
 
+        // Paused: nothing more is produced (see `pause_production_until`).
+        if self.production_paused() {
+            return 0;
+        }
+
         // Stop at the counterparty's real capacity when it is known to be smaller than the target:
         // filling past a store that cannot grow only evicts, which under PIX destroys SSA shares.
         let target = self.target_surb_buffer_size.load(std::sync::atomic::Ordering::Relaxed);
@@ -554,6 +624,85 @@ impl BalancerStateValues {
     /// only the odd manual ping (an Entry that predates `ManualPing` and pings by hand still sets it).
     pub(crate) fn counterparty_refills(&self) -> bool {
         self.counterparty_refills.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records that a set-aside notice arrived at `at`, naming the relayers with key ids `named`.
+    ///
+    /// A relayer named more than [`SET_ASIDE_REPORT_FRESHNESS`] after it was last named starts a new streak.
+    pub(crate) fn note_set_aside_notice_at(&self, named: [u32; 2], at: std::time::Instant) {
+        let mut notices = self.set_aside_notices.lock();
+        for (n, key_id) in named.iter().enumerate() {
+            if n == 1 && named[0] == named[1] {
+                break;
+            }
+            match notices.get_mut(key_id) {
+                Some(streak) if at.saturating_duration_since(streak.last) <= SET_ASIDE_REPORT_FRESHNESS => {
+                    streak.last = streak.last.max(at);
+                }
+                Some(streak) => *streak = SetAsideStreak { first: at, last: at },
+                None => {
+                    if notices.len() >= SET_ASIDE_NAMED_BOUND
+                        && let Some(oldest) = notices.iter().min_by_key(|(_, streak)| streak.last).map(|(id, _)| *id)
+                    {
+                        notices.remove(&oldest);
+                    }
+                    notices.insert(*key_id, SetAsideStreak { first: at, last: at });
+                }
+            }
+        }
+    }
+
+    /// Records that the counterparty showed the capability mark.
+    pub(crate) fn note_set_aside_capability(&self) {
+        self.set_aside_capable.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the counterparty has shown the capability mark on a level report: it sends set-aside notices, so a
+    /// notice for a relayer it has covered is worth waiting for.
+    pub fn counterparty_shows_set_aside_capability(&self) -> bool {
+        self.set_aside_capable.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// When the counterparty first named the relayer with key id `key_id` in its current streak of set-aside notices,
+    /// if its last notice naming it is at most [`SET_ASIDE_REPORT_FRESHNESS`] old: the Exit says it has set the relayer
+    /// aside and holds none of this Session's SURBs through it as first relayer, and has since that moment.
+    pub fn counterparty_set_aside_since(&self, key_id: u32) -> Option<std::time::Instant> {
+        self.counterparty_set_aside_since_at(key_id, std::time::Instant::now())
+    }
+
+    /// As [`counterparty_set_aside_since`](Self::counterparty_set_aside_since), judged at `now`.
+    pub(crate) fn counterparty_set_aside_since_at(
+        &self,
+        key_id: u32,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        match self.counterparty_set_aside_naming_at(key_id, now) {
+            SetAsideNaming::Named { first, .. } => Some(first),
+            _ => None,
+        }
+    }
+
+    /// What the counterparty's notices say about the relayer with key id `key_id`: named now, ended (with the instant
+    /// of the last notice), or nothing known.
+    pub fn counterparty_set_aside_naming(&self, key_id: u32) -> SetAsideNaming {
+        self.counterparty_set_aside_naming_at(key_id, std::time::Instant::now())
+    }
+
+    /// As [`counterparty_set_aside_naming`](Self::counterparty_set_aside_naming), judged at `now`.
+    pub(crate) fn counterparty_set_aside_naming_at(&self, key_id: u32, now: std::time::Instant) -> SetAsideNaming {
+        match self.set_aside_notices.lock().get(&key_id) {
+            None => SetAsideNaming::Unknown,
+            Some(streak) if now.saturating_duration_since(streak.last) <= SET_ASIDE_REPORT_FRESHNESS => {
+                SetAsideNaming::Named {
+                    first: streak.first,
+                    last: streak.last,
+                }
+            }
+            Some(streak) => SetAsideNaming::Ended {
+                first: streak.first,
+                last: streak.last,
+            },
+        }
     }
 
     /// Records that a Session data packet is going out now. The first one since the counterparty was
@@ -730,6 +879,8 @@ impl BalancerStateValues {
     pub fn on_counterparty_wiped(&self) {
         use std::sync::atomic::Ordering::Release;
 
+        // The wipe ends a pause: the paced refill that follows is what the Session produces from now on.
+        self.resume_production();
         self.buffer_level.store(0, Release);
         self.counterparty_wiped.store(true, Release);
         self.arm_refill_pacing();
@@ -753,6 +904,43 @@ impl BalancerStateValues {
         let cap = self.pacing_cap();
         self.refill_pacing
             .store((cap << 32) | (REFILL_PACING_SECS * 1000), Relaxed);
+    }
+
+    /// Makes the Session produce no SURBs by keep-alive, and in data packets only what a counterparty in distress gets
+    /// as usual and the one SURB of a silence, until `until`, whatever the level is: for the Entry's
+    /// wait for a notice, during which a wipe may still come. It ends at `until`, or sooner by
+    /// [`resume_production`](Self::resume_production) or [`on_counterparty_wiped`](Self::on_counterparty_wiped). A
+    /// second call keeps the later instant. A Session without rate control (a disabled balancer) has nothing to pause.
+    ///
+    /// The plateau count restarts: flat reports from before the pause and ones written during it are not a run of
+    /// minting.
+    pub fn pause_production_until(&self, until: std::time::Instant) {
+        self.capacity_plateau_count
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let ms = u64::try_from(until.saturating_duration_since(self.epoch.0).as_millis()).unwrap_or(u64::MAX - 1);
+        self.production_paused_until
+            .fetch_max(ms.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Ends a pause of production now.
+    pub fn resume_production(&self) {
+        self.production_paused_until
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the Session's production is paused now (see [`pause_production_until`](Self::pause_production_until)).
+    pub fn production_paused(&self) -> bool {
+        self.production_paused_at(std::time::Instant::now())
+    }
+
+    /// As [`production_paused`](Self::production_paused), judged at `now`.
+    pub(crate) fn production_paused_at(&self, now: std::time::Instant) -> bool {
+        let until = self.production_paused_until.load(std::sync::atomic::Ordering::Relaxed);
+        if until == 0 || self.is_disabled() {
+            return false;
+        }
+        let now_ms = u64::try_from(now.saturating_duration_since(self.epoch.0).as_millis()).unwrap_or(u64::MAX - 1);
+        now_ms.saturating_add(1) < until
     }
 
     /// Takes the one-shot request to restart the level estimate from empty, if there is one.
@@ -1072,7 +1260,9 @@ where
         // full error for the whole window, and when the window ends it would answer a level at or past
         // the target with the ceiling. The refill stops by itself the moment the target is reached. The
         // controller's bounds are not touched.
-        let refill_cap = self.state.pace_refill(dt);
+        // While production is paused the window does not run down: the refill it paces is held.
+        let paused = self.state.production_paused();
+        let refill_cap = self.state.pace_refill(if paused { Duration::ZERO } else { dt });
         let output = match refill_cap {
             Some(cap) => {
                 if usable >= self.controller.bounds().target() {
@@ -1092,20 +1282,27 @@ where
                         "refill pacing is over, the controller restarts from the current level"
                     );
                 }
-                let output = self.controller.next_control_output(usable);
-                if self.state.take_correction_cap() {
-                    // A report just lowered the believed level. What the controller sees as a deficit
-                    // is a correction of the estimate, not SURBs the counterparty is missing, and the
-                    // tick is held to the pacing rate so that it does not answer with a burst.
-                    let capped = output.min(self.state.pacing_cap());
-                    tracing::debug!(output, capped, "holding the output after a level correction");
-                    capped
+                if paused {
+                    // The controller would integrate the deficit the pause makes, and answer its end with a burst.
+                    0
                 } else {
-                    output
+                    let output = self.controller.next_control_output(usable);
+                    if self.state.take_correction_cap() {
+                        // A report just lowered the believed level. What the controller sees as a deficit
+                        // is a correction of the estimate, not SURBs the counterparty is missing, and the
+                        // tick is held to the pacing rate so that it does not answer with a burst.
+                        let capped = output.min(self.state.pacing_cap());
+                        tracing::debug!(output, capped, "holding the output after a level correction");
+                        capped
+                    } else {
+                        output
+                    }
                 }
             }
         };
         self.was_pacing = refill_cap.is_some();
+        // A pause of production holds the output at nothing, also inside a pacing window.
+        let output = if paused { 0 } else { output };
         tracing::trace!(output, "next balancer control output for session");
 
         // Both ends run this same loop -- the Entry with the PID driving production, the Exit with
@@ -1224,6 +1421,143 @@ mod tests {
     use super::*;
     use crate::balancer::{AtomicSurbFlowEstimator, MockSurbFlowController, pid::PidBalancerController};
 
+    /// A relayer is named while its last notice is at most 5 s old, with the first notice of its streak; a notice later
+    /// than that after the last starts a new streak; a notice for one relayer says nothing of another.
+    #[test]
+    fn a_named_relayer_is_believed_for_a_streak_of_fresh_notices() {
+        let state = BalancerStateValues::default();
+        let t0 = std::time::Instant::now();
+        let fresh = SET_ASIDE_REPORT_FRESHNESS;
+        assert_eq!(None, state.counterparty_set_aside_since_at(1, t0), "nothing named yet");
+
+        state.note_set_aside_notice_at([1, 2], t0);
+        assert_eq!(Some(t0), state.counterparty_set_aside_since_at(1, t0));
+        assert_eq!(Some(t0), state.counterparty_set_aside_since_at(2, t0));
+        assert_eq!(None, state.counterparty_set_aside_since_at(3, t0), "only the named");
+
+        let t1 = t0 + Duration::from_secs(2);
+        state.note_set_aside_notice_at([1, 1], t1);
+        assert_eq!(
+            Some(t0),
+            state.counterparty_set_aside_since_at(1, t1),
+            "the streak goes on from its first notice"
+        );
+        assert_eq!(
+            Some(t0),
+            state.counterparty_set_aside_since_at(2, t0 + fresh),
+            "5 s after its last notice a relayer is still named"
+        );
+        assert_eq!(
+            None,
+            state.counterparty_set_aside_since_at(2, t0 + fresh + Duration::from_millis(1)),
+            "and not a moment later"
+        );
+        assert_eq!(Some(t0), state.counterparty_set_aside_since_at(1, t1 + fresh));
+
+        // Silent for longer than the freshness, then named again: a new streak.
+        let t2 = t1 + fresh + Duration::from_secs(1);
+        assert_eq!(None, state.counterparty_set_aside_since_at(1, t2));
+        state.note_set_aside_notice_at([1, 2], t2);
+        assert_eq!(
+            Some(t2),
+            state.counterparty_set_aside_since_at(1, t2),
+            "a new streak starts at its notice"
+        );
+        assert_eq!(Some(t2), state.counterparty_set_aside_since_at(2, t2));
+    }
+
+    /// One notice lost in a stream of notices every 2 s leaves a 4 s gap: the relayer is still named and the streak
+    /// goes on; two lost leave 6 s: it is not named any more, and a notice after that starts a new streak.
+    #[test]
+    fn one_lost_notice_keeps_the_streak_and_two_lost_end_it() {
+        let state = BalancerStateValues::default();
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        state.note_set_aside_notice_at([1, 1], at(0));
+        state.note_set_aside_notice_at([1, 1], at(2));
+        // The notice at 4 s is lost; the next, at 6 s, arrives.
+        assert_eq!(
+            Some(t0),
+            state.counterparty_set_aside_since_at(1, at(5)),
+            "still named 3 s after the last"
+        );
+        state.note_set_aside_notice_at([1, 1], at(6));
+        assert_eq!(
+            Some(t0),
+            state.counterparty_set_aside_since_at(1, at(6)),
+            "one lost: the streak goes on"
+        );
+
+        // Two lost: nothing at 8 and 10 s; named still at 11 s (5 s after 6 s), not at 11.5 s.
+        assert!(state.counterparty_set_aside_since_at(1, at(11)).is_some());
+        assert!(
+            state
+                .counterparty_set_aside_since_at(1, at(11) + Duration::from_millis(500))
+                .is_none()
+        );
+        state.note_set_aside_notice_at([1, 1], at(12));
+        assert_eq!(
+            Some(at(12)),
+            state.counterparty_set_aside_since_at(1, at(12)),
+            "a new streak"
+        );
+    }
+
+    /// The naming of a relayer: named now; ended, with the last notice of its streak; nothing known. A gap that breaks
+    /// a streak and starts another reads as ended in between: what that means is for the reader to judge.
+    #[test]
+    fn the_naming_of_a_relayer_is_named_ended_or_unknown() {
+        let state = BalancerStateValues::default();
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        assert_eq!(SetAsideNaming::Unknown, state.counterparty_set_aside_naming_at(1, t0));
+
+        for secs in (0..=10).step_by(2) {
+            state.note_set_aside_notice_at([1, 1], at(secs));
+        }
+        assert_eq!(
+            SetAsideNaming::Named {
+                first: t0,
+                last: at(10)
+            },
+            state.counterparty_set_aside_naming_at(1, at(12))
+        );
+        assert_eq!(
+            SetAsideNaming::Ended {
+                first: t0,
+                last: at(10)
+            },
+            state.counterparty_set_aside_naming_at(1, at(16))
+        );
+        // Two notices lost in a row (at 12 and 14, then 16, 18, 20 as well): the streak breaks, and the one that
+        // follows is a streak of its own, with its own first notice.
+        state.note_set_aside_notice_at([1, 1], at(22));
+        assert_eq!(
+            SetAsideNaming::Named {
+                first: at(22),
+                last: at(22)
+            },
+            state.counterparty_set_aside_naming_at(1, at(23))
+        );
+        assert_eq!(Duration::from_secs(9), SET_ASIDE_ABSENCE_DELAY);
+    }
+
+    /// An Entry remembers at most eight named relayers per Session, forgetting the one named longest ago.
+    #[test]
+    fn the_named_relayers_are_bounded() {
+        let state = BalancerStateValues::default();
+        let t0 = std::time::Instant::now();
+        for id in 0..(SET_ASIDE_NAMED_BOUND as u32 + 3) {
+            state.note_set_aside_notice_at([id, id], t0 + Duration::from_millis(id as u64));
+        }
+        let now = t0 + Duration::from_secs(1);
+        let known = (0..SET_ASIDE_NAMED_BOUND as u32 + 3)
+            .filter(|id| state.counterparty_set_aside_since_at(*id, now).is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(SET_ASIDE_NAMED_BOUND, known.len());
+        assert_eq!(vec![3, 4, 5, 6, 7, 8, 9, 10], known, "the first named went first");
+    }
+
     #[test]
     fn surb_balancer_config_should_be_convertible_to_atomics() {
         let cfg = SurbBalancerConfig::default();
@@ -1328,6 +1662,118 @@ mod tests {
     fn organic_surbs_should_stop_once_the_counterparty_reaches_its_target() {
         assert_eq!(0, gate_state(100, 100).organic_surbs_per_packet());
         assert_eq!(0, gate_state(100, 200).organic_surbs_per_packet());
+    }
+
+    /// Paused production: no SURB in data packets, also far below the target, but as usual in distress; it
+    /// expires by itself, a resume or a wipe ends it, a second pause keeps the later instant, and a Session without
+    /// rate control has nothing to pause.
+    #[test]
+    fn a_paused_session_produces_nothing_until_it_expires_is_resumed_or_wiped() {
+        let state = gate_state(100, 0);
+        assert_eq!(
+            1,
+            state.organic_surbs_per_packet(),
+            "precondition: far below the target"
+        );
+        let now = std::time::Instant::now();
+
+        state.pause_production_until(now + Duration::from_secs(10));
+        assert!(state.production_paused_at(now));
+        assert_eq!(
+            0,
+            state.organic_surbs_per_packet(),
+            "paused: nothing, level far below target"
+        );
+        state.observe_counterparty_signals(PacketSignal::OutOfSurbs.into());
+        assert_eq!(1, state.organic_surbs_per_packet(), "but in distress, as usual");
+        assert!(state.production_paused_at(now + Duration::from_secs(10) - Duration::from_millis(10)));
+        assert!(
+            !state.production_paused_at(now + Duration::from_secs(10) + Duration::from_millis(10)),
+            "it ends at T by itself"
+        );
+
+        // The later of two instants stays.
+        state.pause_production_until(now + Duration::from_secs(5));
+        assert!(state.production_paused_at(now + Duration::from_secs(8)));
+
+        state.resume_production();
+        assert!(!state.production_paused(), "a resume ends it");
+        state.observe_counterparty_signals(Default::default());
+        assert_eq!(1, state.organic_surbs_per_packet(), "below the target again");
+
+        state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        assert!(state.production_paused());
+        state.on_counterparty_wiped();
+        assert!(
+            !state.production_paused(),
+            "a wipe ends it, and the paced refill runs as before"
+        );
+        assert!(state.refill_pacing_active());
+
+        let disabled = BalancerStateValues::default();
+        disabled.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        assert!(!disabled.production_paused(), "no rate control: nothing to pause");
+        assert_eq!(1, disabled.organic_surbs_per_packet());
+    }
+
+    /// A pause beats the level, not the counterparty's distress: paused and in distress gives what distress gives,
+    /// paused without distress none.
+    #[test]
+    fn a_pause_gives_way_to_distress_only() {
+        let state = gate_state(100, 0);
+        state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        assert_eq!(0, state.organic_surbs_per_packet(), "paused, no distress");
+        state.observe_counterparty_signals(PacketSignal::SurbDistress.into());
+        assert_eq!(1, state.organic_surbs_per_packet(), "paused, in distress");
+    }
+
+    /// The balancer commands no SURBs while production is paused, with the level far below the target, and goes on
+    /// when it is resumed. The pause is long and ended by an explicit resume, not by waiting for its expiry, which the
+    /// unit test of the pause checks at explicit instants: no real-time margin decides this test.
+    #[tokio::test]
+    async fn a_paused_balancer_commands_no_surbs_and_goes_on_when_it_is_resumed() {
+        let session_id = HoprPseudonym::random();
+        let cfg = SurbBalancerConfig {
+            target_surb_buffer_size: 1000,
+            max_surbs_per_sec: 1000,
+            surb_decay: None,
+        };
+        let outputs = Arc::new(parking_lot::Mutex::new(Vec::<usize>::new()));
+        let recorded = outputs.clone();
+        let mut flow = MockSurbFlowController::new();
+        flow.expect_adjust_surb_flow()
+            .returning(move |rate| recorded.lock().push(rate));
+        let state: Arc<BalancerStateValues> = Arc::new(cfg.into());
+        let balancer = SurbBalancer::new(
+            session_id,
+            PidBalancerController::default(),
+            SimpleSurbFlowEstimator::default(),
+            flow,
+            state.clone(),
+        );
+        // Paused before the loop starts, or its first tick may command SURBs before the pause is there.
+        state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        let (stream, handle) = balancer.start_control_loop(Duration::from_millis(100));
+        let mut stream = Box::pin(stream);
+
+        for _ in 0..4 {
+            stream.next().await;
+        }
+        assert!(
+            outputs.lock().iter().all(|rate| *rate == 0),
+            "paused: no SURBs commanded at a level of zero against a target of 1000: {:?}",
+            outputs.lock()
+        );
+        state.resume_production();
+        for _ in 0..30 {
+            stream.next().await;
+        }
+        handle.abort();
+        assert!(
+            outputs.lock().iter().any(|rate| *rate > 0),
+            "resumed: the balancer went on: {:?}",
+            outputs.lock()
+        );
     }
 
     /// The safety valve. Our level estimate counts SURBs as delivered when they are *sent*, so
@@ -1831,6 +2277,56 @@ mod tests {
             state.organic_surbs_per_packet(),
             "production stops at the real capacity, not the unreachable target"
         );
+    }
+
+    /// While production is paused nothing is minted, so a level that does not rise is no plateau: the report is
+    /// adopted, the count reset; inference while minting is unchanged.
+    #[test]
+    fn a_report_while_production_is_paused_infers_no_capacity() {
+        use std::sync::atomic::Ordering;
+
+        let state = capacity_probe_state(2_000);
+        // The first rises from 0, the next two make the count 2.
+        for _ in 0..3 {
+            state.observe_reported_level(500);
+        }
+        assert_eq!(2, state.capacity_plateau_count.load(Ordering::Relaxed));
+
+        state.pause_production_until(std::time::Instant::now() + std::time::Duration::from_secs(10));
+        state.observe_reported_level(450);
+        assert_eq!(0, state.observed_counterparty_capacity.load(Ordering::Relaxed));
+        assert_eq!(0, state.capacity_plateau_count.load(Ordering::Relaxed));
+        assert_eq!(450, state.buffer_level(), "the level is still adopted");
+
+        state.resume_production();
+        for _ in 0..CAPACITY_PLATEAU_THRESHOLD {
+            state.observe_reported_level(450);
+        }
+        assert_eq!(450, state.observed_counterparty_capacity.load(Ordering::Relaxed));
+    }
+
+    /// A plateau count built before a pause does not carry across it: a flat report that is handled after the resume
+    /// opens a new run instead of completing the old one.
+    #[test]
+    fn a_plateau_count_does_not_carry_across_a_pause() {
+        use std::sync::atomic::Ordering;
+
+        let state = capacity_probe_state(2_000);
+        for _ in 0..3 {
+            state.observe_reported_level(500);
+        }
+        assert_eq!(2, state.capacity_plateau_count.load(Ordering::Relaxed));
+
+        state.pause_production_until(std::time::Instant::now() + std::time::Duration::from_secs(3));
+        assert_eq!(
+            0,
+            state.capacity_plateau_count.load(Ordering::Relaxed),
+            "restarted by the pause"
+        );
+        state.resume_production();
+        state.observe_reported_level(500);
+        assert_eq!(0, state.observed_counterparty_capacity.load(Ordering::Relaxed));
+        assert_eq!(1, state.capacity_plateau_count.load(Ordering::Relaxed));
     }
 
     /// One flat report is churn, not a plateau: the capacity must not be inferred from it.
@@ -2448,6 +2944,73 @@ mod tests {
         assert!(
             first_free < cfg.max_surbs_per_sec,
             "a level at 80 % of the target is not met with the ceiling: {first_free}"
+        );
+    }
+
+    /// The controller does not run while production is paused: the level it sees sinking is the pause's doing, so the
+    /// first tick after the pause answers it with the controller's state from before, not with a burst.
+    #[test_log::test]
+    fn the_first_tick_after_a_pause_should_not_answer_with_a_wound_up_controller() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let cfg = paced_refill_config();
+        let (mut balancer, estimator, state, output) = balancer_with_feedback(cfg);
+        let step = Duration::from_millis(100);
+        // 130 SURBs a second are spent, and the output is fed back as production.
+        let run = |balancer: &mut TestBalancer, ticks: u32| {
+            for _ in 0..ticks {
+                let minted = output.load(Relaxed) / 10;
+                estimator.produced.fetch_add(minted, Relaxed);
+                estimator.consumed.fetch_add(13, Relaxed);
+                tick_for(balancer, step);
+            }
+        };
+
+        state.observe_reported_level(cfg.target_surb_buffer_size);
+        run(&mut balancer, 20);
+
+        state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        run(&mut balancer, 30);
+        assert_eq!(0, output.load(Relaxed), "paused: nothing is commanded");
+
+        state.resume_production();
+        run(&mut balancer, 1);
+        let first = output.load(Relaxed);
+        assert!(first <= 1_500, "the controller wound up during the pause: {first}");
+    }
+
+    /// The refill pacing window does not run down while production is paused: what the pause cut short is paced after
+    /// it, not answered with the ceiling by a fresh controller.
+    #[test_log::test]
+    fn a_pause_inside_the_pacing_window_should_not_use_the_window_up() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let cfg = paced_refill_config();
+        let (mut balancer, estimator, state, output) = balancer_with_feedback(cfg);
+        let step = Duration::from_millis(100);
+        let run = |balancer: &mut TestBalancer, ticks: u32| {
+            let mut peak = 0;
+            for _ in 0..ticks {
+                estimator.produced.fetch_add(output.load(Relaxed) / 10, Relaxed);
+                estimator.consumed.fetch_add(13, Relaxed);
+                tick_for(balancer, step);
+                peak = peak.max(output.load(Relaxed));
+            }
+            peak
+        };
+
+        state.observe_reported_level(cfg.target_surb_buffer_size);
+        run(&mut balancer, 20);
+        state.on_counterparty_wiped();
+        run(&mut balancer, 10);
+
+        state.pause_production_until(std::time::Instant::now() + Duration::from_secs(60));
+        run(&mut balancer, 30);
+        state.resume_production();
+        let peak = run(&mut balancer, 60);
+        assert!(
+            peak < cfg.max_surbs_per_sec,
+            "the refill after the pause was answered with the ceiling: {peak}"
         );
     }
 

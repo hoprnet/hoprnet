@@ -282,10 +282,11 @@ impl std::fmt::Debug for SetAsideSource {
 /// 45 s, one window per (Session, relayer, set-aside).
 ///
 /// It has to outlast the Entry's own verdict on the relayer (up to about 40 s when the relayer stalls rather than
-/// dies). Nothing restarts it while the relayer stays set aside, the refusal of a probation probe included. Taking the
-/// relayer back inside the Exit's hold ends it at the next slot; after the hold the Exit has given the relayer up, and
-/// it names it to the end of the window also when the relayer answers again (and also with a hold of zero). While it
-/// runs the Session reports at the degraded period, so a window costs at most 45 keep-alives.
+/// dies); a verdict that comes first waits for the notice (`notice_wait`). Nothing restarts it while the relayer stays
+/// set aside, the refusal of a probation probe included. Taking the relayer back inside the Exit's hold ends it at the
+/// next slot; after the hold the Exit has given the relayer up, and it names it to the end of the window also when the
+/// relayer answers again (and also with a hold of zero). While it runs the Session reports at the degraded period, so a
+/// window costs at most 45 keep-alives.
 pub(crate) const SET_ASIDE_NOTICE_WINDOW: Duration = Duration::from_secs(45);
 
 /// The least time between two set-aside notices of one Session: 2 s. The slots in between carry level reports, so the
@@ -310,10 +311,11 @@ pub(crate) fn set_aside_due_at(mut relayers: Vec<SetAsideRelayer>, now: Instant)
 /// The schedule moves only when a message was really sent ([`notice_sent`](Self::notice_sent),
 /// [`report_sent`](Self::report_sent)): a slot the admission predicate drops leaves it as it was.
 ///
-/// Each notice names two relayers, rotating through those due, and an Entry that reads notices believes a notice for 5
-/// s only. With one to four relayers due every one is named at least every 4 s; with more, each is named less often and
-/// the Entry may see a relayer's streak end between its notices (it then waits for a notice or bumps, as without
-/// notices). That is accepted: five relayers set aside at once is not the case the notice is for.
+/// Each notice names two relayers, rotating through those due, and the Entry believes a notice for
+/// `SET_ASIDE_REPORT_FRESHNESS` (5 s) only. With one to four relayers due every one is named at least every 4 s; with
+/// more, each is named less often and the Entry may see a relayer's streak end between its notices (it then waits for a
+/// notice or bumps, as without notices). That is accepted: five relayers set aside at once is not the case the notice
+/// is for.
 #[derive(Debug, Default)]
 pub(crate) struct NoticeSchedule {
     last: Option<Instant>,
@@ -1278,8 +1280,7 @@ mod tests {
             }
             worst
         };
-        // What an Entry that reads notices believes one for.
-        let fresh = Duration::from_secs(5);
+        let fresh = crate::balancer::SET_ASIDE_REPORT_FRESHNESS;
         for n in 1..=4u32 {
             let ids: Vec<u32> = (1..=n).collect();
             assert!(

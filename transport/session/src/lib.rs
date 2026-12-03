@@ -23,7 +23,10 @@ mod telemetry;
 mod types;
 mod utils;
 
-pub use balancer::{AtomicSurbFlowEstimator, BalancerStateValues, MIN_BALANCER_SAMPLING_INTERVAL, SurbBalancerConfig};
+pub use balancer::{
+    AtomicSurbFlowEstimator, BalancerStateValues, MIN_BALANCER_SAMPLING_INTERVAL, SET_ASIDE_ABSENCE_DELAY,
+    SET_ASIDE_REPORT_FRESHNESS, SetAsideNaming, SurbBalancerConfig,
+};
 pub use exit_control::{
     DEFAULT_REFUSAL_REPLY_BURST, DEFAULT_REFUSAL_REPLY_REFILL_PERIOD, MIN_REFUSAL_REPLY_REFILL_PERIOD,
     RefusalReplyBudget,
@@ -49,6 +52,7 @@ pub use supervision::{FillRate, PixFillConfig, SupervisorConfig, validate_pix_su
 pub use supervision::{
     GateBlockReason, GateClosed, GateVerdict, ServiceGate, SessionPixAction, SessionPixEvent, SessionPixSupervisor,
 };
+pub use utils::SET_ASIDE_NOTICE_SPACING;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub use hopr_api::types::internal::routing::DestinationRouting;

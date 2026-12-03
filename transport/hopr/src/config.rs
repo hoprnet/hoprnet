@@ -307,9 +307,8 @@ fn default_return_relayer_min_unacked() -> u32 {
 /// Default of [`ReturnRelayerSilenceConfig::hold`].
 pub const DEFAULT_RETURN_RELAYER_HOLD: Duration = Duration::from_secs(10);
 
-/// Upper bound of [`ReturnRelayerSilenceConfig::hold`]. An Entry reading the notices cannot see the Exit's hold and
-/// treats a relayer still named this long after the first notice as given up for good, so a smaller bound makes a cover
-/// final sooner.
+/// Upper bound of [`ReturnRelayerSilenceConfig::hold`]. The Entry cannot see the Exit's hold and treats a relayer still
+/// named this long after the first notice as given up for good, so a smaller bound makes a cover final sooner.
 pub const MAX_RETURN_RELAYER_HOLD: Duration = Duration::from_secs(15);
 
 fn default_return_relayer_hold() -> Duration {
@@ -321,6 +320,24 @@ fn validate_return_relayer_hold(value: &Duration) -> Result<(), ValidationError>
         Ok(())
     } else {
         Err(ValidationError::new("hold must be at most 15 s"))
+    }
+}
+
+/// Default of [`ReturnRelayerSilenceConfig::notice_wait`].
+pub const DEFAULT_RETURN_RELAYER_NOTICE_WAIT: Duration = Duration::from_secs(3);
+
+/// Upper bound of [`ReturnRelayerSilenceConfig::notice_wait`].
+pub const MAX_RETURN_RELAYER_NOTICE_WAIT: Duration = Duration::from_secs(10);
+
+fn default_return_relayer_notice_wait() -> Duration {
+    DEFAULT_RETURN_RELAYER_NOTICE_WAIT
+}
+
+fn validate_return_relayer_notice_wait(value: &Duration) -> Result<(), ValidationError> {
+    if *value <= MAX_RETURN_RELAYER_NOTICE_WAIT {
+        Ok(())
+    } else {
+        Err(ValidationError::new("notice_wait must be at most 10 s"))
     }
 }
 
@@ -575,6 +592,59 @@ pub struct ReturnRelayerSilenceConfig {
     )]
     pub cooldown: Duration,
 
+    /// Whether this node, as an Entry, keeps a Session's SURB generation when its counterparty says it has the dead
+    /// relayer covered.
+    ///
+    /// A counterparty (an Exit) that sets relayers aside (its own `set_aside`, off by default) keeps a silent first
+    /// return relayer's SURBs aside and names the relayer in set-aside notices (`KeepAliveFlag::SettingRelayersAside`,
+    /// every 2 s at the degraded period of 1 s) to the Sessions it marked. A verdict on a named relayer skips the
+    /// generation advance only when the relayer is first on every stock SURB of the Session through it; the Entry
+    /// then writes off just those SURBs. A Session that also holds the relayer deeper on a return path advances
+    /// its generation as before, whatever hop the verdict is about.
+    ///
+    /// The cover is a lease: it is final once the relayer was still named `MAX_RETURN_RELAYER_HOLD` plus one notice
+    /// spacing (2 s) after it began. If the notices stop earlier, replies home through the relayer settle the cover at
+    /// once, and replies on the Session's other SURBs with none through the relayer withdraw it once the notices have
+    /// been absent for 9 s (`hopr_surb_cover_withdrawn_total`): the generation is then advanced after all. A notice is
+    /// believed for 5 s and a relayer is named every two periods (every four with three or four relayers due), so a
+    /// degraded period above 2.5 s (1.25 s with three or four relayers), or more than four relayers set aside at once,
+    /// can leave verdicts uncovered.
+    ///
+    /// Cost: the Exit keeps spending into the dead relayer until its own silence verdict, 2.1 to 2.4 s after the
+    /// death, where the generation advance stopped that at this node's verdict, 1.4 to 2.4 s after it. In a PIX
+    /// Session over one-hop return paths that costs about 25 more lost replies (99.56 % against 99.62 % arrival),
+    /// and the PIX cycle recovers 5 to 8 s later.
+    ///
+    /// When false, every verdict advances the generation as before and `notice_wait` is not waited. It acts on this
+    /// node's own verdicts, so it needs neither `set_aside` nor `enabled` here, and a counterparty that sets relayers
+    /// aside sends its notices whatever this node's config. Defaults to true.
+    #[default(default_return_relayer_keep_generation_when_covered())]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_return_relayer_keep_generation_when_covered")
+    )]
+    pub keep_generation_when_covered: bool,
+
+    /// How long this node, as an Entry, waits for a set-aside notice before it gives up a Session's stock for a dead
+    /// relayer.
+    ///
+    /// For a counterparty that has shown it sends notices (the capability mark on its level reports), a verdict a
+    /// notice can cover (the relayer is first on every stock SURB of the Session through it) is left alone for this
+    /// long, counted from the flush that first found it ready, because the Entry's verdict can come before the Exit
+    /// has set the relayer aside. A notice naming the relayer meanwhile makes it a covered write-off; after the
+    /// wait it is a generation advance as before. The wait costs the replies the counterparty spends into the
+    /// relayer meanwhile. The Session mints no SURBs while a pair of it waits, except for a counterparty in distress
+    /// and a silence (a Session without rate control has nothing to pause). A relayer revived inside the wait and dead
+    /// again within the cooldown (two minutes) bumps without a new wait (a pair that was covered before waits anew
+    /// at each death). `0` switches the wait off. At most 10 s. Defaults to 3 s.
+    #[default(default_return_relayer_notice_wait())]
+    #[validate(custom(function = "validate_return_relayer_notice_wait"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_return_relayer_notice_wait", with = "humantime_serde")
+    )]
+    pub notice_wait: Duration,
+
     /// How long this node, as an Exit, keeps the SURBs of a relayer it has judged silent aside before it gives them
     /// up. Only with `set_aside` on; with it off nothing is held.
     ///
@@ -600,6 +670,10 @@ pub struct ReturnRelayerSilenceConfig {
         serde(default = "default_return_relayer_hold", with = "humantime_serde")
     )]
     pub hold: Duration,
+}
+
+fn default_return_relayer_keep_generation_when_covered() -> bool {
+    true
 }
 
 /// Complete configuration of the HOPR protocol stack.
@@ -2159,6 +2233,15 @@ mod tests {
         let cfg = ReturnRelayerSilenceConfig::default();
         assert!(cfg.enabled);
         assert_eq!(
+            Duration::from_secs(3),
+            cfg.notice_wait,
+            "the wait for a notice defaults to 3 s"
+        );
+        assert!(
+            cfg.keep_generation_when_covered,
+            "the Entry keeps the generation when covered by default"
+        );
+        assert_eq!(
             (cfg.tick, cfg.silence_after, cfg.ack_grace, cfg.min_unacked),
             (
                 Duration::from_millis(250),
@@ -2215,6 +2298,10 @@ mod tests {
             },
             ReturnRelayerSilenceConfig { min_unacked: 0, ..cfg },
             ReturnRelayerSilenceConfig {
+                notice_wait: MAX_RETURN_RELAYER_NOTICE_WAIT + Duration::from_millis(1),
+                ..cfg
+            },
+            ReturnRelayerSilenceConfig {
                 hold: MAX_RETURN_RELAYER_HOLD + Duration::from_millis(1),
                 ..cfg
             },
@@ -2241,6 +2328,12 @@ mod tests {
             assert!(
                 ReturnRelayerSilenceConfig { hold, ..cfg }.validate().is_ok(),
                 "a hold of {hold:?} is allowed"
+            );
+        }
+        for notice_wait in [Duration::ZERO, MAX_RETURN_RELAYER_NOTICE_WAIT] {
+            assert!(
+                ReturnRelayerSilenceConfig { notice_wait, ..cfg }.validate().is_ok(),
+                "a notice wait of {notice_wait:?} is allowed"
             );
         }
 
