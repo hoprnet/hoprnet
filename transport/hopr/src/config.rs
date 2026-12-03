@@ -1029,7 +1029,9 @@ fn validate_host_kind(cfg: &HostConfig) -> Result<(), ValidationError> {
         HostType::IPv4(ip) if ip.parse::<std::net::Ipv4Addr>().is_err() => Err(ValidationError::new(
             "host is typed as IPv4 but is not an IPv4 address; use the domain type for DNS names",
         )),
-        HostType::Domain(domain) if domain.is_empty() => Err(ValidationError::new("domain host must not be empty")),
+        HostType::Domain(domain) if domain.trim().is_empty() => {
+            Err(ValidationError::new("domain host must not be empty"))
+        }
         HostType::Domain(domain) if looks_like_ip_literal(domain) => Err(ValidationError::new(
             "host is typed as a domain but is an IP address; IP addresses must use the IPv4 type (IPv6 is not \
              supported)",
@@ -1039,14 +1041,20 @@ fn validate_host_kind(cfg: &HostConfig) -> Result<(), ValidationError> {
 }
 
 /// Whether a domain-typed host is an IP address in disguise: exact, padded, bracketed, with a
-/// trailing dot, or any all-numeric dotted form such as `01.2.3.45`, which no resolver treats as a
-/// real DNS name.
+/// trailing dot, or any dotted form whose labels are all decimal or `0x` hexadecimal numbers, such
+/// as `01.2.3.45` or `0x7f000001`, which no resolver treats as a real DNS name.
 fn looks_like_ip_literal(s: &str) -> bool {
     let core = s
         .trim_matches(|c: char| c.is_whitespace() || c == '[' || c == ']')
         .trim_end_matches('.');
-    core.parse::<std::net::IpAddr>().is_ok()
-        || (!core.is_empty() && core.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    core.parse::<std::net::IpAddr>().is_ok() || (!core.is_empty() && core.split('.').all(is_numeric_label))
+}
+
+fn is_numeric_label(label: &str) -> bool {
+    match label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        Some(hex) => !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()),
+        None => !label.is_empty() && label.chars().all(|c| c.is_ascii_digit()),
+    }
 }
 
 fn validate_dns_address(s: &str) -> Result<(), ValidationError> {
@@ -2747,6 +2755,9 @@ mod tests {
     #[case(HostType::Domain("[::1]".into()))]
     #[case(HostType::Domain("01.2.3.45".into()))]
     #[case(HostType::Domain("".into()))]
+    #[case(HostType::Domain("   ".into()))]
+    #[case(HostType::Domain("0x7f000001".into()))]
+    #[case(HostType::Domain("0x7f.0.0.1".into()))]
     #[case(HostType::IPv4("example.com".into()))]
     #[case(HostType::IPv4("not-an-ip".into()))]
     fn host_config_validation_rejects_prefix_content_mismatch(#[case] address: HostType) {
