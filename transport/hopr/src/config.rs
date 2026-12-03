@@ -907,6 +907,7 @@ impl Default for HostType {
 ///
 /// Intentionally has no default because it depends on the use case.
 #[derive(Debug, Validate, Clone, PartialEq)]
+#[validate(schema(function = "validate_host_kind"))]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -1011,6 +1012,23 @@ fn validate_ipv4_address(s: &str) -> Result<(), ValidationError> {
         Ok(())
     } else {
         Err(ValidationError::new("Invalid IPv4 address provided"))
+    }
+}
+
+/// Rejects a host whose type does not match its content, so `/ip4/` never carries a DNS name and
+/// `/dns4/` never carries an IP literal.
+///
+/// The announced multiaddr prefix is derived from [`HostType`]; a config file can set the variant
+/// freely, and the domain regex also matches IPv4 literals such as `1.2.3.45`.
+fn validate_host_kind(cfg: &HostConfig) -> Result<(), ValidationError> {
+    match &cfg.address {
+        HostType::IPv4(ip) if ip.parse::<std::net::Ipv4Addr>().is_err() => Err(ValidationError::new(
+            "host is typed as IPv4 but is not an IPv4 address; use the domain type for DNS names",
+        )),
+        HostType::Domain(domain) if domain.parse::<std::net::IpAddr>().is_ok() => Err(ValidationError::new(
+            "host is typed as a domain but is an IP address; use the IPv4 type for IP addresses",
+        )),
+        _ => Ok(()),
     }
 }
 
