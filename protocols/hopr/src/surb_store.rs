@@ -536,11 +536,11 @@ pub struct MemorySurbStore {
     /// cache's own `max_capacity` × `quarantine_rb_capacity` is the hard bound, and a few SURBs of
     /// drift between a `ring.len()` read and the listener cannot exceed it.
     ///
-    /// A pop refunds what it removed itself (its discards and the SURB it returns), so an insert or another pop
-    /// running at the same time cannot skew its refund. A pop from a ring that a drain or a promotion has already
-    /// taken, and refunded the whole length of, refunds those SURBs a second time: the counter may then read lower
-    /// than the quarantine holds, by at most what the pop removed after the take. That is harmless, as the counter
-    /// only backstops the cap that `max_capacity` × `quarantine_rb_capacity` enforces.
+    /// An insert books what its push did to the ring, and a pop refunds what it removed itself (its discards and
+    /// the SURB it returns), so a concurrent insert or pop cannot skew either. A pop from a ring that a drain or a
+    /// promotion has already taken, and refunded the whole length of, refunds those SURBs a second time: the counter
+    /// may then read lower than the quarantine holds, by at most what the pop removed after the take. That is
+    /// harmless, as the counter only backstops the cap that `max_capacity` × `quarantine_rb_capacity` enforces.
     ///
     /// Refunds saturate at zero rather than wrapping: the take and eviction sites read ring lengths without the
     /// ring lock, so a stale reader could otherwise drive the counter past zero and permanently lock
@@ -1232,8 +1232,10 @@ impl MemorySurbStore {
     /// [`take_quarantine_ring`](Self::take_quarantine_ring) — see there for the batch a plain lookup
     /// would lose. The budget is booked inside the compute too: a promotion queued behind this push
     /// refunds what the ring holds as soon as the compute ends, and an increment landing after that
-    /// refund would count SURBs the quarantine no longer holds. The delta is taken against this
-    /// ring's own length, read in the same compute, so a push that evicted and re-inserted nets out.
+    /// refund would count SURBs the quarantine no longer holds. The change booked is what the push itself did
+    /// under the ring's lock (the batch less what it evicted and superseded), not a difference of two reads of the
+    /// ring's length, which a pop between the reads would skew: the compute serialises the push against takes and
+    /// other pushes, but not against pops.
     fn push_into_quarantine(
         &self,
         pseudonym: &HoprPseudonym,
@@ -1255,14 +1257,18 @@ impl MemorySurbStore {
                     }
                 };
 
-                let before = ring.len();
+                let incoming = surbs.len();
                 (pushed, replaced_shares) = ring.push_counting(surbs, generation);
-                match pushed.retained.checked_sub(before) {
+                // What the push did to the ring, from its own counts: each newcomer either grew the ring or added
+                // one to `evicted` (a refused newcomer included); a newer generation's clear and an older
+                // generation's refused batch are in `superseded`.
+                let left = pushed.evicted + pushed.superseded;
+                match incoming.checked_sub(left) {
                     Some(grown) => {
                         self.quarantine_budget
                             .fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
                     }
-                    None => refund_quarantine_budget(&self.quarantine_budget, before - pushed.retained),
+                    None => refund_quarantine_budget(&self.quarantine_budget, left - incoming),
                 }
                 op
             },
@@ -4953,6 +4959,51 @@ mod tests {
             store.quarantine_budget.load(Ordering::Relaxed),
             "the counter must equal what the quarantine holds"
         );
+        Ok(())
+    }
+
+    /// An insert books the SURBs its push added to the ring, whatever the push did: evict, supersede, refuse a late
+    /// batch or turn a newcomer away from a full ring. This guards the counts on every path of `push_counting`, not
+    /// the race with a pop: nothing runs between the two length reads of the old booking, so that cannot be forced.
+    #[test]
+    fn a_quarantine_insert_books_what_its_push_did() -> anyhow::Result<()> {
+        let alive = HoprKeyIdent::from(2u32);
+        let store = MemorySurbStore::new(SurbStoreConfig {
+            quarantine_rb_capacity: 4,
+            ..Default::default()
+        });
+        let p = HoprPseudonym::random();
+        let batch = |ids: std::ops::RangeInclusive<u8>, generation: u8| {
+            ids.map(|n| Ok(([n; 8], surb_gen(alive, TWO_HOP, generation)?)))
+                .collect::<anyhow::Result<Vec<_>>>()
+        };
+        let check = |what: &str| {
+            assert_eq!(
+                quarantine_held(&store),
+                store.quarantine_budget.load(Ordering::Relaxed),
+                "{what}"
+            );
+        };
+
+        store.insert_surbs(p, batch(1..=3, 0)?);
+        check("a plain insert");
+        assert_eq!(2, store.insert_surbs(p, batch(4..=6, 0)?).evicted);
+        check("an insert that evicts");
+        assert_eq!(4, store.insert_surbs(p, batch(7..=8, 1)?).superseded);
+        assert_eq!(2, quarantine_held(&store));
+        check("an insert of a newer generation that supersedes what was held");
+        assert_eq!(3, store.insert_surbs(p, batch(9..=11, 0)?).superseded);
+        assert_eq!(2, quarantine_held(&store));
+        check("an insert of an older generation that is refused whole");
+
+        // A ring full of share-bearing SURBs refuses a share-less newcomer: it counts as evicted, and the ring and
+        // the counter stay as they were.
+        let full = HoprPseudonym::random();
+        store.insert_surbs(full, (1..=4u8).map(share_surb).collect::<anyhow::Result<Vec<_>>>()?);
+        check("an insert of share-bearing SURBs");
+        let outcome = store.insert_surbs(full, vec![plain_surb(9)?]);
+        assert_eq!((1, 4), (outcome.evicted, outcome.retained));
+        check("a share-less newcomer turned away by a ring full of shares");
         Ok(())
     }
 
