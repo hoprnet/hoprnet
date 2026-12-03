@@ -1900,10 +1900,10 @@ mod tests {
     fn max_missing_runs_should_match_the_encode_layout() -> anyhow::Result<()> {
         type Spec = StartProtocol<(), String, u8, [u8; 33], [u8; 65], MinimalDeposit>;
 
-        // PAYLOAD_SIZE(3238) - header(4) - params(4) - empty CBOR map(1) - num_commitments(2)
+        // PAYLOAD_SIZE(3222) - header(4) - params(4) - empty CBOR map(1) - num_commitments(2)
         // - num_missing_runs(2) - CBOR null session_id(1), over 8 bytes per run.
         let max_runs = Spec::max_missing_runs(&())?;
-        assert_eq!(403, max_runs);
+        assert_eq!(401, max_runs);
 
         let scope = |runs: usize| {
             // One run per SSA index, which is the worst case for the flat table: every entry pays
@@ -2140,10 +2140,10 @@ mod tests {
     fn max_deposit_data_size_should_match_the_encode_layout() -> anyhow::Result<()> {
         type Spec = StartProtocol<(), String, u8, [u8; 33], [u8; 65], Vec<u8>>;
 
-        // PAYLOAD_SIZE(3238) - header(4) - params(4) - num_commitments(2) - one entry(4 + 33)
+        // PAYLOAD_SIZE(3222) - header(4) - params(4) - num_commitments(2) - one entry(4 + 33)
         // - num_missing_runs(2) - CBOR null session_id(1). Stated as a literal so a layout change
         // has to come through here.
-        assert_eq!(3188, Spec::MAX_DEPOSIT_DATA_SIZE);
+        assert_eq!(3172, Spec::MAX_DEPOSIT_DATA_SIZE);
 
         let msg = Spec::SsaRequest(SsaServerCommitmentMessage {
             session_id: (),
@@ -2184,8 +2184,8 @@ mod tests {
         );
         // Stated as literals too, so that a change reaching *both* the encoder and the derivation
         // above still has to be acknowledged here.
-        assert_eq!(92, chunking.max_commitments_per_message);
-        assert_eq!(90, chunking.max_constant_terms_per_message);
+        assert_eq!(91, chunking.max_commitments_per_message);
+        assert_eq!(89, chunking.max_constant_terms_per_message);
 
         // The proof is carried by constant-term messages only, so phase 1 must never fit more
         // entries than phase 2 — the invariant `new_multiple`'s two loops rely on.
@@ -2990,7 +2990,7 @@ mod tests {
 
     #[test]
     fn start_protocol_decode_should_reject_an_out_of_range_commitment_count() {
-        for declared in [0, Decoder::MAX_SSAS_PER_REQUEST + 1] {
+        for declared in [0, Decoder::MAX_RECEIVED_SSAS_PER_REQUEST + 1] {
             let body = ssa_request_body(declared, &[(1, [0u8; 33])]);
             assert!(
                 matches!(
@@ -3045,8 +3045,11 @@ mod tests {
             .expect("deposit data map must serialize")
         };
 
-        let body =
-            ssa_request_body_with_deposit_data(&cbor_map(Decoder::MAX_SSAS_PER_REQUEST + 1), 1, &[(1, [0u8; 33])]);
+        let body = ssa_request_body_with_deposit_data(
+            &cbor_map(Decoder::MAX_RECEIVED_SSAS_PER_REQUEST + 1),
+            1,
+            &[(1, [0u8; 33])],
+        );
         assert!(
             matches!(decode_framed(StartProtocolDiscriminants::SsaRequest, &body), Err(StartProtocolError::ParseError(ref c)) if over_the_bound(c)),
             "a complete map one entry over the bound must be refused: {:?}",
@@ -3059,7 +3062,7 @@ mod tests {
         // decoder holds one pair no matter how many went past it. Only the entries themselves are
         // hand-framed; the pairs come from the serializer.
         let mut repeated_key = vec![0xbf];
-        for _ in 0..=Decoder::MAX_SSAS_PER_REQUEST {
+        for _ in 0..=Decoder::MAX_RECEIVED_SSAS_PER_REQUEST {
             repeated_key.extend(serde_cbor_2::to_vec(&1u32).expect("an ssa index must serialize"));
             repeated_key.extend(serde_cbor_2::to_vec(&MinimalDeposit::default()).expect("deposit data must serialize"));
         }
@@ -3073,10 +3076,11 @@ mod tests {
         );
 
         // And the bound itself still parses, entries and all.
-        let body = ssa_request_body_with_deposit_data(&cbor_map(Decoder::MAX_SSAS_PER_REQUEST), 1, &[(1, [0u8; 33])]);
+        let body =
+            ssa_request_body_with_deposit_data(&cbor_map(Decoder::MAX_RECEIVED_SSAS_PER_REQUEST), 1, &[(1, [0u8; 33])]);
         let decoded = decode_framed(StartProtocolDiscriminants::SsaRequest, &body);
         assert!(
-            matches!(decoded, Ok(StartProtocol::SsaRequest(ref req)) if req.deposit_data.len() == Decoder::MAX_SSAS_PER_REQUEST as usize),
+            matches!(decoded, Ok(StartProtocol::SsaRequest(ref req)) if req.deposit_data.len() == Decoder::MAX_RECEIVED_SSAS_PER_REQUEST as usize),
             "a map at the bound must decode with all of its entries: {decoded:?}"
         );
     }
