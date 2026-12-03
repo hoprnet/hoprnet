@@ -1092,8 +1092,8 @@ fn validate_ipv4_address(s: &str) -> Result<(), ValidationError> {
     }
 }
 
-/// Rejects unspecified, multicast, unique-local, link-local and IPv4-mapped IPv6 addresses
-/// (loopback passes, like `127.0.0.1`).
+/// Rejects unspecified, multicast, unique-local, link-local and IPv4-mapped IPv6 addresses;
+/// loopback `::1` passes.
 fn validate_ipv6_address(s: &str) -> Result<(), ValidationError> {
     validate_ipv6_host_kind(s)?;
 
@@ -1155,8 +1155,8 @@ fn validate_ipv6_host_kind(ip: &str) -> Result<(), ValidationError> {
 }
 
 /// Whether a domain-typed host is an IP address in disguise: exact, padded, bracketed, with a
-/// trailing dot, or any dotted form whose labels are all decimal or `0x` hexadecimal numbers, such
-/// as `01.2.3.45` or `0x7f000001`, which no resolver treats as a real DNS name.
+/// trailing dot or a zone id (`fe80::1%eth0`), or any dotted form whose labels are all decimal or `0x` hexadecimal
+/// numbers, such as `01.2.3.45` or `0x7f000001`, which no resolver treats as a real DNS name.
 fn looks_like_ip_literal(s: &str) -> bool {
     let core = s
         .trim_matches(|c: char| c.is_whitespace() || c == '[' || c == ']')
@@ -3053,10 +3053,18 @@ mod tests {
             port: 9091,
         };
 
-        let addr = Multiaddr::try_from(&cfg).context("converting a domain host")?;
-        assert_eq!(
-            addr.to_string(),
-            format!("/dns4/localhost/{}", default_multiaddr_transport(9091))
+        // `dns6` where `localhost` resolves to `::1` only.
+        let addr = Multiaddr::try_from(&cfg)
+            .context("converting a domain host")?
+            .to_string();
+        let transport = default_multiaddr_transport(9091);
+        assert!(
+            [
+                format!("/dns4/localhost/{transport}"),
+                format!("/dns6/localhost/{transport}")
+            ]
+            .contains(&addr),
+            "unexpected localhost multiaddress: {addr}"
         );
         Ok(())
     }
