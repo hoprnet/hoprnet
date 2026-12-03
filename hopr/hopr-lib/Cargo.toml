@@ -1,7 +1,7 @@
 [package]
 name = "hopr-lib"
 description = "HOPR library implementing the HOPR protocol"
-version = "5.0.0-rc.6"
+version = "5.0.0-rc.7"
 edition.workspace = true
 license.workspace = true
 readme = "README.md"
@@ -35,6 +35,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "pipeline_concurrency_roles"
+required-features = ["testing"]
+
+[[test]]
+name = "transport_ipv6-size3"
 required-features = ["testing"]
 
 [[test]]

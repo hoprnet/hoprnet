@@ -1,6 +1,6 @@
 use std::{
     fmt::{Display, Formatter},
-    net::ToSocketAddrs,
+    net::{IpAddr, Ipv6Addr, ToSocketAddrs},
     num::ParseIntError,
     str::FromStr,
     time::Duration,
@@ -876,6 +876,8 @@ pub enum HostType {
     IPv4(String),
     /// DNS based host
     Domain(String),
+    /// IPv6 based host without brackets, port or zone id (e.g. `2001:db8::1`); quote it in YAML
+    IPv6(String),
 }
 
 impl validator::Validate for HostType {
@@ -884,6 +886,11 @@ impl validator::Validate for HostType {
             HostType::IPv4(ip4) => validate_ipv4_address(ip4).map_err(|e| {
                 let mut errs = ValidationErrors::new();
                 errs.add("ipv4", e);
+                errs
+            }),
+            HostType::IPv6(ip6) => validate_ipv6_address(ip6).map_err(|e| {
+                let mut errs = ValidationErrors::new();
+                errs.add("ipv6", e);
                 errs
             }),
             HostType::Domain(domain) => validate_dns_address(domain).map_err(|e| {
@@ -907,6 +914,7 @@ impl Default for HostType {
 ///
 /// Intentionally has no default because it depends on the use case.
 #[derive(Debug, Validate, Clone, PartialEq)]
+#[validate(schema(function = "validate_host_kind"))]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -922,10 +930,20 @@ pub struct HostConfig {
     pub port: u16,
 }
 
+/// Parses `<ipv4>:<port>`, `[<ipv6>]:<port>` or `<domain>:<port>`; an IPv6 host is stored
+/// canonically (`[2001:DB8::1]` gives `2001:db8::1`).
 impl FromStr for HostConfig {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some(bracketed) = s.strip_prefix('[') {
+            return parse_bracketed_ipv6_host(bracketed);
+        }
+
+        if s.matches(':').count() > 1 {
+            return Err(format!("'{s}': write an IPv6 host as '[<ipv6>]:<port>'"));
+        }
+
         let (ip_or_dns, str_port) = match s.split_once(':') {
             None => return Err("Invalid host, is not in the '<host>:<port>' format".into()),
             Some(split) => split,
@@ -944,14 +962,38 @@ impl FromStr for HostConfig {
                 port,
             })
         } else {
-            Err("Not a valid IPv4 or domain host".into())
+            Err("Not a valid IPv4, bracketed IPv6 or domain host".into())
         }
     }
 }
 
+/// Parses the part of `[<ipv6>]:<port>` that follows the opening bracket.
+fn parse_bracketed_ipv6_host(s: &str) -> Result<HostConfig, String> {
+    let (ip, rest) = s
+        .split_once(']')
+        .ok_or("Invalid host, missing ']' after the bracketed IPv6 address")?;
+
+    let port = rest
+        .strip_prefix(':')
+        .ok_or("Invalid host, is not in the '[<ipv6>]:<port>' format")?
+        .parse()
+        .map_err(|e: ParseIntError| e.to_string())?;
+
+    let ip = Ipv6Addr::from_str(ip).map_err(|_| format!("'{ip}' is not an IPv6 address without a zone id"))?;
+
+    Ok(HostConfig {
+        address: HostType::IPv6(ip.to_string()),
+        port,
+    })
+}
+
+/// Formats as `<host>:<port>` (`[<ipv6>]:<port>`), which `from_str` and `bind` accept.
 impl Display for HostConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}:{}", self.address, self.port)
+        match &self.address {
+            HostType::IPv6(ip) => write!(f, "[{ip}]:{}", self.port),
+            HostType::IPv4(host) | HostType::Domain(host) => write!(f, "{host}:{}", self.port),
+        }
     }
 }
 
@@ -981,19 +1023,55 @@ fn default_multiaddr_transport(port: u16) -> String {
     }
 }
 
+/// Builds the announced multiaddress. Blocks on a DNS lookup for a domain: `/dns6/` if it
+/// resolves to IPv6 only, else `/dns4/`.
 impl TryFrom<&HostConfig> for Multiaddr {
     type Error = HoprTransportError;
 
     fn try_from(value: &HostConfig) -> Result<Self, Self::Error> {
-        match &value.address {
-            HostType::IPv4(ip) => Multiaddr::from_str(
-                format!("/ip4/{}/{}", ip.as_str(), default_multiaddr_transport(value.port)).as_str(),
-            )
-            .map_err(|e| HoprTransportError::Api(e.to_string())),
-            HostType::Domain(domain) => Multiaddr::from_str(
-                format!("/dns4/{}/{}", domain.as_str(), default_multiaddr_transport(value.port)).as_str(),
-            )
-            .map_err(|e| HoprTransportError::Api(e.to_string())),
+        value.to_multiaddr_with(resolve_domain)
+    }
+}
+
+impl HostConfig {
+    /// Builds the announced multiaddress, resolving a domain host with `resolve`.
+    fn to_multiaddr_with<R>(&self, resolve: R) -> Result<Multiaddr, HoprTransportError>
+    where
+        R: FnOnce(&str) -> std::io::Result<Vec<IpAddr>>,
+    {
+        // Last line of defence: never build an announced address from a mismatched host,
+        // even when the caller skipped `validate()`.
+        validate_host_kind(self).map_err(|e| HoprTransportError::Api(e.to_string()))?;
+
+        let transport = default_multiaddr_transport(self.port);
+        let multiaddress = match &self.address {
+            HostType::IPv4(ip) => format!("/ip4/{ip}/{transport}"),
+            HostType::IPv6(ip) => format!("/ip6/{ip}/{transport}"),
+            HostType::Domain(domain) => {
+                format!("/{}/{domain}/{transport}", dns_protocol_for(domain, resolve(domain)))
+            }
+        };
+
+        Multiaddr::from_str(&multiaddress).map_err(|e| HoprTransportError::Api(e.to_string()))
+    }
+}
+
+/// Resolves a domain to its IP addresses with the system resolver.
+fn resolve_domain(domain: &str) -> std::io::Result<Vec<IpAddr>> {
+    (domain, 0u16)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+}
+
+/// `dns6` if the domain resolves to IPv6 only; otherwise `dns4`, also on a failed or empty
+/// lookup, so names with an A record keep their announcement.
+fn dns_protocol_for(domain: &str, resolved: std::io::Result<Vec<IpAddr>>) -> &'static str {
+    match resolved {
+        Ok(ips) if !ips.is_empty() && ips.iter().all(IpAddr::is_ipv6) => "dns6",
+        Ok(_) => "dns4",
+        Err(error) => {
+            tracing::warn!(%domain, %error, "could not resolve the host domain, announcing it as dns4");
+            "dns4"
         }
     }
 }
@@ -1011,6 +1089,86 @@ fn validate_ipv4_address(s: &str) -> Result<(), ValidationError> {
         Ok(())
     } else {
         Err(ValidationError::new("Invalid IPv4 address provided"))
+    }
+}
+
+/// Rejects unspecified, multicast, unique-local, link-local and IPv4-mapped IPv6 addresses;
+/// loopback `::1` passes.
+fn validate_ipv6_address(s: &str) -> Result<(), ValidationError> {
+    validate_ipv6_host_kind(s)?;
+
+    let ipv6 = Ipv6Addr::from_str(s).map_err(|_| ValidationError::new("Invalid IPv6 address provided"))?;
+    if ipv6.is_unspecified() || ipv6.is_unique_local() {
+        return Err(ValidationError::new("IPv6 cannot be unspecified (::) or unique-local"));
+    }
+
+    Ok(())
+}
+
+/// Rejects a host whose type does not match its content, so `/ip4/` and `/ip6/` never carry a DNS
+/// name or the other IP family, and `/dns4/` or `/dns6/` never carries an IP literal.
+///
+/// The announced multiaddr prefix is derived from [`HostType`]; a config file can set the variant
+/// freely, and the domain regex also matches IPv4 literals such as `1.2.3.45`.
+fn validate_host_kind(cfg: &HostConfig) -> Result<(), ValidationError> {
+    match &cfg.address {
+        HostType::IPv4(ip) if ip.parse::<std::net::Ipv4Addr>().is_err() => {
+            Err(ValidationError::new(if ip.parse::<Ipv6Addr>().is_ok() {
+                "host is typed as IPv4 but is an IPv6 address; use the IPv6 type"
+            } else {
+                "host is typed as IPv4 but is not an IPv4 address; use the domain type for DNS names"
+            }))
+        }
+        HostType::IPv6(ip) => validate_ipv6_host_kind(ip),
+        HostType::Domain(domain) if domain.trim().is_empty() => {
+            Err(ValidationError::new("domain host must not be empty"))
+        }
+        HostType::Domain(domain) if looks_like_ip_literal(domain) => Err(ValidationError::new(
+            "host is typed as a domain but is an IP address; IP addresses must use the IPv4 or IPv6 type",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Rejects an IPv6 host that is not a bare IPv6 address, or is IPv4-mapped, multicast or
+/// link-local.
+fn validate_ipv6_host_kind(ip: &str) -> Result<(), ValidationError> {
+    let Ok(ip) = ip.parse::<Ipv6Addr>() else {
+        return Err(ValidationError::new(
+            "host is typed as IPv6 but is not an IPv6 address; write it without brackets, port or zone id",
+        ));
+    };
+
+    if ip.to_ipv4_mapped().is_some() {
+        Err(ValidationError::new(
+            "host is typed as IPv6 but is an IPv4-mapped address; use the IPv4 type",
+        ))
+    } else if ip.is_multicast() {
+        Err(ValidationError::new("IPv6 host must not be a multicast address"))
+    } else if ip.is_unicast_link_local() {
+        Err(ValidationError::new(
+            "IPv6 host must not be link-local, it cannot be bound without a zone id",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether a domain-typed host is an IP address in disguise: exact, padded, bracketed, with a
+/// trailing dot or a zone id (`fe80::1%eth0`), or any dotted form whose labels are all decimal or `0x` hexadecimal
+/// numbers, such as `01.2.3.45` or `0x7f000001`, which no resolver treats as a real DNS name.
+fn looks_like_ip_literal(s: &str) -> bool {
+    let core = s
+        .trim_matches(|c: char| c.is_whitespace() || c == '[' || c == ']')
+        .trim_end_matches('.');
+    let core = core.split_once('%').map_or(core, |(ip, _zone)| ip);
+    core.parse::<std::net::IpAddr>().is_ok() || (!core.is_empty() && core.split('.').all(is_numeric_label))
+}
+
+fn is_numeric_label(label: &str) -> bool {
+    match label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        Some(hex) => !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()),
+        None => !label.is_empty() && label.chars().all(|c| c.is_ascii_digit()),
     }
 }
 
@@ -2702,6 +2860,58 @@ mod tests {
         assert!(HostConfig::from_str("-invalid-.com:80").is_err());
     }
 
+    #[rstest::rstest]
+    #[case(HostType::Domain("1.2.3.45".into()))]
+    #[case(HostType::Domain("34.12.9.101".into()))]
+    #[case(HostType::Domain("::1".into()))]
+    #[case(HostType::Domain("1.2.3.4.".into()))]
+    #[case(HostType::Domain(" 1.2.3.4".into()))]
+    #[case(HostType::Domain("1.2.3.4\n".into()))]
+    #[case(HostType::Domain("[::1]".into()))]
+    #[case(HostType::Domain("01.2.3.45".into()))]
+    #[case(HostType::Domain("".into()))]
+    #[case(HostType::Domain("   ".into()))]
+    #[case(HostType::Domain("0x7f000001".into()))]
+    #[case(HostType::Domain("0x7f.0.0.1".into()))]
+    #[case(HostType::IPv4("example.com".into()))]
+    #[case(HostType::IPv4("not-an-ip".into()))]
+    #[case(HostType::IPv4("2001:db8::1".into()))]
+    #[case(HostType::IPv6("1.2.3.4".into()))]
+    #[case(HostType::IPv6("example.com".into()))]
+    #[case(HostType::IPv6("[::1]".into()))]
+    #[case(HostType::IPv6("".into()))]
+    #[case(HostType::IPv6(" ::1".into()))]
+    #[case(HostType::IPv6("fe80::1%eth0".into()))]
+    #[case(HostType::IPv6("::ffff:1.2.3.4".into()))]
+    #[case(HostType::IPv6("ff02::1".into()))]
+    #[case(HostType::IPv6("fe80::1".into()))]
+    #[case(HostType::Domain("fe80::1%eth0".into()))]
+    fn host_config_validation_rejects_prefix_content_mismatch(#[case] address: HostType) {
+        let cfg = HostConfig { address, port: 9091 };
+        assert!(cfg.validate().is_err(), "{cfg:?} must fail validation");
+    }
+
+    #[rstest::rstest]
+    #[case(HostType::IPv4("1.2.3.4".into()))]
+    #[case(HostType::IPv4("0.0.0.0".into()))]
+    #[case(HostType::IPv4("192.168.1.10".into()))]
+    #[case(HostType::Domain("example.com".into()))]
+    #[case(HostType::IPv6("2001:db8::1".into()))]
+    #[case(HostType::IPv6("::1".into()))]
+    #[case(HostType::IPv6("::".into()))]
+    #[case(HostType::IPv6("fd00::1".into()))]
+    fn host_config_validation_accepts_matching_prefix(#[case] address: HostType) {
+        let cfg = HostConfig { address, port: 9091 };
+        assert!(cfg.validate().is_ok(), "{cfg:?} must pass validation");
+    }
+
+    #[test]
+    fn host_config_from_str_keeps_multi_digit_ipv4_as_ipv4() {
+        let cfg = HostConfig::from_str("1.2.3.45:9091").unwrap();
+        assert_eq!(cfg.address, HostType::IPv4("1.2.3.45".into()));
+        assert!(cfg.validate().is_ok());
+    }
+
     #[test]
     fn host_config_display_roundtrip() {
         let cfg = HostConfig {
@@ -2723,14 +2933,253 @@ mod tests {
         insta::assert_yaml_snapshot!(addr.to_string());
     }
 
+    #[rstest::rstest]
+    #[case(HostType::Domain("1.2.3.45".into()))]
+    #[case(HostType::Domain("[::1]".into()))]
+    #[case(HostType::Domain("".into()))]
+    #[case(HostType::IPv4("example.com".into()))]
+    #[case(HostType::IPv4("2001:db8::1".into()))]
+    #[case(HostType::IPv6("1.2.3.4".into()))]
+    #[case(HostType::IPv6("[2001:db8::1]".into()))]
+    #[case(HostType::IPv6("ff02::1".into()))]
+    fn multiaddr_conversion_rejects_prefix_content_mismatch(#[case] address: HostType) {
+        let cfg = HostConfig { address, port: 9091 };
+        assert!(Multiaddr::try_from(&cfg).is_err(), "{cfg:?} must not convert");
+    }
+
+    /// A domain with an A record keeps its `/dns4/` announcement, so announced nodes do not announce
+    /// again.
     #[test]
-    fn multiaddr_from_domain_host_config() {
+    fn multiaddr_from_domain_host_config() -> anyhow::Result<()> {
         let cfg = HostConfig {
             address: HostType::Domain("example.com".into()),
             port: 443,
         };
-        let addr = Multiaddr::try_from(&cfg).unwrap();
+        let addr = cfg
+            .to_multiaddr_with(|_| Ok(vec![TEST_IPV4]))
+            .context("converting domain host")?;
         insta::assert_yaml_snapshot!(addr.to_string());
+        Ok(())
+    }
+
+    // --- IPv6 hosts ---
+
+    const TEST_IPV4: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+    const TEST_IPV6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+
+    #[rstest::rstest]
+    #[case("[2001:db8::1]:9091", "2001:db8::1", 9091)]
+    #[case("[::1]:9091", "::1", 9091)]
+    #[case("[::]:9091", "::", 9091)]
+    #[case("[2001:DB8:0:0:0:0:0:1]:443", "2001:db8::1", 443)]
+    fn host_config_parses_bracketed_ipv6_into_its_canonical_form(
+        #[case] input: &str,
+        #[case] ip: &str,
+        #[case] port: u16,
+    ) -> anyhow::Result<()> {
+        let cfg = HostConfig::from_str(input)
+            .map_err(anyhow::Error::msg)
+            .context("parsing a bracketed IPv6 host")?;
+
+        assert_eq!(
+            cfg,
+            HostConfig {
+                address: HostType::IPv6(ip.into()),
+                port
+            }
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case("2001:db8::1:9091")]
+    #[case("2001:db8::1")]
+    #[case("::1")]
+    fn host_config_asks_for_brackets_around_an_unbracketed_ipv6_host(#[case] input: &str) -> anyhow::Result<()> {
+        let Err(error) = HostConfig::from_str(input) else {
+            anyhow::bail!("{input} must not parse");
+        };
+
+        assert!(
+            error.contains("[<ipv6>]:<port>"),
+            "unexpected error for {input}: {error}"
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case("[::1]")]
+    #[case("[::1]9091")]
+    #[case("[::1]:abc")]
+    #[case("[::1]:70000")]
+    #[case("[1.2.3.4]:80")]
+    #[case("[example.com]:80")]
+    #[case("[fe80::1%eth0]:9091")]
+    #[case("[2001:db8::1:9091")]
+    fn host_config_rejects_a_malformed_bracketed_host(#[case] input: &str) {
+        assert!(HostConfig::from_str(input).is_err(), "{input} must not parse");
+    }
+
+    #[rstest::rstest]
+    #[case(HostType::IPv4("1.2.3.4".into()), "1.2.3.4:9091")]
+    #[case(HostType::IPv6("2001:db8::1".into()), "[2001:db8::1]:9091")]
+    #[case(HostType::Domain("example.com".into()), "example.com:9091")]
+    fn host_config_display_parses_back_into_the_same_host(
+        #[case] address: HostType,
+        #[case] displayed: &str,
+    ) -> anyhow::Result<()> {
+        let cfg = HostConfig { address, port: 9091 };
+
+        assert_eq!(cfg.to_string(), displayed);
+        let parsed = HostConfig::from_str(displayed)
+            .map_err(anyhow::Error::msg)
+            .context("parsing the displayed host")?;
+        assert_eq!(parsed, cfg);
+        Ok(())
+    }
+
+    #[test]
+    fn bracketed_ipv4_mapped_host_parses_but_fails_validation() -> anyhow::Result<()> {
+        let cfg = HostConfig::from_str("[::ffff:1.2.3.4]:9091").map_err(anyhow::Error::msg)?;
+
+        assert!(cfg.validate().is_err(), "{cfg:?} must fail validation");
+        Ok(())
+    }
+
+    #[test]
+    fn domain_host_is_resolved_by_the_system_resolver() -> anyhow::Result<()> {
+        let cfg = HostConfig {
+            address: HostType::Domain("localhost".into()),
+            port: 9091,
+        };
+
+        // `dns6` where `localhost` resolves to `::1` only.
+        let addr = Multiaddr::try_from(&cfg)
+            .context("converting a domain host")?
+            .to_string();
+        let transport = default_multiaddr_transport(9091);
+        assert!(
+            [
+                format!("/dns4/localhost/{transport}"),
+                format!("/dns6/localhost/{transport}")
+            ]
+            .contains(&addr),
+            "unexpected localhost multiaddress: {addr}"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn ipv6_host_round_trips_through_yaml() -> anyhow::Result<()> {
+        let cfg = HostConfig {
+            address: HostType::IPv6("2001:db8::1".into()),
+            port: 9091,
+        };
+
+        let yaml = serde_saphyr::to_string(&cfg).context("serializing the host")?;
+        let parsed: HostConfig = serde_saphyr::from_str(&yaml).context("deserializing the host")?;
+        assert_eq!(parsed, cfg);
+        Ok(())
+    }
+
+    #[cfg(feature = "serde")]
+    #[rstest::rstest]
+    #[case("address:\n  IPv6: \"2001:db8::1\"\nport: 9091\n", "2001:db8::1")]
+    #[case("address:\n  IPv6: 2001:db8::1\nport: 9091\n", "2001:db8::1")]
+    #[case("address:\n  IPv6: \"::\"\nport: 9091\n", "::")]
+    #[case("address:\n  IPv6: 2001:1:2:3:4:5:6:7\nport: 9091\n", "2001:1:2:3:4:5:6:7")]
+    #[case("address: !IPv6 \"2001:db8::1\"\nport: 9091\n", "2001:db8::1")]
+    fn ipv6_host_parses_from_yaml(#[case] yaml: &str, #[case] ip: &str) -> anyhow::Result<()> {
+        let host: HostConfig = serde_saphyr::from_str(yaml).context("deserializing the host")?;
+
+        assert_eq!(host.address, HostType::IPv6(ip.into()));
+        assert!(host.validate().is_ok(), "{host:?} must be valid");
+        Ok(())
+    }
+
+    #[test]
+    fn ipv6_typed_as_ipv4_points_to_the_ipv6_type() -> anyhow::Result<()> {
+        let cfg = HostConfig {
+            address: HostType::IPv4("2001:db8::1".into()),
+            port: 9091,
+        };
+
+        let error = validate_host_kind(&cfg)
+            .err()
+            .context("an IPv6 address typed as IPv4 must be rejected")?;
+        assert!(error.code.contains("use the IPv6 type"), "unexpected error: {error}");
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case("2001:db8::1")]
+    #[case("2a00:1450:4001:830::200e")]
+    #[case("::1")]
+    fn public_and_loopback_ipv6_addresses_are_valid(#[case] ip: &str) {
+        assert!(validate_ipv6_address(ip).is_ok(), "{ip} must be valid");
+        assert!(
+            HostType::IPv6(ip.into()).validate().is_ok(),
+            "{ip} must be a valid host"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case("::")]
+    #[case("ff02::1")]
+    #[case("fd00::1")]
+    #[case("fe80::1")]
+    #[case("::ffff:1.2.3.4")]
+    #[case("[::1]")]
+    #[case("1.2.3.4")]
+    #[case("not-an-ip")]
+    fn unspecified_multicast_private_mapped_and_malformed_ipv6_addresses_are_invalid(#[case] ip: &str) {
+        assert!(validate_ipv6_address(ip).is_err(), "{ip} must be invalid");
+        assert!(
+            HostType::IPv6(ip.into()).validate().is_err(),
+            "{ip} must be an invalid host"
+        );
+    }
+
+    #[test]
+    fn multiaddr_from_ipv6_host_config() -> anyhow::Result<()> {
+        let cfg = HostConfig {
+            address: HostType::IPv6("2001:db8::1".into()),
+            port: 9091,
+        };
+
+        let addr = Multiaddr::try_from(&cfg).context("converting an IPv6 host")?;
+        assert_eq!(
+            addr.to_string(),
+            format!("/ip6/2001:db8::1/{}", default_multiaddr_transport(9091))
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case(Ok(vec![TEST_IPV4]), "dns4")]
+    #[case(Ok(vec![TEST_IPV4, TEST_IPV6]), "dns4")]
+    #[case(Ok(vec![TEST_IPV6, TEST_IPV4]), "dns4")]
+    #[case(Ok(vec![TEST_IPV6]), "dns6")]
+    #[case(Ok(vec![]), "dns4")]
+    #[case(Err(std::io::Error::other("no resolver")), "dns4")]
+    fn domain_host_is_announced_as_dns6_only_when_it_resolves_to_ipv6_alone(
+        #[case] resolved: std::io::Result<Vec<IpAddr>>,
+        #[case] protocol: &str,
+    ) -> anyhow::Result<()> {
+        let cfg = HostConfig {
+            address: HostType::Domain("example.com".into()),
+            port: 9091,
+        };
+
+        let addr = cfg
+            .to_multiaddr_with(|_| resolved)
+            .context("converting a domain host")?;
+        assert_eq!(
+            addr.to_string(),
+            format!("/{protocol}/example.com/{}", default_multiaddr_transport(9091))
+        );
+        Ok(())
     }
 
     // --- SessionGlobalConfig validation tests ---
