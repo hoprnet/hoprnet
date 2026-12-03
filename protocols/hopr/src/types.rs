@@ -234,11 +234,13 @@ pub struct SurbInsertOutcome {
     pub retained: usize,
     /// Number of SURBs that left, or never entered, the buffer to make room during this insert:
     /// share-less ones first, oldest first, and the oldest share-bearing one only once none remain. A
-    /// share-less SURB turned away because the buffer held nothing but shares counts as well.
+    /// share-less SURB turned away because the buffer held nothing but shares counts as well, and so does a SURB
+    /// through a relayer the ring refuses, turned away by a full ring.
     pub evicted: usize,
     /// Of [`evicted`](Self::evicted), how many carried a PIX share: the exact number of shares this
     /// insert lost to overflow, each of them for good. It is zero for as long as the buffer still has
-    /// share-less SURBs to give up, and for every refused share-less newcomer.
+    /// share-less SURBs to give up (a share-bearing SURB a full ring turns away for its relayer excepted), and for
+    /// every refused share-less newcomer.
     ///
     /// `evicted - evicted_shares` is the number of share-less SURBs dropped or refused, which cost a
     /// return path and nothing more.
@@ -254,8 +256,8 @@ pub struct SurbInsertOutcome {
     pub superseded: usize,
 }
 
-/// The SURBs a pop discarded because their first relayer was invalidated, as taken by
-/// `SurbStore::take_discarded_surbs`.
+/// The SURBs a pop discarded because their first relayer was invalidated or is refused in that ring (set aside), as
+/// taken by `SurbStore::take_discarded_surbs`.
 ///
 /// They leave the store without being handed out, so whoever tracks what it holds (the Exit's flow estimate) must
 /// learn of them. Told apart by cost, as [`SurbInsertOutcome::evicted_shares`] is: a discarded share-bearing SURB
@@ -273,6 +275,68 @@ impl DiscardedSurbs {
     pub fn total(&self) -> usize {
         self.shares + self.plain
     }
+}
+
+/// What [`SurbStore::set_aside_relayer`](crate::SurbStore::set_aside_relayer) did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetAsideOutcome {
+    /// No ring is marked for the relayer after the pass: none that holds SURBs through it also holds one through an
+    /// answering relayer, and none was marked before. Nothing was removed.
+    Uncorroborated {
+        /// How many rings (admitted and quarantine) hold SURBs through the relayer; zero if it has none at all.
+        stock_rings: usize,
+    },
+    /// At least one ring is marked for the relayer: it keeps the relayer's SURBs aside and spends them only when it
+    /// has nothing else (held), or has dropped them and refuses new ones (refused).
+    SetAside {
+        /// What the pass removed, per pseudonym, for the caller to book: the SURBs through the relayer in corroborated
+        /// rings, held ones included. Empty for a hold pass, except for rings that refused the relayer already.
+        purged: Vec<(HoprPseudonym, DiscardedSurbs)>,
+        /// What a hold pass moved into the rings' held sets, per pseudonym: not lost, not to be booked. Empty for a
+        /// refuse pass, and for a hold pass that found everything held already.
+        held: Vec<(HoprPseudonym, DiscardedSurbs)>,
+        /// How many rings are marked for the relayer after the pass, earlier marks included (a pass never clears one);
+        /// some may hold none of its SURBs.
+        marked_rings: usize,
+        /// How many rings hold SURBs through the relayer and are *not* marked: no pass has found them corroborated.
+        /// They keep the SURBs and use them.
+        kept_rings: usize,
+    },
+}
+
+/// What a pass of the store does with the SURBs of a relayer in a ring that is corroborated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetAsideStance {
+    /// Keep them aside in the ring, unbooked, and spend them only when its tiers are empty, until the relayer is
+    /// taken back or given up.
+    Hold,
+    /// Drop them (they are returned for booking), and refuse the ones that arrive later.
+    Refuse,
+}
+
+/// What `SurbStore::unsilence_relayer` put back into one ring: the SURBs that were held for the relayer there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReturnedSurbs {
+    /// The pseudonym of the ring.
+    pub pseudonym: HoprPseudonym,
+    /// How many SURBs went back into service, share-bearing and share-less. Nothing was booked for them.
+    pub counts: DiscardedSurbs,
+    /// When the ring began to hold them.
+    pub since: std::time::Instant,
+}
+
+/// A relayer set aside in the ring of one pseudonym, as reported by `SurbStore::set_aside_relayers`.
+///
+/// `since` is the instant of the pass that marked the pseudonym's ring for the relayer, after finding SURBs of the
+/// pseudonym through it and holding or purging them; a later pass keeps it. It goes with the ring or with the
+/// reinstatement of a held relayer; after a reinstatement that follows a purge the ring keeps naming the relayer for a
+/// while, with the same instant, as a stance that refuses nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetAsideRelayer {
+    /// The relayer that was set aside.
+    pub relayer: hopr_crypto_packet::prelude::HoprKeyIdent,
+    /// When the ring was marked for it in its current set-aside.
+    pub since: std::time::Instant,
 }
 
 /// Determines the result of how an acknowledgement was resolved.

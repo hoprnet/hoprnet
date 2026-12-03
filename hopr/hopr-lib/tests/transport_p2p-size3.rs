@@ -58,6 +58,66 @@ async fn ping_should_succeed_for_all_visible_nodes(cluster: &ClusterGuard) -> an
 #[rstest]
 #[test_log::test(tokio::test)]
 #[timeout(TEST_GLOBAL_TIMEOUT)]
+/// Pings to a neighbour are counted as sent, and the neighbour's acknowledgements of them are counted.
+///
+/// The ack-silence detector judges a set-aside relayer by its cumulative `(sent, acked)` totals, and a set-aside
+/// relayer only receives pings.
+///
+/// `N` is large on purpose: node A also sends B pongs, which B acknowledges too, so a rise of one or two
+/// acknowledgements would not prove that pings are acknowledged; a rise of at least `N` does.
+async fn pings_to_a_neighbour_are_counted_as_sent_and_their_acknowledgements_are_counted(
+    cluster: &ClusterGuard,
+) -> anyhow::Result<()> {
+    const N: u64 = 20;
+
+    let [a, b] = cluster.sample_nodes::<2>();
+    let b_key = hopr_lib::peer_id_to_offchain_key(&b.peer_id())?;
+
+    let (sent_before, acked_before) = a.inner().transport().peer_protocol_totals(&b_key).unwrap_or_default();
+
+    for i in 0..N {
+        a.inner()
+            .transport()
+            .ping(&b_key)
+            .await
+            .with_context(|| format!("ping {i} should succeed"))?;
+    }
+
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(5);
+    let (sent_after, acked_after) = loop {
+        let (sent, acked) = a
+            .inner()
+            .transport()
+            .peer_protocol_totals(&b_key)
+            .context("A should have counters for B after pinging it")?;
+        if acked >= acked_before + N || std::time::Instant::now() >= deadline {
+            break (sent, acked);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    tracing::info!(
+        sent_delta = sent_after - sent_before,
+        acked_delta = acked_after - acked_before,
+        waited_ms = started.elapsed().as_millis() as u64,
+        "ping counters"
+    );
+
+    assert!(
+        sent_after >= sent_before + N,
+        "sent total should rise by at least {N}: {sent_before} -> {sent_after}"
+    );
+    assert!(
+        acked_after >= acked_before + N,
+        "acked total should rise by at least {N}: {acked_before} -> {acked_after}"
+    );
+
+    Ok(())
+}
+
+#[rstest]
+#[test_log::test(tokio::test)]
+#[timeout(TEST_GLOBAL_TIMEOUT)]
 /// Guards against self-pings by attempting to ping the same node and asserting
 /// the operation fails.
 async fn ping_should_fail_for_self(cluster: &ClusterGuard) -> anyhow::Result<()> {

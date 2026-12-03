@@ -172,13 +172,25 @@ lazy_static::lazy_static! {
     static ref METRIC_ACK_SILENCE_VERDICTS: hopr_api::types::telemetry::SimpleCounter =
         hopr_api::types::telemetry::SimpleCounter::new(
             "hopr_ack_silence_verdicts_total",
-            "Silence verdicts: next hops judged silent, that is unacknowledging despite traffic while others acknowledge; a peer judged silent again counts again (they are only observed, not acted on)",
+            "Silence verdicts: next hops judged silent, that is unacknowledging despite traffic while others acknowledge; a peer judged silent again counts again (whether they are set aside depends on `set_aside`)",
+        )
+        .unwrap();
+    static ref METRIC_ACK_SILENCE_PROBES: hopr_api::types::telemetry::SimpleCounter =
+        hopr_api::types::telemetry::SimpleCounter::new(
+            "hopr_ack_silence_probes_total",
+            "Probe pings queued for next hops set aside for silence, to see whether they acknowledge again; counted when the node's ping queue accepts one, which does not show that it left the node",
+        )
+        .unwrap();
+    static ref METRIC_ACK_SILENCE_UNCORROBORATED: hopr_api::types::telemetry::SimpleCounter =
+        hopr_api::types::telemetry::SimpleCounter::new(
+            "hopr_ack_silence_uncorroborated_total",
+            "Next hops judged silent but not set aside, because no other first return relayer of their SURB stock was answering (once per waiting episode)",
         )
         .unwrap();
     static ref METRIC_ACK_SILENT_PEERS: hopr_api::types::telemetry::SimpleGauge =
         hopr_api::types::telemetry::SimpleGauge::new(
             "hopr_ack_silence_silent_peers",
-            "Next hops currently judged silent (they are only observed, not acted on)",
+            "Next hops currently judged silent (whether they are set aside depends on `set_aside`)",
         )
         .unwrap();
 }
@@ -215,9 +227,21 @@ struct StoreSurbAdmission {
     store: MemorySurbStore,
     /// Its pending SURBs are written off when a new generation wipes the counterparty's stock.
     round_trips: protocol::surb_telemetry::SurbRoundTripRegistry,
+    /// Whether this node sets silent first return relayers aside (`return_relayer_silence`: `enabled` and
+    /// `set_aside`), which the Exit's level reports say to the Entry.
+    sets_relayers_aside: bool,
+}
+
+/// Whether the node acts on silence verdicts, and so marks its level reports with the capability bit.
+fn sets_relayers_aside(cfg: &config::ReturnRelayerSilenceConfig) -> bool {
+    cfg.enabled && cfg.set_aside
 }
 
 impl SurbAdmissionControl for StoreSurbAdmission {
+    fn sets_relayers_aside(&self) -> bool {
+        self.sets_relayers_aside
+    }
+
     fn admit(&self, pseudonym: &SessionId, expected_surbs: usize) -> AdmissionToken {
         AdmissionToken::from_raw(self.store.admit(pseudonym, expected_surbs))
     }
@@ -229,6 +253,17 @@ impl SurbAdmissionControl for StoreSurbAdmission {
     fn raise_target(&self, pseudonym: &SessionId, token: AdmissionToken, expected_surbs: usize) {
         self.store
             .raise_admitted_capacity(pseudonym, token.into_raw(), expected_surbs);
+    }
+
+    fn set_aside_relayers(&self, pseudonym: &SessionId) -> Vec<hopr_transport_session::SetAsideRelayer> {
+        self.store
+            .set_aside_relayers(pseudonym)
+            .into_iter()
+            .map(|entry| hopr_transport_session::SetAsideRelayer {
+                key_id: entry.relayer.into(),
+                since: entry.since,
+            })
+            .collect()
     }
 
     fn advance_generation(&self, pseudonym: &SessionId) {
@@ -313,7 +348,7 @@ pub enum HoprTransportProcess {
     CounterFlush,
     /// Periodically reports SURB round-trip counts into the network graph.
     SurbFlush,
-    #[strum(to_string = "ack silence detector (shadow)")]
+    #[strum(to_string = "ack silence detector")]
     AckSilence,
     #[strum(to_string = "mixer→wire forwarder")]
     MixerForwarder,
@@ -705,6 +740,7 @@ where
         let _ = smgr.set_surb_admission(Arc::new(StoreSurbAdmission {
             store: path_planner.surb_store.clone(),
             round_trips: surb_round_trips.clone(),
+            sets_relayers_aside: sets_relayers_aside(&cfg.return_relayer_silence),
         }));
 
         if let Some(forward) = surb_round_trips.forward() {
@@ -1467,35 +1503,79 @@ where
             crossfire::mpsc::bounded_async::<(OffchainPublicKey, PingQueryReplier)>(manual_ping_channel_capacity);
         let manual_ping_rx = manual_ping_rx_raw.into_stream();
 
-        // -- ack silence detector (shadow mode: logs and counts, acts on nothing)
+        // -- ack silence detector: sets silent return relayers aside, or only reports (shadow mode)
         if self.cfg.return_relayer_silence.enabled {
             let silence_cfg = self.cfg.return_relayer_silence;
             let silence_counters = self.counters.clone();
+            let silence_store = self.path_planner.surb_store.clone();
+            let silence_smgr = self.smgr.clone();
+            let silence_chain = self.chain_api.clone();
+            // The probe pings of a set-aside relayer share the manual ping channel, created above.
+            let silence_ping_tx = manual_ping_tx.clone();
+            let silence_ping_timeout = self.cfg.probe.timeout;
             #[cfg(all(feature = "telemetry", not(test)))]
             {
                 lazy_static::initialize(&METRIC_ACK_SILENCE_VERDICTS);
                 lazy_static::initialize(&METRIC_ACK_SILENT_PEERS);
+                lazy_static::initialize(&METRIC_ACK_SILENCE_PROBES);
+                lazy_static::initialize(&METRIC_ACK_SILENCE_UNCORROBORATED);
             }
             processes.insert(
                 HoprTransportProcess::AckSilence,
                 hopr_utils::spawn_as_abortable!(async move {
-                    use protocol::ack_silence::AckSilenceJudge;
+                    use hopr_api::chain::KeyIdMapping;
+                    use protocol::set_aside::{AckSilenceStep, ProbePinger, apply_actions};
 
-                    let mut judge = AckSilenceJudge::new(silence_cfg);
+                    let mut step = AckSilenceStep::new(silence_cfg);
+                    let mut pinger = ProbePinger::new(silence_ping_tx, silence_ping_timeout);
+                    // The key id each peer was silenced by in the store, kept for its reinstatement.
+                    let mut silenced_ids = protocol::set_aside::SilencedIds::with_hold(!silence_cfg.hold.is_zero());
+                    // The next sweep of stale marks of the store, due at least as often as a pass is repeated.
+                    let mut next_sweep = std::time::Instant::now() + protocol::set_aside::SWEEP_EVERY;
                     let mut ticks =
                         futures_time::stream::interval(futures_time::time::Duration::from(silence_cfg.tick));
                     while ticks.next().await.is_some() {
                         let now = std::time::Instant::now();
-                        let events = judge.observe(now, silence_counters.totals_snapshot());
+                        let (events, actions) = step.tick(now, silence_counters.totals_snapshot());
+                        pinger.poll(now);
                         for event in events {
                             #[cfg(all(feature = "telemetry", not(test)))]
                             if matches!(event, protocol::ack_silence::AckSilenceEvent::BecameSilent { .. }) {
                                 METRIC_ACK_SILENCE_VERDICTS.increment();
                             }
-                            protocol::ack_silence::log_event(&event, false);
+                            protocol::ack_silence::log_event(&event, silence_cfg.set_aside);
+                        }
+                        // A relayer is set aside only if another first relayer of its stock is answering.
+                        let answering = step.answering_peers();
+                        let applied = apply_actions(
+                            &actions,
+                            now,
+                            &silence_store,
+                            |peer| silence_chain.key_id_mapper_ref().map_key_to_id(peer),
+                            &answering,
+                            &mut silenced_ids,
+                            |pseudonym, count| silence_smgr.book_evicted_surbs(pseudonym, count),
+                            |peer| {
+                                let sent = pinger.send(peer, now);
+                                #[cfg(all(feature = "telemetry", not(test)))]
+                                if sent {
+                                    METRIC_ACK_SILENCE_PROBES.increment();
+                                }
+                                sent
+                            },
+                        )
+                        .await;
+                        let _episodes = step.applied(&applied, now);
+                        if silence_cfg.set_aside && now >= next_sweep {
+                            next_sweep = now + protocol::set_aside::SWEEP_EVERY;
+                            protocol::set_aside::sweep_stale_marks(&silence_store).await;
                         }
                         #[cfg(all(feature = "telemetry", not(test)))]
-                        METRIC_ACK_SILENT_PEERS.set(judge.silent_count() as f64);
+                        for _ in 0.._episodes {
+                            METRIC_ACK_SILENCE_UNCORROBORATED.increment();
+                        }
+                        #[cfg(all(feature = "telemetry", not(test)))]
+                        METRIC_ACK_SILENT_PEERS.set(step.judge().silent_count() as f64);
                     }
                 }),
             );
@@ -1561,6 +1641,17 @@ where
             (on_incoming_data_rx.boxed(), unresolved_routing_msg_tx).into(),
             processes,
         ))
+    }
+
+    /// Cumulative `(messages sent, acknowledgements received)` for one peer, as the ack-silence
+    /// detector reads them, or `None` when the peer has no counters yet.
+    #[cfg(feature = "testing")]
+    pub fn peer_protocol_totals(&self, peer: &OffchainPublicKey) -> Option<(u64, u64)> {
+        self.counters
+            .totals_snapshot()
+            .into_iter()
+            .find(|(key, ..)| key == peer)
+            .map(|(_, sent, acked)| (sent, acked))
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
@@ -2406,6 +2497,25 @@ mod tests {
         assert_eq!(expected, surb_degraded_notify_period_override(raw, configured));
     }
 
+    /// The capability bit in the Exit's level reports (and so the set-aside notices) follows the config: off by
+    /// default, and never without the detector.
+    #[test]
+    fn the_node_says_it_sets_relayers_aside_only_when_the_config_acts() {
+        use crate::config::ReturnRelayerSilenceConfig;
+
+        let cfg = ReturnRelayerSilenceConfig::default();
+        assert!(!super::sets_relayers_aside(&cfg), "off by default");
+        assert!(super::sets_relayers_aside(&ReturnRelayerSilenceConfig {
+            set_aside: true,
+            ..cfg
+        }));
+        assert!(!super::sets_relayers_aside(&ReturnRelayerSilenceConfig {
+            set_aside: true,
+            enabled: false,
+            ..cfg
+        }));
+    }
+
     /// `advance_generation` starts a new SURB generation in the store, once per call.
     #[tokio::test]
     async fn surb_admission_advance_generation_bumps_the_stores_generation() -> anyhow::Result<()> {
@@ -2417,6 +2527,7 @@ mod tests {
         let admission = StoreSurbAdmission {
             store: MemorySurbStore::new(SurbStoreConfig::default()),
             round_trips: Default::default(),
+            sets_relayers_aside: false,
         };
         let pseudonym: super::SessionId = HoprPseudonym::random();
         let before = admission.store.current_generation(&pseudonym);
@@ -2444,6 +2555,7 @@ mod tests {
         let admission = StoreSurbAdmission {
             store: MemorySurbStore::new(SurbStoreConfig::default()),
             round_trips: Default::default(),
+            sets_relayers_aside: false,
         };
         let pseudonym: super::SessionId = HoprPseudonym::random();
 
@@ -2513,6 +2625,7 @@ mod tests {
                 ..Default::default()
             }),
             round_trips: Default::default(),
+            sets_relayers_aside: false,
         };
         let pseudonym: super::SessionId = HoprPseudonym::random();
 

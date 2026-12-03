@@ -14,6 +14,8 @@ mod codec;
 
 pub mod ack_silence;
 
+pub mod set_aside;
+
 /// Per-peer protocol conformance counters.
 pub mod counters;
 
