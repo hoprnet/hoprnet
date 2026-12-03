@@ -29,6 +29,8 @@ impl<const C: usize> SegmentRequest<C> {
     pub const MAX_ENTRIES: usize = Self::SIZE / Self::ENTRY_SIZE;
     /// Maximum number of missing segments per frame.
     pub const MAX_MISSING_SEGMENTS_PER_FRAME: usize = SeqNum::BITS as usize;
+    /// Maximum number of entries a request from a peer with a larger `C` may carry.
+    pub const MAX_RECEIVED_ENTRIES: usize = (Self::SIZE + PAYLOAD_SIZE_TOLERANCE) / Self::ENTRY_SIZE;
     /// Size of the message.
     pub const SIZE: usize = C - SessionMessage::<C>::HEADER_SIZE;
 
@@ -36,25 +38,28 @@ impl<const C: usize> SegmentRequest<C> {
     pub fn len(&self) -> usize {
         self.0
             .values()
-            .take(Self::MAX_ENTRIES)
+            .take(Self::MAX_RECEIVED_ENTRIES)
             .map(|e| e.count_ones() as usize)
             .sum()
     }
 
     /// Returns true if there are no segments to retransmit in this request.
     pub fn is_empty(&self) -> bool {
-        self.0.iter().take(Self::MAX_ENTRIES).all(|(_, e)| e.count_ones() == 0)
+        self.0
+            .iter()
+            .take(Self::MAX_RECEIVED_ENTRIES)
+            .all(|(_, e)| e.count_ones() == 0)
     }
 
     /// Iterates the frame IDs named by this request, in ascending order.
     ///
-    /// Bounded to [`Self::MAX_ENTRIES`] entries, like [`Self::len`] and [`Self::is_empty`].
+    /// Bounded to [`Self::MAX_RECEIVED_ENTRIES`] entries, like [`Self::len`] and [`Self::is_empty`].
     ///
     /// Exists so a handler can decide admission per frame *before* [`IntoIterator`] materialises one
     /// [`SegmentId`] per requested bit — up to `MAX_ENTRIES * MAX_MISSING_SEGMENTS_PER_FRAME` ids for a
     /// full request, which a throttled request must not pay for.
     pub fn frames(&self) -> impl Iterator<Item = FrameId> + '_ {
-        self.0.keys().take(Self::MAX_ENTRIES).copied()
+        self.0.keys().take(Self::MAX_RECEIVED_ENTRIES).copied()
     }
 }
 

@@ -335,8 +335,8 @@ mod tests {
 
         fn round_trip<const P: usize>() -> anyhow::Result<()> {
             let mut buf = BytesMut::new();
-            let request =
-                SegmentRequest::<P>::from_iter([(2 as FrameId, [0b11000001].into()), (10, [0b01000100].into())]);
+            let entries = SegmentRequest::<P>::MAX_ENTRIES;
+            let request = SegmentRequest::<P>::from_iter((1..=entries as FrameId).map(|f| (f, [0b00000001].into())));
             SessionCodec::<P>.encode(SessionMessage::Request(request), &mut buf)?;
             let acks = (1..=FrameAcknowledgements::<P>::MAX_ACK_FRAMES as FrameId).collect::<Vec<_>>();
             SessionCodec::<P>.encode(SessionMessage::Acknowledge(acks.clone().try_into()?), &mut buf)?;
@@ -344,14 +344,10 @@ mod tests {
             let Some(SessionMessage::<C>::Request(request)) = SessionCodec::<C>.decode(&mut buf)? else {
                 anyhow::bail!("expected a request");
             };
+            assert_eq!(entries, request.frames().count());
+            assert_eq!(entries, request.len());
             assert_eq!(
-                vec![
-                    SegmentId(2, 0),
-                    SegmentId(2, 1),
-                    SegmentId(2, 7),
-                    SegmentId(10, 1),
-                    SegmentId(10, 5)
-                ],
+                (1..=entries as FrameId).map(|f| SegmentId(f, 7)).collect::<Vec<_>>(),
                 request.into_iter().collect::<Vec<_>>()
             );
 
