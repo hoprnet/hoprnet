@@ -12,6 +12,8 @@
 /// Coder and decoder for the transport binary protocol layer
 mod codec;
 
+pub mod ack_silence;
+
 /// Per-peer protocol conformance counters.
 pub mod counters;
 

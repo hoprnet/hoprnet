@@ -235,46 +235,84 @@ impl ApplicationDataIn {
 /// count: the readers of these counters take deltas between samples, so every counter has to keep
 /// growing, and which of them add the refunds back is the sender's choice. Empty by default: a packet
 /// nobody counted gives nothing back.
+///
+/// A second counter counts the SURBs resolution finds discarded while it looks for this packet's (see
+/// [`book_evicted`](Self::book_evicted)); like the refund, resolution has the packet and not the Session.
 #[derive(Clone, Default)]
-pub struct SurbRefund(Option<std::sync::Arc<std::sync::atomic::AtomicU64>>);
+pub struct SurbRefund {
+    refunds: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    evictions: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+}
 
 impl SurbRefund {
     /// A refund that counts the SURB onto `refunds`, the sender's count of SURBs given back.
     pub fn to(refunds: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
-        Self(Some(refunds))
+        Self {
+            refunds: Some(refunds),
+            evictions: None,
+        }
+    }
+
+    /// The same refund, which also books the SURBs resolution finds discarded onto `evictions`.
+    pub fn and_book_evictions_to(mut self, evictions: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.evictions = Some(evictions);
+        self
     }
 
     /// Whether the sender counted a SURB for this packet.
     pub fn is_counted(&self) -> bool {
-        self.0.is_some()
+        self.refunds.is_some()
+    }
+
+    /// Whether the sender wants to hear of discarded SURBs; see [`book_evicted`](Self::book_evicted).
+    pub fn books_evictions(&self) -> bool {
+        self.evictions.is_some()
     }
 
     /// Gives the counted SURB back. Does nothing for a packet whose sender counted none.
     pub fn give_back(&self) {
-        if let Some(refunds) = &self.0 {
+        if let Some(refunds) = &self.refunds {
             refunds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Books `count` SURBs the store discarded while looking for this packet's SURB as evicted. Does nothing for a
+    /// packet whose sender asked for none. The caller books each SURB once.
+    pub fn book_evicted(&self, count: u64) {
+        if let Some(evictions) = &self.evictions {
+            evictions.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
 
 impl std::fmt::Debug for SurbRefund {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.is_some() {
-            "SurbRefund(counted)"
-        } else {
-            "SurbRefund(none)"
-        })
+        // Compared by identity, so show which counters they are.
+        match &self.refunds {
+            Some(refunds) => write!(f, "SurbRefund(counted@{:p}", std::sync::Arc::as_ptr(refunds))?,
+            None => f.write_str("SurbRefund(none")?,
+        }
+        if let Some(evictions) = &self.evictions {
+            write!(f, "+evictions@{:p}", std::sync::Arc::as_ptr(evictions))?;
+        }
+        f.write_str(")")
     }
 }
 
-/// Two refunds are equal when they give back to the same counter, or when neither gives anything back.
+/// Equal when they give back and book to the same counters, or when neither does anything.
 impl PartialEq for SurbRefund {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
+        fn same(
+            a: &Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+            b: &Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        ) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
         }
+        same(&self.refunds, &other.refunds) && same(&self.evictions, &other.evictions)
     }
 }
 
@@ -550,5 +588,27 @@ mod tests {
         );
         assert_ne!(refund, SurbRefund::default());
         assert_eq!(SurbRefund::default(), SurbRefund::default());
+    }
+
+    #[test]
+    fn a_surb_refund_should_book_evictions_only_when_asked_to() {
+        let evicted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let load = || evicted.load(std::sync::atomic::Ordering::Relaxed);
+
+        let refund = SurbRefund::to(std::sync::Arc::default());
+        assert!(!refund.books_evictions());
+        refund.book_evicted(3);
+        assert_eq!(1, load(), "a refund that was not given a counter books nothing");
+
+        let booking = refund.clone().and_book_evictions_to(evicted.clone());
+        assert!(booking.books_evictions() && booking.is_counted());
+        booking.book_evicted(3);
+        booking.book_evicted(0);
+        assert_eq!(4, load(), "the discarded SURBs are added to the sender's count");
+        assert_ne!(
+            refund, booking,
+            "the counters booked to are part of what makes two refunds equal"
+        );
+        assert_eq!(booking, refund.and_book_evictions_to(evicted));
     }
 }

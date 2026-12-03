@@ -10,7 +10,7 @@ use hopr_protocol_pix::SsaIndex;
 use moka::notification::RemovalCause;
 use validator::ValidationError;
 
-use crate::{FoundSurb, SurbInsertOutcome, traits::SurbStore};
+use crate::{DiscardedSurbs, FoundSurb, SurbInsertOutcome, traits::SurbStore};
 
 /// Lower bound on [`SurbStoreConfig::pseudonyms_lifetime`], enforced by the config validator.
 ///
@@ -570,13 +570,13 @@ pub struct MemorySurbStore {
 lazy_static::lazy_static! {
     static ref METRIC_SURB_STORE_EVICTIONS: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
         "hopr_surb_store_evictions_count",
-        "Number of entries evicted from the SURB store caches, by cache and removal cause",
+        "Number of entries evicted from the SURB store caches, by cache and removal cause (SURBs discarded at pop time included)",
         &["cache", "cause"],
     )
     .unwrap();
     static ref METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
         "hopr_surb_store_evictions_last_interval",
-        "Entries evicted from the SURB store caches during the last completed report interval, by cache and removal cause",
+        "Entries evicted from the SURB store caches during the last completed report interval, by cache and removal cause (SURBs discarded at pop time included)",
         &["cache", "cause"],
     )
     .unwrap();
@@ -684,12 +684,19 @@ fn cause_label(cause: RemovalCause) -> &'static str {
     }
 }
 
+/// Value of the `cause` label for SURBs a pop discarded; the others are the names of [`RemovalCause`].
+#[cfg(all(feature = "telemetry", not(test)))]
+const DISCARDED_CAUSE_LABEL: &str = "discarded";
+
 /// Evictions from one cache in one report interval, by cause.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct EvictionCounts {
     expired: u64,
     size: u64,
     replaced: u64,
+    /// SURBs a pop discarded for an invalidated first relayer; not a moka cause, see
+    /// [`EvictionStats::record_discarded`].
+    discarded: u64,
 }
 
 impl EvictionCounts {
@@ -706,7 +713,7 @@ impl EvictionCounts {
     }
 
     fn total(&self) -> u64 {
-        self.expired + self.size + self.replaced
+        self.expired + self.size + self.replaced + self.discarded
     }
 }
 
@@ -750,10 +757,45 @@ impl EvictionStats {
     }
 
     /// Closes the interval if `now` is past it, then counts `n` evictions; returns the closed interval's counts.
+    fn record_many_at(&self, cache: EvictedCache, cause: RemovalCause, n: u64, now: Instant) -> Option<EvictionReport> {
+        let report = self.count_at(cache, n, now, |counts| counts.bump(cause, n));
+
+        #[cfg(all(feature = "telemetry", not(test)))]
+        if n > 0 && cause != RemovalCause::Explicit {
+            METRIC_SURB_STORE_EVICTIONS.increment_by(&[cache.into(), cause_label(cause)], n);
+        }
+        report
+    }
+
+    /// Counts `n` SURBs a pop discarded from `cache` (`RingShare` or `RingPlain`), like evictions.
+    fn record_discarded(&self, cache: EvictedCache, n: u64) {
+        if let Some(report) = self.record_discarded_at(cache, n, Instant::now()) {
+            report.log();
+        }
+    }
+
+    fn record_discarded_at(&self, cache: EvictedCache, n: u64, now: Instant) -> Option<EvictionReport> {
+        let report = self.count_at(cache, n, now, |counts| counts.discarded += n);
+
+        #[cfg(all(feature = "telemetry", not(test)))]
+        if n > 0 {
+            METRIC_SURB_STORE_EVICTIONS.increment_by(&[cache.into(), DISCARDED_CAUSE_LABEL], n);
+        }
+        report
+    }
+
+    /// Closes the interval if `now` is past it, then applies `bump` to the counts of `cache`; returns the closed
+    /// interval's counts.
     ///
     /// A count of zero is not an eviction: it returns at once, without taking the lock or closing the
     /// interval. That keeps the common case of a push that evicts nothing off the lock.
-    fn record_many_at(&self, cache: EvictedCache, cause: RemovalCause, n: u64, now: Instant) -> Option<EvictionReport> {
+    fn count_at(
+        &self,
+        cache: EvictedCache,
+        n: u64,
+        now: Instant,
+        bump: impl FnOnce(&mut EvictionCounts),
+    ) -> Option<EvictionReport> {
         if n == 0 {
             return None;
         }
@@ -761,13 +803,7 @@ impl EvictionStats {
         // One lock for check, drain and count, so a rollover cannot split an eviction from its interval.
         let mut state = self.state.lock();
         let report = self.close_interval_if_elapsed(&mut state, now);
-        state.counts[cache as usize].bump(cause, n);
-        drop(state);
-
-        #[cfg(all(feature = "telemetry", not(test)))]
-        if cause != RemovalCause::Explicit {
-            METRIC_SURB_STORE_EVICTIONS.increment_by(&[cache.into(), cause_label(cause)], n);
-        }
+        bump(&mut state.counts[cache as usize]);
         report
     }
 
@@ -825,6 +861,12 @@ impl EvictionReport {
             ] {
                 METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL.set(&[cache.into(), cause_label(cause)], value as f64);
             }
+            // Only the rings discard at pop time.
+            #[cfg(all(feature = "telemetry", not(test)))]
+            if matches!(cache, EvictedCache::RingShare | EvictedCache::RingPlain) {
+                METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL
+                    .set(&[cache.into(), DISCARDED_CAUSE_LABEL], counts.discarded as f64);
+            }
 
             if counts.total() == 0 {
                 continue;
@@ -835,6 +877,7 @@ impl EvictionReport {
                     expired = counts.expired,
                     size = counts.size,
                     replaced = counts.replaced,
+                    discarded = counts.discarded,
                     interval_secs,
                     "SURB store evicted entries in the last interval"
                 );
@@ -844,6 +887,7 @@ impl EvictionReport {
                     expired = counts.expired,
                     size = counts.size,
                     replaced = counts.replaced,
+                    discarded = counts.discarded,
                     interval_secs,
                     "SURB store evicted entries in the last interval"
                 );
@@ -1125,7 +1169,16 @@ impl MemorySurbStore {
         pseudonym: &HoprPseudonym,
         admitted: &SurbRingBuffer<HoprSurb>,
     ) -> Option<SurbInsertOutcome> {
-        let (generation, held) = self.take_quarantine_ring(pseudonym)?.take_all();
+        let quarantined = self.take_quarantine_ring(pseudonym)?;
+        let (generation, held) = quarantined.take_all();
+        // Carry the untaken discards along: the ring is gone after this. Each swap and add is atomic, so a concurrent
+        // take sees the tally before or after the add. Each unit is moved by exactly one swap, so it is booked once,
+        // though two concurrent takes may split the shares and plain counts between them.
+        //
+        // A `find_surb` that popped from this ring just before `admit` installed the entry may book onto a tally no
+        // cache holds; `move_discards_of_admitted_quarantine_pop` re-checks and moves it across. `admit` installs the
+        // entry before this swap, so one of the two moves each unit, exactly once.
+        admitted.add_unbooked_discards(quarantined.take_unbooked_discards());
         let (outcome, replaced_shares) = admitted.push_counting(held, generation?);
         self.record_ring_overflow(&outcome, replaced_shares);
         Some(outcome)
@@ -1372,6 +1425,21 @@ impl MemorySurbStore {
         self.push_into_admitted(pseudonym, &admitted, surbs, generation)
     }
 
+    /// Re-check of a quarantine-ring pop once its discards are booked: if `pseudonym` was admitted meanwhile, the fold
+    /// in `admit` may have swapped the tally away, so move what `quarantine_ring` (the pop's clone) still tallies into
+    /// the admitted ring, where `take_discarded_surbs` looks.
+    fn move_discards_of_admitted_quarantine_pop(
+        &self,
+        pseudonym: &HoprPseudonym,
+        quarantine_ring: &SurbRingBuffer<HoprSurb>,
+    ) {
+        if let Some(admitted) = self.admitted_surbs_per_pseudonym.get(pseudonym) {
+            admitted
+                .ring
+                .add_unbooked_discards(quarantine_ring.take_unbooked_discards());
+        }
+    }
+
     /// Whether a stored SURB can still be used to reply: its first relayer must still be payable.
     ///
     /// A direct return path is exempt — its "first relayer" is the final recipient, which needs no
@@ -1437,10 +1505,22 @@ impl SurbStore for MemorySurbStore {
 
         let pop = match matcher {
             // SURBs whose return path no longer has a usable first edge are dropped on the way,
-            // rather than handed out only to have the reply fail to be paid for.
-            SurbMatcher::Pseudonym(_) => surbs_for_pseudonym
-                .pop_next_valid(|_, surb| self.is_surb_usable(surb))
-                .map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining)),
+            // rather than handed out only to have the reply fail to be paid for. They are counted like evictions and
+            // held for the caller to take (`take_discarded_surbs`): a pop that discards them all has no `FoundSurb`
+            // to tell the Session.
+            SurbMatcher::Pseudonym(_) => {
+                let (popped, discarded) =
+                    surbs_for_pseudonym.pop_next_valid_counting(|_, surb| self.is_surb_usable(surb));
+                self.stats
+                    .record_discarded(EvictedCache::RingShare, discarded.shares as u64);
+                self.stats
+                    .record_discarded(EvictedCache::RingPlain, discarded.plain as u64);
+                surbs_for_pseudonym.add_unbooked_discards(discarded);
+                if is_quarantine {
+                    self.move_discards_of_admitted_quarantine_pop(&pseudonym, &surbs_for_pseudonym);
+                }
+                popped.map(|popped_surb| (popped_surb.id, popped_surb.surb, popped_surb.remaining))
+            }
             // The following code intentionally only checks the oldest SURB of the tier that would be
             // consumed next (share-bearing SURBs first, share-less ones once none are left) and does
             // not search the entire RB.
@@ -1452,7 +1532,7 @@ impl SurbStore for MemorySurbStore {
         };
 
         if is_quarantine {
-            // A pop is a removal as far as the quarantine budget is concerned, and `pop_next_valid`
+            // A pop is a removal as far as the quarantine budget is concerned, and `pop_next_valid_counting`
             // discards rather than skips the SURBs failing the usability test, so the whole delta
             // between the lengths before and after is unadmitted SURBs that left the store. The
             // accounting must precede the `pop` short-circuit below: a lookup whose SURBs are all
@@ -1470,6 +1550,18 @@ impl SurbStore for MemorySurbStore {
             surb,
             remaining,
         })
+    }
+
+    fn take_discarded_surbs(&self, pseudonym: &HoprPseudonym) -> DiscardedSurbs {
+        // The admitted ring if there is one, else the quarantine's.
+        match self.admitted_surbs_per_pseudonym.get(pseudonym) {
+            Some(admitted) => admitted.ring.take_unbooked_discards(),
+            None => self
+                .quarantine_surbs
+                .get(pseudonym)
+                .map(|ring| ring.take_unbooked_discards())
+                .unwrap_or_default(),
+        }
     }
 
     #[tracing::instrument(skip_all, level = "trace", fields(%pseudonym, num_surbs = surbs.len()))]
@@ -1900,6 +1992,16 @@ pub struct SurbRingBuffer<S> {
     /// a successor inherits is at least as wide as the widest target any admission of the pseudonym has
     /// asked for.
     capacity: Arc<std::sync::atomic::AtomicUsize>,
+    /// SURBs a pop discarded that nobody has taken yet ([`SurbStore::take_discarded_surbs`]); shared by every handle
+    /// on the ring.
+    unbooked_discards: Arc<UnbookedDiscards>,
+}
+
+/// [`DiscardedSurbs`], kept as atomics so that adding and taking need no lock.
+#[derive(Debug, Default)]
+struct UnbookedDiscards {
+    shares: std::sync::atomic::AtomicUsize,
+    plain: std::sync::atomic::AtomicUsize,
 }
 
 /// An admitted ring together with the number naming the admission that installed it.
@@ -2057,6 +2159,7 @@ impl<S> SurbRingBuffer<S> {
             // A zero capacity would make the eviction below pop from an empty buffer and then push
             // past the bound. Callers already clamp to `MIN_SURB_RB_CAPACITY`; this is belt-and-braces.
             capacity: Arc::new(std::sync::atomic::AtomicUsize::new(capacity.max(1))),
+            unbooked_discards: Default::default(),
         }
     }
 
@@ -2099,6 +2202,7 @@ impl<S> Clone for SurbRingBuffer<S> {
         Self {
             inner: Arc::clone(&self.inner),
             capacity: Arc::clone(&self.capacity),
+            unbooked_discards: Arc::clone(&self.unbooked_discards),
         }
     }
 }
@@ -2236,6 +2340,16 @@ impl<S> SurbRingBuffer<S> {
         self.push_counting(surbs, generation).0
     }
 
+    /// Pops the next valid SURB as [`pop_next_valid_counting`](Self::pop_next_valid_counting) does, without the count.
+    #[cfg(test)]
+    pub fn pop_next_valid<F>(&self, is_valid: F) -> Option<PoppedSurb<S>>
+    where
+        F: Fn(&HoprSurbId, &S) -> bool,
+        S: SurbShareInfo,
+    {
+        self.pop_next_valid_counting(is_valid).0
+    }
+
     /// Pops the next SURB that `is_valid` accepts: a share-bearing one while any is held, the oldest of
     /// each tier first.
     ///
@@ -2244,22 +2358,51 @@ impl<S> SurbRingBuffer<S> {
     /// (say, a routing preference) would drain the buffer. `None` once it is exhausted without a
     /// match.
     ///
+    /// Returns what was discarded as well, whether or not a SURB was found: a pop that discards every SURB leaves no
+    /// [`PoppedSurb`] to carry the news.
+    ///
     /// `is_valid` runs *outside* the lock: it is caller-supplied and may take locks of its own, so
     /// calling it inside the critical section would invite lock-order inversion.
-    pub fn pop_next_valid<F>(&self, is_valid: F) -> Option<PoppedSurb<S>>
+    pub fn pop_next_valid_counting<F>(&self, is_valid: F) -> (Option<PoppedSurb<S>>, DiscardedSurbs)
     where
         F: Fn(&HoprSurbId, &S) -> bool,
+        S: SurbShareInfo,
     {
+        let mut discarded = DiscardedSurbs::default();
         loop {
-            let (id, surb, remaining) = {
+            let popped = {
                 let mut inner = self.inner.lock();
-                let (id, surb) = inner.pop_next()?;
-                (id, surb, inner.len())
+                inner.pop_next().map(|(id, surb)| (id, surb, inner.len()))
+            };
+            let Some((id, surb, remaining)) = popped else {
+                return (None, discarded);
             };
 
             if is_valid(&id, &surb) {
-                return Some(PoppedSurb { id, surb, remaining });
+                return (Some(PoppedSurb { id, surb, remaining }), discarded);
             }
+            if surb.ssa_index().is_some() {
+                discarded.shares += 1;
+            } else {
+                discarded.plain += 1;
+            }
+        }
+    }
+
+    /// Adds `discarded` to the untaken tally.
+    fn add_unbooked_discards(&self, discarded: DiscardedSurbs) {
+        // `AcqRel`: the taker must see what the mover published.
+        use std::sync::atomic::Ordering::AcqRel;
+        self.unbooked_discards.shares.fetch_add(discarded.shares, AcqRel);
+        self.unbooked_discards.plain.fetch_add(discarded.plain, AcqRel);
+    }
+
+    /// Takes the untaken tally, leaving zero: each is handed out once.
+    fn take_unbooked_discards(&self) -> DiscardedSurbs {
+        use std::sync::atomic::Ordering::AcqRel;
+        DiscardedSurbs {
+            shares: self.unbooked_discards.shares.swap(0, AcqRel),
+            plain: self.unbooked_discards.plain.swap(0, AcqRel),
         }
     }
 
@@ -2276,8 +2419,8 @@ impl<S> SurbRingBuffer<S> {
         (inner.shares.len(), inner.plain.len())
     }
 
-    /// Pops the next SURB (the one [`pop_next_valid`](Self::pop_next_valid) would take first) only if it has
-    /// the given ID.
+    /// Pops the next SURB (the one [`pop_next_valid_counting`](Self::pop_next_valid_counting) would take first) only
+    /// if it has the given ID.
     pub fn pop_one_if_has_id(&self, id: &HoprSurbId) -> Option<PoppedSurb<S>> {
         let mut inner = self.inner.lock();
 
@@ -2308,7 +2451,7 @@ mod tests {
 
     use super::*;
 
-    impl<S> SurbRingBuffer<S> {
+    impl<S: SurbShareInfo> SurbRingBuffer<S> {
         /// Pops the next SURB regardless of validity — the buffer-ordering tests below are about
         /// which end is consumed, not about which SURBs are usable.
         fn pop_any(&self) -> Option<PoppedSurb<S>> {
@@ -3690,7 +3833,8 @@ mod tests {
             EvictionCounts {
                 expired: 3,
                 size: 2,
-                replaced: 0
+                replaced: 0,
+                ..Default::default()
             }
         );
         assert_eq!(
@@ -3698,7 +3842,8 @@ mod tests {
             EvictionCounts {
                 expired: 0,
                 size: 0,
-                replaced: 1
+                replaced: 1,
+                ..Default::default()
             },
             "explicit removals are not evictions"
         );
@@ -3717,7 +3862,8 @@ mod tests {
             EvictionCounts {
                 expired: 1,
                 size: 0,
-                replaced: 0
+                replaced: 0,
+                ..Default::default()
             }
         );
         Ok(())
@@ -3771,7 +3917,8 @@ mod tests {
             EvictionCounts {
                 expired: 0,
                 size: 10,
-                replaced: 0
+                replaced: 0,
+                ..Default::default()
             }
         );
         assert_eq!(
@@ -3779,7 +3926,8 @@ mod tests {
             EvictionCounts {
                 expired: 0,
                 size: 2,
-                replaced: 0
+                replaced: 0,
+                ..Default::default()
             },
             "explicit removals are not evictions, however many of them there are"
         );
@@ -4078,7 +4226,8 @@ mod tests {
             EvictionCounts {
                 expired: 0,
                 size: 4,
-                replaced: 0
+                replaced: 0,
+                ..Default::default()
             },
             report.counts(EvictedCache::RingPlain),
             "one share-less SURB evicted and three refused"
@@ -4087,7 +4236,8 @@ mod tests {
             EvictionCounts {
                 expired: 0,
                 size: 2,
-                replaced: 0
+                replaced: 0,
+                ..Default::default()
             },
             report.counts(EvictedCache::RingShare),
             "two shares lost"
@@ -4123,7 +4273,8 @@ mod tests {
             EvictionCounts {
                 expired: 0,
                 size: 0,
-                replaced: 2
+                replaced: 2,
+                ..Default::default()
             },
             report.counts(EvictedCache::RingShare)
         );
@@ -4131,10 +4282,10 @@ mod tests {
     }
 
     /// The level the Exit's session layer keeps from what each packet reports (`evicted + superseded`
-    /// per insert, one per pop) follows the store through every exit but one: SURBs discarded at pop
-    /// time, because their first relayer was invalidated, are not reported back.
+    /// per insert, one per pop, and the discards taken after a pop) follows the store through every exit, pop-time
+    /// discards included.
     #[test]
-    fn the_reported_surb_level_follows_the_store_except_for_discards_at_pop_time() -> anyhow::Result<()> {
+    fn the_reported_surb_level_follows_the_store_also_for_discards_at_pop_time() -> anyhow::Result<()> {
         const CAPACITY: usize = MIN_SURB_RB_CAPACITY;
         let (relayer, pseudonym) = (HoprKeyIdent::from(1u32), HoprPseudonym::random());
         let store = MemorySurbStore::new(SurbStoreConfig {
@@ -4174,13 +4325,25 @@ mod tests {
             .find_surb(SurbMatcher::Pseudonym(pseudonym))
             .context("a SURB must be there to pop")?;
         let level = level - 1;
+        assert_eq!(
+            DiscardedSurbs::default(),
+            store.take_discarded_surbs(&pseudonym),
+            "a pop that discards nothing reports nothing"
+        );
         assert_eq!(Some(level as usize), held(), "a successful pop is one SURB");
         assert_eq!(level as usize, popped.remaining, "and it reports what is left");
 
         store.invalidate_relayer(&relayer);
         assert!(store.find_surb(SurbMatcher::Pseudonym(pseudonym)).is_none());
-        // This exit is not reported to the caller: its running level stays above what the store holds.
-        assert_eq!((4, Some(0)), (level, held()), "the pop discarded every remaining SURB");
+        // No SURB found, but the discards are there to be taken, once.
+        let discarded = store.take_discarded_surbs(&pseudonym);
+        assert_eq!(4, discarded.total(), "the pop discarded every remaining SURB");
+        let level = level - discarded.total() as isize;
+        assert_eq!(
+            (0, Some(0)),
+            (level, held()),
+            "and the running level follows the store down"
+        );
 
         Ok(())
     }
@@ -4465,6 +4628,272 @@ mod tests {
             "a fresh SURB must still be accepted after the discard emptied the budget"
         );
 
+        Ok(())
+    }
+
+    /// The pop-time discards of a store whose relayer `relayer` is invalidated, with share-bearing and share-less
+    /// SURBs.
+    fn store_with_discardable_surbs(
+        pseudonym: HoprPseudonym,
+        relayer: HoprKeyIdent,
+        shares: u32,
+        plain: usize,
+    ) -> anyhow::Result<MemorySurbStore> {
+        let store = MemorySurbStore::default();
+        store.admit(&pseudonym, 100);
+        let batch = (1..=shares)
+            .map(|n| Ok(([n as u8; 8], surb_share(relayer, n)?)))
+            .chain((0..plain).map(|n| Ok(([100 + n as u8; 8], surb_via(relayer, TWO_HOP)?))))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        store.insert_surbs(pseudonym, batch);
+        Ok(store)
+    }
+
+    #[test]
+    fn a_pop_should_count_the_surbs_it_discards_per_tier() -> anyhow::Result<()> {
+        let (dead, alive) = (HoprKeyIdent::from(1u32), HoprKeyIdent::from(2u32));
+        let pseudonym = HoprPseudonym::random();
+        let store = store_with_discardable_surbs(pseudonym, dead, 2, 3)?;
+        // One share-less SURB survives, behind everything discarded.
+        store.insert_surbs(pseudonym, vec![([200u8; 8], surb_via(alive, TWO_HOP)?)]);
+        store.invalidate_relayer(&dead);
+
+        let found = store
+            .find_surb(SurbMatcher::Pseudonym(pseudonym))
+            .context("the SURB of the healthy relayer must be found")?;
+        assert_eq!([200u8; 8], found.sender_id.surb_id());
+        assert_eq!(
+            DiscardedSurbs { shares: 2, plain: 3 },
+            store.take_discarded_surbs(&pseudonym),
+            "a hit reports the discards made on the way to it"
+        );
+
+        let counts = store.stats.state.lock().counts;
+        assert_eq!(2, counts[EvictedCache::RingShare as usize].discarded);
+        assert_eq!(3, counts[EvictedCache::RingPlain as usize].discarded);
+        assert_eq!(
+            0,
+            counts[EvictedCache::RingShare as usize].size,
+            "and the existing causes keep their meaning"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pop_that_discards_everything_should_still_report_the_discards() -> anyhow::Result<()> {
+        let dead = HoprKeyIdent::from(1u32);
+        let pseudonym = HoprPseudonym::random();
+        let store = store_with_discardable_surbs(pseudonym, dead, 1, 2)?;
+        store.invalidate_relayer(&dead);
+
+        assert!(store.find_surb(SurbMatcher::Pseudonym(pseudonym)).is_none());
+        assert_eq!(
+            DiscardedSurbs { shares: 1, plain: 2 },
+            store.take_discarded_surbs(&pseudonym),
+            "a miss reports them too"
+        );
+        assert_eq!(
+            DiscardedSurbs::default(),
+            store.take_discarded_surbs(&pseudonym),
+            "and each is reported once"
+        );
+
+        // A later pop that discards nothing adds nothing.
+        assert!(store.find_surb(SurbMatcher::Pseudonym(pseudonym)).is_none());
+        assert_eq!(DiscardedSurbs::default(), store.take_discarded_surbs(&pseudonym));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pop_should_never_discard_a_direct_return_surb() -> anyhow::Result<()> {
+        let relayer = HoprKeyIdent::from(1u32);
+        let pseudonym = HoprPseudonym::random();
+        let store = MemorySurbStore::default();
+        store.admit(&pseudonym, 100);
+        store.insert_surbs(
+            pseudonym,
+            vec![
+                ([1u8; 8], surb_via(relayer, DIRECT)?),
+                ([2u8; 8], surb_via(relayer, DIRECT)?),
+            ],
+        );
+        store.invalidate_relayer(&relayer);
+
+        for id in [1u8, 2] {
+            let found = store
+                .find_surb(SurbMatcher::Pseudonym(pseudonym))
+                .context("a direct return path needs no channel")?;
+            assert_eq!([id; 8], found.sender_id.surb_id());
+        }
+        assert_eq!(DiscardedSurbs::default(), store.take_discarded_surbs(&pseudonym));
+        Ok(())
+    }
+
+    #[test]
+    fn the_discards_should_be_kept_per_pseudonym() -> anyhow::Result<()> {
+        let dead = HoprKeyIdent::from(1u32);
+        let (first, second) = (HoprPseudonym::random(), HoprPseudonym::random());
+        let store = store_with_discardable_surbs(first, dead, 0, 2)?;
+        store.admit(&second, 100);
+        store.insert_surbs(second, vec![([9u8; 8], surb_via(dead, TWO_HOP)?)]);
+        store.invalidate_relayer(&dead);
+
+        assert!(store.find_surb(SurbMatcher::Pseudonym(first)).is_none());
+        assert_eq!(DiscardedSurbs::default(), store.take_discarded_surbs(&second));
+        assert_eq!(2, store.take_discarded_surbs(&first).total());
+        Ok(())
+    }
+
+    /// The quarantine ring reports its discards too, and the budget refund is not disturbed.
+    #[test]
+    fn a_pop_from_the_quarantine_should_report_its_discards() -> anyhow::Result<()> {
+        let dead = HoprKeyIdent::from(1u32);
+        let pseudonym = HoprPseudonym::random();
+        let store = MemorySurbStore::default();
+        store.insert_surbs(
+            pseudonym,
+            vec![([1u8; 8], surb_share(dead, 1)?), ([2u8; 8], surb_via(dead, TWO_HOP)?)],
+        );
+        assert!(store.admitted_surbs_per_pseudonym.get(&pseudonym).is_none());
+        store.invalidate_relayer(&dead);
+
+        assert!(store.find_surb(SurbMatcher::Pseudonym(pseudonym)).is_none());
+        assert_eq!(
+            0,
+            store.quarantine_budget.load(Ordering::Relaxed),
+            "the budget is refunded"
+        );
+        assert_eq!(
+            DiscardedSurbs { shares: 1, plain: 1 },
+            store.take_discarded_surbs(&pseudonym)
+        );
+        assert_eq!(DiscardedSurbs::default(), store.take_discarded_surbs(&pseudonym));
+        Ok(())
+    }
+
+    /// A quarantine pop takes its ring clone before `admit` installs the entry and books its discards after `admit`
+    /// folded the ring away: the steps of `find_surb` are replayed in that order, and the discards must reach the
+    /// admitted ring once.
+    #[test]
+    fn a_quarantine_pop_racing_admission_should_not_lose_its_discards() -> anyhow::Result<()> {
+        let dead = HoprKeyIdent::from(1u32);
+        let pseudonym = HoprPseudonym::random();
+        let store = MemorySurbStore::default();
+        store.insert_surbs(
+            pseudonym,
+            vec![([1u8; 8], surb_share(dead, 1)?), ([2u8; 8], surb_via(dead, TWO_HOP)?)],
+        );
+        store.invalidate_relayer(&dead);
+
+        // T1: no admitted entry yet, so it pops from a clone of the quarantine ring.
+        assert!(store.admitted_surbs_per_pseudonym.get(&pseudonym).is_none());
+        let clone = store.quarantine_surbs.get(&pseudonym).context("quarantine ring")?;
+        let (popped, discarded) = clone.pop_next_valid_counting(|_, surb| store.is_surb_usable(surb));
+        assert!(popped.is_none());
+
+        // T2: admits in full before T1 books anything.
+        store.admit(&pseudonym, 100);
+        assert!(store.quarantine_surbs.get(&pseudonym).is_none());
+
+        // T1 resumes: books onto its clone, then re-checks.
+        clone.add_unbooked_discards(discarded);
+        assert_eq!(
+            DiscardedSurbs::default(),
+            store.take_discarded_surbs(&pseudonym),
+            "lost without the re-check"
+        );
+        store.move_discards_of_admitted_quarantine_pop(&pseudonym, &clone);
+
+        assert_eq!(
+            DiscardedSurbs { shares: 1, plain: 1 },
+            store.take_discarded_surbs(&pseudonym)
+        );
+        assert_eq!(DiscardedSurbs::default(), store.take_discarded_surbs(&pseudonym));
+        assert_eq!(
+            DiscardedSurbs::default(),
+            clone.take_unbooked_discards(),
+            "moved, not copied"
+        );
+        Ok(())
+    }
+
+    /// Admission folds the quarantine ring away, so its untaken discards must move with its SURBs.
+    #[test]
+    fn admission_should_carry_the_quarantine_discards_over_exactly_once() -> anyhow::Result<()> {
+        let dead = HoprKeyIdent::from(1u32);
+        let pseudonym = HoprPseudonym::random();
+        let store = MemorySurbStore::default();
+        store.insert_surbs(
+            pseudonym,
+            vec![([1u8; 8], surb_share(dead, 1)?), ([2u8; 8], surb_via(dead, TWO_HOP)?)],
+        );
+        store.invalidate_relayer(&dead);
+        // The pop discards both and leaves the tally untaken.
+        assert!(store.find_surb(SurbMatcher::Pseudonym(pseudonym)).is_none());
+
+        store.admit(&pseudonym, 100);
+        assert!(
+            store.quarantine_surbs.get(&pseudonym).is_none(),
+            "the quarantine ring is folded away"
+        );
+        assert_eq!(
+            DiscardedSurbs { shares: 1, plain: 1 },
+            store.take_discarded_surbs(&pseudonym),
+            "the tally survived the fold"
+        );
+        assert_eq!(
+            DiscardedSurbs::default(),
+            store.take_discarded_surbs(&pseudonym),
+            "and is handed out once"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_ring_should_report_what_a_pop_discards_whether_or_not_it_finds_a_surb() -> anyhow::Result<()> {
+        let rb = SurbRingBuffer::<HoprSurb>::new(16);
+        rb.push([plain_surb(1)?, share_surb(2)?, plain_surb(3)?], 0);
+
+        let (popped, discarded) = rb.pop_next_valid_counting(|id, _| id == &[1u8; 8]);
+        assert_eq!(
+            Some([1u8; 8]),
+            popped.map(|p| p.id),
+            "the share-bearing SURB was discarded first"
+        );
+        assert_eq!(DiscardedSurbs { shares: 1, plain: 0 }, discarded);
+
+        let (popped, discarded) = rb.pop_next_valid_counting(|_, _| false);
+        assert!(popped.is_none());
+        assert_eq!(DiscardedSurbs { shares: 0, plain: 1 }, discarded);
+        Ok(())
+    }
+
+    #[test]
+    fn the_eviction_summary_should_count_discards_apart_and_warn_on_a_discarded_share() -> anyhow::Result<()> {
+        let stats = eviction_stats(10);
+        let t0 = Instant::now();
+        stats.record_discarded_at(EvictedCache::RingShare, 1, t0);
+        stats.record_discarded_at(EvictedCache::RingPlain, 3, t0);
+        assert!(stats.record_discarded_at(EvictedCache::RingPlain, 0, t0).is_none());
+
+        let report = stats
+            .record_at(EvictedCache::SurbRing, RemovalCause::Explicit, t0 + REPORT_INTERVAL)
+            .context("the interval has elapsed, so a report is due")?;
+        assert_eq!(
+            EvictionCounts {
+                discarded: 3,
+                ..Default::default()
+            },
+            report.counts(EvictedCache::RingPlain)
+        );
+        assert!(
+            report.exceeds_threshold(EvictedCache::RingShare),
+            "a discarded share is a lost share, whatever the threshold"
+        );
+        assert!(
+            !report.exceeds_threshold(EvictedCache::RingPlain),
+            "a share-less one is routine"
+        );
         Ok(())
     }
 
