@@ -907,6 +907,7 @@ impl Default for HostType {
 ///
 /// Intentionally has no default because it depends on the use case.
 #[derive(Debug, Validate, Clone, PartialEq)]
+#[validate(schema(function = "validate_host_kind"))]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -985,6 +986,10 @@ impl TryFrom<&HostConfig> for Multiaddr {
     type Error = HoprTransportError;
 
     fn try_from(value: &HostConfig) -> Result<Self, Self::Error> {
+        // Last line of defence: never build an announced address from a mismatched host,
+        // even when the caller skipped `validate()`.
+        validate_host_kind(value).map_err(|e| HoprTransportError::Api(e.to_string()))?;
+
         match &value.address {
             HostType::IPv4(ip) => Multiaddr::from_str(
                 format!("/ip4/{}/{}", ip.as_str(), default_multiaddr_transport(value.port)).as_str(),
@@ -1011,6 +1016,44 @@ fn validate_ipv4_address(s: &str) -> Result<(), ValidationError> {
         Ok(())
     } else {
         Err(ValidationError::new("Invalid IPv4 address provided"))
+    }
+}
+
+/// Rejects a host whose type does not match its content, so `/ip4/` never carries a DNS name and
+/// `/dns4/` never carries an IP literal.
+///
+/// The announced multiaddr prefix is derived from [`HostType`]; a config file can set the variant
+/// freely, and the domain regex also matches IPv4 literals such as `1.2.3.45`.
+fn validate_host_kind(cfg: &HostConfig) -> Result<(), ValidationError> {
+    match &cfg.address {
+        HostType::IPv4(ip) if ip.parse::<std::net::Ipv4Addr>().is_err() => Err(ValidationError::new(
+            "host is typed as IPv4 but is not an IPv4 address; use the domain type for DNS names",
+        )),
+        HostType::Domain(domain) if domain.trim().is_empty() => {
+            Err(ValidationError::new("domain host must not be empty"))
+        }
+        HostType::Domain(domain) if looks_like_ip_literal(domain) => Err(ValidationError::new(
+            "host is typed as a domain but is an IP address; IP addresses must use the IPv4 type (IPv6 is not \
+             supported)",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a domain-typed host is an IP address in disguise: exact, padded, bracketed, with a
+/// trailing dot, or any dotted form whose labels are all decimal or `0x` hexadecimal numbers, such
+/// as `01.2.3.45` or `0x7f000001`, which no resolver treats as a real DNS name.
+fn looks_like_ip_literal(s: &str) -> bool {
+    let core = s
+        .trim_matches(|c: char| c.is_whitespace() || c == '[' || c == ']')
+        .trim_end_matches('.');
+    core.parse::<std::net::IpAddr>().is_ok() || (!core.is_empty() && core.split('.').all(is_numeric_label))
+}
+
+fn is_numeric_label(label: &str) -> bool {
+    match label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        Some(hex) => !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()),
+        None => !label.is_empty() && label.chars().all(|c| c.is_ascii_digit()),
     }
 }
 
@@ -2702,6 +2745,43 @@ mod tests {
         assert!(HostConfig::from_str("-invalid-.com:80").is_err());
     }
 
+    #[rstest::rstest]
+    #[case(HostType::Domain("1.2.3.45".into()))]
+    #[case(HostType::Domain("34.12.9.101".into()))]
+    #[case(HostType::Domain("::1".into()))]
+    #[case(HostType::Domain("1.2.3.4.".into()))]
+    #[case(HostType::Domain(" 1.2.3.4".into()))]
+    #[case(HostType::Domain("1.2.3.4\n".into()))]
+    #[case(HostType::Domain("[::1]".into()))]
+    #[case(HostType::Domain("01.2.3.45".into()))]
+    #[case(HostType::Domain("".into()))]
+    #[case(HostType::Domain("   ".into()))]
+    #[case(HostType::Domain("0x7f000001".into()))]
+    #[case(HostType::Domain("0x7f.0.0.1".into()))]
+    #[case(HostType::IPv4("example.com".into()))]
+    #[case(HostType::IPv4("not-an-ip".into()))]
+    fn host_config_validation_rejects_prefix_content_mismatch(#[case] address: HostType) {
+        let cfg = HostConfig { address, port: 9091 };
+        assert!(cfg.validate().is_err(), "{cfg:?} must fail validation");
+    }
+
+    #[rstest::rstest]
+    #[case(HostType::IPv4("1.2.3.4".into()))]
+    #[case(HostType::IPv4("0.0.0.0".into()))]
+    #[case(HostType::IPv4("192.168.1.10".into()))]
+    #[case(HostType::Domain("example.com".into()))]
+    fn host_config_validation_accepts_matching_prefix(#[case] address: HostType) {
+        let cfg = HostConfig { address, port: 9091 };
+        assert!(cfg.validate().is_ok(), "{cfg:?} must pass validation");
+    }
+
+    #[test]
+    fn host_config_from_str_keeps_multi_digit_ipv4_as_ipv4() {
+        let cfg = HostConfig::from_str("1.2.3.45:9091").unwrap();
+        assert_eq!(cfg.address, HostType::IPv4("1.2.3.45".into()));
+        assert!(cfg.validate().is_ok());
+    }
+
     #[test]
     fn host_config_display_roundtrip() {
         let cfg = HostConfig {
@@ -2721,6 +2801,16 @@ mod tests {
         };
         let addr = Multiaddr::try_from(&cfg).unwrap();
         insta::assert_yaml_snapshot!(addr.to_string());
+    }
+
+    #[rstest::rstest]
+    #[case(HostType::Domain("1.2.3.45".into()))]
+    #[case(HostType::Domain("[::1]".into()))]
+    #[case(HostType::Domain("".into()))]
+    #[case(HostType::IPv4("example.com".into()))]
+    fn multiaddr_conversion_rejects_prefix_content_mismatch(#[case] address: HostType) {
+        let cfg = HostConfig { address, port: 9091 };
+        assert!(Multiaddr::try_from(&cfg).is_err(), "{cfg:?} must not convert");
     }
 
     #[test]
