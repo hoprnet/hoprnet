@@ -549,7 +549,7 @@ impl HoprPacket {
     /// Maximum message size when no SURBs are present in the packet.
     ///
     /// See [`HoprPacket::max_surbs_with_message`].
-    pub const PAYLOAD_SIZE: usize = PAYLOAD_SIZE_INT - HoprPacketMessage::HEADER_LEN;
+    pub const PAYLOAD_SIZE: usize = PaddedPayload::<PAYLOAD_SIZE_INT>::MAX_DATA_LEN - HoprPacketMessage::HEADER_LEN;
     /// The size of the packet including header, padded payload, ticket, and ack challenge.
     pub const SIZE: usize =
         MetaPacket::<HoprSphinxSuite, HoprSphinxHeaderSpec, PAYLOAD_SIZE_INT>::PACKET_LEN + Ticket::SIZE;

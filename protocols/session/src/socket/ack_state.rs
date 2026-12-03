@@ -2274,8 +2274,8 @@ mod tests {
         use hopr_protocol_app::prelude::ApplicationData;
 
         // The production constants these defaults are derived from.
-        assert_eq!(3238, ApplicationData::PAYLOAD_SIZE);
-        assert_eq!(646, SegmentRequest::<{ ApplicationData::PAYLOAD_SIZE }>::MAX_ENTRIES);
+        assert_eq!(3222, ApplicationData::PAYLOAD_SIZE);
+        assert_eq!(643, SegmentRequest::<{ ApplicationData::PAYLOAD_SIZE }>::MAX_ENTRIES);
         assert_eq!(
             8,
             SegmentRequest::<{ ApplicationData::PAYLOAD_SIZE }>::MAX_MISSING_SEGMENTS_PER_FRAME
@@ -2287,7 +2287,7 @@ mod tests {
             derived.min_frame_retransmission_interval
         );
         assert_eq!(3 * 8, derived.max_frame_retransmission_services);
-        assert_eq!(2 * 646, derived.max_frame_retransmission_burst);
+        assert_eq!(2 * 643, derived.max_frame_retransmission_burst);
         assert_eq!(
             Some(Duration::from_millis(20)),
             derived.frame_retransmission_refill_interval
