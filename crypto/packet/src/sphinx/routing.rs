@@ -126,6 +126,8 @@ pub trait SphinxHeaderSpec {
 ///
 /// ### Layout (MSB first)
 /// `Version (3 bits), No Ack flag (1 bit), Reply flag (1 bit), Path position (3 bits)`
+///
+/// The flags are set only in the final hop's prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeaderPrefix(u8);
 
@@ -273,7 +275,8 @@ impl<H: SphinxHeaderSpec> RoutingInfo<H> {
 
         for idx in 0..secrets.len() {
             let inverted_idx = secrets.len() - idx - 1;
-            let prefix = HeaderPrefix::new(is_reply, no_ack, idx as u8)?;
+            // Only the final hop (idx == 0) carries the flags.
+            let prefix = HeaderPrefix::new(is_reply && idx == 0, no_ack && idx == 0, idx as u8)?;
 
             let mut prg = H::new_prg(&secrets[inverted_idx])?;
 
@@ -565,6 +568,14 @@ pub(crate) mod tests {
         )?;
 
         for (i, secret) in shares.secrets.iter().enumerate() {
+            let mut prefix_byte = [rinfo.0[0]];
+            TestSpec::<<S::P as Keypair>::Public, 3, 0>::new_prg(secret)?.apply_keystream(&mut prefix_byte);
+            let prefix = HeaderPrefix::try_from(prefix_byte[0])?;
+            if i < shares.secrets.len() - 1 {
+                assert!(!prefix.is_reply(), "relay hop {i} must not see the reply flag");
+                assert!(!prefix.is_no_ack(), "relay hop {i} must not see the no_ack flag");
+            }
+
             let fwd = forward_header::<TestSpec<<S::P as Keypair>::Public, 3, 0>>(secret, &mut rinfo.0)?;
 
             match fwd {
