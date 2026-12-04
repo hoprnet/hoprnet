@@ -74,6 +74,9 @@ pub struct AcknowledgementStateConfig {
 
     /// Backoff base applied for segment or frame retransmissions.
     ///
+    /// Must be finite: a non-finite value normalizes to `1.0` (no growth), and every deadline
+    /// computed from it is capped at 300 s regardless.
+    ///
     /// Default is 1.2
     #[default(1.2)]
     pub backoff_base: f64,
@@ -157,10 +160,19 @@ impl AcknowledgementStateConfig {
         // derive a zero interval (which would disable the bound entirely).
         let expected_packet_latency = self.expected_packet_latency.max(Duration::from_millis(1));
 
+        // A base that is not finite survives `.max(1.0)` (infinity does), and `f64::powi` would
+        // then propagate it into every retry deadline, which `Duration` refuses to represent.
+        // 1.0 is the degenerate "no growth" base.
+        let backoff_base = if self.backoff_base.is_finite() {
+            self.backoff_base.max(1.0)
+        } else {
+            1.0
+        };
+
         Self {
             mode: self.mode,
             expected_packet_latency,
-            backoff_base: self.backoff_base.max(1.0),
+            backoff_base,
             max_incoming_frame_retries: self.max_incoming_frame_retries,
             max_outgoing_frame_retries: self.max_outgoing_frame_retries,
             acknowledgement_delay: self.acknowledgement_delay.max(Duration::from_millis(1)),
@@ -2311,5 +2323,18 @@ mod tests {
             Some(Duration::from_millis(11)),
             explicit.frame_retransmission_refill_interval
         );
+    }
+
+    #[test]
+    fn acknowledgement_config_should_normalize_non_finite_backoff_base() {
+        for base in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let cfg = AcknowledgementStateConfig {
+                backoff_base: base,
+                ..Default::default()
+            }
+            .normalize::<MTU>();
+
+            assert_eq!(1.0, cfg.backoff_base, "a non-finite base must normalize to 1.0");
+        }
     }
 }
