@@ -67,9 +67,14 @@ impl<T> From<(T, Skip)> for DelayedItem<T> {
 impl<T: Ord + Clone> SkipDelayQueue<T> {
     /// Arms `item` for `at`, replacing any earlier deadline it had.
     fn arm(&mut self, item: T, at: Instant) {
-        if let Some(old) = self.deadlines.insert(item.clone(), at) {
-            self.order.remove(&(old, item.clone()));
+        // Remove before inserting so both indexes hold the fresh item: `BTreeMap::insert` keeps
+        // an Ord-equal key, which would leave `deadlines` holding a stale representative that a
+        // `cancel_where` predicate reading a field `Ord` ignores would evaluate instead of the
+        // item the receiver will yield.
+        if let Some((old_item, old_at)) = self.deadlines.remove_entry(&item) {
+            self.order.remove(&(old_at, old_item));
         }
+        self.deadlines.insert(item.clone(), at);
         self.order.insert((at, item));
     }
 
@@ -707,6 +712,56 @@ mod tests {
         assert!(
             released.values().all(|count| *count == 1),
             "each frame must be released once, got {released:?}"
+        );
+
+        Ok(())
+    }
+
+    /// An item type whose `Ord` deliberately ignores a field, as [`crate::utils::RetriedFrameId`]
+    /// ignores `retry_count`: the queue must let a `cancel_where` predicate see the freshest value
+    /// of a re-armed item, i.e. the one the receiver would yield.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct PartialOrdItem {
+        id: u32,
+        generation: u64,
+    }
+
+    impl Ord for PartialOrdItem {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.id.cmp(&other.id)
+        }
+    }
+
+    impl PartialOrd for PartialOrdItem {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn skip_delay_queue_should_cancel_a_rearmed_item_by_its_freshest_value() -> anyhow::Result<()> {
+        let (mut tx, rx) = skip_delay_channel();
+        pin_mut!(rx);
+
+        let now = Instant::now();
+        tx.send((PartialOrdItem { id: 1, generation: 1 }, now + Duration::from_millis(50)).into())
+            .await?;
+        // Re-arm with a new generation: `Ord` treats both as the same item.
+        tx.send((PartialOrdItem { id: 1, generation: 2 }, now + Duration::from_millis(50)).into())
+            .await?;
+
+        // A predicate on the field `Ord` ignores must see the fresh generation and cancel the item.
+        tx.cancel_where(|item| item.generation == 2)?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+        let mut seen = Vec::new();
+        while let Ok(Some(item)) = tokio::time::timeout_at(deadline, rx.next()).await {
+            seen.push(item);
+        }
+
+        assert!(
+            seen.is_empty(),
+            "the re-armed item must be cancelled by its fresh generation, got {seen:?}"
         );
 
         Ok(())
