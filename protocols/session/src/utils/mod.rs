@@ -61,9 +61,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// Computes the deadline of the `n`-th retry of an operation expected to take `duration`.
 ///
 /// The backoff grows exponentially with `n` by `base` and is capped at [`MAX_BACKOFF`]. The product
-/// is computed in seconds as `f64` and clamped *before* it is converted back to a [`Duration`]:
-/// `Duration::mul_f64` panics when the product overflows or is NaN, and a cap applied afterwards
-/// could not have prevented that. A `base` that does not produce a finite, non-negative product
+/// is computed in seconds as `f64` and checked to be finite and non-negative *before* it is
+/// converted back to a [`Duration`]: `Duration::mul_f64` panics when the product overflows or is
+/// NaN, so no such value may reach the conversion. A product that is finite but too large for a
+/// `Duration` becomes [`MAX_BACKOFF`], and a `base` that produces no finite, non-negative product
 /// falls back to `duration` itself, so a degenerate configuration merely retries at the base rate
 /// instead of panicking the retry loop.
 pub(crate) fn next_deadline_with_backoff(n: usize, base: f64, duration: Duration) -> Instant {
