@@ -61,19 +61,20 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// Computes the deadline of the `n`-th retry of an operation expected to take `duration`.
 ///
 /// The backoff grows exponentially with `n` by `base` and is capped at [`MAX_BACKOFF`]. The product
-/// is computed in seconds as `f64` and checked to be finite and non-negative *before* it is
-/// converted back to a [`Duration`]: `Duration::mul_f64` panics when the product overflows or is
-/// NaN, so no such value may reach the conversion. A product that is finite but too large for a
-/// `Duration` becomes [`MAX_BACKOFF`], and a `base` that produces no finite, non-negative product
+/// is computed in seconds as `f64` and checked *before* it is converted back to a [`Duration`]:
+/// `Duration::mul_f64` panics when the product overflows or is NaN, so no such value may reach the
+/// conversion. A positive product that a `Duration` cannot represent — an overflowing power of a
+/// valid base included — becomes [`MAX_BACKOFF`], so exponent growth saturates at the cap instead
+/// of collapsing back to the base rate. A product that is NaN or negative (a degenerate base)
 /// falls back to `duration` itself, so a degenerate configuration merely retries at the base rate
 /// instead of panicking the retry loop.
 pub(crate) fn next_deadline_with_backoff(n: usize, base: f64, duration: Duration) -> Instant {
     let exponent = n.min((i32::MAX / 2) as usize) as i32 + 1;
     let backoff_secs = duration.as_secs_f64() * base.powi(exponent);
-    let backoff = if backoff_secs.is_finite() && backoff_secs >= 0.0 {
-        Duration::try_from_secs_f64(backoff_secs).unwrap_or(MAX_BACKOFF)
-    } else {
+    let backoff = if backoff_secs.is_nan() || backoff_secs < 0.0 {
         duration
+    } else {
+        Duration::try_from_secs_f64(backoff_secs).unwrap_or(MAX_BACKOFF)
     };
     Instant::now() + backoff.min(MAX_BACKOFF)
 }
@@ -231,30 +232,26 @@ mod tests {
     fn next_deadline_with_backoff_must_not_panic_on_huge_or_degenerate_bases() {
         let duration = Duration::from_millis(200);
 
-        // 1.2^260 * 200 ms overflows `Duration`: the helper must cap the backoff, not panic.
-        let capped = next_deadline_with_backoff(260, 1.2, duration);
-        assert!(
-            capped > Instant::now(),
-            "the capped deadline must still be in the future"
-        );
-        assert!(capped.saturating_duration_since(Instant::now()) <= MAX_BACKOFF);
+        // Growth a `Duration` cannot represent must cap at `MAX_BACKOFF`: a product that is finite
+        // but too large (1.2^261 * 200 ms), and one that overflows `f64` into +infinity — a huge
+        // base, or a valid base raised to a huge power.
+        for (n, base) in [(260usize, 1.2f64), (2, 1e300), (1023, 2.0), (1, f64::INFINITY)] {
+            let capped = next_deadline_with_backoff(n, base, duration);
+            assert!(
+                capped > Instant::now(),
+                "the capped deadline must still be in the future"
+            );
+            assert!(capped.saturating_duration_since(Instant::now()) <= MAX_BACKOFF);
+        }
 
-        // A huge but finite base overflows `f64` exponentiation into infinity, so the product is
-        // not finite and the helper falls back to the base duration instead of panicking.
-        let fallen_back = next_deadline_with_backoff(2, 1e300, duration);
-        assert!(fallen_back > Instant::now());
-        assert!(
-            fallen_back.saturating_duration_since(Instant::now()) <= duration,
-            "an overflowing product must fall back to {duration:?}"
-        );
-
-        // Non-finite bases fall back to the base duration instead of panicking.
-        for base in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
-            let at = next_deadline_with_backoff(1, base, duration);
+        // A degenerate base produces no meaningful product (NaN, or a negative one) and falls back
+        // to the base duration instead of panicking.
+        for (n, base) in [(1usize, f64::NAN), (0, -1.0)] {
+            let at = next_deadline_with_backoff(n, base, duration);
             let waited = at.saturating_duration_since(Instant::now());
             assert!(
                 waited <= duration,
-                "a non-finite base must fall back to {duration:?}, got {waited:?}"
+                "a degenerate base must fall back to {duration:?}, got {waited:?}"
             );
         }
     }
