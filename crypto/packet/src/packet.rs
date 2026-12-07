@@ -542,6 +542,8 @@ const _: () = assert!(
 );
 
 impl HoprPacket {
+    /// Maximum message size accepted from a peer, which may send up to a full padded payload.
+    pub const MAX_RECEIVED_PAYLOAD_SIZE: usize = PAYLOAD_SIZE_INT - HoprPacketMessage::HEADER_LEN;
     /// The maximum number of SURBs that fit into a packet that contains no message.
     pub const MAX_SURBS_IN_PACKET: usize = HoprPacket::PAYLOAD_SIZE / HoprSurb::SIZE;
     /// Maximum message size when no SURBs are present in the packet.
