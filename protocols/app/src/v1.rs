@@ -369,6 +369,8 @@ pub struct ApplicationData {
 }
 
 impl ApplicationData {
+    /// The largest payload accepted from a peer, see [`HoprPacket::MAX_RECEIVED_PAYLOAD_SIZE`].
+    pub const MAX_RECEIVED_PAYLOAD_SIZE: usize = HoprPacket::MAX_RECEIVED_PAYLOAD_SIZE - Tag::SIZE;
     /// The payload size is the [`HoprPacket::PAYLOAD_SIZE`] minus the [`Tag::SIZE`].
     pub const PAYLOAD_SIZE: usize = HoprPacket::PAYLOAD_SIZE - Tag::SIZE;
 
@@ -436,9 +438,9 @@ impl std::fmt::Display for ApplicationData {
     }
 }
 
-/// Checks that `len` can hold the [`Tag`] and fits into a HOPR packet.
+/// Checks that `len` can hold the [`Tag`] and fits into the largest HOPR packet a peer may send.
 fn check_len(len: usize) -> Result<(), ApplicationLayerError> {
-    if (Tag::SIZE..=HoprPacket::PAYLOAD_SIZE).contains(&len) {
+    if (Tag::SIZE..=HoprPacket::MAX_RECEIVED_PAYLOAD_SIZE).contains(&len) {
         Ok(())
     } else {
         Err(ApplicationLayerError::DecodingError("ApplicationData.size".into()))
@@ -538,6 +540,18 @@ mod tests {
 
         assert!(ApplicationData::try_from([0_u8; Tag::SIZE - 1].as_ref()).is_err());
         assert!(ApplicationData::try_from([0_u8; ApplicationData::PAYLOAD_SIZE + Tag::SIZE + 1].as_ref()).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn application_data_should_accept_a_received_payload_of_the_maximum_received_size() -> anyhow::Result<()> {
+        let encoded = vec![7_u8; Tag::SIZE + ApplicationData::MAX_RECEIVED_PAYLOAD_SIZE];
+        let decoded = ApplicationData::try_from(encoded.as_slice())?;
+        assert_eq!(ApplicationData::MAX_RECEIVED_PAYLOAD_SIZE, decoded.plain_text.len());
+        assert_eq!(decoded, ApplicationData::try_from(Bytes::from(encoded.clone()))?);
+
+        assert!(ApplicationData::try_from(vec![7_u8; encoded.len() + 1].as_slice()).is_err());
 
         Ok(())
     }
