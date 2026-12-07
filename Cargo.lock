@@ -2823,7 +2823,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4556,7 +4556,7 @@ dependencies = [
  "moka",
  "multiaddr",
  "parking_lot 0.12.5",
- "pcap-file",
+ "pcap-file 3.0.0",
  "proc-macro-regex",
  "rand 0.10.4",
  "rand_distr",
@@ -4888,7 +4888,7 @@ dependencies = [
  "libc",
  "libp2p-identity",
  "multiaddr",
- "pcap-file",
+ "pcap-file 2.0.0",
  "pin-project",
  "rand 0.10.4",
  "rayon",
@@ -6904,6 +6904,18 @@ dependencies = [
  "byteorder_slice",
  "derive-into-owned",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "pcap-file"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3900579bc38e335a54d52a21470bb62bf59609cd9dd45306573a3598320c0429"
+dependencies = [
+ "byteorder_slice",
+ "derive-into-owned",
+ "once_cell",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -9031,7 +9043,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
