@@ -236,12 +236,17 @@ mod tests {
         // but too large (1.2^261 * 200 ms), and one that overflows `f64` into +infinity — a huge
         // base, or a valid base raised to a huge power.
         for (n, base) in [(260usize, 1.2f64), (2, 1e300), (1023, 2.0), (1, f64::INFINITY)] {
+            let before = Instant::now();
             let capped = next_deadline_with_backoff(n, base, duration);
+            let after = Instant::now();
+            // Saturated at `MAX_BACKOFF`: the deadline is `MAX_BACKOFF` after the instant the call
+            // observed, which lies between the two observations. The base-rate fallback the helper
+            // used before this fix (about `duration`) fails this without any timing tolerance.
             assert!(
-                capped > Instant::now(),
-                "the capped deadline must still be in the future"
+                capped >= before + MAX_BACKOFF && capped <= after + MAX_BACKOFF,
+                "n={n}, base={base}: expected saturation at {MAX_BACKOFF:?}, got {:?}",
+                capped.saturating_duration_since(before)
             );
-            assert!(capped.saturating_duration_since(Instant::now()) <= MAX_BACKOFF);
         }
 
         // A degenerate base produces no meaningful product (NaN, or a negative one) and falls back
