@@ -172,7 +172,7 @@ struct CountOnAccept<S> {
     counters: PeerProtocolCounterRegistry,
 }
 
-impl<S> futures::Sink<(OffchainPublicKey, Bytes)> for CountOnAccept<S>
+impl<S> futures::Sink<(OffchainPublicKey, PeerId, Bytes)> for CountOnAccept<S>
 where
     S: futures::Sink<(PeerId, Bytes)> + Unpin,
 {
@@ -187,9 +187,9 @@ where
 
     fn start_send(
         mut self: std::pin::Pin<&mut Self>,
-        (next_hop, data): (OffchainPublicKey, Bytes),
+        (next_hop, peer, data): (OffchainPublicKey, PeerId, Bytes),
     ) -> Result<(), Self::Error> {
-        std::pin::Pin::new(&mut self.inner).start_send((next_hop.into(), data))?;
+        std::pin::Pin::new(&mut self.inner).start_send((peer, data))?;
         self.counters.get_or_create(&next_hop).record_message_taken();
         Ok(())
     }
@@ -261,6 +261,10 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
                 .await
                 {
                     Ok(Ok(Ok(packet))) => {
+                        let Some(peer) = peer_id_mapper().map_key_to_id(&packet.next_hop) else {
+                            tracing::error!(next_hop = %packet.next_hop, "dropping outgoing packet - no peer id for the next hop");
+                            return None;
+                        };
                         if !span_fields.is_disabled() {
                             span_fields.record("peer", packet.next_hop.to_peerid_str());
                         }
@@ -298,7 +302,7 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
                         }
 
                         tracing::trace!("protocol message out");
-                        Some((packet.next_hop, packet.data))
+                        Some((packet.next_hop, peer, packet.data))
                     }
                     Ok(Ok(Err(error))) => {
                         tracing::error!(%error, "outgoing packet could not be encoded");
@@ -622,7 +626,11 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                         // First, relay the packet to the next hop
                         tracing::trace!("forwarding packet to the next hop");
 
-                        match wire_outgoing.send((next_hop.into(), data)).await {
+                        let Some(next_peer) = peer_id_mapper().map_key_to_id(&next_hop) else {
+                            tracing::error!(%next_hop, "failed to forward a packet - no peer id for the next hop");
+                            return None;
+                        };
+                        match wire_outgoing.send((next_peer, data)).await {
                             Ok(()) => {
                                 counters.get_or_create(&next_hop).record_message_sent();
 
@@ -754,6 +762,10 @@ async fn start_outgoing_ack_pipeline<AckOut, E, WOut>(
                 let encoder = encoder.clone();
                 let mut wire_outgoing = wire_outgoing.clone();
                 async move {
+                    let Some(peer) = peer_id_mapper().map_key_to_id(&destination) else {
+                        tracing::error!(%destination, "dropping acknowledgements - no peer id for the destination");
+                        return;
+                    };
                     // Make sure that the acknowledgements are sent in batches of at most MAX_ACKNOWLEDGEMENTS_BATCH_SIZE
                     // TODO: find better strategy to avoid reallocations
                     let c = acks.chunks(MAX_ACKNOWLEDGEMENTS_BATCH_SIZE).map(|c| c.to_vec()).collect::<Vec<_>>();
@@ -764,7 +776,7 @@ async fn start_outgoing_ack_pipeline<AckOut, E, WOut>(
                         match hopr_utils::parallelize::cpu::spawn_fifo_blocking(move || encoder.encode_acknowledgements(&ack_chunk, &destination), "ack_encode").await {
                             Ok(Ok(ack_packet)) => {
                                 wire_outgoing
-                                    .feed((ack_packet.next_hop.into(), ack_packet.data))
+                                    .feed((peer, ack_packet.data))
                                     .await
                                     .unwrap_or_else(|error| {
                                         tracing::error!(%error, "failed to forward an acknowledgement to the transport layer");
