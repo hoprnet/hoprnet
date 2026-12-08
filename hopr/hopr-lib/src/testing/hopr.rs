@@ -173,7 +173,9 @@ impl<TMgr: 'static + Send + Sync> TestedHopr<TMgr> {
     }
 
     pub fn peer_id(&self) -> PeerId {
-        (*self.instance.graph().me()).into()
+        hopr_transport::peer_id_mapper()
+            .map_key_to_id(self.instance.graph().me())
+            .expect("the node's packet key has a peer id")
     }
 
     pub fn connector(&self) -> &crate::testing::TestingConnector {

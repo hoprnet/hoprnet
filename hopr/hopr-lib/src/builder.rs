@@ -848,7 +848,7 @@ where
                             hopr_api::network::NetworkEvent::PeerConnected(p) => (p, true),
                             hopr_api::network::NetworkEvent::PeerDisconnected(p) => (p, false),
                         };
-                        if let Ok(opk) = hopr_api::OffchainPublicKey::from_peerid(&peer_id) {
+                        if let Some(opk) = hopr_transport::peer_id_mapper().map_id_to_public(&peer_id) {
                             graph_updater.record_edge(hopr_api::graph::MeasurableEdge::<
                                 hopr_transport::NeighborTelemetry,
                                 hopr_transport::PathTelemetry,
@@ -863,7 +863,7 @@ where
                                 health.set_neighbour_connected(opk, connected);
                             }
                         } else {
-                            tracing::error!(%peer_id, "failed to convert peer ID to public key for graph update");
+                            tracing::error!(%peer_id, "no packet key for the peer id, cannot update the graph");
                         }
                     }
                 })

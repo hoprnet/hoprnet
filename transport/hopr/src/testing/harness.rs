@@ -406,7 +406,10 @@ async fn peer_setup_for_with_all(
             .with_ticket_processing(ticket_proc, received_ack_tickets_tx)
             .build_for_relay();
 
-        wire_channels.insert(PeerId::from(*PEERS[i].public()), (wire_msg_send_tx, mixer_channel_rx));
+        let peer_id = crate::peer_id_mapper()
+            .map_key_to_id(PEERS[i].public())
+            .context("no peer id for a test peer")?;
+        wire_channels.insert(peer_id, (wire_msg_send_tx, mixer_channel_rx));
         logical_channels.push((api_send_tx, api_recv_rx));
         ticket_channels.push(received_ack_tickets_rx);
         counter_registries.push(counters);
