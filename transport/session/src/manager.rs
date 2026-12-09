@@ -853,13 +853,14 @@ const MAX_CONCURRENT_START_SESSIONS: usize = 256;
 /// transport stops waiting, not when `admit` returns, so the server needs its own bound.
 pub const START_SESSION_ADMISSION_CONCURRENCY: usize = 64;
 
-/// Capacity of the control Start protocol lane (every variant but `StartSession`).
+/// Capacity of the commitment Start protocol lane (`SsaCommit`) and of the control lane (every other variant but
+/// `StartSession`).
 ///
 /// Fed by [`SessionManager::dispatch_message`] with `try_send`, and an overflow **drops** the
 /// message. For most Start messages that is recoverable, but a dropped `SsaCommit` is not: there is
 /// no NACK or retransmission, so the coefficient cell stays empty forever, the commitment never
 /// completes, and the cycle dies on the supervisor's `max_deposit_wait` deadline. It therefore keeps
-/// the whole PIX commitment term.
+/// the whole PIX commitment term. The control lane kept this capacity when `SsaCommit` moved off it.
 ///
 /// PIX load is the *entire* commitment set of an SSA cycle, chunked into packet-sized messages.
 /// Batching multiplies it: an Exit may ask for up to
@@ -1821,8 +1822,11 @@ pub(crate) struct SlotInstance {
     ledger_home: OnceLock<LedgerHome>,
     /// Set by the first [`park_records`](Self::park_records): what the slot parks leaves it once.
     parked: std::sync::atomic::AtomicBool,
-    /// The reason the Exit gave for closing this Session while the Entry was still setting it up.
-    refusal: OnceLock<StartErrorReason>,
+    /// The reason the Exit gave for closing this Session, during its setup or after it.
+    ///
+    /// Shared with the [`HoprSession`] built for this instance, which reads it once the Session is in the
+    /// app's hands, see [`HoprSession::refusal`].
+    refusal: Arc<OnceLock<StartErrorReason>>,
     /// Where an Entry slot's challenge goes when the slot is torn down, see [`ChallengeHome`].
     challenge_home: OnceLock<ChallengeHome>,
     /// Whether the Entry that established this instance announced `Capability::Resumable` (Exit only).
@@ -1862,7 +1866,7 @@ impl SlotInstance {
             last_refresh_ms: std::sync::atomic::AtomicU64::new(0),
             ledger_home: OnceLock::new(),
             parked: std::sync::atomic::AtomicBool::new(false),
-            refusal: OnceLock::new(),
+            refusal: Arc::new(OnceLock::new()),
             challenge_home: OnceLock::new(),
             resume_capable,
             stream_progress: OnceLock::new(),
@@ -1877,18 +1881,24 @@ impl SlotInstance {
         let _ = self.refusal.set(reason);
     }
 
-    /// The Exit's reason for closing this Session during setup, if it did.
+    /// The Exit's reason for closing this Session, during its setup or after it, if it gave one.
     fn refusal(&self) -> Option<StartErrorReason> {
         self.refusal.get().copied()
     }
 
     /// The error a setup in progress fails with: the Exit's refusal, or `Closed` if this instance was
-    /// replaced or torn down meanwhile. The refusal is checked first, as it also supersedes the instance.
+    /// replaced or torn down meanwhile. The refusal wins when both are set, as it also supersedes the instance.
+    ///
+    /// Supersession is read first. A refusal is recorded before the close that supersedes the instance, and
+    /// the `Acquire` load here pairs with the `Release` store in [`supersede`](Self::supersede), so a setup
+    /// that sees the instance superseded also sees the refusal. Read the other way round, a close landing
+    /// between the two reads would turn the Exit's reason into `Closed`.
     fn setup_failure(&self) -> Option<TransportSessionError> {
+        let superseded = self.is_superseded();
         if let Some(reason) = self.refusal() {
             return Some(TransportSessionError::Rejected(reason));
         }
-        self.is_superseded().then_some(TransportSessionError::Closed)
+        superseded.then_some(TransportSessionError::Closed)
     }
 
     /// Counts an Entry data write as activity: reads the slot (which resets its `time_to_idle`), at
@@ -2561,7 +2571,7 @@ impl SessionSlot {
 }
 
 /// Counts the SURB a return packet will take as consumed in `estimator`, and attaches the refund that
-/// gives it back.
+/// gives it back and books the SURBs discarded while resolution looks for it as evicted.
 ///
 /// The Exit counts as it hands a packet on, because its reserve and admission decisions need the count
 /// at once. The packet can still be dropped before it takes a SURB: the PIX egress gate may never admit
@@ -2579,9 +2589,12 @@ impl SessionSlot {
 /// the balancer's level, which the egress rate and the level reports follow, saturates at zero and
 /// has already absorbed a count made while it was empty (see
 /// [`SurbFlowEstimator::estimate_surbs_refunded`]).
+///
+/// The handle also books the SURBs a pop discards (first relayer no longer payable) as `evicted`, like insert
+/// evictions, so the level the Exit reports does not stay above what the store holds.
 fn count_return_packet_surb(estimator: &AtomicSurbFlowEstimator, mut data: ApplicationDataOut) -> ApplicationDataOut {
     estimator.consumed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    data.surb_refund = SurbRefund::to(estimator.refunded.clone());
+    data.surb_refund = SurbRefund::to(estimator.refunded.clone()).and_book_evictions_to(estimator.evicted.clone());
     data
 }
 
@@ -4832,8 +4845,10 @@ pub struct SessionManager<S> {
     session_notifiers: Arc<OnceLock<SessionNotifiers>>,
     /// `StartSession` only: the lane that may park on admission.
     start_session_tx: StartProtocolMsgSink,
-    /// Every other Start variant: the lane a session flood must never delay.
+    /// Every other Start variant except `SsaCommit`: the lane a session flood must never delay.
     start_control_tx: StartProtocolMsgSink,
+    /// `SsaCommit` only: ingest queues on the PIX pool, so it must not hold up the control lane.
+    start_commit_tx: StartProtocolMsgSink,
     /// Authoritative session count for admission control.
     /// Incremented atomically inside `allocate_session_slot` before the cache insertion,
     /// and decremented at every removal path (explicit close, eviction, guard rollback).
@@ -4942,6 +4957,7 @@ impl<S> Clone for SessionManager<S> {
             session_notifiers: self.session_notifiers.clone(),
             start_session_tx: self.start_session_tx.clone(),
             start_control_tx: self.start_control_tx.clone(),
+            start_commit_tx: self.start_commit_tx.clone(),
             active_sessions: self.active_sessions.clone(),
             live_cycle_bytes: self.live_cycle_bytes.clone(),
             sessions: self.sessions.clone(),
@@ -5999,6 +6015,7 @@ where
             session_notifiers: Arc::new(OnceLock::new()),
             start_session_tx: Arc::new(OnceLock::new()),
             start_control_tx: Arc::new(OnceLock::new()),
+            start_commit_tx: Arc::new(OnceLock::new()),
             active_sessions,
             live_cycle_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cfg,
@@ -6121,6 +6138,10 @@ where
         let (start_control_tx, start_control_rx) =
             crossfire::mpsc::bounded_blocking_async(start_control_channel_capacity(&self.cfg));
         let _ = self.start_control_tx.set(start_control_tx);
+
+        let (start_commit_tx, start_commit_rx) =
+            crossfire::mpsc::bounded_blocking_async(start_control_channel_capacity(&self.cfg));
+        let _ = self.start_commit_tx.set(start_commit_tx);
 
         let myself = self.clone();
         let closure_diag = hopr_utils::runtime::diagnostics::ConcurrentDiagnostics::new(
@@ -6328,9 +6349,6 @@ where
                                         HoprStartProtocol::KeepAlive(msg) => {
                                             myself.handle_keep_alive(pseudonym, msg).await
                                         }
-                                        HoprStartProtocol::SsaCommit(client_commit_msg) => {
-                                            myself.handle_ssa_commit(pseudonym, client_commit_msg).await
-                                        }
                                         HoprStartProtocol::SsaRequest(server_commit_msg) => {
                                             myself.handle_ssa_request(pseudonym, server_commit_msg).await
                                         }
@@ -6340,6 +6358,46 @@ where
                                         HoprStartProtocol::StartSession(_) => {
                                             unreachable!("StartSession is never routed to the control lane")
                                         }
+                                        // Routing puts `SsaCommit` on the commitment lane.
+                                        HoprStartProtocol::SsaCommit(_) => {
+                                            unreachable!("SsaCommit is never routed to the control lane")
+                                        }
+                                    };
+
+                                    report_start_result(result);
+                                }
+                            })
+                            .instrument(tracing::debug_span!(parent: &span, "session.start_protocol"))
+                    }
+                )
+                .with_current_subscriber()
+        );
+
+        let myself = self.clone();
+        let commit_diag = hopr_utils::runtime::diagnostics::ConcurrentDiagnostics::new(
+            "session_start_commit_for_each_concurrent",
+            module_path!(),
+            file!(),
+            line!(),
+        );
+        let ah_start_commit = hopr_utils::spawn_as_abortable_named!(
+            "session_start_commit_processor",
+            start_commit_rx
+                .into_stream()
+                .for_each_concurrent(
+                    Some(self.cfg.maximum_sessions + 10),
+                    move |(pseudonym, protocol_msg, _packet_info, _stored, span)| {
+                        let myself = myself.clone();
+                        let commit_diag = commit_diag.clone();
+                        commit_diag
+                            .wrap(|| {
+                                let myself = myself.clone();
+                                async move {
+                                    let result = match protocol_msg {
+                                        HoprStartProtocol::SsaCommit(client_commit_msg) => {
+                                            myself.handle_ssa_commit(pseudonym, client_commit_msg).await
+                                        }
+                                        _ => unreachable!("only SsaCommit is routed to the commitment lane"),
                                     };
 
                                     report_start_result(result);
@@ -6356,6 +6414,7 @@ where
             ah_session_expiration,
             ah_start_session,
             ah_start_control,
+            ah_start_commit,
         ])
     }
 
@@ -7229,7 +7288,7 @@ where
                         cfg.flow_control,
                         None,
                     )?
-                    .with_slot_instance(instance.id());
+                    .with_slot_instance(instance.id(), instance.refusal.clone());
 
                     #[cfg(feature = "telemetry")]
                     initialize_session_telemetry(
@@ -7356,7 +7415,7 @@ where
                         ),
                         Some(notifier),
                     )?
-                    .with_slot_instance(instance.id());
+                    .with_slot_instance(instance.id(), instance.refusal.clone());
 
                     #[cfg(feature = "telemetry")]
                     initialize_session_telemetry(session_id, &self.cfg, cfg.capabilities, None, None, instance.id());
@@ -7608,10 +7667,28 @@ where
     }
 
     /// Asks the deposit pool for the data to attach to a batch of SSAs, and collects its answers.
+    ///
+    /// A shortfall is told apart by its cause, because the causes call for different answers to the Entry.
+    /// A request queue that is full or an answer that misses the deadline is the pool being too slow, a
+    /// [`DepositPoolTooSlow`](SessionManagerError::DepositPoolTooSlow) that a retry may well get past. No
+    /// listener, a reply channel the pool closed before it had answered everything, and answers for other
+    /// SSAs are [`MissingDepositData`](SessionManagerError::MissingDepositData): faults of this node that a
+    /// retry will meet again.
     async fn request_deposit_data(
         pix_toolbox: &PixToolbox,
         session_id: SessionId,
         ssa_indices: &[SsaIndex],
+    ) -> errors::Result<HoprPixDepositData> {
+        Self::request_deposit_data_within(pix_toolbox, session_id, ssa_indices, DEPOSIT_DATA_REQUEST_TIMEOUT).await
+    }
+
+    /// [`request_deposit_data`](Self::request_deposit_data) with the deadline as a parameter, so that tests
+    /// need not wait out the real one.
+    async fn request_deposit_data_within(
+        pix_toolbox: &PixToolbox,
+        session_id: SessionId,
+        ssa_indices: &[SsaIndex],
+        deadline: Duration,
     ) -> errors::Result<HoprPixDepositData> {
         let deposit_ids = ssa_indices
             .iter()
@@ -7620,53 +7697,72 @@ where
 
         let (deposit_data_created, deposit_data_rx) = futures::channel::mpsc::channel(ssa_indices.len().max(1));
 
-        if pix_toolbox
+        if let Err(error) = pix_toolbox
             .pix_events
             .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest {
                 deposit_ids,
                 deposit_data_created,
             }))
-            .is_err()
         {
-            return Err(SessionManagerError::MissingDepositData(format!(
-                "session {session_id} has no listener for the deposit data request"
-            ))
+            return Err(if matches!(error, crossfire::TrySendError::Full(_)) {
+                SessionManagerError::DepositPoolTooSlow(format!(
+                    "session {session_id} found the deposit data request queue full"
+                ))
+            } else {
+                SessionManagerError::MissingDepositData(format!(
+                    "session {session_id} has no listener for the deposit data request"
+                ))
+            }
             .into());
         }
 
-        let mut outstanding = ssa_indices
+        let asked = ssa_indices
             .iter()
             .map(|&ssa_index| PixAddressId::new(&session_id, ssa_index))
             .collect::<std::collections::HashSet<_>>();
+        let mut outstanding = asked.clone();
         let requested = outstanding.len();
 
         let mut deposit_data = HoprPixDepositData::with_capacity(requested);
-        {
+        let mut foreign = 0usize;
+        let timed_out = {
             let replies = deposit_data_rx
                 .take(2 * requested)
-                .take_until(futures_time::task::sleep(futures_time::time::Duration::from(
-                    DEPOSIT_DATA_REQUEST_TIMEOUT,
-                )));
+                .take_until(futures_time::task::sleep(futures_time::time::Duration::from(deadline)));
             futures::pin_mut!(replies);
             while let Some(entry) = replies.next().await {
+                if !asked.contains(&entry.id) {
+                    foreign += 1;
+                }
                 outstanding.remove(&entry.id);
                 deposit_data.push(entry);
                 if outstanding.is_empty() {
                     break;
                 }
             }
-        }
+            // Set only when the deadline resolved; `is_stopped` is also true once the stream itself ended.
+            replies.take_result().is_some()
+        };
 
         // Counted here rather than left to `deposit_data_for_batch`, which sees the same shortfall
-        // but cannot tell a pool that went quiet from one that answered about the wrong SSAs. Both
-        // are fatal; only one of them is fixed by making the pool faster.
+        // but cannot tell a pool that went quiet from one that answered about the wrong SSAs. Only
+        // the first is fixed by making the pool faster.
         if !outstanding.is_empty() {
-            return Err(SessionManagerError::MissingDepositData(format!(
-                "session {session_id} got {} of {requested} requested deposit data entries within \
-                 {DEPOSIT_DATA_REQUEST_TIMEOUT:?} ({} replies read in total)",
+            let detail = format!(
+                "session {session_id} got {} of {requested} requested deposit data entries ({} replies read in total, \
+                 {foreign} for other SSAs)",
                 requested - outstanding.len(),
                 deposit_data.len(),
-            ))
+            );
+            return Err(if foreign > 0 {
+                SessionManagerError::MissingDepositData(format!("{detail}: the pool answered for other SSAs"))
+            } else if timed_out {
+                SessionManagerError::DepositPoolTooSlow(format!("{detail}: not within {deadline:?}"))
+            } else {
+                SessionManagerError::MissingDepositData(format!(
+                    "{detail}: the pool stopped answering before it had answered them all"
+                ))
+            }
             .into());
         }
 
@@ -7788,11 +7884,12 @@ where
                                 // transient or already self-correcting, and the supervisor is the
                                 // right judge of them; this one is neither. The data only ever
                                 // travels in the `SsaRequest` that carries the commitments, so it
-                                // cannot be supplied later, and the pool will not answer a retry it
-                                // did not answer the first time.
+                                // cannot be supplied later, and this Session cannot go on without it.
                                 //
-                                // A pool that answered after the registrations lapsed is just as local: the
-                                // Entry is told the Exit is busy, and nothing blames the supervisor.
+                                // A pool that missed the deadline, had a full request queue, or
+                                // answered after the registrations lapsed is too slow for now. That is
+                                // local and transient: the Entry is told the Exit is busy and may
+                                // retry, and nothing blames the supervisor.
                                 if matches!(
                                     error,
                                     TransportSessionError::Manager(SessionManagerError::DepositPoolTooSlow(_))
@@ -7813,10 +7910,14 @@ where
                                     return;
                                 }
 
+                                // No listener, a pool that failed to generate some entries, or answers
+                                // for other SSAs are faults of this Exit that a retry would meet again,
+                                // so the Entry is told with a permanent reason and does not retry.
+                                //
                                 // Named rather than folded into the supervisor's `PixFailure`,
                                 // because it points at this node's own pool while every reason the
-                                // supervisor has points at the peer — and the Entry is told with a
-                                // reason it can act on rather than the generic one.
+                                // supervisor has points at the peer. Locally the closure keeps its own
+                                // reason, so the metrics tell it from a pool that was too slow.
                                 if matches!(
                                     error,
                                     TransportSessionError::Manager(SessionManagerError::MissingDepositData(_))
@@ -8652,7 +8753,10 @@ where
         // lapsed while the pool answered is not sent for: the Entry would answer a request the Exit can
         // no longer match, after it has been told to deposit.
         if !refresh_registrations(&pix_toolbox_local.share_processor, ssa_ids) {
-            return Err(SessionManagerError::DepositPoolTooSlow(format!("session {session_id}")).into());
+            return Err(SessionManagerError::DepositPoolTooSlow(format!(
+                "session {session_id} had its commitment registrations lapse while the pool answered"
+            ))
+            .into());
         }
 
         // Only a request that is going out has its deposit data kept for the `DepositNeeded` to come.
@@ -9521,9 +9625,13 @@ where
             // and what the packet did to the SURB store. `StartSession` parks on admission, so it
             // gets its own lane; a flood of it must not delay a live Session's control traffic.
             trace!("dispatching Start protocol message");
+            // `SsaCommit` waits on the PIX pool, so it gets a lane too: it must not delay the others.
             let is_session_lane = matches!(msg, HoprStartProtocol::StartSession(_));
+            let is_commit_lane = matches!(msg, HoprStartProtocol::SsaCommit(_));
             let lane = if is_session_lane {
                 self.start_session_tx.get()
+            } else if is_commit_lane {
+                self.start_commit_tx.get()
             } else {
                 self.start_control_tx.get()
             };
@@ -9542,7 +9650,13 @@ where
                         };
                         let prev = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if is_full_queue_warn_due(prev) {
-                            let lane = if is_session_lane { "session" } else { "control" };
+                            let lane = if is_session_lane {
+                                "session"
+                            } else if is_commit_lane {
+                                "commit"
+                            } else {
+                                "control"
+                            };
                             warn!(
                                 %pseudonym,
                                 lane,
@@ -9670,11 +9784,15 @@ where
     pub fn benchmark_start_queue(&self, capacity: usize) -> errors::Result<impl FnMut() -> usize + use<S>> {
         let (session_tx, session_rx) = crossfire::mpsc::bounded_blocking_async(capacity);
         let (control_tx, control_rx) = crossfire::mpsc::bounded_blocking_async(capacity);
+        let (commit_tx, commit_rx) = crossfire::mpsc::bounded_blocking_async(capacity);
         self.start_session_tx
             .set(session_tx)
             .map_err(|_| SessionManagerError::AlreadyStarted)?;
         self.start_control_tx
             .set(control_tx)
+            .map_err(|_| SessionManagerError::AlreadyStarted)?;
+        self.start_commit_tx
+            .set(commit_tx)
             .map_err(|_| SessionManagerError::AlreadyStarted)?;
         Ok(move || {
             let mut drained = 0;
@@ -9682,6 +9800,9 @@ where
                 drained += 1;
             }
             while control_rx.try_recv().is_ok() {
+                drained += 1;
+            }
+            while commit_rx.try_recv().is_ok() {
                 drained += 1;
             }
             drained
@@ -10261,7 +10382,7 @@ where
             let _ = instance.stream_progress.set(progress);
         }
 
-        Ok(session.with_slot_instance(instance.id()))
+        Ok(session.with_slot_instance(instance.id(), instance.refusal.clone()))
     }
 
     /// Hands a paid Exit PIX Session, which a client has come back for, to its new data plane: the
@@ -11306,8 +11427,20 @@ where
                 );
                 // Best-effort close; the session may have already been removed. An error about a Session that is
                 // not resumable (a non-PIX Session, or one whose Exit predates resumption) names it by Session ID,
-                // so a stale one can still close a successor: the wire format cannot name the instance.
-                self.close_session(&session_id);
+                // so a stale one can still close a successor: the wire format cannot name the instance. For an
+                // outgoing Session the reason is recorded on the instance that is closed, so the app can read it.
+                // A stale error about an earlier Session under this pseudonym can thus be recorded here.
+                let outgoing = self
+                    .sessions
+                    .get(&session_id)
+                    .filter(|slot| matches!(slot.routing_opts, DestinationRouting::Forward { .. }))
+                    .map(|slot| slot.instance.clone());
+                if let Some(instance) = outgoing {
+                    instance.refuse(reason);
+                    self.close_session_scoped(&session_id, ClosureReason::Eviction, CloseScope::Instance(&instance));
+                } else {
+                    self.close_session(&session_id);
+                }
             }
         }
 
@@ -13458,6 +13591,39 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         admission.retired(pseudonym)
+    }
+
+    /// SURBs the store discards while resolution looks for a return packet's SURB are booked through its handle as
+    /// evicted in the estimator that counted it; a packet that then starves still gives its own SURB back.
+    #[test]
+    fn a_counted_return_packet_should_book_the_surbs_discarded_for_it_as_evicted() -> anyhow::Result<()> {
+        use crate::balancer::SurbFlowEstimator;
+
+        let estimator = AtomicSurbFlowEstimator::default();
+        estimator.produced.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
+        let data = count_return_packet_surb(&estimator, small_outgoing_packet()?);
+        assert!(
+            data.surb_refund.books_evictions(),
+            "a counted packet carries the way to book"
+        );
+        assert_eq!(9, estimator.saturating_diff());
+
+        // Resolution discarded three SURBs on its way to the one it took.
+        data.surb_refund.book_evicted(3);
+        assert_eq!(3, estimator.evicted.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(6, estimator.saturating_diff(), "the level drops by what the store lost");
+
+        // The next packet finds nothing, discards two more, and times out.
+        let starved = count_return_packet_surb(&estimator, small_outgoing_packet()?);
+        starved.surb_refund.book_evicted(2);
+        starved.surb_refund.give_back();
+        assert_eq!(5, estimator.evicted.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            4,
+            estimator.saturating_diff(),
+            "10 produced, 2 consumed less the 1 the starved packet gave back, 5 discarded"
+        );
+        Ok(())
     }
 
     /// A return packet the Exit counted as consumed, and routing resolution then dropped for want of a
@@ -26370,8 +26536,9 @@ mod tests {
     /// needs it and does not get it cannot ask for it later — it would simply never deposit, and the
     /// Session would die on the Exit's own commitment deadline, blamed on the peer. Failing here
     /// costs one Session that was not going to work, and points at the local pool instead: the Entry
-    /// is told with `UnacceptablePixParams` rather than the supervisor's generic `Unknown`, and this
-    /// node records [`ClosureReason::MissingDepositData`] rather than `PixFailure`.
+    /// is told `UnacceptablePixParams`, a permanent reason, rather than the supervisor's generic
+    /// `Unknown`, and this node records [`ClosureReason::MissingDepositData`] rather than `PixFailure`. A pool
+    /// that is merely slow is told `Busy` instead, see the `request_deposit_data` tests below.
     ///
     /// The event stream is dropped rather than left unanswered, which reaches the same failure
     /// through the listener check instead of [`DEPOSIT_DATA_REQUEST_TIMEOUT`] — the same error, the
@@ -26461,7 +26628,7 @@ mod tests {
         assert!(
             sent.iter()
                 .any(|m| m == &format!("error:{}", StartErrorReason::UnacceptablePixParams)),
-            "the Entry must be told with a reason that names the failure, got {sent:?}"
+            "the Entry must be told with a permanent reason, got {sent:?}"
         );
 
         bob_sender.close_channel();
@@ -30673,6 +30840,150 @@ mod tests {
         Ok(())
     }
 
+    /// Commitment ingest must not hold up the control messages of other Sessions (hoprnet#8773).
+    ///
+    /// `SsaCommit` waits on the PIX pool, so a burst of them used up the control lane's width, and a
+    /// `KeepAlive` of another Session queued behind it. The PIX pool is held busy here, which is what
+    /// a long burst does on a one-thread pool, and more `SsaCommit`s than the control lane is wide are
+    /// dispatched. The `KeepAlive` must be handled while every one of them is still waiting.
+    #[test_log::test(tokio::test)]
+    async fn a_keep_alive_is_not_held_up_by_commitment_ingest() -> anyhow::Result<()> {
+        use std::{
+            collections::HashMap,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+
+        use hopr_crypto_packet::prelude::HoprPixGroupElement;
+        use hopr_protocol_pix::{PixGroup, PolynomialIndex, SsaGeneratorConfig, SsaReconstructorConfig};
+        use hopr_protocol_start::StartInitiation;
+
+        // The control lane is `maximum_sessions + 10` wide.
+        const MAXIMUM_SESSIONS: usize = 2;
+        const COMMITS: usize = 3 * (MAXIMUM_SESSIONS + 10);
+
+        let pix_toolbox = pix_toolbox_with_pool(
+            SsaShareGenerator::new(SsaGeneratorConfig {
+                polynomials_per_ssa: 2,
+                threshold: 2,
+                surplus_shares: 1,
+            })
+            .into(),
+            SsaReconstructor::new(SsaReconstructorConfig::default()).into(),
+        );
+        let mgr: TestManager = SessionManager::new(SessionManagerConfig {
+            maximum_sessions: MAXIMUM_SESSIONS,
+            pix_config: IncomingSessionPixConfig {
+                quota_range: 0..=1024 * 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut transport = MockMsgSender::new();
+        transport
+            .expect_send_message()
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+        let (sender, sender_handle) = mock_packet_planning(transport);
+        let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
+        let _notifications = tokio::spawn(async move {
+            pin_mut!(new_session_rx);
+            while new_session_rx.next().await.is_some() {}
+        });
+        mgr.start(sender.clone(), new_session_tx, Some(pix_toolbox.clone()), None)?;
+
+        let entry = HoprPseudonym::random();
+        mgr.handle_incoming_session_initiation(
+            entry,
+            StartInitiation {
+                challenge: MIN_CHALLENGE,
+                target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                capabilities: HoprSessionCapabilities(Capability::UsePIX.into()),
+                additional_data: small_pix_additional_data(),
+            },
+        )
+        .await?;
+
+        // Another Session, whose keep-alive leaves a mark once it has been handled.
+        let other = HoprPseudonym::random();
+        let _other_rx = mgr.pre_populate_session_with_receiver(
+            other,
+            DestinationRouting::Forward {
+                destination: Box::new(Address::from(&ChainKeypair::random()).into()),
+                pseudonym: Some(other),
+                forward_options: RoutingOptions::Hops(1.try_into()?),
+                return_options: None,
+            },
+        );
+
+        // Hold the PIX pool: the jobs queue ahead of every commitment ingest, in order.
+        let release = Arc::new(AtomicBool::new(false));
+        // The pool is process-wide: release the holders on every exit, so a failure here cannot
+        // hang the other tests that need it.
+        struct ReleaseOnExit(Arc<AtomicBool>);
+        impl Drop for ReleaseOnExit {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _release_on_exit = ReleaseOnExit(release.clone());
+        let holders: Vec<_> = (0..256)
+            .map(|_| {
+                let release = release.clone();
+                tokio::spawn(crate::pix_pool::spawn_pix_blocking(
+                    crate::pix_pool::PixPoolOperation::CommitmentIngest,
+                    move || {
+                        while !release.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    },
+                ))
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let identity = HoprPixGroupElement::try_from(PixGroup::<HoprPixSpec>::default().to_bytes().as_ref())?;
+        let coefficient_commitments: HashMap<PolynomialIndex, _> = (0..2).map(|poly| (poly, identity)).collect();
+        for _ in 0..COMMITS {
+            let dispatched = mgr.dispatch_message(
+                entry,
+                start_packet(HoprStartProtocol::SsaCommit(SsaClientCommitmentMessage {
+                    session_id: entry,
+                    ssa_index: SsaIndex::MIN,
+                    coefficient_index: 1,
+                    commitment_proof: None,
+                    coefficient_commitments: coefficient_commitments.clone(),
+                }))?,
+            )?;
+            assert!(matches!(dispatched, DispatchResult::Processed));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        mgr.dispatch_message(other, keep_alive_packet_signalling(other, PacketSignals::default())?)?;
+        let handled = tokio::time::timeout(Duration::from_secs(2), async {
+            while mgr
+                .sessions
+                .get(&other)
+                .is_none_or(|slot| slot.surb_mgmt.keep_alives_consumed() == 0)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        release.store(true, Ordering::Relaxed);
+        for holder in holders {
+            holder.await??;
+        }
+        handled.context("the keep-alive of another Session waited behind commitment ingest")?;
+
+        sender.close_channel();
+        sender_handle.await??;
+        Ok(())
+    }
+
     /// A PIX Session whose Entry never answers the `SsaRequest` has the request re-sent once, byte for
     /// byte, and is then closed once the commitment deadline expires.
     ///
@@ -31609,6 +31920,18 @@ mod tests {
         batch: &[SsaIndex],
         script: impl FnOnce(Vec<PixAddressId>) -> Vec<PixDepositData> + Send + 'static,
     ) -> errors::Result<HoprPixDepositData> {
+        request_deposit_data_pool(session_id, batch, DEPOSIT_DATA_REQUEST_TIMEOUT, false, script).await
+    }
+
+    /// [`request_deposit_data_answered_with`] with the deadline, and with the choice of whether the pool
+    /// closes its reply channel once the script has run out instead of holding it open.
+    async fn request_deposit_data_pool(
+        session_id: SessionId,
+        batch: &[SsaIndex],
+        deadline: Duration,
+        close_when_done: bool,
+        script: impl FnOnce(Vec<PixAddressId>) -> Vec<PixDepositData> + Send + 'static,
+    ) -> errors::Result<HoprPixDepositData> {
         let (pix_toolbox, pix_events) = PixToolbox::new(
             SsaShareGenerator::new(SsaGeneratorConfig {
                 polynomials_per_ssa: 2,
@@ -31628,15 +31951,19 @@ mod tests {
                         return;
                     }
                 }
+                if close_when_done {
+                    return;
+                }
                 // Held open, not dropped — see above. The task is torn down with the test's runtime.
                 std::future::pending::<()>().await;
             }
         });
 
-        SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::request_deposit_data(
+        SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::request_deposit_data_within(
             &pix_toolbox,
             session_id,
             batch,
+            deadline,
         )
         .await
     }
@@ -31817,6 +32144,149 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    /// A pool that stays silent past the deadline is too slow, which the Entry may retry.
+    #[test_log::test(tokio::test)]
+    async fn a_silent_pool_past_the_deadline_is_too_slow() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
+
+        // The pool answers one SSA and holds the channel open, so only the deadline can end the read.
+        let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(100), false, |ids| {
+            vec![PixDepositData {
+                id: ids[0],
+                data: b"mine".as_slice().into(),
+            }]
+        })
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::DepositPoolTooSlow(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    /// A pool that closes its reply channel with entries missing cannot supply them: a retry meets the same.
+    #[test_log::test(tokio::test)]
+    async fn a_pool_closing_its_replies_early_is_missing_data() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
+
+        let result = timeout(
+            Duration::from_secs(1),
+            request_deposit_data_pool(session_id, &batch, DEPOSIT_DATA_REQUEST_TIMEOUT, true, |ids| {
+                vec![PixDepositData {
+                    id: ids[0],
+                    data: b"mine".as_slice().into(),
+                }]
+            }),
+        )
+        .await
+        .context("a closed channel must end the read before the deadline")?;
+
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::MissingDepositData(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    /// Answers for other SSAs are a fault, even when the deadline also passed.
+    #[test_log::test(tokio::test)]
+    async fn a_pool_answering_for_other_ssas_is_missing_data_even_past_the_deadline() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let other_session: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
+
+        let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(100), false, move |_| {
+            vec![PixDepositData {
+                id: PixAddressId::new(&other_session, SsaIndex::MIN),
+                data: b"someone else's".as_slice().into(),
+            }]
+        })
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::MissingDepositData(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    /// A full request queue is the pool being too slow; a closed one means nothing listens.
+    #[test_log::test(tokio::test)]
+    async fn a_full_request_queue_is_too_slow_and_a_closed_one_is_missing_data() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN];
+        let new_toolbox = || {
+            PixToolbox::new(
+                SsaShareGenerator::new(SsaGeneratorConfig {
+                    polynomials_per_ssa: 2,
+                    threshold: 2,
+                    surplus_shares: 1,
+                })
+                .into(),
+                Arc::new(SsaReconstructor::new(SsaReconstructorConfig::default())),
+            )
+        };
+        type Mgr = SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>;
+
+        // Nobody reads the events, so filling the queue leaves the next request nowhere to go.
+        let (full, _events) = new_toolbox();
+        loop {
+            let (deposit_data_created, _rx) = futures::channel::mpsc::channel(1);
+            if full
+                .pix_events
+                .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest {
+                    deposit_ids: Vec::new(),
+                    deposit_data_created,
+                }))
+                .is_err()
+            {
+                break;
+            }
+        }
+        let result = Mgr::request_deposit_data(&full, session_id, &batch).await;
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::DepositPoolTooSlow(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
+
+        let (closed, events) = new_toolbox();
+        drop(events);
+        let result = Mgr::request_deposit_data(&closed, session_id, &batch).await;
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::MissingDepositData(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
         Ok(())
     }
 
@@ -32046,7 +32516,7 @@ mod tests {
 
         let estimator = AtomicSurbFlowEstimator::default();
         estimator.produced.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
-        let refund = SurbRefund::to(estimator.refunded.clone());
+        let refund = SurbRefund::to(estimator.refunded.clone()).and_book_evictions_to(estimator.evicted.clone());
 
         let (_, data) = offer_counted_packet(&ServiceGate::new(10, 10), &estimator)?
             .await
@@ -35330,6 +35800,42 @@ mod tests {
         Ok(())
     }
 
+    /// An error naming the Session by its ID, as an Exit does for a Session that is not resumable, fails a setup
+    /// still in progress with the Exit's reason, like one naming the challenge does.
+    #[test_log::test(tokio::test)]
+    async fn an_exit_error_naming_the_session_id_during_setup_fails_new_session_with_the_exits_reason()
+    -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+
+        let injector = async {
+            let instance = slot_instance_in_setup(&rig.mgr, &pseudonym).await?;
+            rig.mgr
+                .handle_session_error(
+                    pseudonym,
+                    StartErrorType {
+                        identifier: ErrorIdentifier::SessionId(pseudonym),
+                        reason: StartErrorReason::UnacceptablePixParams,
+                    },
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(instance)
+        };
+        let (connected, injected) = tokio::join!(rig.connect(balanced_entry_cfg(pseudonym)), injector);
+        let instance = injected?;
+        let err = connected.expect_err("the Exit closed the Session during its setup");
+        assert!(
+            matches!(
+                err.downcast_ref::<TransportSessionError>(),
+                Some(TransportSessionError::Rejected(StartErrorReason::UnacceptablePixParams))
+            ),
+            "got {err:?}"
+        );
+        assert!(instance.is_superseded());
+        assert!(rig.mgr.sessions.get(&pseudonym).is_none(), "no slot is left");
+        Ok(())
+    }
+
     /// A reconnect under the same pseudonym that replaces a Session still waiting for its SURBs fails that
     /// setup with `Closed`, and leaves the replacement in place, instead of returning a dead Session.
     #[test_log::test(tokio::test)]
@@ -35426,6 +35932,103 @@ mod tests {
         );
         injected?;
         let _second = connected.context("the setup timed out")??;
+        Ok(())
+    }
+
+    /// The Exit's reason for closing an established Session stays readable from the app's handle: the read
+    /// ends with 0 bytes, and [`HoprSession::refusal`] says why.
+    #[test_log::test(tokio::test)]
+    async fn an_exit_error_after_establishment_is_readable_from_the_session() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+        let challenge = rig.mgr.sessions.get(&pseudonym).context("slot")?.instance.challenge;
+        assert_eq!(None, session.refusal());
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::Challenge(challenge),
+                    reason: StartErrorReason::Busy,
+                },
+            )
+            .await?;
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(Some(StartErrorReason::Busy), session.refusal());
+        Ok(())
+    }
+
+    /// An Exit error that names the Session by its ID, as it does for a Session that is not resumable, is
+    /// readable from the app's handle too; one naming another Session changes nothing.
+    #[test_log::test(tokio::test)]
+    async fn an_exit_error_naming_the_session_id_is_readable_from_the_session() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::SessionId(HoprPseudonym::random()),
+                    reason: StartErrorReason::Busy,
+                },
+            )
+            .await?;
+        assert!(
+            rig.mgr.sessions.get(&pseudonym).is_some(),
+            "another Session's error is dropped"
+        );
+        assert_eq!(None, session.refusal());
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::SessionId(pseudonym),
+                    reason: StartErrorReason::Busy,
+                },
+            )
+            .await?;
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(Some(StartErrorReason::Busy), session.refusal());
+        Ok(())
+    }
+
+    /// A Session that is closed without an error from the Exit has no refusal to read.
+    #[test_log::test(tokio::test)]
+    async fn a_session_closed_without_an_exit_error_has_no_refusal() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+        assert!(rig.mgr.close_session(&pseudonym));
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(None, session.refusal());
         Ok(())
     }
 

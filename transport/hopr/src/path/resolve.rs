@@ -79,6 +79,13 @@ pub(crate) fn surb_resolution_wait(configured: Option<std::time::Duration>) -> s
 /// A packet whose routing cannot be resolved is dropped and counted. A packet whose *return* routing
 /// finds no SURB is retried for up to `surb_wait` before being dropped the same way; see
 /// [`DEFAULT_SURB_RESOLUTION_WAIT`] for why that bound has to exist.
+/// A pong is the exception: its SURB came with its ping, so it gets one attempt.
+///
+/// When the packet's sender books evictions, `take_discarded` is asked after every attempt on a return route how many
+/// SURBs the store discarded for the pseudonym since it was last asked (in production
+/// [`SurbStore::take_discarded_surbs`](hopr_protocol_hopr::SurbStore::take_discarded_surbs)); they are booked on the
+/// packet's [`SurbRefund`]. Asking after every attempt, not only a success, lets a packet that times out book them; the
+/// zero a later ask returns keeps each from being booked twice.
 ///
 /// Ordering is deliberate: out-of-order delivery to the entry's reassembler makes the sequencer
 /// discard frames that arrive after `frame_timeout`. Forward routes are resolved concurrently in a
@@ -86,9 +93,10 @@ pub(crate) fn surb_resolution_wait(configured: Option<std::time::Duration>) -> s
 /// wait for a SURB, and `buffered` withholds completed futures behind an unfinished one, so return
 /// routes are resolved after that stage, one at a time per pseudonym (see [`resolve_per_pseudonym`]):
 /// a packet that waits is overtaken by packets of other pseudonyms, never by one of its own.
-pub(crate) fn resolve_routing_stage_with_context<St, F, Fut>(
+pub(crate) fn resolve_routing_stage_with_context<St, F, Fut, D>(
     input: St,
     resolve: F,
+    take_discarded: D,
     distress_threshold: usize,
     concurrency: usize,
     surb_wait: std::time::Duration,
@@ -97,6 +105,7 @@ where
     St: Stream<Item = crate::trace_context::WithContext<(DestinationRouting, ApplicationDataOut)>>,
     F: Fn(usize, usize, DestinationRouting) -> Fut + Clone,
     Fut: Future<Output = PathResult<(ResolvedTransportRouting<HoprSurb>, Option<usize>, Option<u8>)>>,
+    D: Fn(&HoprPseudonym) -> u64 + Clone,
 {
     let staged = input
         .map(move |message| {
@@ -109,6 +118,7 @@ where
             let span = if request_span.is_disabled() { span } else { request_span };
             let output_span = span.clone();
             let resolve = resolve.clone();
+            let take_discarded = take_discarded.clone();
             // Only a return route can wait for a SURB, and that wait must not run in the ordered stage.
             let returns_to = match &unresolved {
                 DestinationRouting::Return(matcher) => Some((matcher.pseudonym(), data.surb_refund.clone())),
@@ -127,13 +137,22 @@ where
                     hopr_transport_session::counters::ROUTING_RESOLUTION_ATTEMPTS
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     trace!(?unresolved, "resolving routing for packet");
-                    match resolve(
+                    let pong = matches!(unresolved, DestinationRouting::Return(_))
+                        && data.data.application_tag == hopr_protocol_app::prelude::ReservedTag::Ping.into();
+                    let attempt = resolve(
                         data.data.total_len(),
                         data.estimate_surbs_with_msg(),
                         unresolved.clone(),
                     )
-                    .await
+                    .await;
+                    // Book what the attempt discarded now, before the packet is resolved or dropped; a packet whose
+                    // sender has no use for them leaves them for one that has.
+                    if let DestinationRouting::Return(matcher) = &unresolved
+                        && data.surb_refund.books_evictions()
                     {
+                        data.surb_refund.book_evicted(take_discarded(&matcher.pseudonym()));
+                    }
+                    match attempt {
                         Ok((resolved, rem_surbs, generation)) => {
                             // Set the SURB distress/out-of-SURBs flag if applicable.
                             // These flags are translated into HOPR protocol packet signals and are
@@ -166,18 +185,30 @@ where
                             trace!(?resolved, "resolved routing for packet");
                             return Some(crate::trace_context::WithContext::new((resolved, data), output_span));
                         }
-                        Err(error) if error.is_surb() && std::time::Instant::now() >= deadline => {
+                        // A pong is not retried: the only SURB it can use came in the same packet as its
+                        // ping and is stored before the probe sees the ping, so if it is missing now, no
+                        // other is coming.
+                        Err(error) if error.is_surb() && (pong || std::time::Instant::now() >= deadline) => {
                             hopr_transport_session::counters::ROUTING_RESOLUTION_SURB_TIMEOUTS
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            // Warn rather than trace: this is the only externally visible sign that
-                            // a counterparty has stopped replenishing, and the outage it replaces
-                            // was invisible precisely because nothing on this path said anything.
-                            warn!(
-                                ?unresolved,
-                                ?surb_wait,
-                                %error,
-                                "dropping an outgoing packet: no SURB for its return path within the wait"
-                            );
+                            if pong {
+                                // Not a warning: whether a ping brings a SURB is up to whoever sent it.
+                                tracing::debug!(
+                                    ?unresolved,
+                                    %error,
+                                    "dropping a pong: its ping left no SURB to answer on"
+                                );
+                            } else {
+                                // Warn rather than trace: this is the only externally visible sign that
+                                // a counterparty has stopped replenishing, and the outage it replaces
+                                // was invisible precisely because nothing on this path said anything.
+                                warn!(
+                                    ?unresolved,
+                                    ?surb_wait,
+                                    %error,
+                                    "dropping an outgoing packet: no SURB for its return path within the wait"
+                                );
+                            }
                             // Its sender may have counted the SURB as consumed already, and the packet
                             // leaves without one.
                             data.surb_refund.give_back();
@@ -327,6 +358,7 @@ where
     resolve_routing_stage_with_context(
         input.map(Into::into),
         resolve,
+        |_| 0,
         distress_threshold,
         concurrency,
         surb_wait,
@@ -400,6 +432,7 @@ mod tests {
                     tracing::debug!("session route resolved");
                     Ok((resolved(), None, None))
                 },
+                |_| 0,
                 TEST_DISTRESS_THRESHOLD,
                 2,
                 TEST_SURB_WAIT,
@@ -739,6 +772,192 @@ mod tests {
             "a zero wait must resolve once and give up, not retry"
         );
 
+        Ok(())
+    }
+
+    /// A pong gets one attempt at its SURB. The only SURB it can use came in with its ping, so a
+    /// pong that finds none is dropped at once, instead of being retried for the whole wait.
+    #[test_log::test(tokio::test)]
+    async fn a_pong_should_get_one_attempt_at_its_surb() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let wait = std::time::Duration::from_secs(2);
+        let refunds = Arc::new(AtomicU64::new(0));
+        let pong = |refund: bool| -> anyhow::Result<ApplicationDataOut> {
+            let nonce = match hopr_transport_probe::types::NeighborProbe::random_nonce() {
+                hopr_transport_probe::types::NeighborProbe::Ping(nonce) => nonce,
+                other => anyhow::bail!("expected a ping nonce, got {other}"),
+            };
+            let data: ApplicationData =
+                hopr_transport_probe::content::Message::Probe(hopr_transport_probe::types::NeighborProbe::Pong(nonce))
+                    .try_into()
+                    .context("a pong must convert to application data")?;
+            let mut out = ApplicationDataOut::with_no_packet_info(data);
+            if refund {
+                out.surb_refund = SurbRefund::to(refunds.clone());
+            }
+            Ok(out)
+        };
+        let (starved, served_pong, served_packet) = (
+            HoprPseudonym::random(),
+            HoprPseudonym::random(),
+            HoprPseudonym::random(),
+        );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let dropped_before = hopr_transport_session::counters::routing_resolution_surb_timeout_count();
+
+        let starved_pong = pong(true)?;
+        assert_eq!(
+            starved_pong.data.application_tag,
+            hopr_protocol_app::prelude::ReservedTag::Ping.into(),
+            "the stage recognises a pong by the reserved ping tag, and the probe's pong no longer carries it"
+        );
+
+        let input = futures::stream::iter(vec![
+            (return_routing(starved), starved_pong),
+            (return_routing(served_pong), pong(false)?),
+            (return_routing(served_packet), packet(7)),
+        ]);
+
+        let started = std::time::Instant::now();
+        let emitted = {
+            let attempts = attempts.clone();
+            resolve_routing_stage(
+                input,
+                move |_size_hint, _max_surbs, routing: DestinationRouting| {
+                    let attempts = attempts.clone();
+                    async move {
+                        match &routing {
+                            DestinationRouting::Return(matcher) if matcher.pseudonym() == starved => {
+                                attempts.fetch_add(1, Ordering::Relaxed);
+                                Err(no_surb(&routing))
+                            }
+                            _ => Ok((resolved(), Some(5), None)),
+                        }
+                    }
+                },
+                TEST_DISTRESS_THRESHOLD,
+                TEST_CONCURRENCY,
+                wait,
+            )
+            .collect::<Vec<_>>()
+            .timeout(futures_time::time::Duration::from(TEST_TIMEOUT))
+            .await
+            .map_err(|_| anyhow::anyhow!("the stage stalled instead of dropping the starved pong"))?
+        };
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < wait / 4,
+            "the stage took {elapsed:?} to finish, so the starved pong was retried instead of dropped"
+        );
+        assert_eq!(
+            emitted.len(),
+            2,
+            "exactly the two packets that found their SURB must be emitted, and not the starved pong"
+        );
+        assert_eq!(
+            emitted[0].1.data.application_tag,
+            hopr_protocol_app::prelude::ReservedTag::Ping.into(),
+            "the first packet out must be the pong that found its SURB"
+        );
+        assert_eq!(
+            marker_of(&emitted[1].1),
+            7,
+            "the second packet out must be the ordinary packet that found its SURB"
+        );
+        assert_eq!(
+            1,
+            attempts.load(Ordering::Relaxed),
+            "a pong without a SURB must be resolved once and not retried"
+        );
+        assert_eq!(
+            1,
+            refunds.load(Ordering::Relaxed),
+            "the dropped pong must give its counted SURB back exactly once"
+        );
+        assert!(
+            hopr_transport_session::counters::routing_resolution_surb_timeout_count() > dropped_before,
+            "the dropped pong was not counted, so the drop stays invisible"
+        );
+
+        Ok(())
+    }
+
+    /// The SURBs a store discards while a return packet is resolved are booked on its handle once, found or starved,
+    /// and only if its sender asked.
+    #[test_log::test(tokio::test)]
+    async fn discarded_surbs_should_be_booked_once_for_the_packet_whose_resolution_discarded_them() -> anyhow::Result<()>
+    {
+        // What the store discarded and nobody has taken yet.
+        let pending = Arc::new(AtomicU64::new(0));
+        let (refunds, evicted) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let booking = |marker| {
+            let mut data = packet(marker);
+            data.surb_refund = SurbRefund::to(refunds.clone()).and_book_evictions_to(evicted.clone());
+            data
+        };
+        let (starved, served) = (HoprPseudonym::random(), HoprPseudonym::random());
+        let input = futures::stream::iter(vec![
+            (return_routing(served), booking(0)),
+            (return_routing(starved), booking(1)),
+            // A packet whose sender does not book leaves its discards for the next one that does.
+            (return_routing(starved), packet(2)),
+            (return_routing(starved), booking(3)),
+        ]);
+
+        let discards = pending.clone();
+        let take = pending.clone();
+        let emitted = resolve_routing_stage_with_context(
+            input.map(Into::into),
+            move |_size_hint, _max_surbs, routing: DestinationRouting| {
+                let discards = discards.clone();
+                async move {
+                    match &routing {
+                        // Discards three SURBs, then takes a fourth.
+                        DestinationRouting::Return(matcher) if matcher.pseudonym() == served => {
+                            discards.fetch_add(3, Ordering::Relaxed);
+                            Ok((resolved(), Some(5), None))
+                        }
+                        // Discards two and finds none.
+                        _ => {
+                            discards.fetch_add(2, Ordering::Relaxed);
+                            Err(no_surb(&routing))
+                        }
+                    }
+                }
+            },
+            move |_| take.swap(0, Ordering::Relaxed),
+            TEST_DISTRESS_THRESHOLD,
+            1,
+            surb_resolution_wait(Some(std::time::Duration::ZERO)),
+        )
+        .map(|message| message.value)
+        .collect::<Vec<_>>()
+        .timeout(futures_time::time::Duration::from(TEST_TIMEOUT))
+        .await
+        .map_err(|_| anyhow::anyhow!("the stage stalled"))?;
+
+        assert_eq!(
+            vec![0],
+            emitted.iter().map(|(_, data)| marker_of(data)).collect::<Vec<_>>()
+        );
+        // 3 for the packet that took a SURB, 2 for the first starved one, and 2 + 2 for the last: none lost or doubled.
+        assert_eq!(
+            3 + 2 + 2 + 2,
+            evicted.load(Ordering::Relaxed),
+            "every discard is booked"
+        );
+        assert_eq!(
+            0,
+            pending.load(Ordering::Relaxed),
+            "and none is left to be booked again"
+        );
+        assert_eq!(
+            2,
+            refunds.load(Ordering::Relaxed),
+            "the starved packets that counted give theirs back"
+        );
         Ok(())
     }
 

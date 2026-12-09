@@ -58,8 +58,24 @@ pub(crate) fn searchable_ringbuffer<T: Send + 'static>(capacity: usize) -> (Ring
 
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
+/// Computes the deadline of the `n`-th retry of an operation expected to take `duration`.
+///
+/// The backoff grows exponentially with `n` by `base` and is capped at [`MAX_BACKOFF`]. The product
+/// is computed in seconds as `f64` and checked *before* it is converted back to a [`Duration`]:
+/// `Duration::mul_f64` panics when the product overflows or is NaN, so no such value may reach the
+/// conversion. A positive product that a `Duration` cannot represent — an overflowing power of a
+/// valid base included — becomes [`MAX_BACKOFF`], so exponent growth saturates at the cap instead
+/// of collapsing back to the base rate. A product that is NaN or negative (a degenerate base)
+/// falls back to `duration` itself, so a degenerate configuration merely retries at the base rate
+/// instead of panicking the retry loop.
 pub(crate) fn next_deadline_with_backoff(n: usize, base: f64, duration: Duration) -> Instant {
-    let backoff = duration.mul_f64(base.powi(n.min((i32::MAX / 2) as usize) as i32 + 1));
+    let exponent = n.min((i32::MAX / 2) as usize) as i32 + 1;
+    let backoff_secs = duration.as_secs_f64() * base.powi(exponent);
+    let backoff = if backoff_secs.is_nan() || backoff_secs < 0.0 {
+        duration
+    } else {
+        Duration::try_from_secs_f64(backoff_secs).unwrap_or(MAX_BACKOFF)
+    };
     Instant::now() + backoff.min(MAX_BACKOFF)
 }
 
@@ -210,5 +226,38 @@ mod tests {
         assert_eq!(1, segments[2].frame_id);
 
         Ok(())
+    }
+
+    #[test]
+    fn next_deadline_with_backoff_must_not_panic_on_huge_or_degenerate_bases() {
+        let duration = Duration::from_millis(200);
+
+        // Growth a `Duration` cannot represent must cap at `MAX_BACKOFF`: a product that is finite
+        // but too large (1.2^261 * 200 ms), and one that overflows `f64` into +infinity — a huge
+        // base, or a valid base raised to a huge power.
+        for (n, base) in [(260usize, 1.2f64), (2, 1e300), (1023, 2.0), (1, f64::INFINITY)] {
+            let before = Instant::now();
+            let capped = next_deadline_with_backoff(n, base, duration);
+            let after = Instant::now();
+            // Saturated at `MAX_BACKOFF`: the deadline is `MAX_BACKOFF` after the instant the call
+            // observed, which lies between the two observations. The base-rate fallback the helper
+            // used before this fix (about `duration`) fails this without any timing tolerance.
+            assert!(
+                capped >= before + MAX_BACKOFF && capped <= after + MAX_BACKOFF,
+                "n={n}, base={base}: expected saturation at {MAX_BACKOFF:?}, got {:?}",
+                capped.saturating_duration_since(before)
+            );
+        }
+
+        // A degenerate base produces no meaningful product (NaN, or a negative one) and falls back
+        // to the base duration instead of panicking.
+        for (n, base) in [(1usize, f64::NAN), (0, -1.0)] {
+            let at = next_deadline_with_backoff(n, base, duration);
+            let waited = at.saturating_duration_since(Instant::now());
+            assert!(
+                waited <= duration,
+                "a degenerate base must fall back to {duration:?}, got {waited:?}"
+            );
+        }
     }
 }

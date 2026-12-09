@@ -70,7 +70,7 @@ use hopr_api::{
 };
 pub use hopr_crypto_packet::HoprPixSpec;
 pub use hopr_protocol_app::prelude::{ApplicationData, ApplicationDataIn, ApplicationDataOut, Tag};
-pub use hopr_protocol_hopr::{MIN_TRACKED_PACKETS, MemorySurbStore, SurbStore};
+pub use hopr_protocol_hopr::{MIN_TRACKED_PACKETS, MemorySurbStore, SurbStore, peer_id_mapper};
 /// Re-exported so a consumer can name `<HoprPixSpec as PixSpec>::DepositAddress` and assert at
 /// compile time that it is the variant it can actually settle. Which instantiation is in play is
 /// a feature-graph outcome rather than a local decision, and getting it wrong is otherwise silent
@@ -163,6 +163,22 @@ lazy_static::lazy_static! {
         hopr_api::types::telemetry::SimpleCounter::new(
             "hopr_surb_pending_lost_total",
             "SURB records the capacity-bounded pending map could not hold and evicted before their replies came home: an evicted record settles no race and is never written off. A non-zero rate means the map is undersized for the node's outstanding SURBs; raise surb_store.pending_surb_max_bytes",
+        )
+        .unwrap();
+}
+
+#[cfg(all(feature = "telemetry", not(test)))]
+lazy_static::lazy_static! {
+    static ref METRIC_ACK_SILENCE_VERDICTS: hopr_api::types::telemetry::SimpleCounter =
+        hopr_api::types::telemetry::SimpleCounter::new(
+            "hopr_ack_silence_verdicts_total",
+            "Silence verdicts: next hops judged silent, that is unacknowledging despite traffic while others acknowledge; a peer judged silent again counts again (they are only observed, not acted on)",
+        )
+        .unwrap();
+    static ref METRIC_ACK_SILENT_PEERS: hopr_api::types::telemetry::SimpleGauge =
+        hopr_api::types::telemetry::SimpleGauge::new(
+            "hopr_ack_silence_silent_peers",
+            "Next hops currently judged silent (they are only observed, not acted on)",
         )
         .unwrap();
 }
@@ -261,18 +277,10 @@ fn surb_degraded_notify_period_override(raw: Option<&str>, configured: Option<Du
         .unwrap_or(configured)
 }
 
-/// Reads the packet key out of an Ed25519 [`PeerId`]'s multihash.
-///
-/// This used to be CPU-intensive - it decompressed the curve point - and was served from a
-/// process-wide cache. The compact [`OffchainPublicKey`] carries the compressed encoding as-is,
-/// so the conversion is now a length check and a copy, and caching it would cost more than it
-/// saves.
+/// Looks up the packet key of the given [`PeerId`] with the [`peer_id_mapper`].
 pub fn peer_id_to_public_key(peer_id: &PeerId) -> crate::errors::Result<OffchainPublicKey> {
-    OffchainPublicKey::from_peerid(peer_id).map_err(|e| {
-        crate::errors::HoprTransportError::Other(anyhow::anyhow!(
-            "failed to convert peer_id ({:?}) to an offchain public key: {e}",
-            peer_id
-        ))
+    peer_id_mapper().map_id_to_public(peer_id).ok_or_else(|| {
+        crate::errors::HoprTransportError::Other(anyhow::anyhow!("no offchain public key for peer_id {peer_id}"))
     })
 }
 
@@ -297,6 +305,8 @@ pub enum HoprTransportProcess {
     CounterFlush,
     /// Periodically reports SURB round-trip counts into the network graph.
     SurbFlush,
+    #[strum(to_string = "ack silence detector (shadow)")]
+    AckSilence,
     #[strum(to_string = "mixer→wire forwarder")]
     MixerForwarder,
     #[cfg(feature = "capture")]
@@ -1115,6 +1125,7 @@ where
                 let path_planner = path_planner.clone();
                 async move { path_planner.resolve_routing(size_hint, max_surbs, unresolved).await }
             },
+            self.path_planner.discarded_surbs_taker(),
             distress_threshold,
             routing_concurrency,
             crate::path::resolve::surb_resolution_wait(self.cfg.packet.pipeline.surb_resolution_wait),
@@ -1448,6 +1459,40 @@ where
             crossfire::mpsc::bounded_async::<(OffchainPublicKey, PingQueryReplier)>(manual_ping_channel_capacity);
         let manual_ping_rx = manual_ping_rx_raw.into_stream();
 
+        // -- ack silence detector (shadow mode: logs and counts, acts on nothing)
+        if self.cfg.return_relayer_silence.enabled {
+            let silence_cfg = self.cfg.return_relayer_silence;
+            let silence_counters = self.counters.clone();
+            #[cfg(all(feature = "telemetry", not(test)))]
+            {
+                lazy_static::initialize(&METRIC_ACK_SILENCE_VERDICTS);
+                lazy_static::initialize(&METRIC_ACK_SILENT_PEERS);
+            }
+            processes.insert(
+                HoprTransportProcess::AckSilence,
+                hopr_utils::spawn_as_abortable!(async move {
+                    use protocol::ack_silence::AckSilenceJudge;
+
+                    let mut judge = AckSilenceJudge::new(silence_cfg);
+                    let mut ticks =
+                        futures_time::stream::interval(futures_time::time::Duration::from(silence_cfg.tick));
+                    while ticks.next().await.is_some() {
+                        let now = std::time::Instant::now();
+                        let events = judge.observe(now, silence_counters.totals_snapshot());
+                        for event in events {
+                            #[cfg(all(feature = "telemetry", not(test)))]
+                            if matches!(event, protocol::ack_silence::AckSilenceEvent::BecameSilent { .. }) {
+                                METRIC_ACK_SILENCE_VERDICTS.increment();
+                            }
+                            protocol::ack_silence::log_event(&event, false);
+                        }
+                        #[cfg(all(feature = "telemetry", not(test)))]
+                        METRIC_ACK_SILENT_PEERS.set(judge.silent_count() as f64);
+                    }
+                }),
+            );
+        }
+
         let probe =
             Probe::new(self.cfg.probe, self.probing_tag_allocator.clone()).with_control(self.probe_control.clone());
 
@@ -1637,11 +1682,17 @@ where
             .get()
             .ok_or_else(|| HoprTransportError::Api("transport network is not yet initialized".into()))
         {
-            Ok(network) => network
-                .multiaddress_of(&peer.into())
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
+            Ok(network) => match peer_id_mapper().map_key_to_id(peer) {
+                Some(peer_id) => network
+                    .multiaddress_of(&peer_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
+                None => {
+                    tracing::warn!(%peer, "no peer id for the packet key, cannot fetch observed multiaddresses");
+                    vec![]
+                }
+            },
             Err(error) => {
                 tracing::error!(%error, "failed to get observed multiaddresses");
                 return vec![];

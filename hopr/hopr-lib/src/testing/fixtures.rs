@@ -557,6 +557,8 @@ pub struct TestNodeConfig {
     pub surb_balance_notify_period: Option<Duration>,
     /// The delay between this node's Session establishment retries, or `None` for the default.
     pub establish_retry_timeout: Option<Duration>,
+    /// Host the node listens on and announces (default `127.0.0.1`); the cluster assigns the port.
+    pub host: crate::config::HostType,
 }
 
 impl Default for TestNodeConfig {
@@ -570,6 +572,7 @@ impl Default for TestNodeConfig {
             pipeline: None,
             surb_balance_notify_period: None,
             establish_retry_timeout: None,
+            host: crate::config::HostType::default(),
         }
     }
 }
@@ -782,6 +785,7 @@ fn cluster_fixture_inner(
             let pipeline = configs[i].pipeline;
             let surb_balance_notify_period = configs[i].surb_balance_notify_period;
             let establish_retry_timeout = configs[i].establish_retry_timeout;
+            let host = configs[i].host.clone();
             let echo_counter = echo_received.clone();
 
             let blokli_client = chain_client
@@ -824,7 +828,10 @@ fn cluster_fixture_inner(
                     let connector = std::sync::Arc::new(connector);
 
                     let config = create_hopr_instance_config(
-                        3001 + i as u16,
+                        crate::config::HostConfig {
+                            address: host,
+                            port: 3001 + i as u16,
+                        },
                         safes[i],
                         win_prob,
                         incoming_pix_config,
@@ -1054,7 +1061,10 @@ where
                     let connector = std::sync::Arc::new(connector);
 
                     let config = create_hopr_instance_config(
-                        3001 + i as u16,
+                        crate::config::HostConfig {
+                            address: cfg.host.clone(),
+                            port: 3001 + i as u16,
+                        },
                         safes[i],
                         cfg.win_prob,
                         cfg.incoming_pix_config,

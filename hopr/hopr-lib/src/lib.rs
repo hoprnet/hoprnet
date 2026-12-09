@@ -79,6 +79,7 @@ pub use hopr_transport::SESSION_MTU;
 ///
 /// Both `hopr_lib::mixer` and `hopr_lib::exports::transport::mixer` name the same items.
 pub use hopr_transport::mixer;
+pub use hopr_transport::peer_id_mapper;
 use hopr_transport::{ApplicationDataIn, HoprTransport, HoprTransportProcess, OffchainPublicKey};
 #[cfg(feature = "session-client")]
 pub use hopr_transport::{
@@ -836,7 +837,7 @@ pub fn collect_hopr_metrics() -> errors::Result<String> {
     hopr_api::types::telemetry::gather_all_metrics().map_err(HoprLibError::other)
 }
 
-/// Converts a PeerId to an OffchainPublicKey.
+/// Looks up the packet key of a PeerId with the [`peer_id_mapper`].
 ///
 /// This is a standalone utility function, not part of the API traits.
 pub fn peer_id_to_offchain_key(peer_id: &PeerId) -> errors::Result<OffchainPublicKey> {

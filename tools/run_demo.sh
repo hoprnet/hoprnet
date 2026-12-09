@@ -21,14 +21,14 @@ echo ""
 
 # Step 1: Run the test (extracts graph, channels, session, writes our address)
 python3 "$SCRIPT_DIR/test_n_hop_session.py" \
-  --api "$API" \
-  --token "$TOKEN" \
-  --hops "$HOPS" \
-  --log "$LOG" \
-  --graph-output "$RESULTS_DIR/network_graph" \
-  --output "$RESULTS_DIR/downloaded_file" \
-  --address-file "$RESULTS_DIR/my_address" \
-  2>&1 | tee "$RESULTS_DIR/test_output.log"
+	--api "$API" \
+	--token "$TOKEN" \
+	--hops "$HOPS" \
+	--log "$LOG" \
+	--graph-output "$RESULTS_DIR/network_graph" \
+	--output "$RESULTS_DIR/downloaded_file" \
+	--address-file "$RESULTS_DIR/my_address" \
+	2>&1 | tee "$RESULTS_DIR/test_output.log"
 
 echo ""
 echo "Results stored in: $RESULTS_DIR"

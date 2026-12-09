@@ -170,6 +170,51 @@ pub enum PacketPipelineProcesses {
     Mixer,
 }
 
+/// Sink adapter that raises the silence judge's total for the next hop once the inner sink took the
+/// packet (`start_send` follows a ready `poll_ready`). A packet the inner sink's timeout drops never
+/// reaches it, so it is not counted against the peer.
+struct CountOnAccept<S> {
+    inner: S,
+    counters: PeerProtocolCounterRegistry,
+}
+
+impl<S> futures::Sink<(OffchainPublicKey, PeerId, Bytes)> for CountOnAccept<S>
+where
+    S: futures::Sink<(PeerId, Bytes)> + Unpin,
+{
+    type Error = S::Error;
+
+    fn poll_ready(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_ready(cx)
+    }
+
+    fn start_send(
+        mut self: std::pin::Pin<&mut Self>,
+        (next_hop, peer, data): (OffchainPublicKey, PeerId, Bytes),
+    ) -> Result<(), Self::Error> {
+        std::pin::Pin::new(&mut self.inner).start_send((peer, data))?;
+        self.counters.get_or_create(&next_hop).record_message_taken();
+        Ok(())
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_close(cx)
+    }
+}
+
 /// Performs encoding of outgoing Application protocol packets into HOPR protocol outgoing packets.
 async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
     app_outgoing: AppOut,
@@ -186,6 +231,7 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
     WOut: futures::Sink<(PeerId, Bytes), Error = SinkTimeoutError<WOutErr>> + Clone + Unpin + Send + 'static,
     WOutErr: std::error::Error,
 {
+    let accepted_counters = counters.clone();
     let res = app_outgoing
         // Use `map().buffered()` (FuturesOrdered) instead of `then_concurrent()` (FuturesUnordered)
         // so that encoded packets are emitted in submission order, preserving session frame sequence.
@@ -221,12 +267,18 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
                 .await
                 {
                     Ok(Ok(Ok(packet))) => {
+                        let Some(peer) = peer_id_mapper().map_key_to_id(&packet.next_hop) else {
+                            tracing::error!(next_hop = %packet.next_hop, "dropping outgoing packet - no peer id for the next hop");
+                            return None;
+                        };
                         if !span_fields.is_disabled() {
                             span_fields.record("peer", packet.next_hop.to_peerid_str());
                         }
                         #[cfg(all(feature = "telemetry", not(test)))]
                         METRIC_PACKET_COUNT.increment(&["sent"]);
-                        counters.get_or_create(&packet.next_hop).record_message_sent();
+                        // Only the flush counter here; the judge's total is raised by `CountOnAccept`
+                        // once the send queue takes the packet.
+                        counters.get_or_create(&packet.next_hop).record_message_encoded();
 
                         // If the pipeline has an exit acknowledgement processor (i.e., on an Exit node),
                         // and the packet contains a non-empty encrypted partial SSA share (it is therefore an RP
@@ -256,7 +308,7 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
                         }
 
                         tracing::trace!("protocol message out");
-                        Some((packet.next_hop.into(), packet.data))
+                        Some((packet.next_hop, peer, packet.data))
                     }
                     Ok(Ok(Err(error))) => {
                         tracing::error!(%error, "outgoing packet could not be encoded");
@@ -279,7 +331,10 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
         .buffered(concurrency)
         .filter_map(futures::future::ready)
         .map(Ok)
-        .forward_to_timeout(wire_outgoing)
+        .forward_to_timeout(CountOnAccept {
+            inner: wire_outgoing,
+            counters: accepted_counters,
+        })
         .in_current_span()
         .await;
 
@@ -577,7 +632,11 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                         // First, relay the packet to the next hop
                         tracing::trace!("forwarding packet to the next hop");
 
-                        match wire_outgoing.send((next_hop.into(), data)).await {
+                        let Some(next_peer) = peer_id_mapper().map_key_to_id(&next_hop) else {
+                            tracing::error!(%next_hop, "failed to forward a packet - no peer id for the next hop");
+                            return None;
+                        };
+                        match wire_outgoing.send((next_peer, data)).await {
                             Ok(()) => {
                                 counters.get_or_create(&next_hop).record_message_sent();
 
@@ -685,6 +744,10 @@ async fn start_outgoing_ack_pipeline<AckOut, E, WOut>(
                 let encoder = encoder.clone();
                 let mut wire_outgoing = wire_outgoing.clone();
                 async move {
+                    let Some(peer) = peer_id_mapper().map_key_to_id(&destination) else {
+                        tracing::error!(%destination, "dropping acknowledgements - no peer id for the destination");
+                        return;
+                    };
                     #[cfg(all(feature = "telemetry", not(test)))]
                     let ack_count = acks.len() as u64;
                     match hopr_utils::parallelize::cpu::spawn_fifo_blocking(
@@ -693,23 +756,21 @@ async fn start_outgoing_ack_pipeline<AckOut, E, WOut>(
                     )
                     .await
                     {
-                        Ok(Ok(ack_packet)) => {
-                            match wire_outgoing.send((ack_packet.next_hop.into(), ack_packet.data)).await {
-                                Ok(()) => {
-                                    #[cfg(all(feature = "telemetry", not(test)))]
-                                    {
-                                        METRIC_SENT_ACKS.increment_by(ack_count);
-                                        METRIC_SENT_ACK_BATCHES.increment();
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::error!(
-                                        %error,
-                                        "failed to forward an acknowledgement batch to the transport layer"
-                                    );
+                        Ok(Ok(ack_packet)) => match wire_outgoing.send((peer, ack_packet.data)).await {
+                            Ok(()) => {
+                                #[cfg(all(feature = "telemetry", not(test)))]
+                                {
+                                    METRIC_SENT_ACKS.increment_by(ack_count);
+                                    METRIC_SENT_ACK_BATCHES.increment();
                                 }
                             }
-                        }
+                            Err(error) => {
+                                tracing::error!(
+                                    %error,
+                                    "failed to forward an acknowledgement batch to the transport layer"
+                                );
+                            }
+                        },
                         Ok(Err(error)) => tracing::error!(%error, "failed to encode acknowledgements"),
                         Err(error) => {
                             tracing::error!(%error, "parallel processing of the outgoing acknowledgements failed")
@@ -1447,6 +1508,137 @@ mod tests {
         })?
     }
 
+    /// A wire sink that never becomes ready, so the timeout drops every packet.
+    #[derive(Clone)]
+    struct NeverReady;
+
+    impl futures::Sink<(PeerId, Bytes)> for NeverReady {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: (PeerId, Bytes)) -> Result<(), Self::Error> {
+            unreachable!("the sink is never ready")
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A sink that takes the first packet and then blocks: only that one counts for the judge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(routing_logs)]
+    async fn outgoing_encoder_should_count_only_the_packets_the_queue_took_before_it_blocked() -> anyhow::Result<()> {
+        let next_hop = *OffchainKeypair::random().public();
+        let input = (0..2u8)
+            .map(|marker| {
+                let data = ApplicationDataOut::with_no_packet_info(ApplicationData::new(1234u64, vec![marker])?);
+                let path = hopr_api::types::internal::path::ValidatedPath::direct(
+                    *OffchainKeypair::random().public(),
+                    ChainKeypair::random().public().to_address(),
+                );
+                anyhow::Ok(WithContext::new(
+                    (ResolvedTransportRouting::forward_only(path), data),
+                    tracing::Span::none(),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let encoder = std::sync::Arc::new(ContextTestEncoder {
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+            next_hop: Some(next_hop),
+        });
+        let counters = PeerProtocolCounterRegistry::default();
+        // One slot for the sender and nobody reading: the second packet times out.
+        let (wire_tx, _wire_rx) = mpsc::channel(0);
+        start_outgoing_packet_pipeline(
+            futures::stream::iter(input),
+            encoder,
+            None::<NopExitAcknowledgementShareProcessor>,
+            wire_tx.with_timeout(QUEUE_SEND_TIMEOUT),
+            counters.clone(),
+            2,
+        )
+        .await;
+        let peer = counters.get_or_create(&next_hop);
+        assert_eq!(peer.totals().0, 1);
+        assert_eq!(peer.take_sent(), 2);
+        Ok(())
+    }
+
+    /// The flush counter counts a packet when it is encoded; the judge's total only when the send
+    /// queue takes it, so a packet the queue drops after its timeout is not held against the peer.
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(routing_logs)]
+    async fn outgoing_encoder_should_count_a_packet_for_the_judge_only_when_the_queue_takes_it(
+        #[case] accepts: bool,
+    ) -> anyhow::Result<()> {
+        let next_hop = *OffchainKeypair::random().public();
+        let input = (0..2u8)
+            .map(|marker| {
+                let data = ApplicationDataOut::with_no_packet_info(ApplicationData::new(1234u64, vec![marker])?);
+                let path = hopr_api::types::internal::path::ValidatedPath::direct(
+                    *OffchainKeypair::random().public(),
+                    ChainKeypair::random().public().to_address(),
+                );
+                anyhow::Ok(WithContext::new(
+                    (ResolvedTransportRouting::forward_only(path), data),
+                    tracing::Span::none(),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let encoder = std::sync::Arc::new(ContextTestEncoder {
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+            next_hop: Some(next_hop),
+        });
+        let counters = PeerProtocolCounterRegistry::default();
+        let (wire_tx, wire_rx) = mpsc::channel(2);
+        if accepts {
+            start_outgoing_packet_pipeline(
+                futures::stream::iter(input),
+                encoder,
+                None::<NopExitAcknowledgementShareProcessor>,
+                wire_tx.with_timeout(QUEUE_SEND_TIMEOUT),
+                counters.clone(),
+                2,
+            )
+            .await;
+            assert_eq!(wire_rx.collect::<Vec<_>>().await.len(), 2);
+        } else {
+            start_outgoing_packet_pipeline(
+                futures::stream::iter(input),
+                encoder,
+                None::<NopExitAcknowledgementShareProcessor>,
+                NeverReady.with_timeout(QUEUE_SEND_TIMEOUT),
+                counters.clone(),
+                2,
+            )
+            .await;
+        }
+        let peer = counters.get_or_create(&next_hop);
+        assert_eq!(peer.totals().0, if accepts { 2 } else { 0 });
+        assert_eq!(peer.take_sent(), 2, "the flush counter counts every encoded packet");
+        Ok(())
+    }
+
     impl PacketEncoder for ContextTestEncoder {
         type Error = std::io::Error;
 
@@ -2108,6 +2300,15 @@ mod tests {
             assert_eq!(
                 counters.get_or_create(&next_hop).take_sent(),
                 if succeeds { markers.len() as u64 } else { 0 }
+            );
+            assert_eq!(
+                counters.get_or_create(&next_hop).totals().0,
+                if succeeds && !wire_closed {
+                    markers.len() as u64
+                } else {
+                    0
+                },
+                "a sink error is not counted for the judge"
             );
             for ((peer, data), marker) in delivered.iter().zip([11u8, 22]) {
                 assert_eq!(*peer, PeerId::from(next_hop));
@@ -2894,6 +3095,109 @@ mod tests {
             "a replayed packet must not be acknowledged, got {acked:?}"
         );
 
+        Ok(())
+    }
+
+    /// Regression test for #8802.
+    ///
+    /// The forwarded-packet and acknowledgement paths push into the same mixer as the egress. One
+    /// of them taking the last free slot between the egress's `poll_ready` and its `start_send`
+    /// used to make `start_send` return `Full`; `forward_to_timeout` propagated that error and the
+    /// egress of originated packets ended for good, so the node could never send again.
+    #[tokio::test]
+    async fn outgoing_pipeline_should_survive_a_mixer_slot_taken_after_poll_ready() -> anyhow::Result<()> {
+        use hopr_utils::network_types::timeout::TimeoutSink;
+
+        /// Wire sink that lets a competing mixer sender take the last free slot immediately before
+        /// `start_send` — what the forwarded and acknowledgement paths do in production.
+        struct RacingWire {
+            inner: TimeoutSink<crate::mixer::channel::Sender<(PeerId, Bytes)>>,
+            competitor: crate::mixer::channel::Sender<(PeerId, Bytes)>,
+        }
+
+        impl Clone for RacingWire {
+            fn clone(&self) -> Self {
+                Self {
+                    inner: self.inner.clone(),
+                    competitor: self.competitor.clone(),
+                }
+            }
+        }
+
+        impl futures::Sink<(PeerId, Bytes)> for RacingWire {
+            type Error = SinkTimeoutError<crate::mixer::SenderError>;
+
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_ready(cx)
+            }
+
+            fn start_send(self: std::pin::Pin<&mut Self>, item: (PeerId, Bytes)) -> Result<(), Self::Error> {
+                let this = self.get_mut();
+                // Competes for the slot exactly like a forwarded packet or an ack would. Tagged, so
+                // the assertion below cannot pass on this packet instead of the egress's own.
+                let _ = this.competitor.send((item.0, Bytes::from_static(b"competitor")));
+                std::pin::Pin::new(&mut this.inner).start_send(item)
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+            }
+
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_close(cx)
+            }
+        }
+
+        let (mixer_tx, mut mixer_rx) = crate::mixer::channel::<(PeerId, Bytes)>(crate::mixer::MixerConfig {
+            capacity: 1,
+            ..crate::mixer::MixerConfig::new_uniform(std::time::Duration::ZERO, std::time::Duration::ZERO)
+        });
+        let wire = RacingWire {
+            inner: mixer_tx.clone().with_timeout(QUEUE_SEND_TIMEOUT),
+            competitor: mixer_tx.clone(),
+        };
+        drop(mixer_tx);
+
+        let peer = *OffchainKeypair::random().public();
+        let data = ApplicationDataOut::with_no_packet_info(ApplicationData::new(1234u64, vec![9])?);
+        let path =
+            hopr_api::types::internal::path::ValidatedPath::direct(peer, ChainKeypair::random().public().to_address());
+
+        start_outgoing_packet_pipeline(
+            futures::stream::iter([WithContext::new(
+                (ResolvedTransportRouting::forward_only(path), data),
+                tracing::debug_span!("session"),
+            )]),
+            std::sync::Arc::new(ContextTestEncoder {
+                dispatch: tracing::dispatcher::get_default(Clone::clone),
+                next_hop: Some(peer),
+            }),
+            None::<NopExitAcknowledgementShareProcessor>,
+            wire,
+            PeerProtocolCounterRegistry::default(),
+            1,
+        )
+        .await;
+
+        // The receiver is only polled here, so every slot stays taken until it is drained below.
+        let mut delivered = Vec::new();
+        while let Ok(Some(item)) = tokio::time::timeout(std::time::Duration::from_secs(1), mixer_rx.next()).await {
+            delivered.push(item.1);
+        }
+        assert!(
+            delivered.iter().any(|data| data.last() == Some(&9)),
+            "the egress must still deliver its own packet when another sender takes a slot after its poll_ready \
+             (#8802); it ended with Full instead. Delivered: {delivered:?}"
+        );
         Ok(())
     }
 }

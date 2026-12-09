@@ -119,11 +119,20 @@ pub struct BuildCtx {
     /// Node configuration.
     pub cfg: HoprLibConfig,
     peer_discovery_rx: PeerDiscoveryRx,
+    host_multiaddr: Option<hopr_api::Multiaddr>,
     #[cfg(feature = "state-dump")]
     state_dump_sections: Vec<(&'static str, StateDumpSection)>,
 }
 
 impl BuildCtx {
+    /// The multiaddress the node listens on and announces, resolved once from `cfg.host` when the
+    /// node is built, so the listener and the announcement agree.
+    pub fn host_multiaddr(&self) -> Result<hopr_api::Multiaddr, HoprLibError> {
+        self.host_multiaddr.clone().ok_or(HoprLibError::BuilderError(
+            "the host multiaddress is resolved when the node is built",
+        ))
+    }
+
     /// Take the peer-discovery receiver. Returns `Some` on the first call, `None` afterwards.
     pub fn take_peer_discovery_rx(
         &self,
@@ -167,6 +176,7 @@ impl HoprBuilderWithIdentity {
                 packet_key: self.packet_key,
                 cfg,
                 peer_discovery_rx: Arc::new(parking_lot::Mutex::new(Some(peer_discovery_rx))),
+                host_multiaddr: None,
                 #[cfg(feature = "state-dump")]
                 state_dump_sections: Vec::new(),
             },
@@ -547,10 +557,12 @@ where
     Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
 {
     let peer_discovery_tx = Some(configured.peer_discovery_tx);
-    let ctx = configured.ctx;
+    let mut ctx = configured.ctx;
     // First, so it is in the log even when the configuration or the chain fails below.
     log_startup(&ctx);
     ctx.cfg.validate()?;
+    let host_multiaddr: hopr_api::Multiaddr = (&ctx.cfg.host).try_into().map_err(HoprLibError::TransportError)?;
+    ctx.host_multiaddr = Some(host_multiaddr.clone());
     #[cfg(feature = "state-dump")]
     let mut state_dump_factory = configured.state_dump_factory;
     #[cfg(feature = "state-dump")]
@@ -594,7 +606,7 @@ where
         (&chain_id, &transport_id),
         chain_api.clone(),
         graph.clone(),
-        vec![(&ctx.cfg.host).try_into().map_err(HoprLibError::TransportError)?],
+        vec![host_multiaddr],
         ctx.cfg.protocol.clone(),
     )
     .map_err(HoprLibError::TransportError)?;
@@ -836,7 +848,7 @@ where
                             hopr_api::network::NetworkEvent::PeerConnected(p) => (p, true),
                             hopr_api::network::NetworkEvent::PeerDisconnected(p) => (p, false),
                         };
-                        if let Ok(opk) = hopr_api::OffchainPublicKey::from_peerid(&peer_id) {
+                        if let Some(opk) = hopr_transport::peer_id_mapper().map_id_to_public(&peer_id) {
                             graph_updater.record_edge(hopr_api::graph::MeasurableEdge::<
                                 hopr_transport::NeighborTelemetry,
                                 hopr_transport::PathTelemetry,
@@ -851,7 +863,7 @@ where
                                 health.set_neighbour_connected(opk, connected);
                             }
                         } else {
-                            tracing::error!(%peer_id, "failed to convert peer ID to public key for graph update");
+                            tracing::error!(%peer_id, "no packet key for the peer id, cannot update the graph");
                         }
                     }
                 })
