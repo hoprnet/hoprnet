@@ -87,7 +87,6 @@ pub fn create_hopr_instance_config(
             transit_latency,
             stream: Default::default(),
             path_planner: Default::default(),
-            counter_flush_interval: Default::default(),
             pix: pix_global_config.unwrap_or_default(),
             incoming_session_pix_config: pix_config.unwrap_or_default(),
             surb_flush_interval: std::time::Duration::from_secs(1),
@@ -173,7 +172,9 @@ impl<TMgr: 'static + Send + Sync> TestedHopr<TMgr> {
     }
 
     pub fn peer_id(&self) -> PeerId {
-        (*self.instance.graph().me()).into()
+        hopr_transport::peer_id_mapper()
+            .map_key_to_id(self.instance.graph().me())
+            .expect("the node's packet key has a peer id")
     }
 
     pub fn connector(&self) -> &crate::testing::TestingConnector {

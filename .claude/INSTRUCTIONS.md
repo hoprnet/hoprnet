@@ -231,7 +231,7 @@ chain_api.redeem_tickets_in_channel(channel_selector).await?;
 ### Cryptographic Operations
 
 - All crypto uses `hopr_types::parallelize::cpu::spawn_blocking()` to avoid blocking tokio
-- Example: `OffchainPublicKey::from_peerid()` is blocking - wrap appropriately or use the helper `peer_id_to_public_key()` which uses a cache
+- Outside tests, map between peer ids and packet keys only with `peer_id_mapper()` (re-exported by `hopr-transport` and `hopr-lib`), never with `OffchainPublicKey::from_peerid()` or `PeerId::from(key)`: a peer id need not carry its packet key
 - Memory allocators: `allocator-mimalloc` (secure) or `allocator-jemalloc` (profiling)
 
 ### API Security
