@@ -13,7 +13,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -51,17 +51,22 @@ const PACKER_CHANNEL_CAPACITY: usize = 32;
 #[derive(Default)]
 struct QueuedBytes {
     bytes: AtomicUsize,
+    /// Set once the packer task has stopped, so a writer waiting for room proceeds and sees the
+    /// stored error or the closed channel instead of waiting for bytes that are never released.
+    closed: AtomicBool,
     waker: AtomicWaker,
 }
 
 impl QueuedBytes {
     fn poll_admit<const C: usize>(&self, cx: &mut Context<'_>) -> Poll<()> {
-        let has_room = || self.bytes.load(Ordering::Acquire) < PACKER_CHANNEL_CAPACITY * C;
+        let has_room =
+            || self.closed.load(Ordering::Acquire) || self.bytes.load(Ordering::Acquire) < PACKER_CHANNEL_CAPACITY * C;
         if has_room() {
             return Poll::Ready(());
         }
         self.waker.register(cx.waker());
-        // Re-check after registering, so a release between the check and the registration is not missed.
+        // Re-check after registering, so a release or close between the check and the registration is
+        // not missed.
         if has_room() { Poll::Ready(()) } else { Poll::Pending }
     }
 
@@ -71,6 +76,11 @@ impl QueuedBytes {
 
     fn release(&self, len: usize) {
         self.bytes.fetch_sub(len, Ordering::AcqRel);
+        self.waker.wake();
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         self.waker.wake();
     }
 }
@@ -552,6 +562,8 @@ async fn run_packer<const C: usize, W>(
     if let Err(ref err) = result {
         *error_slot.lock() = Some(StoredError::from_io(err));
     }
+    // After the error is stored, so a woken writer reports it.
+    queued.close();
     let _ = done_tx.send(result);
 }
 
@@ -2185,6 +2197,93 @@ mod tests {
             (1..=2).contains(&accepted),
             "accepted {accepted} datagrams of {UDP_MAX} B before backpressure"
         );
+        Ok(())
+    }
+
+    /// A writer waiting on the byte cap must get the transport error when the packer task fails,
+    /// not stay parked waiting for bytes the stopped task never releases. The failing write is a
+    /// timer flush, which releases no queued bytes, so only the task's exit can wake the writer.
+    #[tokio::test]
+    async fn writer_waiting_on_byte_cap_gets_error_when_packer_fails() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        /// Accepts the first write, stalls the next ones until `fail` is set, then resets.
+        #[derive(Clone)]
+        struct FailLater {
+            accepted: Arc<AtomicUsize>,
+            fail: Arc<AtomicBool>,
+            waker: Arc<Mutex<Option<std::task::Waker>>>,
+        }
+
+        impl futures::AsyncRead for FailLater {
+            fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for FailLater {
+            fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+                if self.fail.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")));
+                }
+                if self.accepted.fetch_add(1, Ordering::AcqRel) == 0 {
+                    return Poll::Ready(Ok(buf.len()));
+                }
+                self.accepted.fetch_sub(1, Ordering::AcqRel);
+                *self.waker.lock() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let transport = FailLater {
+            accepted: Arc::new(AtomicUsize::new(0)),
+            fail: Arc::new(AtomicBool::new(false)),
+            waker: Arc::new(Mutex::new(None)),
+        };
+        let cfg = SessionSocketConfig {
+            frame_size: 63 * MAX_SESSION_MTU,
+            ..datagram_socket_cfg(Some(Duration::from_millis(20)))
+        };
+        let mut sender = SessionSocket::<WIRE_MTU, _>::stateless_builder("failing", transport.clone(), cfg).build()?;
+
+        // The isolated first datagram is written; the second is buffered, and its timer flush stalls.
+        sender.write_all(b"first").await?;
+        sender.write_all(b"second").await?;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            transport.waker.lock().is_some(),
+            "timer flush must be stalled in the transport"
+        );
+
+        // Two 65,507 B datagrams fill the byte cap; the third write parks on admission.
+        let writes = tokio::spawn(async move {
+            let datagram = vec![0x5A; 65_507];
+            loop {
+                sender.write_all(&datagram).await?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), std::io::Error>(())
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!writes.is_finished(), "writes must be parked on backpressure");
+
+        transport.fail.store(true, Ordering::Release);
+        if let Some(waker) = transport.waker.lock().take() {
+            waker.wake();
+        }
+
+        let res = tokio::time::timeout(Duration::from_secs(1), writes)
+            .await
+            .context("parked writer was not woken after the packer failed")??;
+        assert!(res.is_err(), "writer must report the transport error");
         Ok(())
     }
 }
