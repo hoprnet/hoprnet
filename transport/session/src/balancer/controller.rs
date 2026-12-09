@@ -229,7 +229,8 @@ struct OrganicBudgetCheckpoint {
     /// Estimator `produced` value already absorbed into [`BalancerStateValues::buffer_level`].
     absorbed_produced: u64,
     /// Set by [`BalancerStateValues::on_counterparty_wiped`] to `(produced, consumed)` at the
-    /// instant of the wipe and consumed by the next [`SurbBalancer::update`], so pre-wipe
+    /// instant of the wipe and consumed by the first [`SurbBalancer::update`] after a replacement
+    /// SURB is minted (earlier ticks keep it, advancing its consumption baseline), so pre-wipe
     /// production and consumption belong to the discarded generation while post-wipe production
     /// and post-wipe consumption (replies using fresh new-generation SURBs) are both reflected.
     wiped_at: Option<(u64, Option<u64>)>,
@@ -715,6 +716,13 @@ impl BalancerStateValues {
                 );
                 let produced_baseline = effective_produced.max(wipe_produced);
                 let consumed_baseline = wipe_consumed.map_or(effective_consumed, |wc| effective_consumed.max(wc));
+                // Until the first replacement SURB is minted, every reply counted so far spent a wiped
+                // old-generation SURB. Keep the checkpoint through such empty ticks, advanced to the
+                // replies already counted, so late replies arriving after this tick but before the
+                // first replacement still cannot debit the fresh stock.
+                if effective_produced <= wipe_produced {
+                    guard.wiped_at = Some((wipe_produced, wipe_consumed.map(|_| consumed_baseline)));
+                }
                 (
                     net_post_wipe,
                     SimpleSurbFlowEstimator {
@@ -3565,6 +3573,42 @@ mod tests {
         balancer.update();
         assert_eq!(8, state.buffer_level());
         assert_eq!(Some(8), state.organic_surbs_deficit());
+    }
+
+    /// Regression test: a balancer tick that runs between the wipe and the first replacement SURB
+    /// must keep the wipe checkpoint, so late pre-wipe keep-alive replies counted after that empty
+    /// tick still do not debit the fresh stock.
+    #[test]
+    fn late_pre_wipe_replies_after_empty_post_wipe_tick_do_not_debit_fresh_stock() {
+        let (mut balancer, surb_estimator, state, _output) = balancer_with_feedback(SurbBalancerConfig {
+            target_surb_buffer_size: 8,
+            max_surbs_per_sec: 1_000,
+            surb_decay: None,
+        });
+
+        surb_estimator.produced.fetch_add(8, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(20));
+        balancer.update();
+        assert_eq!(8, state.buffer_level());
+
+        state.on_counterparty_wiped();
+
+        // One tick runs while the counterparty is still empty and nothing has been minted.
+        std::thread::sleep(Duration::from_millis(20));
+        balancer.update();
+        assert_eq!(0, state.buffer_level());
+
+        // Three late keep-alive replies spent old-generation SURBs.
+        for _ in 0..3 {
+            state.note_keep_alive_consumed(&surb_estimator);
+        }
+
+        assert_eq!(8, state.claim_organic_surbs(8));
+
+        std::thread::sleep(Duration::from_millis(20));
+        balancer.update();
+        assert_eq!(8, state.buffer_level());
+        assert_eq!(Some(0), state.organic_surbs_deficit());
     }
 
     /// Regression test: if a balancer tick snapshots `produced` before a wipe + refill + reply
