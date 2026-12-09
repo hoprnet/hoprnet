@@ -38,11 +38,11 @@ pub struct AcknowledgementPipelineConfig {
         serde(default = "default_ack_buffer_interval", with = "humantime_serde")
     )]
     pub ack_buffer_interval: std::time::Duration,
-    /// Initial capacity of the per-peer map holding buffered partial acknowledgement batches.
+    /// Initial capacity for the number of peers with a buffered partial acknowledgement batch.
     ///
-    /// Each peer's buffered batch `Vec` is pre-allocated to `MAX_ACKNOWLEDGEMENTS_BATCH_SIZE` (33),
-    /// so this only sizes the map of concurrently buffered peers (avoiding map reallocations when
-    /// a node simultaneously buffers partial batches for many peers).
+    /// It sizes both the per-peer map of buffered batches and the queue of their flush deadlines,
+    /// avoiding reallocations when a node buffers partial batches for many peers at once. Each
+    /// peer's batch `Vec` is pre-allocated separately to `MAX_ACKNOWLEDGEMENTS_BATCH_SIZE` (33).
     ///
     /// Default is 5.
     #[default(default_ack_grouping_capacity())]

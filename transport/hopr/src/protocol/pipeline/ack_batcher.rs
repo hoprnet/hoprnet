@@ -53,7 +53,7 @@ pub(super) struct PeerAckBatcher {
 
 impl PeerAckBatcher {
     /// Creates a batcher whose partial batches expire after `max_wait`, pre-sizing the per-peer
-    /// map for `grouping_capacity` concurrently buffered peers.
+    /// map and the deadline queue for `grouping_capacity` concurrently buffered peers.
     pub(super) fn new(max_wait: Duration, grouping_capacity: usize) -> Self {
         Self {
             groups: halfbrown::HashMap::with_capacity_and_hasher(grouping_capacity, ahash::RandomState::default()),
