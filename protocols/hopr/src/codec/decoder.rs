@@ -10,7 +10,7 @@ use hopr_utils::trace_timed;
 
 use crate::{
     AuxiliaryPacketInfo, HoprCodecConfig, IncomingAcknowledgementPacket, IncomingFinalPacket, IncomingForwardedPacket,
-    IncomingPacket, IncomingPacketError, PacketDecoder, SurbStore, errors::HoprProtocolError,
+    IncomingPacket, IncomingPacketError, PacketDecoder, SurbStore, errors::HoprProtocolError, peer_id_mapper,
     replay_filter::TagReplayFilter,
 };
 
@@ -186,10 +186,9 @@ where
         tracing::trace!(data_len = data.len(), "decoding packet");
 
         // Phase 1: Peer ID conversion
-        // Reads the key straight out of the peer id's multihash, so there is nothing to cache.
         let previous_hop = trace_timed!("peer_id_conversion complete", {
-            OffchainPublicKey::from_peerid(&sender).map_err(|error| {
-                tracing::error!(%sender, %error, "dropping packet - cannot convert peer id");
+            peer_id_mapper().map_id_to_public(&sender).ok_or_else(|| {
+                tracing::error!(%sender, "dropping packet - no packet key for the sender's peer id");
                 IncomingPacketError::Undecodable(HoprProtocolError::InvalidSender)
             })
         })?;

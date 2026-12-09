@@ -70,7 +70,7 @@ use hopr_api::{
 };
 pub use hopr_crypto_packet::HoprPixSpec;
 pub use hopr_protocol_app::prelude::{ApplicationData, ApplicationDataIn, ApplicationDataOut, Tag};
-pub use hopr_protocol_hopr::{MIN_TRACKED_PACKETS, MemorySurbStore, SurbStore};
+pub use hopr_protocol_hopr::{MIN_TRACKED_PACKETS, MemorySurbStore, SurbStore, peer_id_mapper};
 /// Re-exported so a consumer can name `<HoprPixSpec as PixSpec>::DepositAddress` and assert at
 /// compile time that it is the variant it can actually settle. Which instantiation is in play is
 /// a feature-graph outcome rather than a local decision, and getting it wrong is otherwise silent
@@ -277,18 +277,10 @@ fn surb_degraded_notify_period_override(raw: Option<&str>, configured: Option<Du
         .unwrap_or(configured)
 }
 
-/// Reads the packet key out of an Ed25519 [`PeerId`]'s multihash.
-///
-/// This used to be CPU-intensive - it decompressed the curve point - and was served from a
-/// process-wide cache. The compact [`OffchainPublicKey`] carries the compressed encoding as-is,
-/// so the conversion is now a length check and a copy, and caching it would cost more than it
-/// saves.
+/// Looks up the packet key of the given [`PeerId`] with the [`peer_id_mapper`].
 pub fn peer_id_to_public_key(peer_id: &PeerId) -> crate::errors::Result<OffchainPublicKey> {
-    OffchainPublicKey::from_peerid(peer_id).map_err(|e| {
-        crate::errors::HoprTransportError::Other(anyhow::anyhow!(
-            "failed to convert peer_id ({:?}) to an offchain public key: {e}",
-            peer_id
-        ))
+    peer_id_mapper().map_id_to_public(peer_id).ok_or_else(|| {
+        crate::errors::HoprTransportError::Other(anyhow::anyhow!("no offchain public key for peer_id {peer_id}"))
     })
 }
 
@@ -1690,11 +1682,17 @@ where
             .get()
             .ok_or_else(|| HoprTransportError::Api("transport network is not yet initialized".into()))
         {
-            Ok(network) => network
-                .multiaddress_of(&peer.into())
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
+            Ok(network) => match peer_id_mapper().map_key_to_id(peer) {
+                Some(peer_id) => network
+                    .multiaddress_of(&peer_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
+                None => {
+                    tracing::warn!(%peer, "no peer id for the packet key, cannot fetch observed multiaddresses");
+                    vec![]
+                }
+            },
             Err(error) => {
                 tracing::error!(%error, "failed to get observed multiaddresses");
                 return vec![];
