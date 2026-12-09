@@ -752,10 +752,14 @@ impl<const C: usize> SessionSocket<C, Stateless<C>> {
             span: span.clone(),
             upstream_frames_in: Box::pin(upstream_frames_in),
             downstream_frames_out: Box::pin(downstream_frames_out),
+            // The packer only receives a multi-segment datagram once all of its segments arrive, so
+            // a packing socket always drains the whole datagram into it, even without
+            // `flush_immediately`. Otherwise the tail would wait in the segmenter, where neither the
+            // pack timer nor `close` reaches it.
             write_state: match (cfg.flush_immediately, cfg.pack_delay.is_some()) {
-                (false, _) => WriteState::WriteOnly,
+                (_, true) => WriteState::WritingAndDraining,
+                (false, false) => WriteState::WriteOnly,
                 (true, false) => WriteState::WritingAndFlushing,
-                (true, true) => WriteState::WritingAndDraining,
             },
         })
     }

@@ -11,7 +11,10 @@
 
 use std::{
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -22,6 +25,7 @@ use futures::{
     AsyncWrite, AsyncWriteExt, Sink, StreamExt,
     channel::{mpsc, oneshot},
     future::{Fuse, FutureExt},
+    task::AtomicWaker,
 };
 use parking_lot::Mutex;
 use tracing::Instrument;
@@ -37,6 +41,39 @@ use crate::{
 /// SURB rate limiting) propagates promptly to the session writer instead of accumulating seconds
 /// of stale datagrams in memory.
 const PACKER_CHANNEL_CAPACITY: usize = 32;
+
+/// Encoded bytes handed to the packer task but not yet packed, shared between the sink and the task.
+///
+/// A whole multi-segment datagram occupies a single channel slot, so the slot count alone does not
+/// bound memory. The sink admits a new datagram only while fewer than
+/// `PACKER_CHANNEL_CAPACITY` full packets' worth of bytes are queued, and then admits it whole, so
+/// an oversized datagram still makes progress as one unit.
+#[derive(Default)]
+struct QueuedBytes {
+    bytes: AtomicUsize,
+    waker: AtomicWaker,
+}
+
+impl QueuedBytes {
+    fn poll_admit<const C: usize>(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let has_room = || self.bytes.load(Ordering::Acquire) < PACKER_CHANNEL_CAPACITY * C;
+        if has_room() {
+            return Poll::Ready(());
+        }
+        self.waker.register(cx.waker());
+        // Re-check after registering, so a release between the check and the registration is not missed.
+        if has_room() { Poll::Ready(()) } else { Poll::Pending }
+    }
+
+    fn add(&self, len: usize) {
+        self.bytes.fetch_add(len, Ordering::AcqRel);
+    }
+
+    fn release(&self, len: usize) {
+        self.bytes.fetch_sub(len, Ordering::AcqRel);
+        self.waker.wake();
+    }
+}
 
 /// Maximum grace period given to the background packer task to flush already-queued datagrams
 /// when the socket is dropped without calling `poll_close`.
@@ -193,36 +230,38 @@ impl<const C: usize> PackBuffer<C> {
         PushOutcome { overflow, immediate }
     }
 
-    /// Takes any currently buffered packet bytes, regrouping along whole-message boundaries if
+    /// Takes all currently buffered packet bytes, regrouping along whole-message boundaries if
     /// `budget_limit` (clamped to `C`) shrank below the currently buffered total.
-    ///
-    /// Preserves the combined batch without copying when the current budget still fits (or only a
-    /// single message is buffered, preserving single-message fallback).
     fn take_chunks(&mut self, budget_limit: usize) -> Vec<Bytes> {
+        std::iter::from_fn(|| self.take_packet(budget_limit)).collect()
+    }
+
+    /// Takes the next packet: the longest run of whole buffered messages that fits `budget_limit`
+    /// (clamped to `C`), or a single message when even that does not fit.
+    ///
+    /// Preserves the combined batch without copying when the current budget still fits it. The
+    /// remaining message boundaries are kept, so each later packet can be cut to the budget current
+    /// at its own write.
+    fn take_packet(&mut self, budget_limit: usize) -> Option<Bytes> {
         if self.buf.is_empty() {
-            return Vec::new();
+            return None;
         }
 
         let effective_limit = budget_limit.min(C);
-        if self.buf.len() <= effective_limit || self.msg_lens.len() <= 1 {
-            self.msg_lens.clear();
-            return vec![self.buf.split().freeze()];
-        }
-
-        let mut chunks = Vec::new();
-        let mut chunk_len = 0usize;
-        for msg_len in self.msg_lens.drain(..) {
-            if chunk_len > 0 && chunk_len.saturating_add(msg_len) > effective_limit {
-                chunks.push(self.buf.split_to(chunk_len).freeze());
-                chunk_len = 0;
+        let mut packet_len = 0usize;
+        let mut taken = 0usize;
+        for &msg_len in &self.msg_lens {
+            if taken > 0 && packet_len.saturating_add(msg_len) > effective_limit {
+                break;
             }
-            chunk_len = chunk_len.saturating_add(msg_len);
+            packet_len = packet_len.saturating_add(msg_len);
+            taken += 1;
         }
-        if chunk_len > 0 {
-            chunks.push(self.buf.split_to(chunk_len).freeze());
+        self.msg_lens.drain(..taken);
+        if self.msg_lens.is_empty() {
+            packet_len = self.buf.len();
         }
-        debug_assert!(self.buf.is_empty());
-        chunks
+        Some(self.buf.split_to(packet_len).freeze())
     }
 
     #[cfg(test)]
@@ -251,6 +290,7 @@ pub(crate) struct WholeMessagePackingSink<const C: usize> {
     /// `DROP_FLUSH_GRACE` timeout without requiring `tokio::spawn` inside `Drop`.
     drop_guard: Option<oneshot::Sender<()>>,
     error: Arc<Mutex<Option<StoredError>>>,
+    queued: Arc<QueuedBytes>,
     encode_buf: BytesMut,
 }
 
@@ -286,10 +326,13 @@ impl<const C: usize> WholeMessagePackingSink<C> {
         let (drop_tx, drop_rx) = oneshot::channel();
         let error = Arc::new(Mutex::new(None));
         let error_for_task = error.clone();
+        let queued = Arc::new(QueuedBytes::default());
+        let queued_for_task = queued.clone();
 
         hopr_utils::runtime::prelude::spawn(
             async move {
-                let packer = run_packer::<C, W>(rx, writer, pack_delay, budget, error_for_task, done_tx).fuse();
+                let packer =
+                    run_packer::<C, W>(rx, writer, pack_delay, budget, error_for_task, queued_for_task, done_tx).fuse();
                 let grace = async move {
                     // Only arm the grace timer when `drop_guard` is dropped (not explicitly
                     // notified on `poll_close`).
@@ -321,6 +364,7 @@ impl<const C: usize> WholeMessagePackingSink<C> {
             done: Some(done_rx),
             drop_guard: Some(drop_tx),
             error,
+            queued,
             encode_buf: BytesMut::with_capacity(C),
         }
     }
@@ -338,8 +382,18 @@ async fn flush_packet<W: AsyncWrite + Unpin>(writer: &mut W, pkt: &[u8]) -> std:
     writer.flush().await
 }
 
-async fn flush_chunks<W: AsyncWrite + Unpin>(writer: &mut W, chunks: Vec<Bytes>) -> std::io::Result<()> {
-    for pkt in chunks {
+fn current_limit<const C: usize>(budget: Option<&PackPayloadBudget>) -> usize {
+    budget.map_or(C, PackPayloadBudget::current_limit).min(C)
+}
+
+/// Writes out everything buffered, reading the payload budget again before each packet so a
+/// budget that shrinks while earlier packets are written still bounds the later ones.
+async fn flush_buffered<const C: usize, W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    pack_buf: &mut PackBuffer<C>,
+    budget: Option<&PackPayloadBudget>,
+) -> std::io::Result<()> {
+    while let Some(pkt) = pack_buf.take_packet(current_limit::<C>(budget)) {
         flush_packet(writer, &pkt).await?;
     }
     Ok(())
@@ -348,13 +402,12 @@ async fn flush_chunks<W: AsyncWrite + Unpin>(writer: &mut W, chunks: Vec<Bytes>)
 async fn flush_packet_and_writer<const C: usize, W: AsyncWrite + Unpin>(
     writer: &mut W,
     pack_buf: &mut PackBuffer<C>,
-    limit: usize,
+    budget: Option<&PackPayloadBudget>,
 ) -> std::io::Result<()> {
-    let chunks = pack_buf.take_chunks(limit);
-    if chunks.is_empty() {
+    if pack_buf.buf.is_empty() {
         writer.flush().await
     } else {
-        flush_chunks(writer, chunks).await
+        flush_buffered(writer, pack_buf, budget).await
     }
 }
 
@@ -369,17 +422,25 @@ async fn process_packed_message<const C: usize, W: AsyncWrite + Unpin>(
     let now = Instant::now();
     if timer.as_ref().is_some_and(|t| t.is_expired(now)) {
         *timer = None;
-        let limit = budget.map_or(C, PackPayloadBudget::current_limit);
-        flush_chunks(writer, pack_buf.take_chunks(limit)).await?;
+        flush_buffered(writer, pack_buf, budget).await?;
+    }
+
+    // Write out what `msg` would overflow before buffering it, cutting each packet to the budget
+    // current at its write rather than evicting them all against one sample in `push`.
+    if !pack_buf.buf.is_empty() && pack_buf.buf.len().saturating_add(msg.len()) > current_limit::<C>(budget) {
+        *timer = None;
+        flush_buffered(writer, pack_buf, budget).await?;
     }
 
     let buffered_at = Instant::now();
-    let limit = budget.map_or(C, PackPayloadBudget::current_limit);
-    let outcome = pack_buf.push(&msg, buffered_at, limit);
+    let outcome = pack_buf.push(&msg, buffered_at, current_limit::<C>(budget));
 
     if !outcome.overflow.is_empty() {
+        // Only reached if the budget shrank between the check above and `push`.
         *timer = None;
-        flush_chunks(writer, outcome.overflow).await?;
+        for pkt in outcome.overflow {
+            flush_packet(writer, &pkt).await?;
+        }
     }
 
     if let Some(immediate) = outcome.immediate {
@@ -395,10 +456,7 @@ async fn process_packed_message<const C: usize, W: AsyncWrite + Unpin>(
             Some(deadline) if after_write < deadline => {
                 *timer = Some(FlushTimer::arm_until(deadline, deadline - after_write));
             }
-            _ => {
-                let current_limit = budget.map_or(C, PackPayloadBudget::current_limit);
-                flush_chunks(writer, pack_buf.take_chunks(current_limit)).await?;
-            }
+            _ => flush_buffered(writer, pack_buf, budget).await?,
         }
     }
 
@@ -411,6 +469,7 @@ async fn run_packer<const C: usize, W>(
     pack_delay: Duration,
     budget: Option<PackPayloadBudget>,
     error_slot: Arc<Mutex<Option<StoredError>>>,
+    queued: Arc<QueuedBytes>,
     done_tx: oneshot::Sender<std::io::Result<()>>,
 ) where
     W: AsyncWrite + Unpin,
@@ -431,22 +490,19 @@ async fn run_packer<const C: usize, W>(
         match event {
             PackerEvent::TimerExpired => {
                 timer = None;
-                let limit = budget.as_ref().map_or(C, PackPayloadBudget::current_limit);
-                if let Err(err) = flush_chunks(&mut writer, pack_buf.take_chunks(limit)).await {
+                if let Err(err) = flush_buffered(&mut writer, &mut pack_buf, budget.as_ref()).await {
                     break Err(err);
                 }
             }
             PackerEvent::Closed => {
-                let limit = budget.as_ref().map_or(C, PackPayloadBudget::current_limit);
-                if let Err(err) = flush_chunks(&mut writer, pack_buf.take_chunks(limit)).await {
+                if let Err(err) = flush_buffered(&mut writer, &mut pack_buf, budget.as_ref()).await {
                     break Err(err);
                 }
                 break writer.close().await;
             }
             PackerEvent::Command(PackerCommand::Flush(ack_tx)) => {
                 timer = None;
-                let limit = budget.as_ref().map_or(C, PackPayloadBudget::current_limit);
-                match flush_packet_and_writer(&mut writer, &mut pack_buf, limit).await {
+                match flush_packet_and_writer(&mut writer, &mut pack_buf, budget.as_ref()).await {
                     Ok(()) => {
                         let _ = ack_tx.send(Ok(()));
                     }
@@ -458,20 +514,30 @@ async fn run_packer<const C: usize, W>(
                 }
             }
             PackerEvent::Command(PackerCommand::Message(msg)) => {
-                if let Err(err) =
+                let len = msg.len();
+                let res =
                     process_packed_message(msg, &mut writer, &mut pack_buf, &mut timer, pack_delay, budget.as_ref())
-                        .await
-                {
+                        .await;
+                queued.release(len);
+                if let Err(err) = res {
                     break Err(err);
                 }
             }
             PackerEvent::Command(PackerCommand::Batch(msgs)) => {
                 let mut batch_err = None;
                 for msg in msgs {
-                    if let Err(err) =
-                        process_packed_message(msg, &mut writer, &mut pack_buf, &mut timer, pack_delay, budget.as_ref())
-                            .await
-                    {
+                    let len = msg.len();
+                    let res = process_packed_message(
+                        msg,
+                        &mut writer,
+                        &mut pack_buf,
+                        &mut timer,
+                        pack_delay,
+                        budget.as_ref(),
+                    )
+                    .await;
+                    queued.release(len);
+                    if let Err(err) = res {
                         batch_err = Some(err);
                         break;
                     }
@@ -505,6 +571,7 @@ impl<const C: usize> Sink<SessionMessage<C>> for WholeMessagePackingSink<C> {
         if !this.pending_frame.is_empty() {
             return Poll::Ready(Ok(()));
         }
+        futures::ready!(this.queued.poll_admit::<C>(cx));
         tx.poll_ready(cx)
             .map_err(|e| this.stored_error().unwrap_or_else(|| broken_pipe(e)))
     }
@@ -521,6 +588,7 @@ impl<const C: usize> Sink<SessionMessage<C>> for WholeMessagePackingSink<C> {
         this.encode_buf.clear();
         SessionCodec::<C>.encode(item, &mut this.encode_buf)?;
         let encoded = this.encode_buf.split().freeze();
+        this.queued.add(encoded.len());
         // Any in-flight `PackerCommand::Flush` was queued before this message in the FIFO channel
         // and therefore cannot acknowledge it. Drop the stale receiver so the next `poll_flush`
         // enqueues a fresh flush after this message.
@@ -1223,6 +1291,7 @@ mod tests {
             pack_delay,
             None,
             error_slot,
+            Arc::default(),
             done_tx,
         ));
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
@@ -1480,6 +1549,7 @@ mod tests {
             done: Some(done_rx),
             drop_guard: Some(drop_tx),
             error: Arc::new(Mutex::new(None)),
+            queued: Arc::default(),
             encode_buf: BytesMut::with_capacity(WIRE_MTU),
         };
 
@@ -1955,6 +2025,166 @@ mod tests {
                 "{emit_kind}: shrinking budget to 473 B must split buffered 600 B batch into two 300 B writes"
             );
         }
+        Ok(())
+    }
+
+    /// A budget that shrinks while one flush is writing its packets must bound every later packet
+    /// of that flush, not only the first.
+    #[tokio::test]
+    async fn sink_rechecks_budget_before_each_packet_of_one_flush() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Records writes and shrinks the budget to 473 B once the first packed packet is written.
+        struct ShrinkingWriter {
+            budget: Arc<AtomicUsize>,
+            writes: Arc<Mutex<Vec<usize>>>,
+        }
+
+        impl AsyncWrite for ShrinkingWriter {
+            fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+                self.writes.lock().push(buf.len());
+                if buf.len() > 300 {
+                    self.budget.store(473, Ordering::Release);
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let budget = Arc::new(AtomicUsize::new(2_100));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let budget_for_sink = budget.clone();
+        let mut sink = WholeMessagePackingSink::<WIRE_MTU>::new(
+            ShrinkingWriter {
+                budget: budget.clone(),
+                writes: writes.clone(),
+            },
+            Duration::from_secs(5),
+            Some(PackPayloadBudget::new(move || budget_for_sink.load(Ordering::Acquire))),
+            tracing::Span::none(),
+        );
+
+        let msg_300 = |frame_id: u32| {
+            SessionMessage::<WIRE_MTU>::Segment(crate::Segment {
+                frame_id,
+                seq_idx: 0,
+                seq_flags: crate::SeqIndicator::new(1),
+                data: vec![0x42; 300 - SessionMessage::<WIRE_MTU>::SEGMENT_OVERHEAD].into_boxed_slice(),
+            })
+        };
+
+        // The first message is isolated and written at once; six more stay buffered (1,800 B).
+        for frame_id in 1..=7 {
+            sink.feed(msg_300(frame_id)).await?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while writes.lock().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        budget.store(1_000, Ordering::Release);
+        sink.flush().await?;
+
+        assert_eq!(vec![300, 900, 300, 300, 300], *writes.lock());
+        Ok(())
+    }
+
+    /// Without `flush_immediately`, a packing socket must still hand every segment of an accepted
+    /// datagram to the packer, so the timer and `close` deliver the whole datagram.
+    #[tokio::test]
+    async fn multi_segment_datagram_is_delivered_on_close_without_flush_immediately() -> anyhow::Result<()> {
+        let (sender_pipe, receiver_pipe, _writes) = RecordingPacketPipe::pair(vec![]);
+        let cfg = SessionSocketConfig {
+            frame_size: 4 * MAX_SESSION_MTU,
+            flush_immediately: false,
+            ..datagram_socket_cfg(Some(Duration::from_millis(5)))
+        };
+        let mut sender = SessionSocket::<WIRE_MTU, _>::stateless_builder("sender", sender_pipe, cfg).build()?;
+        let receiver_cfg = SessionSocketConfig {
+            frame_size: 4 * MAX_SESSION_MTU,
+            ..datagram_socket_cfg(None)
+        };
+        let mut receiver =
+            SessionSocket::<WIRE_MTU, _>::stateless_builder("receiver", receiver_pipe, receiver_cfg).build()?;
+
+        let datagram: Vec<u8> = (0..4_000u32).map(|i| i as u8).collect();
+        assert_eq!(datagram.len(), sender.write(&datagram).await?);
+        sender.close().await?;
+
+        let mut received = Vec::new();
+        let mut buf = vec![0u8; 8 * MAX_SESSION_MTU];
+        let read = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let n = receiver.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok::<_, std::io::Error>(());
+                }
+                received.push(buf[..n].to_vec());
+            }
+        })
+        .await;
+        read.context("receiver did not reach EOF")??;
+        assert_eq!(vec![datagram], received);
+        Ok(())
+    }
+
+    /// Admission is bounded by queued bytes, not channel slots, so large whole datagrams cannot
+    /// run megabytes ahead of a stalled transport.
+    #[tokio::test]
+    async fn stalled_writer_bounds_queued_bytes_for_large_datagrams() -> anyhow::Result<()> {
+        struct BlockedWriter;
+
+        impl futures::AsyncRead for BlockedWriter {
+            fn poll_read(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for BlockedWriter {
+            fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, _buf: &[u8]) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+
+            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        const UDP_MAX: usize = 65_507;
+        let cfg = SessionSocketConfig {
+            frame_size: 63 * MAX_SESSION_MTU,
+            ..datagram_socket_cfg(Some(Duration::from_millis(5)))
+        };
+        let mut sender = SessionSocket::<WIRE_MTU, _>::stateless_builder("blocked", BlockedWriter, cfg).build()?;
+
+        let datagram = vec![0x5A; UDP_MAX];
+        let mut accepted = 0usize;
+        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                sender.write_all(&datagram).await?;
+                accepted += 1;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+
+        // The byte cap is 32 packets (about 104 kB): at most two such datagrams fit under it.
+        assert!(
+            (1..=2).contains(&accepted),
+            "accepted {accepted} datagrams of {UDP_MAX} B before backpressure"
+        );
         Ok(())
     }
 }
