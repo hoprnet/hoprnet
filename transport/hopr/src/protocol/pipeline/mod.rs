@@ -2134,8 +2134,8 @@ mod tests {
 
         let (mut ack_tx_a, ack_rx_a) = mpsc::channel(32);
         let (mut ack_tx_b, ack_rx_b) = mpsc::channel(32);
-        let (wire_tx_a, mut wire_rx_a_to_b) = mpsc::channel(16);
-        let (wire_tx_b, mut wire_rx_b_to_a) = mpsc::channel(16);
+        let (wire_tx_a, wire_rx_a_to_b) = mpsc::channel(16);
+        let (wire_tx_b, wire_rx_b_to_a) = mpsc::channel(16);
 
         let interval_a = std::time::Duration::from_millis(200);
         let interval_b = std::time::Duration::from_millis(50);
@@ -2161,6 +2161,22 @@ mod tests {
             wire_tx_b,
         ));
 
+        // Record each batch's arrival in a task dedicated to its wire, so a stall in the test task
+        // neither reorders nor delays the measurements.
+        let stamp = |mut wire: mpsc::Receiver<(PeerId, Bytes)>| {
+            let (tx, rx) = mpsc::unbounded();
+            tokio::spawn(async move {
+                while let Some(batch) = wire.next().await {
+                    if tx.unbounded_send((std::time::Instant::now(), batch)).is_err() {
+                        break;
+                    }
+                }
+            });
+            rx
+        };
+        let mut arrivals_a_to_b = stamp(wire_rx_a_to_b);
+        let mut arrivals_b_to_a = stamp(wire_rx_b_to_a);
+
         // Run two rounds while keeping both input streams open, proving each endpoint's own
         // `ack_buffer_interval` independently governs its outgoing partial batches in both
         // directions (and across timer resets).
@@ -2183,47 +2199,30 @@ mod tests {
                     .await?;
             }
 
-            // Endpoint B (50 ms) must flush its B -> A partial batch before Endpoint A (200 ms)
-            // flushes its A -> B partial batch.
-            let first = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                futures::future::select(wire_rx_a_to_b.next(), wire_rx_b_to_a.next()),
-            )
-            .await
-            .context("neither endpoint flushed its partial batch")?;
-
-            let (b_batch, b_elapsed) = match first {
-                Either::Right((Some(batch), _)) => (batch, round_start.elapsed()),
-                Either::Right((None, _)) => anyhow::bail!("wire_rx_b_to_a closed early"),
-                Either::Left((batch, _)) => {
-                    anyhow::bail!(
-                        "endpoint A (200 ms) flushed before endpoint B (50 ms): {batch:?} after {:?}",
-                        round_start.elapsed()
-                    );
-                }
-            };
+            // Each endpoint's partial batch must flush on its own interval. The upper bound on B
+            // separates its 50 ms override from A's 200 ms, so an ignored override fails here.
+            let (b_at, b_batch) = tokio::time::timeout(std::time::Duration::from_secs(1), arrivals_b_to_a.next())
+                .await
+                .context("endpoint B did not flush its partial batch")?
+                .context("wire_rx_b_to_a closed early")?;
+            let b_elapsed = b_at.duration_since(round_start);
             assert_eq!(b_batch.0, peer_a.into());
             assert_eq!(b_batch.1.as_ref(), &[b_count]);
             assert!(
-                b_elapsed >= std::time::Duration::from_millis(40),
-                "endpoint B flushed prematurely after {b_elapsed:?} (interval={interval_b:?})"
+                (std::time::Duration::from_millis(40)..std::time::Duration::from_millis(150)).contains(&b_elapsed),
+                "endpoint B flushed after {b_elapsed:?}, outside its interval {interval_b:?}"
             );
 
-            // Endpoint A (200 ms) must then flush its A -> B partial batch on its own slower deadline.
-            let a_batch = tokio::time::timeout(std::time::Duration::from_secs(1), wire_rx_a_to_b.next())
+            let (a_at, a_batch) = tokio::time::timeout(std::time::Duration::from_secs(1), arrivals_a_to_b.next())
                 .await
                 .context("endpoint A did not flush its partial batch")?
                 .context("wire_rx_a_to_b closed early")?;
-            let a_elapsed = round_start.elapsed();
+            let a_elapsed = a_at.duration_since(round_start);
             assert_eq!(a_batch.0, peer_b.into());
             assert_eq!(a_batch.1.as_ref(), &[a_count]);
             assert!(
-                a_elapsed >= std::time::Duration::from_millis(180),
-                "endpoint A flushed prematurely after {a_elapsed:?} (interval={interval_a:?})"
-            );
-            assert!(
-                a_elapsed > b_elapsed,
-                "expected endpoint A ({a_elapsed:?}) to flush after endpoint B ({b_elapsed:?})"
+                (std::time::Duration::from_millis(180)..std::time::Duration::from_millis(500)).contains(&a_elapsed),
+                "endpoint A flushed after {a_elapsed:?}, outside its interval {interval_a:?}"
             );
         }
 
