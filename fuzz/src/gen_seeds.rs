@@ -338,6 +338,10 @@ fn main() {
         v
     }));
 
+    // `dir` is seeds/start_decode/<curve>; the new target's seeds are its sibling.
+    let seeds_root = dir.parent().and_then(|p| p.parent()).expect("seed dir has grandparent");
+    write_roundtrip_seeds(&seeds_root.join("start_roundtrip_chunking").join(hopr_fuzz::CURVE));
+
     for (name, mut bytes) in seeds {
         if !name.starts_with("bad_foreign") {
             bytes.insert(0, 0x00);
@@ -347,5 +351,69 @@ fn main() {
                 .unwrap_or_else(|e| panic!("seed {name} must decode: {e}"));
         }
         fs::write(dir.join(name), bytes).expect("write seed");
+    }
+}
+
+/// Writes a few raw `arbitrary` seeds for `start_roundtrip_chunking`, found by a deterministic search over
+/// pseudo-random inputs for each outcome of interest (every variant that encodes, one oversize rejection, both
+/// chunking phases). Each seed is checked with the same `run` the target uses.
+fn write_roundtrip_seeds(dir: &std::path::Path) {
+    use hopr_fuzz::start_roundtrip::{Outcome, run};
+
+    fs::create_dir_all(dir).expect("create seed dir");
+    let wanted: Vec<(String, Box<dyn Fn(&Outcome) -> bool>)> = {
+        let mut v: Vec<(String, Box<dyn Fn(&Outcome) -> bool>)> = Vec::new();
+        for name in [
+            "StartSession",
+            "SessionEstablished",
+            "SsaCommit",
+            "SsaRequest",
+            "SessionError",
+            "KeepAlive",
+            "ForwardReceipts",
+            "SessionResumed",
+        ] {
+            v.push((
+                format!("rt_{name}"),
+                Box::new(move |o| matches!(o, Outcome::RoundTrip { variant, encoded: true } if *variant == name)),
+            ));
+        }
+        v.push((
+            "rt_rejected".into(),
+            Box::new(|o| matches!(o, Outcome::RoundTrip { encoded: false, .. })),
+        ));
+        v.push((
+            "chunk_constant_terms_only".into(),
+            Box::new(|o| matches!(o, Outcome::Chunked { constant_term, higher: 0 } if *constant_term >= 2)),
+        ));
+        v.push((
+            "chunk_both_phases".into(),
+            Box::new(
+                |o| matches!(o, Outcome::Chunked { constant_term, higher } if *constant_term >= 1 && *higher >= 2),
+            ),
+        ));
+        v
+    };
+
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for (name, accept) in wanted {
+        let mut found = None;
+        for attempt in 0..2_000_000u32 {
+            let mut input: Vec<u8> = (0..64).map(|_| next() as u8).collect();
+            // Even first byte: round trip; odd: chunking.
+            input[0] = if name.starts_with("chunk") { 1 } else { 0 };
+            if accept(&run(&input)) {
+                found = Some(input);
+                break;
+            }
+            assert!(attempt < 1_999_999, "no seed found for {name}");
+        }
+        fs::write(dir.join(&name), found.expect("seed")).expect("write seed");
     }
 }
