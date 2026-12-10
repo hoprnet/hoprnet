@@ -17,6 +17,9 @@ use hopr_api::{
 
 use crate::constants;
 
+/// Initial delay between two balance polls while waiting for funds.
+const INITIAL_BALANCE_POLL_DELAY: Duration = Duration::from_secs(2);
+
 /// Maximum delay between two balance polls while waiting for funds.
 const MAX_BALANCE_POLL_DELAY: Duration = Duration::from_secs(60);
 
@@ -30,18 +33,19 @@ const UNDERFUNDED_WARN_INTERVAL: Duration = Duration::from_mins(5);
 /// Polls the on-chain balance of `address` for currency `C` with exponential backoff, returning
 /// `Ok` as soon as it reaches `min_balance`, or `Err` once the total `timeout` has elapsed.
 ///
-/// The delay starts at 2 s, doubles after every poll, and is capped at [`MAX_BALANCE_POLL_DELAY`];
-/// every delay is jittered by ±20 % to spread out concurrent nodes. The loop never sleeps past the
-/// remaining budget and reads the balance one last time at the deadline. Elapsed time is tracked as
-/// the sum of the sleeps, so the function works with any runtime clock, including a paused one in
-/// tests.
+/// The delay starts at [`INITIAL_BALANCE_POLL_DELAY`], doubles after every poll, and is capped at
+/// [`MAX_BALANCE_POLL_DELAY`]; every delay is jittered by ±20 % to spread out concurrent nodes. The
+/// loop never sleeps past the remaining budget and reads the balance one last time at the deadline.
+/// `timeout` bounds only the time spent sleeping between reads: time spent inside balance requests
+/// is not counted, as each request has its own RPC timeout. Elapsed time is tracked as the sum of
+/// the sleeps, so the function works with any runtime clock, including a paused one in tests.
 pub(crate) async fn wait_for_balance<C: Currency, R: ChainValues>(
     min_balance: Balance<C>,
     timeout: Duration,
     address: Address,
     resolver: &R,
 ) -> Result<(), ()> {
-    let mut current_delay = Duration::from_secs(2);
+    let mut current_delay = INITIAL_BALANCE_POLL_DELAY;
     let mut elapsed = Duration::ZERO;
     let mut last_balance: Option<Balance<C>> = None;
     let mut last_underfunded_warn: Option<Duration> = None;
@@ -52,17 +56,17 @@ pub(crate) async fn wait_for_balance<C: Currency, R: ChainValues>(
             Ok(current_balance) => {
                 fetch_error_reported = false;
 
-                if last_balance.as_ref() == Some(&current_balance) {
-                    tracing::debug!(%address, balance = %current_balance, "balance status");
-                } else {
-                    tracing::info!(%address, balance = %current_balance, "balance status");
-                }
-
                 if current_balance.ge(&min_balance) {
+                    tracing::info!(%address, balance = %current_balance, "balance status");
                     return Ok(());
                 }
 
                 let remaining = timeout.saturating_sub(elapsed);
+                if remaining.is_zero() {
+                    return Err(());
+                }
+
+                let balance_changed = last_balance.as_ref() != Some(&current_balance);
                 let warn_due =
                     last_underfunded_warn.is_none_or(|last| elapsed.saturating_sub(last) >= UNDERFUNDED_WARN_INTERVAL);
                 if warn_due {
@@ -74,14 +78,10 @@ pub(crate) async fn wait_for_balance<C: Currency, R: ChainValues>(
                         "still underfunded, trying again soon"
                     );
                     last_underfunded_warn = Some(elapsed);
+                } else if balance_changed {
+                    tracing::info!(%address, balance = %current_balance, "balance status");
                 } else {
-                    tracing::debug!(
-                        %address,
-                        balance = %current_balance,
-                        minimum_balance = %min_balance,
-                        remaining_secs = remaining.as_secs(),
-                        "still underfunded, trying again soon"
-                    );
+                    tracing::debug!(%address, balance = %current_balance, "balance status");
                 }
 
                 last_balance = Some(current_balance);
@@ -524,7 +524,7 @@ mod tests {
         },
     };
 
-    use super::{MAX_BALANCE_POLL_DELAY, wait_for_balance};
+    use super::wait_for_balance;
 
     #[derive(Debug, thiserror::Error)]
     #[error("mock chain error")]
@@ -644,9 +644,11 @@ mod tests {
             elapsed >= TIMEOUT,
             "expected the wait to use the whole budget, got {elapsed:?}"
         );
+        // Every sleep is clamped to the remaining budget, so only tokio's millisecond timer
+        // rounding can push the end past the timeout.
         assert!(
-            elapsed <= TIMEOUT + MAX_BALANCE_POLL_DELAY,
-            "expected the wait to end within one poll of the deadline, got {elapsed:?}"
+            elapsed <= TIMEOUT + Duration::from_secs(1),
+            "expected the wait to end at the deadline apart from timer rounding, got {elapsed:?}"
         );
 
         // Jitter shrinks each delay to at least 0.8x its nominal value: 1.6, 3.2, 6.4, 12.8,
@@ -656,6 +658,33 @@ mod tests {
             chain.call_count() <= 80,
             "expected at most 80 balance reads within the timeout, got {}",
             chain.call_count()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clamps_the_first_sleep_to_a_short_timeout() {
+        const TIMEOUT: Duration = Duration::from_millis(500);
+
+        let chain = MockChain {
+            initial_base: 10,
+            funded_base: 10,
+            ..Default::default()
+        };
+
+        let started = tokio::time::Instant::now();
+        let result = wait_for_balance(HoprBalance::new_base(50), TIMEOUT, Address::default(), &chain).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, Err(()), "expected the wait to time out, got {result:?}");
+        // The first read happens immediately, the second at the clamped deadline.
+        assert_eq!(chain.call_count(), 2);
+        assert!(
+            elapsed >= TIMEOUT,
+            "expected the wait to use the whole budget, got {elapsed:?}"
+        );
+        assert!(
+            elapsed <= Duration::from_secs(1),
+            "expected the first sleep to be clamped to the 500 ms budget, got {elapsed:?}"
         );
     }
 
