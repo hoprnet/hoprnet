@@ -1,0 +1,104 @@
+---
+################################################################################
+# Fuzzing: seed replay and short smoke campaigns for every fuzz target on both
+# PIX curve layouts; a longer campaign can be started manually.
+################################################################################
+name: Fuzz
+
+on:
+  merge_group:
+    types: [checks_requested]
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: Campaign length per target and curve, in seconds
+        type: number
+        default: 900
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event.pull_request.number || github.ref }}-fuzz
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: depot-ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      fuzz: ${{ github.event_name != 'pull_request' || steps.filter.outputs.fuzz == 'true' }}
+    steps:
+      - name: Filter changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            fuzz:
+              - "fuzz/**"
+              - "protocols/start/**"
+              - "protocols/pix/**"
+              - "protocols/app/**"
+              - "crypto/packet/**"
+              - "transport/session/src/types.rs"
+              - "rust-toolchain-nightly.toml"
+              - ".github/workflows/fuzz.yaml"
+
+  fuzz:
+    name: Fuzz (${{ matrix.curve }}, ${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        curve: [secp256k1, bjj]
+        target: [start_decode]
+    env:
+      FUZZ_SECONDS: ${{ github.event_name == 'workflow_dispatch' && inputs.duration || 60 }}
+      FUZZ_CURVE: ${{ matrix.curve }}
+      FUZZ_TARGET: ${{ matrix.target }}
+    steps:
+      - name: Replay seeds and fuzz
+        uses: hoprnet/hopr-workflows/actions/nix-action@43c833e72dffe4f2f3be60193733e5657f8aa0d7 # nix-action-v2.0.0
+        with:
+          repo_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+          cachix_auth_token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          command: |
+            nix develop .#nightly -c bash -euo pipefail -c '
+              cd fuzz
+              feature="pix-$FUZZ_CURVE"
+              [ "$FUZZ_CURVE" = secp256k1 ] || feature=pix-bjj
+              seeds="seeds/$FUZZ_TARGET/$FUZZ_CURVE"
+              flags="-timeout=10 -rss_limit_mb=2048 -max_len=65540"
+              echo "Replay a failure locally (from fuzz/, inside nix develop .#nightly):"
+              echo "  cargo fuzz run $FUZZ_TARGET --features $feature artifacts/$FUZZ_TARGET/<crash-file>"
+              corpus="corpus/$FUZZ_TARGET/$FUZZ_CURVE"
+              mkdir -p "$corpus"
+              cargo fuzz build --features "$feature" "$FUZZ_TARGET"
+              # The corpus dir goes first: libFuzzer writes new inputs into the first directory.
+              cargo fuzz run "$FUZZ_TARGET" --features "$feature" "$corpus" "$seeds" -- -runs=0 $flags
+              cargo fuzz run "$FUZZ_TARGET" --features "$feature" "$corpus" "$seeds" \
+                -- -max_total_time="$FUZZ_SECONDS" $flags
+            '
+
+      - name: Upload fuzz artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}-${{ matrix.curve }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
