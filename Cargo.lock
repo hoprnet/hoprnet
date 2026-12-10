@@ -4771,8 +4771,7 @@ dependencies = [
 [[package]]
 name = "hopr-types"
 version = "6.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a3dbe796ad822378bcf9b8ed8c6f8eaac14763ce21cadd05ed5de0344cc0944"
+source = "git+https://github.com/hoprnet/hopr-types?branch=feat%2Fobservable-multi-instruments-v6#eccc78dca906298ba4993d6ee615612b98baf21b"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
