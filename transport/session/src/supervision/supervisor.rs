@@ -1021,7 +1021,9 @@ impl SessionPixSupervisor {
         // delayed beyond it (>30 s transport stall on an otherwise healthy
         // session) is theoretical and does not warrant blocking normal
         // tombstone expiry.
-        if self.ssas.is_empty() && !self.closed {
+        // A detached Session with a deferred successor request stays open: the manager's resume window
+        // bounds it, and reattaching issues the request.
+        if self.ssas.is_empty() && !self.closed && !(self.successor_request_deferred && self.is_detached_now()) {
             actions.push(SessionPixAction::Close(
                 self.first_failure_reason
                     .unwrap_or(SessionPixCloseReason::NoSsaRemaining),
@@ -5611,6 +5613,120 @@ mod tests {
                 .any(|action| matches!(action, SessionPixAction::ProgressNotification)),
             "short tombstone cleanup must not truncate a longer paid FIFO drain: {actions:?}"
         );
+    }
+
+    /// A detached Session whose last SSA recovered has a deferred successor request. Its tombstone
+    /// expiring must not close it: the resume window bounds it and the reattach issues the request.
+    fn detached_with_expired_tombstone() -> (SessionPixSupervisor, HoprPseudonym, Instant) {
+        let mut cfg = default_cfg();
+        cfg.tombstone_retention_window = Duration::from_secs(10);
+        let p = pseudonym();
+        let start = Instant::now();
+        let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(10, 5), p, start);
+        fund_batch(&mut sup, p, 1, start);
+        sup.set_data_plane_detached(true, start);
+        let actions = sup.handle_event(&SessionPixEvent::Recovered(ssa_id(p, 1)), start, 0);
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, SessionPixAction::RequestSsa { .. })),
+            "no request while detached, got {actions:?}"
+        );
+
+        let actions = sup.handle_deadline(start + Duration::from_secs(11), 0);
+        assert!(
+            matches!(actions.as_slice(), [SessionPixAction::RetireSsa(id)] if *id == ssa_id(p, 1)),
+            "expected RetireSsa alone, got {actions:?}"
+        );
+        assert!(sup.ssas.is_empty());
+        (sup, p, start)
+    }
+
+    #[test]
+    fn a_detached_session_stays_open_when_its_last_tombstone_expires_with_a_paid_tail() {
+        let (mut sup, _, start) = detached_with_expired_tombstone();
+
+        assert!(sup.paid_recovery_tail.is_some(), "the recovered cycle left a paid tail");
+        assert!(
+            !sup.closed,
+            "the resume window, not the tombstone, bounds a detached Session"
+        );
+        let actions = sup.handle_deadline(start + Duration::from_secs(12), 0);
+        assert!(
+            actions.iter().all(|a| !matches!(a, SessionPixAction::Close(_))),
+            "got {actions:?}"
+        );
+        assert!(!sup.closed);
+    }
+
+    #[test]
+    fn reattaching_after_the_last_tombstone_expired_requests_the_successor_once() {
+        let (mut sup, _, start) = detached_with_expired_tombstone();
+
+        let attached = sup.set_data_plane_detached(false, start + Duration::from_secs(13));
+        let requests = attached
+            .iter()
+            .filter(|a| matches!(a, SessionPixAction::RequestSsa { ssa_ids, .. } if ssa_ids[0].ssa_index().get() == 2))
+            .count();
+        assert_eq!(1, requests, "got {attached:?}");
+        assert!(!sup.closed);
+        assert!(
+            sup.set_data_plane_detached(false, start + Duration::from_secs(14))
+                .iter()
+                .all(|a| !matches!(a, SessionPixAction::RequestSsa { .. })),
+            "and only once"
+        );
+    }
+
+    #[test]
+    fn a_detached_session_whose_paid_tail_ran_out_stays_open_and_requests_on_reattach() {
+        let (mut sup, p, start) = detached_with_expired_tombstone();
+
+        let seen = max_cycle_shares(&sup);
+        let actions = sup.handle_event(
+            &SessionPixEvent::RecoveryProgress(make_recovered_tail_progress(&sup, ssa_id(p, 1), seen)),
+            start + Duration::from_secs(12),
+            1,
+        );
+        assert!(
+            actions.iter().all(|a| !matches!(a, SessionPixAction::Close(_))),
+            "got {actions:?}"
+        );
+        assert!(sup.paid_recovery_tail.is_none(), "the tail is exhausted");
+        let actions = sup.handle_deadline(start + Duration::from_secs(13), 1);
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, SessionPixAction::Close(_) | SessionPixAction::RequestSsa { .. })),
+            "got {actions:?}"
+        );
+        assert!(!sup.closed);
+
+        let attached = sup.set_data_plane_detached(false, start + Duration::from_secs(14));
+        assert_eq!(
+            1,
+            attached
+                .iter()
+                .filter(|a| matches!(a, SessionPixAction::RequestSsa { .. }))
+                .count(),
+            "got {attached:?}"
+        );
+    }
+
+    /// The guard is narrow: with no successor request waiting, an empty Session still closes.
+    #[test]
+    fn an_empty_session_with_no_deferred_successor_closes_as_no_ssa_remaining() {
+        let (mut sup, _, start) = detached_with_expired_tombstone();
+        sup.successor_request_deferred = false;
+
+        let actions = sup.handle_deadline(start + Duration::from_secs(12), 0);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::NoSsaRemaining))),
+            "got {actions:?}"
+        );
+        assert!(sup.closed);
     }
 
     #[test]
