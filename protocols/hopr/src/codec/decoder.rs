@@ -23,6 +23,16 @@ use crate::{
 /// Attempts to reserve against a fresh stake before failing closed.
 const MAX_RESERVE_ATTEMPTS: u32 = 3;
 
+/// The ticket's expected value, rounded down. Fails closed to the face value when the float conversion fails or
+/// truncates a nonzero probability to zero (e.g. a probability within 2^-52 of one).
+fn expected_value(amount: HoprBalance, win_prob: WinningProbability) -> HoprBalance {
+    match amount.mul_f64(win_prob.into()) {
+        Ok(value) if value.is_zero() && win_prob.as_luck() != 0 => amount,
+        Ok(value) => value,
+        Err(_) => amount,
+    }
+}
+
 /// Default [decoder](PacketDecoder) implementation for HOPR packets.
 pub struct HoprDecoder<Chain, S, T> {
     chain_api: Chain,
@@ -136,8 +146,7 @@ where
             let t = verified_incoming_ticket.verified_ticket();
             (t.amount, verified_incoming_ticket.win_prob(), t.channel_epoch, t.index)
         };
-        // Rounded down; on a failed conversion reserve the face value, i.e. fail closed.
-        let expected_value = ticket_amount.mul_f64(ticket_win_prob.into()).unwrap_or(ticket_amount);
+        let expected_value = expected_value(ticket_amount, ticket_win_prob);
         let issuer = *verified_incoming_ticket.verified_issuer();
         // A handoff between the stake read and the reservation makes the stake stale: re-read it and retry.
         let mut attempt = 1;
@@ -516,5 +525,26 @@ where
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expected_value_never_truncates_a_nonzero_probability_to_zero() {
+        let amount = HoprBalance::from(1_000_000_u64);
+        let near_one = WinningProbability::from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]);
+        let tiny = WinningProbability::from([0, 0, 0, 0, 0, 0, 0x01]);
+
+        assert_eq!(expected_value(amount, near_one), amount);
+        assert_eq!(expected_value(amount, tiny), amount);
+        assert_eq!(expected_value(amount, WinningProbability::ALWAYS), amount);
+        assert_eq!(expected_value(amount, WinningProbability::NEVER), HoprBalance::zero());
+
+        let half = WinningProbability::try_from_f64(0.5).expect("valid probability");
+        let ev = expected_value(amount, half);
+        assert!(ev > HoprBalance::zero() && ev < amount, "{ev}");
     }
 }
