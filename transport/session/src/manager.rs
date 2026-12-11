@@ -5902,11 +5902,16 @@ where
             // saturating subtraction keeps a pathologically short lifetime from wrapping. The lower
             // bound is not clamped: raising a too-small value would be inventing a policy rather than
             // bounding one, and it is what `validate_pix_supervision` reports.
-            let idle_cap = SsaReconstructorConfig::default()
+            //
+            // The silence bound has to fit strictly between the idle bound and the lifetime, so the
+            // idle cap leaves it one more second.
+            let silence_cap = SsaReconstructorConfig::default()
                 .unused_verifier_lifetime
                 .saturating_sub(Duration::from_secs(1))
                 .min(cap);
+            let idle_cap = silence_cap.saturating_sub(Duration::from_secs(1));
             sup.max_recovery_idle = sup.max_recovery_idle.min(idle_cap);
+            sup.max_recovery_silence = sup.max_recovery_silence.min(silence_cap);
 
             // The fill heartbeat is armed as a deadline like the rest, so it takes the same cap. The
             // rate ceiling is clamped for a different reason: `RateController::MIN_DELAY` makes
@@ -25748,6 +25753,7 @@ mod tests {
                         max_ssa_delivery_time: Duration::MAX,
                         max_deposit_wait: Duration::MAX,
                         max_recovery_idle: Duration::MAX,
+                        max_recovery_silence: Duration::MAX,
                         max_recovery_time: Duration::MAX,
                         tombstone_retention_window: Duration::MAX,
                         ..Default::default()
@@ -25820,6 +25826,7 @@ mod tests {
             pix_config: IncomingSessionPixConfig {
                 supervision: SupervisorConfig {
                     max_recovery_idle: Duration::from_secs(600),
+                    max_recovery_silence: Duration::from_secs(700),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -25982,6 +25989,7 @@ mod tests {
                 pix_config: IncomingSessionPixConfig {
                     supervision: SupervisorConfig {
                         max_recovery_idle: Duration::MAX,
+                        max_recovery_silence: Duration::MAX,
                         ..Default::default()
                     },
                     ..Default::default()
