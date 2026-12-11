@@ -145,10 +145,9 @@ where
             Ok(()) => {}
             Err(ReserveError::AlreadyReserved) => {
                 // A replayed index must not get an outgoing ticket either.
-                return Err(HoprProtocolError::DuplicateTicketIndex(
-                    *incoming_channel.get_id(),
-                    ticket_epoch,
-                    ticket_index,
+                return Err(HoprProtocolError::ReservedTicketIndex(
+                    Box::new(*verified_incoming_ticket.verified_ticket()),
+                    issuer,
                 ));
             }
             Err(ReserveError::Insufficient(available)) => {
@@ -225,11 +224,6 @@ where
     T: hopr_api::tickets::TicketFactory + Send + Sync,
 {
     type Error = HoprProtocolError;
-
-    #[inline]
-    fn is_duplicate_ticket_index_error(error: &Self::Error) -> bool {
-        error.is_duplicate_ticket_index()
-    }
 
     #[tracing::instrument(skip(self, sender, data), level = "trace", fields(%sender))]
     fn decode(&self, sender: PeerId, data: Bytes) -> Result<IncomingPacket, IncomingPacketError<Self::Error>> {
@@ -454,6 +448,9 @@ where
                         // Distinguish ticket validation errors so that they can get extra treatment later
                         HoprProtocolError::TicketValidationError(e) => {
                             IncomingPacketError::InvalidTicket(previous_hop.into(), e)
+                        }
+                        HoprProtocolError::ReservedTicketIndex(ticket, issuer) => {
+                            IncomingPacketError::DuplicateTicketIndex(previous_hop.into(), ticket, issuer)
                         }
                         e => IncomingPacketError::ProcessingError(previous_hop.into(), e),
                     })?

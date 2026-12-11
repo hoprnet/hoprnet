@@ -109,8 +109,9 @@ impl UnackedValueLedger {
             None => self.issuers.write().entry(*issuer).or_default().clone(),
         };
 
-        let now = Instant::now();
         let mut slot = slot.lock();
+        // Taken under the lock, so that `order` stays time-ordered and the lock wait does not eat into the TTL.
+        let now = Instant::now();
         slot.prune(now, self.ttl);
 
         let key = (epoch, index);

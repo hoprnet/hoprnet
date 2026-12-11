@@ -2509,10 +2509,6 @@ where
 {
     type Error = C::Error;
 
-    fn is_duplicate_ticket_index_error(error: &Self::Error) -> bool {
-        C::is_duplicate_ticket_index_error(error)
-    }
-
     /// Decode a packet and record its reply SURB while keeping routine diagnostics at TRACE.
     fn decode(
         &self,

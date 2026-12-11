@@ -491,16 +491,6 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn the_decoder_reports_only_duplicate_ticket_indices_as_duplicates() {
-        assert!(TestDecoder::is_duplicate_ticket_index_error(
-            &HoprProtocolError::DuplicateTicketIndex(Default::default(), 1, 5)
-        ));
-        assert!(!TestDecoder::is_duplicate_ticket_index_error(
-            &HoprProtocolError::KeyNotFound
-        ));
-    }
-
     #[tokio::test]
     async fn a_decode_failing_after_the_reservation_leaves_nothing_reserved() -> anyhow::Result<()> {
         let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
@@ -544,13 +534,7 @@ mod tests {
 
         let result = decoder2.decode(sender_id2, packet2);
         assert!(
-            matches!(
-                result,
-                Err(IncomingPacketError::ProcessingError(
-                    _,
-                    HoprProtocolError::DuplicateTicketIndex(..)
-                ))
-            ),
+            matches!(result, Err(IncomingPacketError::DuplicateTicketIndex(..))),
             "expected DuplicateTicketIndex, got {result:?}"
         );
         assert_eq!(reserved_after_first, ledger.reserved(&issuer));

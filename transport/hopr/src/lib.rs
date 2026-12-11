@@ -70,7 +70,7 @@ use hopr_api::{
 };
 pub use hopr_crypto_packet::HoprPixSpec;
 pub use hopr_protocol_app::prelude::{ApplicationData, ApplicationDataIn, ApplicationDataOut, Tag};
-pub use hopr_protocol_hopr::{MIN_TRACKED_PACKETS, MemorySurbStore, SurbStore, peer_id_mapper};
+pub use hopr_protocol_hopr::{MIN_TRACKED_PACKETS, MemorySurbStore, SurbStore, UnackedValueLedger, peer_id_mapper};
 /// Re-exported so a consumer can name `<HoprPixSpec as PixSpec>::DepositAddress` and assert at
 /// compile time that it is the variant it can actually settle. Which instantiation is in play is
 /// a feature-graph outcome rather than a local decision, and getting it wrong is otherwise silent
@@ -760,6 +760,7 @@ where
         network: Net,
         network_process: BoxedProcessFn,
         ticket_events: T,
+        unacked_value_ledger: std::sync::Arc<hopr_protocol_hopr::UnackedValueLedger>,
         ticket_factory: TFact,
         exit_ack_share: Option<PixEvt>,
         on_incoming_session: Sender<IncomingSession>,
@@ -782,6 +783,7 @@ where
             network,
             network_process,
             ticket_events,
+            Some(unacked_value_ledger),
             ticket_factory,
             exit_ack_share,
             Some(on_incoming_session),
@@ -826,6 +828,7 @@ where
             network,
             network_process,
             futures::sink::drain(),
+            None,
             ticket_factory,
             pix_events,
             Some(on_incoming_session),
@@ -862,6 +865,7 @@ where
             network,
             network_process,
             futures::sink::drain(),
+            None,
             ticket_factory,
             pix_events,
             None,
@@ -884,6 +888,7 @@ where
         network: Net,
         network_process: BoxedProcessFn,
         ticket_events: T,
+        unacked_value_ledger: Option<std::sync::Arc<hopr_protocol_hopr::UnackedValueLedger>>,
         ticket_factory: TFact,
         exit_ack_share: Option<PixEvt>,
         on_incoming_session: Option<Sender<IncomingSession>>,
@@ -1170,7 +1175,7 @@ where
 
         let surb_round_trips = self.surb_round_trips.clone();
 
-        let pipeline_builder = HoprPacketPipelineBuilder::new()
+        let mut pipeline_builder = HoprPacketPipelineBuilder::new()
             .identity((&self.chain_key, &self.packet_key))
             .transport((mixing_channel_tx, wire_msg_rx))
             .api((tx_from_protocol, all_resolved_external_msg_rx))
@@ -1185,6 +1190,9 @@ where
                 protocol::surb_telemetry::path_slots_of(self.graph.clone()),
             )
             .with_config(self.cfg.packet);
+        if let Some(ledger) = unacked_value_ledger {
+            pipeline_builder = pipeline_builder.unacked_value_ledger(ledger);
+        }
 
         // ── PixToolbox for the SessionManager ────────────────────────────
         // The SessionManager needs a PixToolbox on all node types to handle

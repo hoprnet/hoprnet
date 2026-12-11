@@ -238,6 +238,16 @@ impl<Chain> HoprUnacknowledgedTicketProcessor<Chain> {
         }
     }
 
+    /// Replaces the ledger, so that the owner of the ticket manager queue can
+    /// [release](crate::UnackedValueLedger::release) the winning tickets it has queued; the decoder must be given
+    /// the same instance.
+    ///
+    /// Without such an owner a win stays reserved until the ledger TTL, which fails closed.
+    pub fn with_unacked_value_ledger(mut self, ledger: std::sync::Arc<crate::UnackedValueLedger>) -> Self {
+        self.unacked_value_ledger = ledger;
+        self
+    }
+
     /// The ledger of unacknowledged ticket values, to be shared with the [`HoprDecoder`](crate::HoprDecoder).
     pub fn unacked_value_ledger(&self) -> std::sync::Arc<crate::UnackedValueLedger> {
         self.unacked_value_ledger.clone()

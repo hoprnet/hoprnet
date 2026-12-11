@@ -342,10 +342,6 @@ fn inspect_ticket_data_in_packet(raw_packet: &[u8]) -> &[u8] {
 impl<C: PacketDecoder + Send + Sync> PacketDecoder for CapturePacketCodec<C> {
     type Error = C::Error;
 
-    fn is_duplicate_ticket_index_error(error: &Self::Error) -> bool {
-        C::is_duplicate_ticket_index_error(error)
-    }
-
     fn decode(&self, peer: PeerId, data: Bytes) -> Result<IncomingPacket, IncomingPacketError<Self::Error>> {
         let packet = self.inner.decode(peer, data)?;
 

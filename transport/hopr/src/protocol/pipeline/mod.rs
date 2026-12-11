@@ -94,6 +94,13 @@ fn unack_rejection_metric_label<T: UnacknowledgedTicketProcessor>(error: &T::Err
     }
 }
 
+/// Metric label for a duplicate ticket index detected by the decoder; the same one the ticket processor's rejection
+/// gets via [`unack_rejection_metric_label`].
+#[cfg(any(feature = "telemetry", test))]
+fn duplicate_index_rejection_metric_label() -> &'static str {
+    "duplicate_ticket_index"
+}
+
 /// Metric label a replayed packet is rejected under.
 ///
 /// Unlike `duplicate_ticket_index` this is not a ticket failure, so it gets a label of its own rather than sharing
@@ -449,12 +456,7 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                         None
                     },
                     Ok(Ok(Err(IncomingPacketError::ProcessingError(sender, error)))) => {
-                        let duplicate_index = D::is_duplicate_ticket_index_error(&error);
-                        if duplicate_index {
-                            tracing::warn!(%peer, %error, "rejected packet with an already accepted ticket index");
-                        } else {
-                            tracing::error!(%peer, %error, "failed to process the decoded packet");
-                        }
+                        tracing::error!(%peer, %error, "failed to process the decoded packet");
                         // On this failure, we send back a random acknowledgement
                         ack_outgoing_failure
                             .send((*sender, None))
@@ -464,11 +466,35 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                             });
 
                         #[cfg(all(feature = "telemetry", not(test)))]
-                        METRIC_PACKET_REJECTED_COUNT.increment(&[if duplicate_index {
-                            "duplicate_ticket_index"
-                        } else {
-                            "processing_error"
-                        }]);
+                        METRIC_PACKET_REJECTED_COUNT.increment(&["processing_error"]);
+
+                        None
+                    },
+                    Ok(Ok(Err(IncomingPacketError::DuplicateTicketIndex(sender, ticket, issuer)))) => {
+                        // Mirrors the rejection of a duplicate index by the ticket processor.
+                        tracing::warn!(
+                            %peer,
+                            previous_hop = sender.to_peerid_str(),
+                            "rejected packet with an already accepted ticket index"
+                        );
+                        if let Err(error) = ticket_events_reject
+                            .send(TicketEvent::RejectedTicket(ticket, Some(issuer)))
+                            .await {
+                            tracing::error!(%error, "failed to notify rejection of the ticket with a duplicate index");
+                        }
+                        // The packet is not forwarded, but we send back a random acknowledgement
+                        ack_outgoing_failure
+                            .send((*sender, None))
+                            .await
+                            .unwrap_or_else(|error| {
+                                tracing::error!(%error, "failed to send ack to the egress queue");
+                            });
+
+                        #[cfg(all(feature = "telemetry", not(test)))]
+                        {
+                            METRIC_PACKET_REJECTED_COUNT.increment(&[duplicate_index_rejection_metric_label()]);
+                            METRIC_TICKETS_COUNT.increment(&["rejected"]);
+                        }
 
                         None
                     },
@@ -2396,6 +2422,7 @@ mod tests {
     /// two branches were collapsed back into one generic label, this test fails.
     #[test]
     fn duplicate_ticket_index_gets_its_own_rejection_metric_label() {
+        assert_eq!(duplicate_index_rejection_metric_label(), "duplicate_ticket_index");
         let duplicate = HoprProtocolError::DuplicateTicketIndex(Default::default(), 1, 5);
         assert_eq!(
             unack_rejection_metric_label::<LabelTestTicketProc>(&duplicate),

@@ -1146,14 +1146,25 @@ macro_rules! impl_build_methods {
             processes.insert(HoprLibProcess::TicketEvents, tickets_handle);
             let new_ticket_tx = pre.ticket_event_subscribers.0.clone();
             let tmgr_clone = ticket_manager.clone();
+            // The transport's decoder and ticket processor reserve unacknowledged ticket values in this ledger;
+            // this task releases a winner's value once the ticket is in the manager queue.
+            let unacked_value_ledger = Arc::new(hopr_transport::UnackedValueLedger::new(
+                pre.cfg.protocol.packet.ack_processor.unack_ticket_timeout,
+            ));
+            let ledger_for_events = unacked_value_ledger.clone();
             spawn(
                 hopr_utils::runtime::diagnostics::instrument(
                     tickets_rx_stream
                     .for_each(move |event| {
-                        if let TicketEvent::WinningTicket(ticket) = &event
-                            && let Err(error) = tmgr_clone.insert_incoming_ticket(**ticket)
-                        {
-                            tracing::error!(%error, "failed to insert incoming ticket");
+                        if let TicketEvent::WinningTicket(ticket) = &event {
+                            let key = (
+                                *ticket.ticket.verified_issuer(),
+                                ticket.verified_ticket().channel_epoch,
+                                ticket.verified_ticket().index,
+                            );
+                            insert_then_release(&ledger_for_events, key, || {
+                                tmgr_clone.insert_incoming_ticket(**ticket).map(|_| ())
+                            });
                         }
                         match new_ticket_tx.try_broadcast(event) {
                             // No subscriber is listening right now, so there is nothing to deliver to
@@ -1238,6 +1249,7 @@ macro_rules! impl_build_methods {
                     pre.network,
                     pre.network_process,
                     tickets_tx,
+                    unacked_value_ledger,
                     ticket_factory,
                     Some(BroadcastSenderSink(pre.pix_event_subscribers.0.clone())),
                     pre.session_tx,
@@ -1342,6 +1354,21 @@ macro_rules! impl_node_builders {
 impl_node_builders!([, Dump: StateDumpFactory<Chain, Graph, Net>], [, Dump]);
 #[cfg(not(feature = "state-dump"))]
 impl_node_builders!([], []);
+
+/// Queues a winning ticket via `insert`, then releases its reserved value whether the insert succeeded or failed.
+///
+/// The ticket manager subtracts a queued ticket from the channel stake itself, so keeping the reservation as well
+/// would count the ticket twice; a failed insert is never queued.
+fn insert_then_release<E: std::fmt::Display>(
+    ledger: &hopr_transport::UnackedValueLedger,
+    (issuer, epoch, index): (hopr_api::types::primitive::prelude::Address, u32, u64),
+    insert: impl FnOnce() -> Result<(), E>,
+) {
+    if let Err(error) = insert() {
+        tracing::error!(%error, "failed to insert incoming ticket");
+    }
+    ledger.release(&issuer, epoch, index);
+}
 
 #[cfg(test)]
 mod tests {
@@ -1583,5 +1610,30 @@ mod tests {
         assert_eq!(sections[1].0, "after");
         assert_eq!(sections[0].1(), serde_json::json!("first"));
         assert_eq!(sections[1].1(), serde_json::json!("second"));
+    }
+
+    #[test]
+    fn a_winning_ticket_is_released_only_after_its_queue_insert() {
+        use hopr_api::types::primitive::prelude::{Address, HoprBalance};
+
+        for outcome in [Ok(()), Err("queue full")] {
+            let ledger = hopr_transport::UnackedValueLedger::new(Duration::from_secs(60));
+            let issuer = Address::from([1u8; 20]);
+            let value = HoprBalance::from(40_u32);
+            ledger
+                .try_reserve(&issuer, 1, 7, value, value, HoprBalance::from(100_u32))
+                .unwrap();
+
+            insert_then_release(&ledger, (issuer, 1, 7), || {
+                assert_eq!(value, ledger.reserved(&issuer), "still reserved while being queued");
+                outcome
+            });
+
+            assert_eq!(
+                HoprBalance::zero(),
+                ledger.reserved(&issuer),
+                "released after the insert"
+            );
+        }
     }
 }
