@@ -481,6 +481,7 @@ where
             ticket_factory.clone(),
             channels_dst,
             cfg.codec,
+            unack_ticket_proc.unacked_value_ledger(),
         );
 
         // Wrapped unconditionally: with no resolver configured nothing places a node, so no leg is

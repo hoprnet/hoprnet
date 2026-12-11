@@ -162,6 +162,8 @@ pub struct HoprUnacknowledgedTicketProcessor<Chain> {
     /// is reached, the least-recently-used ones are evicted (see the LRU note in
     /// `insert_unacknowledged_ticket`). The tracker is in-memory only and does not survive a restart.
     seen_ticket_indices: moka::sync::Cache<(Address, u32, u64), ()>,
+    /// Expected value of accepted tickets awaiting acknowledgement; shared with the decoder's funds check.
+    unacked_value_ledger: std::sync::Arc<crate::UnackedValueLedger>,
     chain_api: Chain,
     chain_key: ChainKeypair,
     channels_dst: Hash,
@@ -228,11 +230,17 @@ impl<Chain> HoprUnacknowledgedTicketProcessor<Chain> {
                 .max_capacity(cfg.max_tracked_ticket_indices as u64)
                 .eviction_policy(moka::policy::EvictionPolicy::lru())
                 .build(),
+            unacked_value_ledger: std::sync::Arc::new(crate::UnackedValueLedger::new(cfg.unack_ticket_timeout)),
             chain_api,
             chain_key,
             channels_dst,
             cfg,
         }
+    }
+
+    /// The ledger of unacknowledged ticket values, to be shared with the [`HoprDecoder`](crate::HoprDecoder).
+    pub fn unacked_value_ledger(&self) -> std::sync::Arc<crate::UnackedValueLedger> {
+        self.unacked_value_ledger.clone()
     }
 }
 
@@ -372,6 +380,13 @@ where
                 continue;
             };
 
+            // Win, loss or error, the ticket is no longer awaiting acknowledgement.
+            self.unacked_value_ledger.release(
+                unack_ticket.ticket.verified_issuer(),
+                unack_ticket.verified_ticket().channel_epoch,
+                unack_ticket.verified_ticket().index,
+            );
+
             let issuer_channel = match self
                 .chain_api
                 .channel_by_parties(unack_ticket.ticket.verified_issuer(), self.chain_key.as_ref())
@@ -438,7 +453,7 @@ where
 #[cfg(test)]
 mod tests {
     use anyhow::Context;
-    use hopr_api::types::crypto_random::Randomizable;
+    use hopr_api::types::{crypto_random::Randomizable, primitive::prelude::HoprBalance};
 
     use super::*;
     use crate::utils::*;
@@ -543,6 +558,45 @@ mod tests {
                 .iter()
                 .all(|res| matches!(res, ResolvedAcknowledgement::RelayingWin(_)))
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acknowledging_a_ticket_releases_its_reservation_in_the_ledger() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let node = create_node(1, &blokli_client).await?;
+        let ticket_processor = HoprUnacknowledgedTicketProcessor::new(
+            node.chain_api.clone(),
+            node.chain_key.clone(),
+            Hash::default(),
+            HoprUnacknowledgedTicketProcessorConfig::default(),
+        );
+        let ledger = ticket_processor.unacked_value_ledger();
+        let issuer = PEERS[0].0.public().to_address();
+
+        let mut acks = Vec::new();
+        for index in 0..2u64 {
+            let ack_share = HalfKey::random();
+            let ticket = build_unack_ticket(index, 1, &ack_share)?;
+            let amount = ticket.verified_ticket().amount;
+            assert!(
+                ledger
+                    .try_reserve(&issuer, 1, index, amount, amount, HoprBalance::new_base(100))
+                    .is_ok()
+            );
+            ticket_processor.insert_unacknowledged_ticket(PEERS[2].1.public(), ack_share.to_challenge()?, ticket)?;
+            acks.push(VerifiedAcknowledgement::new(ack_share, &PEERS[2].1).leak());
+        }
+        assert_eq!(HoprBalance::from(20_u32), ledger.reserved(&issuer));
+
+        // Only the first ticket is acknowledged
+        acks.truncate(1);
+        assert_eq!(
+            1,
+            ticket_processor.acknowledge_tickets(*PEERS[2].1.public(), acks)?.len()
+        );
+        assert_eq!(HoprBalance::from(10_u32), ledger.reserved(&issuer));
 
         Ok(())
     }

@@ -393,6 +393,7 @@ async fn peer_setup_for_with_all(
             ticket_factory.clone(),
             channels_dst,
             codec_config,
+            ticket_proc.unacked_value_ledger(),
         );
 
         let counters = PeerProtocolCounterRegistry::default();

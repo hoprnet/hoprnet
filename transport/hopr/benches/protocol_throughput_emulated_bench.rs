@@ -214,6 +214,7 @@ pub fn protocol_throughput_sender(c: &mut Criterion) {
                                 node_dbs[TESTED_PEER_ID].clone(),
                                 channels_dst,
                                 codec_config,
+                                ticket_proc.unacked_value_ledger(),
                             );
 
                             let processes =

@@ -82,6 +82,7 @@ mod tests {
         crypto::prelude::*,
         crypto_random::Randomizable,
         internal::{prelude::*, routing::ResolvedTransportRouting},
+        primitive::prelude::HoprBalance,
     };
     use hopr_chain_connector::{
         HoprBlockchainSafeConnector,
@@ -92,8 +93,9 @@ mod tests {
     use hopr_ticket_manager::{HoprTicketFactory, MemoryStore};
 
     use crate::{
-        AuxiliaryPacketInfo, HoprCodecConfig, HoprDecoder, HoprEncoder, MemorySurbStore, OutgoingPacket, PacketDecoder,
-        PacketEncoder, SurbStore, SurbStoreConfig, codec::encoder::MAX_ACKNOWLEDGEMENTS_BATCH_SIZE, utils::*,
+        AuxiliaryPacketInfo, HoprCodecConfig, HoprDecoder, HoprEncoder, IncomingPacketError, MemorySurbStore,
+        OutgoingPacket, PacketDecoder, PacketEncoder, SurbStore, SurbStoreConfig,
+        codec::encoder::MAX_ACKNOWLEDGEMENTS_BATCH_SIZE, utils::*,
     };
 
     type TestEncoder = HoprEncoder<
@@ -108,6 +110,8 @@ mod tests {
         Arc<MemorySurbStore>,
         HoprTicketFactory<MemoryStore>,
     >;
+
+    const MAX_PACKETS: usize = 2_000;
 
     pub fn create_encoder(sender: &Node) -> TestEncoder {
         HoprEncoder::new(
@@ -143,6 +147,8 @@ mod tests {
             HoprTicketFactory::new(MemoryStore::default()),
             Hash::default(),
             test_codec_config(),
+            // These decoders are driven without acknowledgements, so reservations must lapse at once.
+            Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(1))),
         )
     }
 
@@ -344,6 +350,88 @@ mod tests {
         let in_packet = in_packet.try_as_final().ok_or(anyhow::anyhow!("packet is not final"))?;
 
         assert_eq!(data, in_packet.plain_text.as_ref());
+        Ok(())
+    }
+
+    /// A relay must stop accepting tickets of an issuer whose accepted-but-unacknowledged tickets already use up
+    /// the channel stake, until a reservation is released or expires.
+    #[tokio::test]
+    async fn relay_should_reject_tickets_once_unacknowledged_value_exhausts_the_stake() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let sender = create_node(0, &blokli_client).await?;
+        let relay = create_node(1, &blokli_client).await?;
+        let receiver = create_node(2, &blokli_client).await?;
+
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(300)));
+        let relay_decoder = HoprDecoder::new(
+            (relay.offchain_key.clone(), relay.chain_key.clone()),
+            relay.chain_api.clone(),
+            relay.surb_store.clone(),
+            HoprTicketFactory::new(MemoryStore::default()),
+            Hash::default(),
+            test_codec_config(),
+            ledger.clone(),
+        );
+        let sender_encoder = create_encoder(&sender);
+        let forward_path = ValidatedPath::new(
+            sender.chain_key.public().to_address(),
+            vec![
+                relay.chain_key.public().to_address(),
+                receiver.chain_key.public().to_address(),
+            ],
+            &sender.chain_api.as_path_resolver(),
+        )
+        .await?;
+
+        let encode = || -> anyhow::Result<bytes::Bytes> {
+            Ok(sender_encoder
+                .encode_packet(
+                    b"unacknowledged",
+                    ResolvedTransportRouting::Forward {
+                        pseudonym: HoprPseudonym::random(),
+                        forward_path: forward_path.clone(),
+                        return_paths: vec![],
+                    },
+                    None,
+                    None,
+                )?
+                .data)
+        };
+        let sender_id: PeerId = sender.offchain_key.public().into();
+        let issuer = sender.chain_key.public().to_address();
+
+        let mut accepted = 0;
+        let mut rejection = None;
+        for _ in 0..MAX_PACKETS {
+            match relay_decoder.decode(sender_id, encode()?) {
+                Ok(_) => accepted += 1,
+                Err(error) => {
+                    rejection = Some(error);
+                    break;
+                }
+            }
+        }
+        assert!(accepted > 0, "the first ticket must be accepted");
+        assert!(
+            matches!(
+                &rejection,
+                Some(IncomingPacketError::InvalidTicket(
+                    _,
+                    hopr_crypto_packet::errors::TicketValidationError {
+                        kind: hopr_crypto_packet::errors::ValidationErrorKind::InsufficientFunds(..),
+                        ..
+                    }
+                ))
+            ),
+            "tickets must be rejected with InsufficientFunds once the stake is reserved, got {rejection:?}"
+        );
+        assert!(ledger.reserved(&issuer) > HoprBalance::zero());
+
+        // Reservations expire after the TTL, which makes room again
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+        relay_decoder.decode(sender_id, encode()?)?;
+
         Ok(())
     }
 

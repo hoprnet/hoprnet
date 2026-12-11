@@ -5,7 +5,10 @@ use hopr_api::{
     chain::*,
     types::{crypto::prelude::*, internal::prelude::*, primitive::prelude::*},
 };
-use hopr_crypto_packet::prelude::*;
+use hopr_crypto_packet::{
+    errors::{TicketValidationError, ValidationErrorKind},
+    prelude::*,
+};
 use hopr_utils::trace_timed;
 
 use crate::{
@@ -24,6 +27,7 @@ pub struct HoprDecoder<Chain, S, T> {
     channels_dst: Hash,
     cfg: HoprCodecConfig,
     replay_filter: TagReplayFilter,
+    unacked_value_ledger: std::sync::Arc<crate::UnackedValueLedger>,
 }
 
 impl<Chain, S, T> HoprDecoder<Chain, S, T>
@@ -40,6 +44,7 @@ where
         ticket_factory: T,
         channels_dst: Hash,
         cfg: HoprCodecConfig,
+        unacked_value_ledger: std::sync::Arc<crate::UnackedValueLedger>,
     ) -> Self {
         Self {
             chain_api,
@@ -50,6 +55,7 @@ where
             cfg,
             ticket_factory,
             replay_filter: TagReplayFilter::new(&cfg.replay_filter),
+            unacked_value_ledger,
         }
     }
 
@@ -116,6 +122,31 @@ where
                 &self.channels_dst,
             )
         })?;
+
+        // Reserve the ticket's expected value, so that unacknowledged tickets count against the channel stake.
+        let (ticket_amount, ticket_win_prob, ticket_epoch, ticket_index) = {
+            let t = verified_incoming_ticket.verified_ticket();
+            (t.amount, verified_incoming_ticket.win_prob(), t.channel_epoch, t.index)
+        };
+        // Rounded down; the win probability is within [0, 1], so the conversion cannot fail.
+        let expected_value = ticket_amount
+            .mul_f64(ticket_win_prob.into())
+            .unwrap_or_else(|_| HoprBalance::zero());
+        if let Err(available) = self.unacked_value_ledger.try_reserve(
+            verified_incoming_ticket.verified_issuer(),
+            ticket_epoch,
+            ticket_index,
+            expected_value,
+            ticket_amount,
+            remaining_balance,
+        ) {
+            return Err(TicketValidationError {
+                kind: ValidationErrorKind::InsufficientFunds(*incoming_channel.get_id(), available),
+                ticket: (*verified_incoming_ticket.verified_ticket()).into(),
+                issuer: Some(*verified_incoming_ticket.verified_issuer()),
+            }
+            .into());
+        }
 
         // The ticket is now validated:
         tracing::trace!(%verified_incoming_ticket, "successfully verified incoming ticket");
