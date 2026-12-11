@@ -5915,26 +5915,25 @@ where
             // saturating subtraction keeps a pathologically short lifetime from wrapping. The lower
             // bound is not clamped: raising a too-small value would be inventing a policy rather than
             // bounding one, and it is what `validate_pix_supervision` reports.
-            //
-            // The silence bound has to fit strictly between the idle bound and the lifetime, so the
-            // idle cap leaves it one more second.
-            let silence_cap = SsaReconstructorConfig::default()
-                .unused_verifier_lifetime
-                .saturating_sub(Duration::from_secs(1))
-                .min(cap);
-            let idle_cap = silence_cap.saturating_sub(Duration::from_secs(1));
+            let lifetime = SsaReconstructorConfig::default().unused_verifier_lifetime;
+            let idle_cap = lifetime.saturating_sub(Duration::from_secs(1)).min(cap);
+            // The silence bound only has to stay strictly below the lifetime.
+            let silence_cap = lifetime.saturating_sub(Duration::from_millis(1)).min(cap);
             sup.max_recovery_idle = sup.max_recovery_idle.min(idle_cap);
-            // Raised past the idle bound and the heartbeat (when fill is on) so a config that was valid before the
-            // silence bound existed still starts.
-            let silence_floor = sup
+            // A config that predates the silence bound keeps its idle/heartbeat, so lift silence past them only when it
+            // does not already clear them.
+            let floor = sup
                 .fill
                 .enabled
                 .then_some(sup.fill.heartbeat)
                 .into_iter()
                 .chain([sup.max_recovery_idle])
                 .max()
-                .map_or(Duration::ZERO, |d| d.saturating_add(Duration::from_secs(1)));
-            sup.max_recovery_silence = sup.max_recovery_silence.max(silence_floor).min(silence_cap);
+                .unwrap_or_default();
+            if sup.max_recovery_silence <= floor {
+                sup.max_recovery_silence = floor.saturating_add(Duration::from_secs(1));
+            }
+            sup.max_recovery_silence = sup.max_recovery_silence.min(silence_cap);
 
             // The fill heartbeat is armed as a deadline like the rest, so it takes the same cap. The
             // rate ceiling is clamped for a different reason: `RateController::MIN_DELAY` makes
@@ -26086,11 +26085,14 @@ mod tests {
     fn programmatic_configs_that_predate_the_silence_bound_stay_valid() -> anyhow::Result<()> {
         use anyhow::Context as _;
 
-        let with = |idle: Duration, heartbeat: Duration| {
+        let with = |idle: Duration, heartbeat: Duration, silence: Option<Duration>| {
             let mut supervision = SupervisorConfig {
                 max_recovery_idle: idle,
                 ..Default::default()
             };
+            if let Some(silence) = silence {
+                supervision.max_recovery_silence = silence;
+            }
             supervision.fill.heartbeat = heartbeat;
             let mgr: SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>> =
                 SessionManager::new(SessionManagerConfig {
@@ -26103,12 +26105,21 @@ mod tests {
             mgr.cfg.pix_config.supervision.clone()
         };
 
-        for (idle, heartbeat) in [
-            (Duration::MAX, Duration::from_secs(60)),
-            (Duration::from_secs(600), Duration::from_secs(60)),
-            (Duration::from_secs(60), Duration::from_secs(400)),
+        let secs = Duration::from_secs;
+        for (idle, heartbeat, silence) in [
+            (Duration::MAX, secs(60), None),
+            (secs(600), secs(60), None),
+            (secs(60), secs(400), None),
+            (secs(60), secs(60), Some(secs(60) + Duration::from_millis(500))),
+            (secs(60), secs(1799), Some(secs(1799) + Duration::from_millis(500))),
         ] {
-            let sup = with(idle, heartbeat);
+            let sup = with(idle, heartbeat, silence);
+            if let Some(silence) = silence {
+                assert_eq!(
+                    sup.max_recovery_silence, silence,
+                    "a valid silence must be kept unchanged"
+                );
+            }
             assert!(
                 sup.max_recovery_silence > sup.max_recovery_idle,
                 "silence ({:?}) must exceed idle ({:?})",
