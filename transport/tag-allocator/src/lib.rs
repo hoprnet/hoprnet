@@ -14,8 +14,6 @@ use hopr_protocol_app::prelude::ReservedTag;
 /// Identifies which component a partition belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Usage {
-    /// Long-lived session tags (e.g. hundreds).
-    Session,
     /// Session terminal telemetry tags (e.g. hundreds to low thousands).
     SessionTerminalTelemetry,
     /// Probing telemetry tags — high volume, short-lived (e.g. configurable via env, default ~1000).
@@ -64,7 +62,6 @@ pub fn create_allocators_from_config(cfg: &TagAllocatorConfig) -> CreateAllocato
     create_allocators(
         TAG_RANGE_START..TAG_RANGE_END,
         [
-            (Usage::Session, cfg.session),
             (Usage::SessionTerminalTelemetry, cfg.session_probing),
             (Usage::ProvingTelemetry, cfg.probing_telemetry),
         ],
@@ -81,7 +78,7 @@ pub fn create_allocators_from_config(cfg: &TagAllocatorConfig) -> CreateAllocato
 ///
 /// Returns [`TagAllocatorError`] if the range is empty, any partition has
 /// zero capacity, or the total requested capacity exceeds the range.
-pub fn create_allocators(range: Range<u64>, partitions: [(Usage, u64); 3]) -> CreateAllocatorsResult {
+pub fn create_allocators(range: Range<u64>, partitions: [(Usage, u64); 2]) -> CreateAllocatorsResult {
     let range_size = range.end.saturating_sub(range.start);
     if range_size == 0 {
         return Err(TagAllocatorError::EmptyRange);
@@ -122,16 +119,12 @@ mod tests {
     fn partitions_are_non_overlapping() {
         let allocators = create_allocators(
             ReservedTag::range().end..u16::MAX as u64 + 1,
-            [
-                (Usage::Session, 100),
-                (Usage::SessionTerminalTelemetry, 200),
-                (Usage::ProvingTelemetry, 300),
-            ],
+            [(Usage::SessionTerminalTelemetry, 200), (Usage::ProvingTelemetry, 300)],
         )
         .unwrap();
 
         let mut all_tags = Vec::new();
-        let counts = [100, 200, 300];
+        let counts = [200, 300];
         for (i, (_, alloc)) in allocators.iter().enumerate() {
             for _ in 0..counts[i] {
                 all_tags.push(alloc.allocate().unwrap());
@@ -140,17 +133,13 @@ mod tests {
 
         // Check uniqueness while tags are still alive (not returned to pool).
         let all_values: HashSet<u64> = all_tags.iter().map(|t| t.value()).collect();
-        assert_eq!(all_values.len(), 600);
+        assert_eq!(all_values.len(), 500);
 
         // Verify ranges
         let base = ReservedTag::range().end;
-        let session_tags: Vec<u64> = (base..base + 100).collect();
-        let telemetry_tags: Vec<u64> = (base + 100..base + 300).collect();
-        let probing_tags: Vec<u64> = (base + 300..base + 600).collect();
+        let telemetry_tags: Vec<u64> = (base..base + 200).collect();
+        let probing_tags: Vec<u64> = (base + 200..base + 500).collect();
 
-        for t in &session_tags {
-            assert!(all_values.contains(t));
-        }
         for t in &telemetry_tags {
             assert!(all_values.contains(t));
         }
@@ -163,16 +152,12 @@ mod tests {
     fn error_if_sizes_exceed_range() {
         let result = create_allocators(
             ReservedTag::range().end..100,
-            [
-                (Usage::Session, 50),
-                (Usage::SessionTerminalTelemetry, 50),
-                (Usage::ProvingTelemetry, 50),
-            ],
+            [(Usage::SessionTerminalTelemetry, 50), (Usage::ProvingTelemetry, 50)],
         );
         assert!(matches!(
             result,
             Err(TagAllocatorError::CapacityExceedsRange {
-                total_requested: 150,
+                total_requested: 100,
                 range_size: 84,
             })
         ));
@@ -182,11 +167,7 @@ mod tests {
     fn error_if_empty_range() {
         let result = create_allocators(
             0..0,
-            [
-                (Usage::Session, 1),
-                (Usage::SessionTerminalTelemetry, 1),
-                (Usage::ProvingTelemetry, 1),
-            ],
+            [(Usage::SessionTerminalTelemetry, 1), (Usage::ProvingTelemetry, 1)],
         );
         assert!(matches!(result, Err(TagAllocatorError::EmptyRange)));
     }
@@ -195,24 +176,19 @@ mod tests {
     fn error_if_zero_capacity() {
         let result = create_allocators(
             ReservedTag::range().end..u16::MAX as u64 + 1,
-            [
-                (Usage::Session, 0),
-                (Usage::SessionTerminalTelemetry, 10),
-                (Usage::ProvingTelemetry, 10),
-            ],
+            [(Usage::SessionTerminalTelemetry, 0), (Usage::ProvingTelemetry, 10)],
         );
-        assert!(matches!(result, Err(TagAllocatorError::ZeroCapacity(Usage::Session))));
+        assert!(matches!(
+            result,
+            Err(TagAllocatorError::ZeroCapacity(Usage::SessionTerminalTelemetry))
+        ));
     }
 
     #[test]
     fn allocated_tag_traits() {
         let allocators = create_allocators(
             ReservedTag::range().end..u16::MAX as u64 + 1,
-            [
-                (Usage::Session, 10),
-                (Usage::SessionTerminalTelemetry, 10),
-                (Usage::ProvingTelemetry, 10),
-            ],
+            [(Usage::SessionTerminalTelemetry, 10), (Usage::ProvingTelemetry, 10)],
         )
         .unwrap();
         let (_, alloc) = &allocators[0];
@@ -243,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn create_allocators_from_config_should_produce_three_allocators() -> anyhow::Result<()> {
+    fn create_allocators_from_config_should_produce_two_allocators() -> anyhow::Result<()> {
         let cfg = TagAllocatorConfig::default();
         let allocators = create_allocators_from_config(&cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -251,7 +227,6 @@ mod tests {
             .iter()
             .map(|(usage, alloc)| {
                 let name = match usage {
-                    Usage::Session => "Session",
                     Usage::SessionTerminalTelemetry => "SessionTerminalTelemetry",
                     Usage::ProvingTelemetry => "ProvingTelemetry",
                 };
@@ -267,11 +242,7 @@ mod tests {
     fn drop_recycles_tag() {
         let allocators = create_allocators(
             ReservedTag::range().end..u16::MAX as u64 + 1,
-            [
-                (Usage::Session, 2),
-                (Usage::SessionTerminalTelemetry, 10),
-                (Usage::ProvingTelemetry, 10),
-            ],
+            [(Usage::SessionTerminalTelemetry, 2), (Usage::ProvingTelemetry, 10)],
         )
         .unwrap();
         let (_, alloc) = &allocators[0];

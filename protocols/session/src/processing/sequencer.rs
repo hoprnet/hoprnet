@@ -555,7 +555,7 @@ mod tests {
     use futures_time::future::FutureExt;
 
     use super::*;
-    use crate::processing::reorder::REORDER_FLOOR;
+    use crate::processing::reorder::ReorderConfig;
 
     #[test_log::test(tokio::test)]
     async fn sequencer_should_return_entries_in_order() -> anyhow::Result<()> {
@@ -1192,7 +1192,10 @@ mod tests {
 
         reorder(&mut sink, &mut seq, 2, 1, Duration::from_millis(100)).await?;
         let took = time_to_abandon(&mut sink, &mut seq, 3, 4).await?;
-        assert!(took >= REORDER_FLOOR - Duration::from_millis(20), "{took:?}");
+        assert!(
+            took >= ReorderConfig::default().floor - Duration::from_millis(20),
+            "{took:?}"
+        );
         assert!(took < Duration::from_secs(1), "{took:?}");
         Ok(())
     }
