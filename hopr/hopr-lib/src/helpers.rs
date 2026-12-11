@@ -6,44 +6,107 @@ use std::{
 
 use hopr_api::{
     chain::ChainValues,
-    types::primitive::{
-        balance::{Balance, Currency},
-        prelude::Address,
+    types::{
+        crypto_random::random_float_in_range,
+        primitive::{
+            balance::{Balance, Currency},
+            prelude::Address,
+        },
     },
 };
 
 use crate::constants;
 
-/// Polls the on-chain balance of `address` for currency `C` with exponential backoff,
-/// returning `Ok` as soon as it reaches `min_balance`, or `Err` once the per-iteration
-/// backoff grows past `max_delay`.
+/// Initial delay between two balance polls while waiting for funds.
+const INITIAL_BALANCE_POLL_DELAY: Duration = Duration::from_secs(2);
+
+/// Maximum delay between two balance polls while waiting for funds.
+const MAX_BALANCE_POLL_DELAY: Duration = Duration::from_secs(60);
+
+/// Relative jitter applied to every balance poll delay: the actual delay is drawn uniformly from
+/// `[delay * (1 - BALANCE_POLL_JITTER), delay * (1 + BALANCE_POLL_JITTER))`.
+const BALANCE_POLL_JITTER: f64 = 0.2;
+
+/// Minimum interval between two "still underfunded" warnings.
+const UNDERFUNDED_WARN_INTERVAL: Duration = Duration::from_mins(5);
+
+/// Polls the on-chain balance of `address` for currency `C` with exponential backoff, returning
+/// `Ok` as soon as it reaches `min_balance`, or `Err` once the total `timeout` has elapsed.
+///
+/// The delay starts at [`INITIAL_BALANCE_POLL_DELAY`], doubles after every poll, and is capped at
+/// [`MAX_BALANCE_POLL_DELAY`]; every delay is jittered by ±20 % to spread out concurrent nodes. The
+/// loop never sleeps past the remaining budget and reads the balance one last time at the deadline.
+/// `timeout` bounds only the time spent sleeping between reads: time spent inside balance requests
+/// is not counted, as each request has its own RPC timeout. Elapsed time is tracked as the sum of
+/// the sleeps, so the function works with any runtime clock, including a paused one in tests.
 pub(crate) async fn wait_for_balance<C: Currency, R: ChainValues>(
     min_balance: Balance<C>,
-    max_delay: Duration,
+    timeout: Duration,
     address: Address,
     resolver: &R,
 ) -> Result<(), ()> {
-    let multiplier = 1.05;
-    let mut current_delay = Duration::from_secs(2).min(max_delay);
+    let mut current_delay = INITIAL_BALANCE_POLL_DELAY;
+    let mut elapsed = Duration::ZERO;
+    let mut last_balance: Option<Balance<C>> = None;
+    let mut last_underfunded_warn: Option<Duration> = None;
+    let mut fetch_error_reported = false;
 
-    while current_delay <= max_delay {
+    loop {
         match resolver.balance::<C, _>(address).await {
             Ok(current_balance) => {
-                tracing::info!(%address, balance = %current_balance, "balance status");
+                fetch_error_reported = false;
+
                 if current_balance.ge(&min_balance) {
+                    tracing::info!(%address, balance = %current_balance, "balance status");
                     return Ok(());
+                }
+
+                let remaining = timeout.saturating_sub(elapsed);
+                if remaining.is_zero() {
+                    return Err(());
+                }
+
+                let balance_changed = last_balance.as_ref() != Some(&current_balance);
+                let warn_due =
+                    last_underfunded_warn.is_none_or(|last| elapsed.saturating_sub(last) >= UNDERFUNDED_WARN_INTERVAL);
+                if warn_due {
+                    tracing::warn!(
+                        %address,
+                        balance = %current_balance,
+                        minimum_balance = %min_balance,
+                        remaining_secs = remaining.as_secs(),
+                        "still underfunded, trying again soon"
+                    );
+                    last_underfunded_warn = Some(elapsed);
+                } else if balance_changed {
+                    tracing::info!(%address, balance = %current_balance, "balance status");
                 } else {
-                    tracing::warn!(%address, "still underfunded, trying again soon");
+                    tracing::debug!(%address, balance = %current_balance, "balance status");
+                }
+
+                last_balance = Some(current_balance);
+            }
+            Err(error) => {
+                if fetch_error_reported {
+                    tracing::debug!(%address, %error, "failed to fetch balance from the chain");
+                } else {
+                    tracing::warn!(%address, %error, "failed to fetch balance from the chain");
+                    fetch_error_reported = true;
                 }
             }
-            Err(error) => tracing::error!(%address, %error, "failed to fetch balance from the chain"),
         }
 
-        hopr_utils::runtime::prelude::sleep(current_delay).await;
-        current_delay = current_delay.mul_f64(multiplier);
-    }
+        let remaining = timeout.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            return Err(());
+        }
 
-    Err(())
+        let jitter = random_float_in_range(1.0 - BALANCE_POLL_JITTER..1.0 + BALANCE_POLL_JITTER);
+        let delay = current_delay.mul_f64(jitter).min(remaining);
+        hopr_utils::runtime::prelude::sleep(delay).await;
+        elapsed = elapsed.saturating_add(delay);
+        current_delay = current_delay.saturating_mul(2).min(MAX_BALANCE_POLL_DELAY);
+    }
 }
 
 /// Kernel UDP socket buffer defaults and caps, as reported by the OS (Linux only; see
@@ -564,21 +627,100 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn errors_when_safe_stays_underfunded_until_deadline() {
+        const TIMEOUT: Duration = Duration::from_hours(1);
+
         let chain = MockChain {
             initial_base: 10,
             funded_base: 10,
             ..Default::default()
         };
 
-        let result = wait_for_balance(
-            HoprBalance::new_base(50),
-            Duration::from_secs(200),
-            Address::default(),
-            &chain,
-        )
-        .await;
+        let started = tokio::time::Instant::now();
+        let result = wait_for_balance(HoprBalance::new_base(50), TIMEOUT, Address::default(), &chain).await;
+        let elapsed = started.elapsed();
 
         assert_eq!(result, Err(()), "expected the wait to time out, got {result:?}");
+        assert!(
+            elapsed >= TIMEOUT,
+            "expected the wait to use the whole budget, got {elapsed:?}"
+        );
+        // Every sleep is clamped to the remaining budget, so only tokio's millisecond timer
+        // rounding can push the end past the timeout.
+        assert!(
+            elapsed <= TIMEOUT + Duration::from_secs(1),
+            "expected the wait to end at the deadline apart from timer rounding, got {elapsed:?}"
+        );
+
+        // Jitter shrinks each delay to at least 0.8x its nominal value: 1.6, 3.2, 6.4, 12.8,
+        // 25.6 s, then 48 s per poll. The first five sleeps cover 49.6 s, and the remaining
+        // 3550.4 s need ceil(3550.4 / 48) = 74 more, so 79 sleeps and 80 balance reads in total.
+        assert!(
+            chain.call_count() <= 80,
+            "expected at most 80 balance reads within the timeout, got {}",
+            chain.call_count()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clamps_the_first_sleep_to_a_short_timeout() {
+        const TIMEOUT: Duration = Duration::from_millis(500);
+
+        let chain = MockChain {
+            initial_base: 10,
+            funded_base: 10,
+            ..Default::default()
+        };
+
+        let started = tokio::time::Instant::now();
+        let result = wait_for_balance(HoprBalance::new_base(50), TIMEOUT, Address::default(), &chain).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, Err(()), "expected the wait to time out, got {result:?}");
+        // The first read happens immediately, the second at the clamped deadline.
+        assert_eq!(chain.call_count(), 2);
+        assert!(
+            elapsed >= TIMEOUT,
+            "expected the wait to use the whole budget, got {elapsed:?}"
+        );
+        assert!(
+            elapsed <= Duration::from_secs(1),
+            "expected the first sleep to be clamped to the 500 ms budget, got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn errors_when_balance_fetches_fail_until_deadline() {
+        const TIMEOUT: Duration = Duration::from_mins(10);
+
+        let chain = MockChain {
+            fail_first: usize::MAX,
+            ..Default::default()
+        };
+
+        let started = tokio::time::Instant::now();
+        let result = wait_for_balance(HoprBalance::new_base(50), TIMEOUT, Address::default(), &chain).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, Err(()), "expected the wait to time out, got {result:?}");
+        assert!(
+            elapsed >= TIMEOUT,
+            "expected the wait to use the whole budget, got {elapsed:?}"
+        );
+        assert!(
+            elapsed <= TIMEOUT + Duration::from_secs(1),
+            "expected the wait to end at the deadline apart from timer rounding, got {elapsed:?}"
+        );
+
+        // With jitter at least 0.8, the first five sleeps are 1.6 + 3.2 + 6.4 + 12.8 + 25.6 =
+        // 49.6 s, then 48 s each; ceil(550.4 / 48) = 12 more, so at most 17 sleeps and 18 reads.
+        // With jitter below 1.2, the first five are under 74.4 s, then under 72 s each, and
+        // (600 - 74.4) / 72 > 7, so at least 8 more sleeps before the clamped last one: at least
+        // 13 sleeps and 14 reads.
+        assert!(
+            (14..=18).contains(&chain.call_count()),
+            "expected between 14 and 18 balance reads within the timeout, got {}",
+            chain.call_count()
+        );
     }
 
     #[tokio::test(start_paused = true)]
