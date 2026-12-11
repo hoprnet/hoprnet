@@ -1543,6 +1543,79 @@ mod tests {
         })?
     }
 
+    /// Decoder that reports every packet as carrying an already accepted ticket index.
+    struct DuplicateIndexDecoder {
+        peer: OffchainPublicKey,
+        ticket: Ticket,
+        issuer: hopr_api::types::primitive::prelude::Address,
+    }
+
+    impl PacketDecoder for DuplicateIndexDecoder {
+        type Error = std::io::Error;
+
+        fn decode(&self, _: PeerId, _: Bytes) -> Result<IncomingPacket, IncomingPacketError<Self::Error>> {
+            Err(IncomingPacketError::DuplicateTicketIndex(
+                Box::new(self.peer),
+                Box::new(self.ticket),
+                self.issuer,
+            ))
+        }
+    }
+
+    /// A packet whose ticket index is already accepted is rejected with a ticket event and a random ack, and is not
+    /// forwarded.
+    #[tokio::test]
+    async fn duplicate_ticket_index_emits_rejection_and_random_ack_without_forwarding() -> anyhow::Result<()> {
+        use hopr_api::types::{
+            crypto::prelude::{ChainKeypair, Hash},
+            internal::prelude::{TicketBuilder, WinningProbability},
+            primitive::prelude::{Address, BytesRepresentable},
+        };
+
+        let peer = *OffchainKeypair::random().public();
+        let issuer = ChainKeypair::random().public().to_address();
+        let ticket = *TicketBuilder::default()
+            .amount(10)
+            .counterparty(Address::new(&[10u8; Address::SIZE]))
+            .eth_challenge(Default::default())
+            .win_prob(WinningProbability::ALWAYS)
+            .channel_epoch(1)
+            .index(7)
+            .build_signed(&ChainKeypair::random(), &Hash::default())?
+            .verified_ticket();
+        let decoder = std::sync::Arc::new(DuplicateIndexDecoder { peer, ticket, issuer });
+
+        let (events_tx, events_rx) = mpsc::unbounded();
+        let (ack_out_tx, ack_out_rx) = mpsc::unbounded();
+        let (ack_in_tx, ack_in_rx) = mpsc::unbounded();
+        let (app_tx, app_rx) = hopr_utils::network_types::crossfire_sink::bounded_sink_channel(4);
+        start_incoming_packet_pipeline(
+            (
+                futures::sink::drain(),
+                futures::stream::iter([(PeerId::from(peer), Bytes::from_static(&[0]))]),
+            ),
+            decoder,
+            std::sync::Arc::new(ScriptedTicketProc::resolving_nothing()),
+            events_tx,
+            (ack_out_tx, ack_in_tx),
+            ContextSender::new(app_tx).with_timeout(QUEUE_SEND_TIMEOUT),
+            PeerProtocolCounterRegistry::default(),
+            1,
+        )
+        .await;
+
+        let events = events_rx.collect::<Vec<_>>().await;
+        assert!(
+            matches!(events.as_slice(), [TicketEvent::RejectedTicket(t, Some(i))] if *i == issuer && t.index == 7),
+            "{events:?}"
+        );
+        let acks = ack_out_rx.collect::<Vec<_>>().await;
+        assert!(matches!(acks.as_slice(), [(sender, None)] if *sender == peer));
+        assert!(ack_in_rx.collect::<Vec<_>>().await.is_empty());
+        assert!(app_rx.collect::<Vec<_>>().await.is_empty());
+        Ok(())
+    }
+
     /// A wire sink that never becomes ready, so the timeout drops every packet.
     #[derive(Clone)]
     struct NeverReady;

@@ -1367,7 +1367,7 @@ fn insert_then_release<E: std::fmt::Display>(
     if let Err(error) = insert() {
         tracing::error!(%error, "failed to insert incoming ticket");
     }
-    ledger.release(&issuer, epoch, index);
+    ledger.hand_over(&issuer, epoch, index);
 }
 
 #[cfg(test)]
@@ -1621,7 +1621,7 @@ mod tests {
             let issuer = Address::from([1u8; 20]);
             let value = HoprBalance::from(40_u32);
             ledger
-                .try_reserve(&issuer, 1, 7, value, value, HoprBalance::from(100_u32))
+                .try_reserve(&issuer, 1, 7, value, value, HoprBalance::from(100_u32), 0)
                 .unwrap();
 
             insert_then_release(&ledger, (issuer, 1, 7), || {
@@ -1634,6 +1634,7 @@ mod tests {
                 ledger.reserved(&issuer),
                 "released after the insert"
             );
+            assert_eq!(1, ledger.handoffs(&issuer), "the handoff is counted");
         }
     }
 }
