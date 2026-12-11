@@ -219,6 +219,11 @@ pub trait PacketDecoder {
     /// Decodes the `data` received from the given [`sender`](PeerId)
     /// returns the corresponding [`IncomingPacket`] if the decoding into a HOPR packet was successful.
     fn decode(&self, sender: PeerId, data: Bytes) -> Result<IncomingPacket, IncomingPacketError<Self::Error>>;
+
+    /// Whether the `error` is the rejection of an already accepted ticket index, which has its own log and metric.
+    fn is_duplicate_ticket_index_error(_error: &Self::Error) -> bool {
+        false
+    }
 }
 
 /// Defines errors returned by `UnacknowledgedTicketProcessor::acknowledge_ticket`.

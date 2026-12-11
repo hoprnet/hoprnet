@@ -32,6 +32,45 @@ impl IssuerReservations {
     }
 }
 
+/// Why [`UnackedValueLedger::try_reserve`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveError {
+    /// The `(issuer, epoch, index)` key is already reserved, i.e. the ticket index is being replayed.
+    AlreadyReserved,
+    /// The face value does not fit; carries the net available stake (`stake - reserved`).
+    Insufficient(HoprBalance),
+}
+
+/// Releases a reservation on drop unless [disarmed](Self::disarm), so a failed decode leaves nothing reserved.
+pub(crate) struct ReservationGuard<'a> {
+    ledger: &'a UnackedValueLedger,
+    key: (Address, u32, u64),
+    armed: bool,
+}
+
+impl<'a> ReservationGuard<'a> {
+    pub(crate) fn new(ledger: &'a UnackedValueLedger, issuer: Address, epoch: u32, index: u64) -> Self {
+        Self {
+            ledger,
+            key: (issuer, epoch, index),
+            armed: true,
+        }
+    }
+
+    /// Keeps the reservation.
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ledger.release(&self.key.0, self.key.1, self.key.2);
+        }
+    }
+}
+
 /// Tracks the expected value (`amount * win_prob`) of accepted but not yet acknowledged incoming tickets
 /// per issuer, so that the funds check of a relay counts them against the channel stake.
 ///
@@ -53,8 +92,8 @@ impl UnackedValueLedger {
 
     /// Atomically reserves `expected_value` for the ticket `(issuer, epoch, index)`.
     ///
-    /// Succeeds iff `face_amount` fits into `stake` minus what is already reserved for the issuer;
-    /// otherwise returns that net available stake. An already reserved key succeeds and adds nothing.
+    /// Succeeds iff the key is not reserved yet and `face_amount` fits into `stake` minus what is already
+    /// reserved for the issuer.
     pub fn try_reserve(
         &self,
         issuer: &Address,
@@ -63,7 +102,7 @@ impl UnackedValueLedger {
         expected_value: HoprBalance,
         face_amount: HoprBalance,
         stake: HoprBalance,
-    ) -> Result<(), HoprBalance> {
+    ) -> Result<(), ReserveError> {
         let existing = self.issuers.read().get(issuer).cloned();
         let slot = match existing {
             Some(slot) => slot,
@@ -76,12 +115,12 @@ impl UnackedValueLedger {
 
         let key = (epoch, index);
         if slot.entries.contains_key(&key) {
-            return Ok(());
+            return Err(ReserveError::AlreadyReserved);
         }
 
         let available = stake - slot.reserved;
         if face_amount > available {
-            return Err(available);
+            return Err(ReserveError::Insufficient(available));
         }
 
         slot.entries.insert(key, (now, expected_value));
@@ -133,7 +172,7 @@ mod tests {
         assert_eq!(ledger.reserved(&issuer), bal(80));
         assert_eq!(
             ledger.try_reserve(&issuer, 1, 3, bal(40), bal(21), bal(100)),
-            Err(bal(20))
+            Err(ReserveError::Insufficient(bal(20)))
         );
         assert_eq!(ledger.reserved(&issuer), bal(80));
         assert!(ledger.try_reserve(&issuer, 1, 3, bal(10), bal(20), bal(100)).is_ok());
@@ -147,7 +186,7 @@ mod tests {
         assert!(ledger.try_reserve(&issuer, 1, 1, bal(100), bal(100), bal(100)).is_ok());
         assert_eq!(
             ledger.try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100)),
-            Err(bal(0))
+            Err(ReserveError::Insufficient(bal(0)))
         );
         ledger.release(&issuer, 1, 1);
         assert_eq!(ledger.reserved(&issuer), bal(0));
@@ -166,7 +205,7 @@ mod tests {
         assert!(ledger.try_reserve(&issuer, 1, 1, bal(100), bal(100), bal(100)).is_ok());
         assert_eq!(
             ledger.try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100)),
-            Err(bal(0))
+            Err(ReserveError::Insufficient(bal(0)))
         );
         std::thread::sleep(Duration::from_millis(150));
         assert!(ledger.try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100)).is_ok());
@@ -188,13 +227,58 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_key_adds_nothing() {
+    fn duplicate_key_is_refused_and_adds_nothing() {
         let ledger = UnackedValueLedger::new(Duration::from_secs(60));
         let issuer = Address::from([1u8; 20]);
 
         assert!(ledger.try_reserve(&issuer, 1, 1, bal(30), bal(30), bal(100)).is_ok());
-        assert!(ledger.try_reserve(&issuer, 1, 1, bal(30), bal(30), bal(100)).is_ok());
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 1, bal(30), bal(30), bal(100)),
+            Err(ReserveError::AlreadyReserved)
+        );
         assert_eq!(ledger.reserved(&issuer), bal(30));
+    }
+
+    #[test]
+    fn dropped_guard_releases_and_disarmed_guard_keeps() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(ledger.try_reserve(&issuer, 1, 1, bal(30), bal(30), bal(100)).is_ok());
+        drop(ReservationGuard::new(&ledger, issuer, 1, 1));
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+
+        assert!(ledger.try_reserve(&issuer, 1, 2, bal(30), bal(30), bal(100)).is_ok());
+        ReservationGuard::new(&ledger, issuer, 1, 2).disarm();
+        assert_eq!(ledger.reserved(&issuer), bal(30));
+    }
+
+    #[test]
+    fn concurrent_reservations_never_exceed_the_stake() {
+        let ledger = Arc::new(UnackedValueLedger::new(Duration::from_secs(60)));
+        let issuer = Address::from([1u8; 20]);
+
+        // 8 threads x 50 distinct keys of value 1 against a stake of 100
+        let accepted: usize = (0..8u64)
+            .map(|t| {
+                let ledger = ledger.clone();
+                std::thread::spawn(move || {
+                    (0..50u64)
+                        .filter(|i| {
+                            ledger
+                                .try_reserve(&issuer, 1, t * 50 + i, bal(1), bal(1), bal(100))
+                                .is_ok()
+                        })
+                        .count()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .sum();
+
+        assert_eq!(accepted, 100);
+        assert_eq!(ledger.reserved(&issuer), bal(100));
     }
 
     #[test]
@@ -204,7 +288,10 @@ mod tests {
         let b = Address::from([2u8; 20]);
 
         assert!(ledger.try_reserve(&a, 1, 1, bal(100), bal(100), bal(100)).is_ok());
-        assert_eq!(ledger.try_reserve(&a, 1, 2, bal(1), bal(1), bal(100)), Err(bal(0)));
+        assert_eq!(
+            ledger.try_reserve(&a, 1, 2, bal(1), bal(1), bal(100)),
+            Err(ReserveError::Insufficient(bal(0)))
+        );
         assert!(ledger.try_reserve(&b, 1, 1, bal(100), bal(100), bal(100)).is_ok());
         assert_eq!(ledger.reserved(&a), bal(100));
         assert_eq!(ledger.reserved(&b), bal(100));

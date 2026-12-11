@@ -93,8 +93,8 @@ mod tests {
     use hopr_ticket_manager::{HoprTicketFactory, MemoryStore};
 
     use crate::{
-        AuxiliaryPacketInfo, HoprCodecConfig, HoprDecoder, HoprEncoder, IncomingPacketError, MemorySurbStore,
-        OutgoingPacket, PacketDecoder, PacketEncoder, SurbStore, SurbStoreConfig,
+        AuxiliaryPacketInfo, HoprCodecConfig, HoprDecoder, HoprEncoder, HoprProtocolError, IncomingPacketError,
+        MemorySurbStore, OutgoingPacket, PacketDecoder, PacketEncoder, SurbStore, SurbStoreConfig,
         codec::encoder::MAX_ACKNOWLEDGEMENTS_BATCH_SIZE, utils::*,
     };
 
@@ -362,7 +362,7 @@ mod tests {
         let relay = create_node(1, &blokli_client).await?;
         let receiver = create_node(2, &blokli_client).await?;
 
-        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(300)));
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
         let relay_decoder = HoprDecoder::new(
             (relay.offchain_key.clone(), relay.chain_key.clone()),
             relay.chain_api.clone(),
@@ -427,11 +427,133 @@ mod tests {
         );
         assert!(ledger.reserved(&issuer) > HoprBalance::zero());
 
-        // Reservations expire after the TTL, which makes room again
-        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
-        relay_decoder.decode(sender_id, encode()?)?;
+        Ok(())
+    }
 
+    /// Builds a sender -> relay -> `PEERS[2]` -> `PEERS[3]` setup (so the relay needs an outgoing channel) where the
+    /// relay decoder shares `ledger`; the relay's chain view lacks the relay -> receiver channel iff
+    /// `relay_without_outgoing_channel`.
+    async fn relay_setup(
+        ledger: Arc<crate::UnackedValueLedger>,
+        relay_without_outgoing_channel: bool,
+    ) -> anyhow::Result<(
+        TestEncoder,
+        TestDecoder,
+        bytes::Bytes,
+        PeerId,
+        hopr_api::types::primitive::prelude::Address,
+    )> {
+        let full = create_blokli_client()?;
+        let sender = create_node(0, &full).await?;
+        let relay = if relay_without_outgoing_channel {
+            create_node(1, &create_blokli_client_without_channel(Some((1, 2)))?).await?
+        } else {
+            create_node(1, &full).await?
+        };
+
+        let decoder = HoprDecoder::new(
+            (relay.offchain_key.clone(), relay.chain_key.clone()),
+            relay.chain_api.clone(),
+            relay.surb_store.clone(),
+            HoprTicketFactory::new(MemoryStore::default()),
+            Hash::default(),
+            test_codec_config(),
+            ledger,
+        );
+        let encoder = create_encoder(&sender);
+        let packet = encoder
+            .encode_packet(
+                b"unacknowledged",
+                ResolvedTransportRouting::Forward {
+                    pseudonym: HoprPseudonym::random(),
+                    forward_path: ValidatedPath::new(
+                        sender.chain_key.public().to_address(),
+                        vec![
+                            relay.chain_key.public().to_address(),
+                            PEERS[2].0.public().to_address(),
+                            PEERS[3].0.public().to_address(),
+                        ],
+                        &sender.chain_api.as_path_resolver(),
+                    )
+                    .await?,
+                    return_paths: vec![],
+                },
+                None,
+                None,
+            )?
+            .data;
+        Ok((
+            encoder,
+            decoder,
+            packet,
+            sender.offchain_key.public().into(),
+            sender.chain_key.public().to_address(),
+        ))
+    }
+
+    #[test]
+    fn the_decoder_reports_only_duplicate_ticket_indices_as_duplicates() {
+        assert!(TestDecoder::is_duplicate_ticket_index_error(
+            &HoprProtocolError::DuplicateTicketIndex(Default::default(), 1, 5)
+        ));
+        assert!(!TestDecoder::is_duplicate_ticket_index_error(
+            &HoprProtocolError::KeyNotFound
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_decode_failing_after_the_reservation_leaves_nothing_reserved() -> anyhow::Result<()> {
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        let (_, decoder, packet, sender_id, issuer) = relay_setup(ledger.clone(), true).await?;
+
+        let result = decoder.decode(sender_id, packet);
+        assert!(
+            matches!(
+                result,
+                Err(IncomingPacketError::ProcessingError(
+                    _,
+                    HoprProtocolError::ChannelNotFound(..)
+                ))
+            ),
+            "expected ChannelNotFound, got {result:?}"
+        );
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_already_reserved_key_is_rejected_without_an_outgoing_ticket() -> anyhow::Result<()> {
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        let (_, decoder, packet, sender_id, issuer) = relay_setup(ledger.clone(), false).await?;
+
+        let first = decoder.decode(sender_id, packet)?;
+        let received = first
+            .try_as_forwarded()
+            .ok_or(anyhow::anyhow!("packet is not forwarded"))?
+            .received_ticket;
+        assert!(ledger.reserved(&issuer) > HoprBalance::zero());
+        let reserved_after_first = ledger.reserved(&issuer);
+
+        // A fresh sender issues its first ticket on the same (issuer, epoch, index) again.
+        let (_, decoder2, packet2, sender_id2, _) = relay_setup(ledger.clone(), false).await?;
+        assert_eq!(
+            0,
+            received.verified_ticket().index,
+            "test assumes a fresh sender starts at index 0"
+        );
+
+        let result = decoder2.decode(sender_id2, packet2);
+        assert!(
+            matches!(
+                result,
+                Err(IncomingPacketError::ProcessingError(
+                    _,
+                    HoprProtocolError::DuplicateTicketIndex(..)
+                ))
+            ),
+            "expected DuplicateTicketIndex, got {result:?}"
+        );
+        assert_eq!(reserved_after_first, ledger.reserved(&issuer));
         Ok(())
     }
 

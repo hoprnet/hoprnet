@@ -449,7 +449,12 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                         None
                     },
                     Ok(Ok(Err(IncomingPacketError::ProcessingError(sender, error)))) => {
-                        tracing::error!(%peer, %error, "failed to process the decoded packet");
+                        let duplicate_index = D::is_duplicate_ticket_index_error(&error);
+                        if duplicate_index {
+                            tracing::warn!(%peer, %error, "rejected packet with an already accepted ticket index");
+                        } else {
+                            tracing::error!(%peer, %error, "failed to process the decoded packet");
+                        }
                         // On this failure, we send back a random acknowledgement
                         ack_outgoing_failure
                             .send((*sender, None))
@@ -459,7 +464,11 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                             });
 
                         #[cfg(all(feature = "telemetry", not(test)))]
-                        METRIC_PACKET_REJECTED_COUNT.increment(&["processing_error"]);
+                        METRIC_PACKET_REJECTED_COUNT.increment(&[if duplicate_index {
+                            "duplicate_ticket_index"
+                        } else {
+                            "processing_error"
+                        }]);
 
                         None
                     },

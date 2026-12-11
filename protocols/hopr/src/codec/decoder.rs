@@ -13,8 +13,11 @@ use hopr_utils::trace_timed;
 
 use crate::{
     AuxiliaryPacketInfo, HoprCodecConfig, IncomingAcknowledgementPacket, IncomingFinalPacket, IncomingForwardedPacket,
-    IncomingPacket, IncomingPacketError, PacketDecoder, SurbStore, errors::HoprProtocolError, peer_id_mapper,
+    IncomingPacket, IncomingPacketError, PacketDecoder, SurbStore,
+    errors::HoprProtocolError,
+    peer_id_mapper,
     replay_filter::TagReplayFilter,
+    unacked_value_ledger::{ReservationGuard, ReserveError},
 };
 
 /// Default [decoder](PacketDecoder) implementation for HOPR packets.
@@ -128,25 +131,37 @@ where
             let t = verified_incoming_ticket.verified_ticket();
             (t.amount, verified_incoming_ticket.win_prob(), t.channel_epoch, t.index)
         };
-        // Rounded down; the win probability is within [0, 1], so the conversion cannot fail.
-        let expected_value = ticket_amount
-            .mul_f64(ticket_win_prob.into())
-            .unwrap_or_else(|_| HoprBalance::zero());
-        if let Err(available) = self.unacked_value_ledger.try_reserve(
-            verified_incoming_ticket.verified_issuer(),
+        // Rounded down; on a failed conversion reserve the face value, i.e. fail closed.
+        let expected_value = ticket_amount.mul_f64(ticket_win_prob.into()).unwrap_or(ticket_amount);
+        let issuer = *verified_incoming_ticket.verified_issuer();
+        match self.unacked_value_ledger.try_reserve(
+            &issuer,
             ticket_epoch,
             ticket_index,
             expected_value,
             ticket_amount,
             remaining_balance,
         ) {
-            return Err(TicketValidationError {
-                kind: ValidationErrorKind::InsufficientFunds(*incoming_channel.get_id(), available),
-                ticket: (*verified_incoming_ticket.verified_ticket()).into(),
-                issuer: Some(*verified_incoming_ticket.verified_issuer()),
+            Ok(()) => {}
+            Err(ReserveError::AlreadyReserved) => {
+                // A replayed index must not get an outgoing ticket either.
+                return Err(HoprProtocolError::DuplicateTicketIndex(
+                    *incoming_channel.get_id(),
+                    ticket_epoch,
+                    ticket_index,
+                ));
             }
-            .into());
+            Err(ReserveError::Insufficient(available)) => {
+                return Err(TicketValidationError {
+                    kind: ValidationErrorKind::InsufficientFunds(*incoming_channel.get_id(), available),
+                    ticket: (*verified_incoming_ticket.verified_ticket()).into(),
+                    issuer: Some(issuer),
+                }
+                .into());
+            }
         }
+        // Any failure below releases the reservation again.
+        let reservation = ReservationGuard::new(&self.unacked_value_ledger, issuer, ticket_epoch, ticket_index);
 
         // The ticket is now validated:
         tracing::trace!(%verified_incoming_ticket, "successfully verified incoming ticket");
@@ -198,6 +213,7 @@ where
         });
 
         let unack_ticket = verified_incoming_ticket.into_unacknowledged(fwd.own_key);
+        reservation.disarm();
         Ok((fwd, unack_ticket))
     }
 }
@@ -209,6 +225,11 @@ where
     T: hopr_api::tickets::TicketFactory + Send + Sync,
 {
     type Error = HoprProtocolError;
+
+    #[inline]
+    fn is_duplicate_ticket_index_error(error: &Self::Error) -> bool {
+        error.is_duplicate_ticket_index()
+    }
 
     #[tracing::instrument(skip(self, sender, data), level = "trace", fields(%sender))]
     fn decode(&self, sender: PeerId, data: Bytes) -> Result<IncomingPacket, IncomingPacketError<Self::Error>> {
