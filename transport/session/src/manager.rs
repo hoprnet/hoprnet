@@ -5911,7 +5911,17 @@ where
                 .min(cap);
             let idle_cap = silence_cap.saturating_sub(Duration::from_secs(1));
             sup.max_recovery_idle = sup.max_recovery_idle.min(idle_cap);
-            sup.max_recovery_silence = sup.max_recovery_silence.min(silence_cap);
+            // Raised past the idle bound and the heartbeat (when fill is on) so a config that was valid before the
+            // silence bound existed still starts.
+            let silence_floor = sup
+                .fill
+                .enabled
+                .then_some(sup.fill.heartbeat)
+                .into_iter()
+                .chain([sup.max_recovery_idle])
+                .max()
+                .map_or(Duration::ZERO, |d| d.saturating_add(Duration::from_secs(1)));
+            sup.max_recovery_silence = sup.max_recovery_silence.max(silence_floor).min(silence_cap);
 
             // The fill heartbeat is armed as a deadline like the rest, so it takes the same cap. The
             // rate ceiling is clamped for a different reason: `RateController::MIN_DELAY` makes
@@ -26004,6 +26014,49 @@ mod tests {
         .expect(
             "normalizing a programmatic config must not leave recovery-idle beyond the reconstructor's state lifetime",
         );
+    }
+
+    /// A programmatic config that only raised `max_recovery_idle` (or the fill heartbeat) predates the silence
+    /// bound and keeps its default one, so normalization has to lift the silence bound past what the caller set.
+    #[test]
+    fn programmatic_configs_that_predate_the_silence_bound_stay_valid() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let with = |idle: Duration, heartbeat: Duration| {
+            let mut supervision = SupervisorConfig {
+                max_recovery_idle: idle,
+                ..Default::default()
+            };
+            supervision.fill.heartbeat = heartbeat;
+            let mgr: SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>> =
+                SessionManager::new(SessionManagerConfig {
+                    pix_config: IncomingSessionPixConfig {
+                        supervision,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            mgr.cfg.pix_config.supervision.clone()
+        };
+
+        for (idle, heartbeat) in [
+            (Duration::MAX, Duration::from_secs(60)),
+            (Duration::from_secs(600), Duration::from_secs(60)),
+            (Duration::from_secs(60), Duration::from_secs(400)),
+        ] {
+            let sup = with(idle, heartbeat);
+            assert!(
+                sup.max_recovery_silence > sup.max_recovery_idle,
+                "silence ({:?}) must exceed idle ({:?})",
+                sup.max_recovery_silence,
+                sup.max_recovery_idle
+            );
+            assert!(sup.max_recovery_silence > sup.fill.heartbeat);
+            crate::supervision::validate_pix_supervision(&sup, &SsaReconstructorConfig::default())
+                .with_context(|| format!("idle {idle:?} and heartbeat {heartbeat:?} must stay valid"))?;
+        }
+
+        Ok(())
     }
 
     /// Verifies that an incoming Session whose PIX quota cannot reach the acceptable range within

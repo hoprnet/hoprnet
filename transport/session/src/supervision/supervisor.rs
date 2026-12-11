@@ -2812,6 +2812,7 @@ impl PerSsaState {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use anyhow::Context;
     use hopr_api::{
         HoprBalance,
         types::{crypto_random::Randomizable, internal::prelude::HoprPseudonym},
@@ -2964,18 +2965,19 @@ mod tests {
         (sup, ssa_id(p, 1))
     }
 
-    fn silence_of(sup: &SessionPixSupervisor, id: SsaId<HoprPseudonym>) -> Option<Instant> {
-        sup.ssas
+    fn silence_of(sup: &SessionPixSupervisor, id: SsaId<HoprPseudonym>) -> anyhow::Result<Option<Instant>> {
+        Ok(sup
+            .ssas
             .iter()
             .find(|s| s.ssa_id == id)
-            .unwrap()
-            .recovery_silence_deadline
+            .context("the cycle must be supervised")?
+            .recovery_silence_deadline)
     }
 
     /// The idle rule only re-arms for an Entry that consumes no service, so the silence bound is what
     /// ends a funded front cycle that is fed nothing.
     #[test]
-    fn a_funded_front_cycle_receiving_no_shares_closes_on_recovery_silence() {
+    fn a_funded_front_cycle_receiving_no_shares_closes_on_recovery_silence() -> anyhow::Result<()> {
         let start = Instant::now();
         let cfg = default_cfg();
         let (idle, silence) = (cfg.max_recovery_idle, cfg.max_recovery_silence);
@@ -2983,7 +2985,12 @@ mod tests {
 
         let before_idle = sup.handle_deadline(start + idle, 0);
         assert!(before_idle.is_empty(), "the idle rule only re-arms: {before_idle:?}");
-        let rearmed = sup.ssas.iter().find(|s| s.ssa_id == id).unwrap().recovery_idle_deadline;
+        let rearmed = sup
+            .ssas
+            .iter()
+            .find(|s| s.ssa_id == id)
+            .context("the cycle must be supervised")?
+            .recovery_idle_deadline;
         assert_eq!(rearmed, (start + idle).checked_add(idle), "idle re-armed, not closed");
 
         let early = sup.handle_deadline(start + silence - Duration::from_secs(1), 0);
@@ -3001,38 +3008,44 @@ mod tests {
                 .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::RecoverySilence))),
             "expected RecoverySilence, got {actions:?}"
         );
+
+        Ok(())
     }
 
     #[test]
-    fn a_share_that_advances_shares_seen_refreshes_the_silence_deadline() {
+    fn a_share_that_advances_shares_seen_refreshes_the_silence_deadline() -> anyhow::Result<()> {
         let start = Instant::now();
         let cfg = default_cfg();
         let silence = cfg.max_recovery_silence;
         let (mut sup, id) = funded_front(cfg, start);
-        assert_eq!(silence_of(&sup, id), start.checked_add(silence));
+        assert_eq!(silence_of(&sup, id)?, start.checked_add(silence));
 
         let t1 = start + Duration::from_secs(100);
         sup.handle_event(&SessionPixEvent::RecoveryProgress(make_progress(id, 1, 50, 0)), t1, 0);
-        assert_eq!(silence_of(&sup, id), t1.checked_add(silence));
+        assert_eq!(silence_of(&sup, id)?, t1.checked_add(silence));
+
+        Ok(())
     }
 
     #[test]
-    fn progress_without_movement_in_shares_seen_does_not_refresh_the_silence_deadline() {
+    fn progress_without_movement_in_shares_seen_does_not_refresh_the_silence_deadline() -> anyhow::Result<()> {
         let start = Instant::now();
         let (mut sup, id) = funded_front(default_cfg(), start);
         let t1 = start + Duration::from_secs(100);
         sup.handle_event(&SessionPixEvent::RecoveryProgress(make_progress(id, 3, 50, 0)), t1, 0);
-        let armed = silence_of(&sup, id);
+        let armed = silence_of(&sup, id)?;
 
         // The same snapshot again and an older one: both stale, neither moves `shares_seen`.
         let t2 = start + Duration::from_secs(200);
         sup.handle_event(&SessionPixEvent::RecoveryProgress(make_progress(id, 3, 50, 0)), t2, 0);
         sup.handle_event(&SessionPixEvent::RecoveryProgress(make_progress(id, 2, 50, 0)), t2, 0);
-        assert_eq!(silence_of(&sup, id), armed);
+        assert_eq!(silence_of(&sup, id)?, armed);
+
+        Ok(())
     }
 
     #[test]
-    fn a_queued_successor_never_arms_the_silence_deadline() {
+    fn a_queued_successor_never_arms_the_silence_deadline() -> anyhow::Result<()> {
         let p = pseudonym();
         let start = Instant::now();
         let cfg = SupervisorConfig {
@@ -3042,8 +3055,8 @@ mod tests {
         let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(10, 5), p, start);
         fund_batch(&mut sup, p, 2, start);
 
-        assert!(silence_of(&sup, ssa_id(p, 1)).is_some(), "the front arms it");
-        assert_eq!(silence_of(&sup, ssa_id(p, 2)), None);
+        assert!(silence_of(&sup, ssa_id(p, 1))?.is_some(), "the front arms it");
+        assert_eq!(silence_of(&sup, ssa_id(p, 2))?, None);
 
         // A stray share for the queued cycle refreshes nothing into existence either.
         let target = sup.dims.target_useful_shares();
@@ -3052,24 +3065,26 @@ mod tests {
             start + Duration::from_secs(1),
             0,
         );
-        assert_eq!(silence_of(&sup, ssa_id(p, 2)), None);
+        assert_eq!(silence_of(&sup, ssa_id(p, 2))?, None);
+
+        Ok(())
     }
 
     #[test]
-    fn the_silence_deadline_is_never_armed_with_fill_disabled() {
+    fn the_silence_deadline_is_never_armed_with_fill_disabled() -> anyhow::Result<()> {
         let start = Instant::now();
         let mut cfg = default_cfg();
         cfg.fill.enabled = false;
         let silence = cfg.max_recovery_silence;
         let (mut sup, id) = funded_front(cfg, start);
-        assert_eq!(silence_of(&sup, id), None);
+        assert_eq!(silence_of(&sup, id)?, None);
 
         sup.handle_event(
             &SessionPixEvent::RecoveryProgress(make_progress(id, 1, 50, 0)),
             start + Duration::from_secs(5),
             0,
         );
-        assert_eq!(silence_of(&sup, id), None, "a share must not arm it either");
+        assert_eq!(silence_of(&sup, id)?, None, "a share must not arm it either");
 
         let actions = sup.handle_deadline(start + silence + Duration::from_secs(1), 0);
         assert!(
@@ -3078,27 +3093,33 @@ mod tests {
                 .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::RecoverySilence))),
             "{actions:?}"
         );
+
+        Ok(())
     }
 
     #[test]
-    fn next_deadline_returns_the_silence_deadline_when_it_is_the_earliest() {
+    fn next_deadline_returns_the_silence_deadline_when_it_is_the_earliest() -> anyhow::Result<()> {
         let start = Instant::now();
         let mut cfg = default_cfg();
         // Idle is service-gated but still a deadline; push it past the silence bound to make silence earliest.
         cfg.max_recovery_idle = Duration::from_secs(400);
         cfg.max_recovery_silence = Duration::from_secs(300);
         let (sup, id) = funded_front(cfg, start);
-        let silence = silence_of(&sup, id).expect("armed");
+        let silence = silence_of(&sup, id)?.context("the silence deadline must be armed")?;
 
         assert_eq!(sup.next_deadline(), Some(silence));
+
+        Ok(())
     }
 
     #[test]
-    fn the_silence_deadline_is_cleared_when_the_cycle_recovers() {
+    fn the_silence_deadline_is_cleared_when_the_cycle_recovers() -> anyhow::Result<()> {
         let start = Instant::now();
         let (mut sup, id) = funded_front(default_cfg(), start);
         sup.handle_event(&SessionPixEvent::Recovered(id), start + Duration::from_secs(5), 0);
-        assert_eq!(silence_of(&sup, id), None);
+        assert_eq!(silence_of(&sup, id)?, None);
+
+        Ok(())
     }
 
     /// Each phase is timed from when it was entered to when it was left, and only on leaving.
