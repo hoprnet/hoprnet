@@ -530,10 +530,12 @@ where
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
+
     use super::*;
 
     #[test]
-    fn expected_value_never_truncates_a_nonzero_probability_to_zero() {
+    fn expected_value_never_truncates_a_nonzero_probability_to_zero() -> anyhow::Result<()> {
         let amount = HoprBalance::from(1_000_000_u64);
         let near_one = WinningProbability::from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]);
         let tiny = WinningProbability::from([0, 0, 0, 0, 0, 0, 0x01]);
@@ -543,8 +545,9 @@ mod tests {
         assert_eq!(expected_value(amount, WinningProbability::ALWAYS), amount);
         assert_eq!(expected_value(amount, WinningProbability::NEVER), HoprBalance::zero());
 
-        let half = WinningProbability::try_from_f64(0.5).expect("valid probability");
+        let half = WinningProbability::try_from_f64(0.5).context("valid probability")?;
         let ev = expected_value(amount, half);
         assert!(ev > HoprBalance::zero() && ev < amount, "{ev}");
+        Ok(())
     }
 }
