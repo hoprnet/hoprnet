@@ -374,13 +374,15 @@ fn keep_alive_surb_reserve(target: u64) -> u64 {
 /// wake up to find the stream not yet listening.
 const SURB_DEGRADED_POLL: Duration = MAX_WAIT_CHUNK;
 
-/// How long a frame loss keeps the Exit's notification at its degraded period.
+/// How many degraded periods a frame loss or stall keeps the Exit's notification at its degraded period.
 ///
-/// Longer than one degraded period and shorter than the normal one: the point is to keep reporting at
-/// the fast cadence through a burst of loss (a lost frame is detected when its reassembly times out,
-/// which arrives in gaps) without staying fast once the forward path is whole again. Three seconds at
-/// one report per second is three reports, which is what a dead-relayer verdict needs.
-const SURB_DEGRADED_HOLD: Duration = Duration::from_secs(3);
+/// Three reports, which is what a dead-relayer verdict needs; the hold is not capped by the normal period.
+const SURB_DEGRADED_HOLD_PERIODS: u32 = 3;
+
+/// How long a loss or stall keeps the notification degraded when it reports every `degraded_period`.
+fn surb_degraded_hold(degraded_period: Duration) -> Duration {
+    degraded_period.saturating_mul(SURB_DEGRADED_HOLD_PERIODS)
+}
 
 /// How long the Exit's frames have to stall before the forward path counts as degraded without a loss yet.
 ///
@@ -424,8 +426,8 @@ fn has_announced_surb_target(balancer: &BalancerStateValues) -> bool {
 ///   relayer's overdue races. While frames do not reassemble, no reply goes out, and the Entry's only remaining
 ///   evidence is this report. Without loss there is nothing to report faster about. A loss is known only once a frame
 ///   times out, so frames that stalled for [`SURB_DEGRADED_STALL`] count as well (`recently_stalled`, which the driver
-///   holds for [`SURB_DEGRADED_HOLD`] like a loss): that is the same dark forward path, seconds before its first frame
-///   times out.
+///   holds for the degraded hold like a loss): that is the same dark forward path, seconds before its first frame times
+///   out.
 /// * **The Entry reads the reports.** As [`PixFillControl::admit`] decides anyway, but also here: a report to an Entry
 ///   with no balancer spends a SURB to say nothing, and reporting one per second to it would do so fifteen times as
 ///   often.
@@ -438,9 +440,10 @@ fn exit_forward_path_is_degraded(
     estimator: &AtomicSurbFlowEstimator,
     balancer: &BalancerStateValues,
     recently_stalled: bool,
+    hold: Duration,
 ) -> bool {
     has_announced_surb_target(balancer)
-        && (loss_signal.lost_within(SURB_DEGRADED_HOLD) || recently_stalled)
+        && (loss_signal.lost_within(hold) || recently_stalled)
         && balancer.counterparty_refills()
         && estimator.saturating_diff() > current_keep_alive_surb_reserve(balancer)
 }
@@ -453,22 +456,32 @@ fn exit_forward_path_is_degraded(
 ///
 /// It also holds when frames were last seen stalled. A stall ends at the first frame that completes, and
 /// a forward path that delivers a frame now and then is still a dark one, so a stall counts for
-/// [`SURB_DEGRADED_HOLD`] after it was last seen, as a loss does.
-#[derive(Debug, Default)]
+/// the hold after it was last seen, as a loss does.
+#[derive(Debug)]
 struct DegradedSwitch {
     degraded: bool,
     dark: bool,
     last_stall: Option<Instant>,
+    hold: Duration,
 }
 
 impl DegradedSwitch {
-    /// Notes whether frames are stalled now, and returns whether they were within [`SURB_DEGRADED_HOLD`].
+    fn new(hold: Duration) -> Self {
+        Self {
+            degraded: false,
+            dark: false,
+            last_stall: None,
+            hold,
+        }
+    }
+
+    /// Notes whether frames are stalled now, and returns whether they were within the hold.
     fn note_stall(&mut self, stalled: bool, now: Instant) -> bool {
         if stalled {
             self.last_stall = Some(now);
         }
         self.last_stall
-            .is_some_and(|at| now.saturating_duration_since(at) <= SURB_DEGRADED_HOLD)
+            .is_some_and(|at| now.saturating_duration_since(at) <= self.hold)
     }
 
     /// Returns `Some(next)` when `next` differs from what was last applied, and records it; `None` otherwise.
@@ -4303,10 +4316,10 @@ pub struct SessionManagerConfig {
     /// after the kill instead of the ~+11 s an intact forward path gives.
     ///
     /// This is that period for the duration of the degradation: while the Session has lost a frame
-    /// within the last three seconds, its Entry has shown it reads the reports, and its SURB stock is
+    /// within the last three degraded periods, its Entry has shown it reads the reports, and its SURB stock is
     /// above the keep-alive reserve, the Exit reports this often instead. The cost is bounded by
     /// both the hold and the reserve: at most one SURB per report, never into the reserve, and the
-    /// normal period resumes within three seconds and one poll of the last loss.
+    /// normal period resumes within three degraded periods and one poll of the last loss.
     ///
     /// `None` disables it. A value at or above [`surb_balance_notify_period`](Self::surb_balance_notify_period)
     /// is treated as disabled, since it would report no faster; so is a value on a Session with no
@@ -8349,7 +8362,8 @@ where
                     }
                     hopr_utils::runtime::prelude::sleep(SURB_DEGRADED_POLL).await;
                 }
-                let mut switch = DegradedSwitch::default();
+                let hold = surb_degraded_hold(degraded_period);
+                let mut switch = DegradedSwitch::new(hold);
                 loop {
                     // A drain silences the notification outright, and the driver holds a clone of the
                     // control for as long as it runs: stop rather than outlive the stream it steers.
@@ -8358,8 +8372,13 @@ where
                     }
                     let recently_stalled =
                         switch.note_stall(loss_signal.stalled_for(SURB_DEGRADED_STALL), Instant::now());
-                    let next =
-                        exit_forward_path_is_degraded(&loss_signal, &surb_estimator, &surb_mgmt, recently_stalled);
+                    let next = exit_forward_path_is_degraded(
+                        &loss_signal,
+                        &surb_estimator,
+                        &surb_mgmt,
+                        recently_stalled,
+                        hold,
+                    );
                     // Degraded by frames that stalled is a dark forward path, which reports faster still
                     // (`SURB_DARK_NOTIFY_PERIOD`); degraded by loss alone keeps the degraded period.
                     let dark = next && recently_stalled;
@@ -14938,7 +14957,8 @@ mod tests {
                 &signal,
                 &mgr.sessions.get(&pseudonym).unwrap().surb_estimator,
                 &mgr.sessions.get(&pseudonym).unwrap().surb_mgmt,
-                false
+                false,
+                surb_degraded_hold(Duration::from_secs(1))
             ),
             "the rule and the control must agree on the recovery"
         );
@@ -15336,11 +15356,14 @@ mod tests {
         // passed it is no longer dark.
         signal.frame_completed();
         let _loss = lose_frames_continuously(signal.clone(), degraded / 4);
-        timeout(SURB_DEGRADED_HOLD + Duration::from_secs(3), async {
-            while control.is_dark() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
+        timeout(
+            surb_degraded_hold(Duration::from_secs(1)) + Duration::from_secs(3),
+            async {
+                while control.is_dark() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            },
+        )
         .await
         .context("the Session stayed dark after its frames completed again")?;
         assert!(control.is_degraded(), "the loss that goes on keeps it degraded");
@@ -17419,13 +17442,14 @@ mod tests {
         });
         let estimator = AtomicSurbFlowEstimator::default();
         let reserve = current_keep_alive_surb_reserve(&state);
+        let hold = surb_degraded_hold(Duration::from_secs(1));
         assert!(reserve > 0);
 
         // No loss yet, everything else in place.
         state.note_counterparty_refills();
         estimator.produced.fetch_add(reserve + 1, Relaxed);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &state, false, hold),
             "a whole forward path has nothing to report faster about"
         );
 
@@ -17437,7 +17461,7 @@ mod tests {
             ..Default::default()
         });
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &unread, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &unread, false, hold),
             "an Entry that has not shown it refills has no reader for the report"
         );
 
@@ -17445,20 +17469,20 @@ mod tests {
         let at_reserve = AtomicSurbFlowEstimator::default();
         at_reserve.produced.fetch_add(reserve, Relaxed);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &at_reserve, &state, false),
+            !exit_forward_path_is_degraded(&signal, &at_reserve, &state, false, hold),
             "at the reserve the normal period is what the Exit can afford"
         );
 
         // All three.
         assert!(
-            exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            exit_forward_path_is_degraded(&signal, &estimator, &state, false, hold),
             "loss, a reader and a stock above the reserve is a degraded forward path"
         );
 
         // And the loss ages out of the hold, which is what returns the Session to its normal period.
-        std::thread::sleep(SURB_DEGRADED_HOLD * 2);
+        std::thread::sleep(hold * 2);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &state, false, hold),
             "a loss older than the hold is not a degraded forward path"
         );
     }
@@ -17483,10 +17507,11 @@ mod tests {
         estimator
             .produced
             .fetch_add(current_keep_alive_surb_reserve(&state) + 1, Relaxed);
-        let mut switch = DegradedSwitch::default();
+        let hold = surb_degraded_hold(Duration::from_secs(1));
+        let mut switch = DegradedSwitch::new(hold);
         let mut degraded_at = |now: Instant| {
             let recently_stalled = switch.note_stall(signal.stalled_for(SURB_DEGRADED_STALL), now);
-            exit_forward_path_is_degraded(&signal, &estimator, &state, recently_stalled)
+            exit_forward_path_is_degraded(&signal, &estimator, &state, recently_stalled, hold)
         };
 
         signal.segment_received(1);
@@ -17505,13 +17530,52 @@ mod tests {
         // with it, and the Session stays degraded for the hold, as after a loss.
         signal.frame_completed();
         assert!(
-            degraded_at(stalled_at + SURB_DEGRADED_HOLD),
+            degraded_at(stalled_at + hold),
             "a stall counts for the hold after it was last seen"
         );
         assert!(
-            !degraded_at(stalled_at + SURB_DEGRADED_HOLD + Duration::from_millis(1)),
+            !degraded_at(stalled_at + hold + Duration::from_millis(1)),
             "after the hold, with no loss and no stall, the path is whole again"
         );
+    }
+
+    /// A longer degraded period holds three of those periods, with no cap.
+    #[test]
+    fn the_stall_hold_is_three_degraded_periods() {
+        let hold = surb_degraded_hold(Duration::from_secs(5));
+        assert_eq!(Duration::from_secs(15), hold);
+        let mut switch = DegradedSwitch::new(hold);
+        let stalled_at = Instant::now();
+        assert!(switch.note_stall(true, stalled_at));
+        assert!(switch.note_stall(false, stalled_at + hold));
+        assert!(!switch.note_stall(false, stalled_at + hold + Duration::from_millis(1)));
+    }
+
+    /// The loss rule uses the hold it is given, not a fixed one.
+    #[test]
+    fn the_degraded_rule_uses_the_given_hold() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let signal = FrameLossSignal::new();
+        let state = BalancerStateValues::new(SurbBalancerConfig {
+            target_surb_buffer_size: 10_000,
+            max_surbs_per_sec: 100,
+            ..Default::default()
+        });
+        let estimator = AtomicSurbFlowEstimator::default();
+        state.note_counterparty_refills();
+        estimator
+            .produced
+            .fetch_add(current_keep_alive_surb_reserve(&state) + 1, Relaxed);
+        signal.record();
+        let short = surb_degraded_hold(Duration::from_millis(100));
+        let long = surb_degraded_hold(Duration::from_secs(5));
+        assert!(exit_forward_path_is_degraded(&signal, &estimator, &state, false, short));
+        std::thread::sleep(short + Duration::from_millis(100));
+        assert!(!exit_forward_path_is_degraded(
+            &signal, &estimator, &state, false, short
+        ));
+        assert!(exit_forward_path_is_degraded(&signal, &estimator, &state, false, long));
     }
 
     /// The level notification is not sent on a SURB the Session does not have.
@@ -17764,7 +17828,7 @@ mod tests {
     /// The driver tells the stream about a change of darkness, and only about a change, as for degradation.
     #[test]
     fn the_driver_switches_the_dark_cadence_only_on_transitions() {
-        let mut switch = DegradedSwitch::default();
+        let mut switch = DegradedSwitch::new(surb_degraded_hold(Duration::from_secs(1)));
         let polled = [false, true, true, false, false, true];
         let acted: Vec<Option<bool>> = polled.iter().map(|next| switch.change_dark_to(*next)).collect();
         assert_eq!(vec![None, Some(true), None, Some(false), None, Some(true)], acted);
@@ -17836,7 +17900,7 @@ mod tests {
     /// The driver tells the stream about a change in its answer, and only about a change.
     #[test]
     fn the_driver_acts_only_on_transitions() {
-        let mut switch = DegradedSwitch::default();
+        let mut switch = DegradedSwitch::new(surb_degraded_hold(Duration::from_secs(1)));
         let polled = [false, false, true, true, true, false, true, false, false];
         let acted: Vec<Option<bool>> = polled.iter().map(|next| switch.change_to(*next)).collect();
         assert_eq!(
