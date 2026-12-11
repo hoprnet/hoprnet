@@ -1162,7 +1162,7 @@ macro_rules! impl_build_methods {
                                 ticket.verified_ticket().channel_epoch,
                                 ticket.verified_ticket().index,
                             );
-                            insert_then_release(&ledger_for_events, key, || {
+                            insert_then_release(&ledger_for_events, key, ticket.verified_ticket().amount, || {
                                 tmgr_clone.insert_incoming_ticket(**ticket).map(|_| ())
                             });
                         }
@@ -1362,12 +1362,13 @@ impl_node_builders!([], []);
 fn insert_then_release<E: std::fmt::Display>(
     ledger: &hopr_transport::UnackedValueLedger,
     (issuer, epoch, index): (hopr_api::types::primitive::prelude::Address, u32, u64),
+    face_amount: hopr_api::types::primitive::prelude::HoprBalance,
     insert: impl FnOnce() -> Result<(), E>,
 ) {
     if let Err(error) = insert() {
         tracing::error!(%error, "failed to insert incoming ticket");
     }
-    ledger.hand_over(&issuer, epoch, index);
+    ledger.hand_over(&issuer, epoch, index, face_amount);
 }
 
 #[cfg(test)]
@@ -1621,10 +1622,18 @@ mod tests {
             let issuer = Address::from([1u8; 20]);
             let value = HoprBalance::from(40_u32);
             ledger
-                .try_reserve(&issuer, 1, 7, value, value, HoprBalance::from(100_u32), 0)
+                .try_reserve(
+                    &issuer,
+                    1,
+                    7,
+                    value,
+                    value,
+                    HoprBalance::from(100_u32),
+                    HoprBalance::zero(),
+                )
                 .unwrap();
 
-            insert_then_release(&ledger, (issuer, 1, 7), || {
+            insert_then_release(&ledger, (issuer, 1, 7), value, || {
                 assert_eq!(value, ledger.reserved(&issuer), "still reserved while being queued");
                 outcome
             });
@@ -1634,7 +1643,7 @@ mod tests {
                 ledger.reserved(&issuer),
                 "released after the insert"
             );
-            assert_eq!(1, ledger.handoffs(&issuer), "the handoff is counted");
+            assert_eq!(value, ledger.handoff_mark(&issuer), "the handoff is counted");
         }
     }
 }

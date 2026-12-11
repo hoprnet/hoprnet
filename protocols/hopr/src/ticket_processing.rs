@@ -612,7 +612,15 @@ mod tests {
                 .into_unacknowledged(own_share);
             let amount = ticket.verified_ticket().amount;
             ledger
-                .try_reserve(&issuer, 1, index, amount, amount, HoprBalance::new_base(100), 0)
+                .try_reserve(
+                    &issuer,
+                    1,
+                    index,
+                    amount,
+                    amount,
+                    HoprBalance::new_base(100),
+                    HoprBalance::zero(),
+                )
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
             ticket_processor.insert_unacknowledged_ticket(PEERS[2].1.public(), ack_share.to_challenge()?, ticket)?;
             acks.push(VerifiedAcknowledgement::new(ack_share, &PEERS[2].1).leak());
@@ -647,7 +655,15 @@ mod tests {
         insert_index(&ticket_processor, 7)??;
         assert!(
             ledger
-                .try_reserve(&issuer, 1, 7, amount, amount, HoprBalance::new_base(100), 0)
+                .try_reserve(
+                    &issuer,
+                    1,
+                    7,
+                    amount,
+                    amount,
+                    HoprBalance::new_base(100),
+                    HoprBalance::zero()
+                )
                 .is_ok()
         );
 

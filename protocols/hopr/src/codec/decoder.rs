@@ -20,9 +20,6 @@ use crate::{
     unacked_value_ledger::{ReservationGuard, ReserveError},
 };
 
-/// Attempts to reserve against a fresh stake before failing closed.
-const MAX_RESERVE_ATTEMPTS: u32 = 3;
-
 /// The ticket's expected value, rounded down. Fails closed to the face value when the float conversion fails or
 /// truncates a nonzero probability to zero (e.g. a probability within 2^-52 of one).
 fn expected_value(amount: HoprBalance, win_prob: WinningProbability) -> HoprBalance {
@@ -117,9 +114,9 @@ where
             .mul(U256::from(fwd.path_pos))
             .max(self.cfg.min_incoming_ticket_price.unwrap_or_default());
 
-        // The channel source is the issuer verified below. The handoff count must be read before the stake.
-        let mut observed_handoffs = self.unacked_value_ledger.handoffs(&incoming_channel.source);
-        let mut remaining_balance = trace_timed!("unrealized_balance lookup", {
+        // The channel source is the issuer verified below. The handoff mark must be read before the stake.
+        let handoff_mark = self.unacked_value_ledger.handoff_mark(&incoming_channel.source);
+        let remaining_balance = trace_timed!("unrealized_balance lookup", {
             self.ticket_factory
                 .remaining_incoming_channel_stake(&incoming_channel)
                 .map_err(HoprProtocolError::ticket_factory)?
@@ -148,30 +145,15 @@ where
         };
         let expected_value = expected_value(ticket_amount, ticket_win_prob);
         let issuer = *verified_incoming_ticket.verified_issuer();
-        // A handoff between the stake read and the reservation makes the stake stale: re-read it and retry.
-        let mut attempt = 1;
-        let reserved = loop {
-            match self.unacked_value_ledger.try_reserve(
-                &issuer,
-                ticket_epoch,
-                ticket_index,
-                expected_value,
-                ticket_amount,
-                remaining_balance,
-                observed_handoffs,
-            ) {
-                Err(ReserveError::StaleStake(current)) if attempt < MAX_RESERVE_ATTEMPTS => {
-                    attempt += 1;
-                    observed_handoffs = current;
-                    remaining_balance = self
-                        .ticket_factory
-                        .remaining_incoming_channel_stake(&incoming_channel)
-                        .map_err(HoprProtocolError::ticket_factory)?;
-                }
-                other => break other,
-            }
-        };
-        match reserved {
+        match self.unacked_value_ledger.try_reserve(
+            &issuer,
+            ticket_epoch,
+            ticket_index,
+            expected_value,
+            ticket_amount,
+            remaining_balance,
+            handoff_mark,
+        ) {
             Ok(()) => {}
             Err(ReserveError::AlreadyReserved) => {
                 // A replayed index must not get an outgoing ticket either.
@@ -180,12 +162,7 @@ where
                     issuer,
                 ));
             }
-            // `StaleStake` here means handoffs kept racing the stake read: fail closed.
-            Err(error @ (ReserveError::Insufficient(_) | ReserveError::StaleStake(_))) => {
-                let available = match error {
-                    ReserveError::Insufficient(available) => available,
-                    _ => remaining_balance - self.unacked_value_ledger.reserved(&issuer),
-                };
+            Err(ReserveError::Insufficient(available)) => {
                 return Err(TicketValidationError {
                     kind: ValidationErrorKind::InsufficientFunds(*incoming_channel.get_id(), available),
                     ticket: (*verified_incoming_ticket.verified_ticket()).into(),
