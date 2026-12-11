@@ -5918,7 +5918,7 @@ where
             let lifetime = SsaReconstructorConfig::default().unused_verifier_lifetime;
             let idle_cap = lifetime.saturating_sub(Duration::from_secs(1)).min(cap);
             // The silence bound only has to stay strictly below the lifetime.
-            let silence_cap = lifetime.saturating_sub(Duration::from_millis(1)).min(cap);
+            let silence_cap = lifetime.saturating_sub(Duration::from_nanos(1)).min(cap);
             sup.max_recovery_idle = sup.max_recovery_idle.min(idle_cap);
             // A config that predates the silence bound keeps its idle/heartbeat, so lift silence past them only when it
             // does not already clear them.
@@ -26106,12 +26106,23 @@ mod tests {
         };
 
         let secs = Duration::from_secs;
+        let lifetime = SsaReconstructorConfig::default().unused_verifier_lifetime;
         for (idle, heartbeat, silence) in [
             (Duration::MAX, secs(60), None),
             (secs(600), secs(60), None),
             (secs(60), secs(400), None),
             (secs(60), secs(60), Some(secs(60) + Duration::from_millis(500))),
             (secs(60), secs(1799), Some(secs(1799) + Duration::from_millis(500))),
+            (
+                secs(60),
+                lifetime - Duration::from_millis(1),
+                Some(lifetime - Duration::from_micros(500)),
+            ),
+            (
+                secs(60),
+                lifetime - Duration::from_nanos(2),
+                Some(lifetime - Duration::from_nanos(1)),
+            ),
         ] {
             let sup = with(idle, heartbeat, silence);
             if let Some(silence) = silence {
