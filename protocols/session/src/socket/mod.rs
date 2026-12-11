@@ -31,7 +31,7 @@ use {
 use crate::{
     MAX_SESSION_MTU,
     errors::SessionError,
-    processing::{ReassemblerExt, SegmenterExt, SequencerExt, types::FrameInspector},
+    processing::{ReassemblerExt, ReorderConfig, SegmenterExt, SequencerExt, types::FrameInspector},
     protocol::{
         FrameId, OrderedFrame, Segment, SegmentRequest, SeqIndicator, SessionCodec, SessionMessage,
         stop_on_invalid_header,
@@ -116,9 +116,9 @@ pub struct SessionSocketConfig {
     /// deployment-specific and meant to be tuned. `None` (default) keeps the previous behaviour.
     #[default(None)]
     pub max_frames_behind_gap: Option<usize>,
-    /// Wait on a missing frame only as long as the reordering the Session has shown supports:
-    /// twice the deepest of the last minute, at least 250 ms, at most [`Self::frame_timeout`],
-    /// and all of it before any reordering is seen. Stateless sockets only.
+    /// Wait on a missing frame only as long as the reordering the Session has shown supports, as
+    /// sized by [`Self::reorder`], at most [`Self::frame_timeout`], and all of it before enough
+    /// reordering is seen. Stateless sockets only.
     ///
     /// Head-of-line bound by time where [`Self::max_frames_behind_gap`] bounds by count. The frame
     /// timeout is sized for the worst a deployment may see, and a Session without retransmission
@@ -131,6 +131,10 @@ pub struct SessionSocketConfig {
     /// Default is true.
     #[default(true)]
     pub adapt_gap_wait: bool,
+    /// How [`Self::adapt_gap_wait`] sizes the wait. Validated only when `adapt_gap_wait` is on
+    /// ([`SessionError::InvalidConfig`]): `factor >= 1`, `min_samples >= 1` and
+    /// `memory >= min_observation`. A `floor` above the frame timeout is capped by it.
+    pub reorder: ReorderConfig,
     /// The first frame id of the stream, for a socket that succeeds an earlier stream under the
     /// same pseudonym. `None` (default) starts at 1; otherwise it must lie in
     /// `1..=`[`MAX_STREAM_BASE`], or the socket is not created
@@ -209,6 +213,21 @@ fn first_frame_id(stream_base: Option<FrameId>) -> Result<FrameId, SessionError>
             "stream base {base} is outside of 1..={MAX_STREAM_BASE}"
         ))),
     }
+}
+
+/// Validates the gap wait's configuration. A floor above the frame timeout is accepted: the wait is capped by it.
+fn validate_reorder(cfg: &ReorderConfig) -> Result<(), SessionError> {
+    let invalid = |reason: &str| Err(SessionError::InvalidConfig(format!("reorder config: {reason}")));
+    if cfg.factor < 1 {
+        return invalid("factor must be at least 1");
+    }
+    if cfg.min_samples < 1 {
+        return invalid("min_samples must be at least 1");
+    }
+    if cfg.memory < cfg.min_observation {
+        return invalid("memory must be at least min_observation");
+    }
+    Ok(())
 }
 
 /// Logs a failed update of the socket state.
@@ -312,6 +331,9 @@ impl<const C: usize> SessionSocket<C, Stateless<C>> {
     {
         let progress_out = progress.clone();
         let first_frame_id = first_frame_id(cfg.stream_base)?;
+        if cfg.adapt_gap_wait {
+            validate_reorder(&cfg.reorder)?;
+        }
         let span = tracing::debug_span!("session.socket");
         let _entered = span.enter();
         // Preserve frame boundaries within the number of segments SeqIndicator can enumerate.
@@ -360,7 +382,9 @@ impl<const C: usize> SessionSocket<C, Stateless<C>> {
         let (lr1, lr2, lr3) = (loss_report.clone(), loss_report.clone(), loss_report);
 
         // The reordering the reassembler and the sequencer both see, which sizes the gap wait.
-        let reorder = cfg.adapt_gap_wait.then(crate::processing::SharedReorder::default);
+        let reorder = cfg
+            .adapt_gap_wait
+            .then(|| crate::processing::SharedReorder::new(cfg.reorder));
         let reorder_s1 = reorder.clone();
 
         // Debug tracing spans for individual pipeline stages
@@ -2823,6 +2847,58 @@ mod tests {
             NoopTracker,
         );
         assert!(matches!(result, Err(SessionError::InvalidConfig(_))));
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn an_invalid_reorder_config_should_be_rejected_when_the_gap_wait_adapts() -> anyhow::Result<()> {
+        use tokio_util::compat::TokioAsyncReadCompatExt;
+
+        let open = |adapt_gap_wait: bool, reorder: ReorderConfig| {
+            let (transport, _remote) = tokio::io::duplex(1024);
+            SessionSocket::<MTU, _>::new_stateless(
+                "bob",
+                transport.compat(),
+                SessionSocketConfig {
+                    frame_timeout: Duration::from_secs(1),
+                    adapt_gap_wait,
+                    reorder,
+                    ..Default::default()
+                },
+                None,
+                #[cfg(feature = "telemetry")]
+                NoopTracker,
+            )
+            .map(|_| ())
+        };
+        let default = ReorderConfig::default();
+        let invalid = [
+            ReorderConfig { factor: 0, ..default },
+            ReorderConfig {
+                min_samples: 0,
+                ..default
+            },
+            ReorderConfig {
+                memory: default.min_observation - Duration::from_millis(1),
+                ..default
+            },
+        ];
+        for cfg in invalid {
+            assert!(
+                matches!(open(true, cfg), Err(SessionError::InvalidConfig(_))),
+                "{cfg:?}"
+            );
+            assert!(open(false, cfg).is_ok(), "ignored with the adaptation off: {cfg:?}");
+        }
+        // Boundaries are valid, a floor above the frame timeout included.
+        let edge = ReorderConfig {
+            factor: 1,
+            min_samples: 1,
+            floor: Duration::from_secs(5),
+            memory: default.min_observation,
+            ..default
+        };
+        assert!(open(true, edge).is_ok());
         Ok(())
     }
 }
