@@ -4980,20 +4980,23 @@ impl<S> Clone for SessionManager<S> {
 }
 
 fn session_config(cfg: &SessionManagerConfig, capabilities: Capabilities) -> HoprSessionConfig {
-    session_config_with(cfg, capabilities, None)
+    session_config_with(cfg, capabilities, None, None)
 }
 
-/// As [`session_config`], with the initiating session's own head-of-line bound.
+/// As [`session_config`], with the initiating session's own staleness and head-of-line bounds.
 ///
-/// `None` inherits the node default; `Some(0)` disables the bound for this session; `Some(n)` sets
-/// it. The zero-disables convention matches the node setting, so the per-session
-/// and node-wide knobs cannot mean opposite things by the same value.
+/// For `max_frames_behind_gap`: `None` inherits the node default; `Some(0)` disables the bound for
+/// this session; `Some(n)` sets it. The zero-disables convention matches the node setting, so the
+/// per-session and node-wide knobs cannot mean opposite things by the same value.
 ///
-/// Sessions accepted from a peer pass `None`: the bound governs how *we* reassemble what arrives,
-/// so it is ours to choose, not the initiator's to impose on us.
+/// For `max_frame_age`: `None` or `Some(Duration::ZERO)` disables the bound.
+///
+/// Sessions accepted from a peer pass `None` for both: both bounds govern how *we* handle frames,
+/// so they are ours to choose, not the initiator's to impose on us.
 fn session_config_with(
     cfg: &SessionManagerConfig,
     capabilities: Capabilities,
+    max_frame_age: Option<Duration>,
     max_frames_behind_gap: Option<usize>,
 ) -> HoprSessionConfig {
     // Only a session that cannot recover the missing frame should abandon it early. With
@@ -5016,6 +5019,7 @@ fn session_config_with(
         frame_mtu: cfg.frame_mtu,
         frame_timeout: cfg.max_frame_timeout,
         max_buffered_segments: cfg.max_buffered_segments,
+        max_frame_age: max_frame_age.filter(|age| !age.is_zero()),
         max_frames_behind_gap: (!can_retransmit).then_some(bound).flatten(),
         stream_base: None,
     }
@@ -6626,6 +6630,15 @@ where
         target: SessionTarget,
         mut cfg: SessionClientConfig,
     ) -> errors::Result<HoprSession> {
+        // Validate flow_control before initiating a handshake over the network.
+        let can_retransmit = cfg.capabilities.contains(Capability::RetransmissionAck)
+            || cfg.capabilities.contains(Capability::RetransmissionNack);
+        if cfg.flow_control.is_some() && (!cfg.capabilities.contains(Capability::Segmentation) || !can_retransmit) {
+            return Err(TransportSessionError::InvalidConfig(
+                "flow_control requires RetransmissionAck or RetransmissionNack capability".into(),
+            ));
+        }
+
         // Every PIX Session is resumable and no other is, whatever the caller passed.
         if cfg.capabilities.contains(Capability::UsePIX) {
             cfg.capabilities |= Capability::Resumable;
@@ -7261,7 +7274,12 @@ where
                         forward_routing,
                         HoprSessionConfig {
                             stream_base,
-                            ..session_config_with(&self.cfg, cfg.capabilities, cfg.max_frames_behind_gap)
+                            ..session_config_with(
+                                &self.cfg,
+                                cfg.capabilities,
+                                cfg.max_frame_age,
+                                cfg.max_frames_behind_gap,
+                            )
                         },
                         (
                             reduced_surb_scoring_sender,
@@ -7400,12 +7418,17 @@ where
                         },
                     );
 
-                    let session = HoprSession::new(
+                    let session = HoprSession::new_with_surb_state(
                         session_id,
                         forward_routing,
                         HoprSessionConfig {
                             stream_base,
-                            ..session_config_with(&self.cfg, cfg.capabilities, cfg.max_frames_behind_gap)
+                            ..session_config_with(
+                                &self.cfg,
+                                cfg.capabilities,
+                                cfg.max_frame_age,
+                                cfg.max_frames_behind_gap,
+                            )
                         },
                         (
                             reduced_surb_sender,
@@ -7414,6 +7437,9 @@ where
                             }),
                         ),
                         Some(notifier),
+                        None,
+                        cfg.flow_control,
+                        None,
                     )?
                     .with_slot_instance(instance.id(), instance.refusal.clone());
 
@@ -13020,17 +13046,17 @@ mod tests {
         };
 
         assert_eq!(
-            session_config_with(&node, Capabilities::empty(), Some(16)).max_frames_behind_gap,
+            session_config_with(&node, Capabilities::empty(), None, Some(16)).max_frames_behind_gap,
             Some(16),
             "the session's own value must win over the node default"
         );
         assert_eq!(
-            session_config_with(&node, Capabilities::empty(), None).max_frames_behind_gap,
+            session_config_with(&node, Capabilities::empty(), None, None).max_frames_behind_gap,
             Some(256),
             "saying nothing must inherit the node default"
         );
         assert_eq!(
-            session_config_with(&node, Capabilities::empty(), Some(0)).max_frames_behind_gap,
+            session_config_with(&node, Capabilities::empty(), None, Some(0)).max_frames_behind_gap,
             None,
             "zero disables the bound for this session, matching the env knob's semantics"
         );
@@ -13041,7 +13067,7 @@ mod tests {
     fn a_session_override_should_not_reach_a_session_that_can_retransmit() {
         let node = SessionManagerConfig::default();
         assert_eq!(
-            session_config_with(&node, Capability::RetransmissionAck.into(), Some(4)).max_frames_behind_gap,
+            session_config_with(&node, Capability::RetransmissionAck.into(), None, Some(4)).max_frames_behind_gap,
             None,
             "retransmission can recover the gap, so no caller should be able to cut the wait short"
         );
@@ -13068,6 +13094,58 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(session_config(&cfg, Capabilities::empty()).max_frames_behind_gap, None);
+    }
+
+    #[test]
+    fn session_config_should_forward_max_frame_age_and_filter_zero() {
+        let node = SessionManagerConfig::default();
+        assert_eq!(
+            session_config_with(
+                &node,
+                Capability::Segmentation | Capability::NoDelay,
+                Some(Duration::from_secs(2)),
+                None,
+            )
+            .max_frame_age,
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            session_config_with(
+                &node,
+                Capability::RetransmissionAck.into(),
+                Some(Duration::from_secs(2)),
+                None,
+            )
+            .max_frame_age,
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            session_config_with(&node, Capability::Segmentation.into(), Some(Duration::ZERO), None).max_frame_age,
+            None,
+            "zero max_frame_age must be normalized to None"
+        );
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn new_session_should_reject_flow_control_without_retransmission() {
+        let mgr: SessionManager<futures::channel::mpsc::UnboundedSender<(DestinationRouting, ApplicationDataOut)>> =
+            SessionManager::new(SessionManagerConfig::default());
+        let err = mgr
+            .new_session(
+                Address::default(),
+                SessionTarget::ExitNode(0),
+                SessionClientConfig {
+                    capabilities: Capability::Segmentation | Capability::NoDelay,
+                    flow_control: Some(crate::FlowControlConfig::default()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("stateless session with flow_control must be rejected before handshake");
+        assert!(
+            matches!(err, TransportSessionError::InvalidConfig(_)),
+            "expected InvalidConfig, got {err:?}"
+        );
     }
 
     /// Balancer state with the given target sitting at the given level.

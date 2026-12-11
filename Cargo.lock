@@ -4267,7 +4267,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-lib"
-version = "5.0.0-rc.8"
+version = "5.0.0-rc.9"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -4428,7 +4428,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-session"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "aquamarine",
@@ -4513,7 +4513,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport"
-version = "0.57.0"
+version = "0.58.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4662,7 +4662,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-session"
-version = "0.38.2"
+version = "0.39.0"
 dependencies = [
  "anyhow",
  "async-trait",

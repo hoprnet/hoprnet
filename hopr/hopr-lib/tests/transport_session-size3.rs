@@ -41,6 +41,7 @@ async fn test_keep_alive_session(cluster: &ClusterGuard) -> anyhow::Result<()> {
                 surb_management: None,
                 max_surbs_per_data_packet: 1,
                 flow_control: None,
+                max_frame_age: None,
                 max_frames_behind_gap: None,
             },
         )

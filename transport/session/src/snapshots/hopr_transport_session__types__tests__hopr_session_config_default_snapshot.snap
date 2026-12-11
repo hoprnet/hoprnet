@@ -6,4 +6,5 @@ capabilities: 0
 frame_mtu: 1452
 frame_timeout: 800ms
 max_buffered_segments: 0
+max_frame_age: ~
 max_frames_behind_gap: ~
