@@ -194,14 +194,28 @@ pub struct SessionClientConfig {
     /// Default is `1`.
     #[default(1)]
     pub max_surbs_per_data_packet: usize,
-    /// Opt-in client-side send-window flow control for this session.
+    /// Opt-in client-side send-window flow control for reliable sessions.
     ///
-    /// `None` (the default) leaves the session unpaced — today's behaviour. `Some(..)` enables the
-    /// adaptive AIMD window on the entry (sending) side; use [`FlowControlConfig::default`] for the
-    /// verified clean profile or [`FlowControlConfig::robust`] for the tail-tolerance bundle. This is
-    /// the client's explicit dial (only meaningful on a reliable / `RetransmissionAck` session).
+    /// `None` (the default) leaves the session unpaced. `Some(..)` enables the adaptive AIMD
+    /// window on the entry (sending) side; use [`FlowControlConfig::default`] for the clean
+    /// profile or [`FlowControlConfig::robust`] for the tail-tolerance bundle.
+    ///
+    /// Requires [`Capability::RetransmissionAck`] or [`Capability::RetransmissionNack`]; setting
+    /// `Some(..)` on a stateless (unreliable) session fails with
+    /// [`TransportSessionError::InvalidConfig`](crate::errors::TransportSessionError::InvalidConfig).
     #[default(None)]
     pub flow_control: Option<FlowControlConfig>,
+    /// Maximum age of a data-path frame before it is dropped rather than delivered or retransmitted
+    /// late.
+    ///
+    /// Bounds staleness on both stateless and reliable sessions (on the sequencer ordering buffer,
+    /// and on outgoing retransmissions for reliable sockets) so a transport stall surfaces as loss
+    /// instead of a multi-second latency tail. Distinct from `frame_timeout`, which bounds how
+    /// long a missing frame is waited for.
+    ///
+    /// `None` leaves frame age unbounded. A zero duration is treated as `None`.
+    #[default(None)]
+    pub max_frame_age: Option<std::time::Duration>,
     /// Abandon the frame due next once the sequence has advanced this far past it, instead of
     /// holding everything already received for the whole frame timeout.
     ///

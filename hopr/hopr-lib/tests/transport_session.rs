@@ -167,6 +167,7 @@ async fn capture_direct_session() -> anyhow::Result<()> {
                 surb_management: None,
                 max_surbs_per_data_packet: usize::MAX,
                 flow_control: None,
+                max_frame_age: None,
                 max_frames_behind_gap: None,
             },
         )
@@ -222,6 +223,7 @@ async fn capture_one_hop_session() -> anyhow::Result<()> {
                 surb_management: None,
                 max_surbs_per_data_packet: usize::MAX,
                 flow_control: None,
+                max_frame_age: None,
                 max_frames_behind_gap: None,
             },
         )
@@ -339,6 +341,7 @@ fn surb_report_session_config(
         // One SURB per packet, which is what the client's balancer asks for on this branch.
         max_surbs_per_data_packet: 1,
         flow_control: None,
+        max_frame_age: None,
         max_frames_behind_gap: None,
     })
 }

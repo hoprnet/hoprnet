@@ -635,6 +635,14 @@ pub struct HoprSessionConfig {
     /// Default is 0.
     #[default(0)]
     pub max_buffered_segments: usize,
+    /// Maximum age of a data-path frame before it is discarded rather than delivered or
+    /// retransmitted late.
+    ///
+    /// Distinct from [`Self::frame_timeout`]: `frame_timeout` bounds how long a missing frame is
+    /// waited for, while `max_frame_age` bounds how stale a present frame can be. `None` disables
+    /// the bound, and a zero duration is treated as `None`.
+    #[serde(default, with = "humantime_serde")]
+    pub max_frame_age: Option<Duration>,
     /// Abandon the frame due next once this many later frames are waiting behind it.
     ///
     /// Head-of-line bound, distinct from [`Self::frame_timeout`]: that one waits for a frame that
@@ -854,8 +862,18 @@ impl HoprSession {
                 .into_async_read(),
         );
 
+        // Reject flow control on stateless / raw sessions rather than silently ignoring it.
+        let can_retransmit = cfg.capabilities.contains(Capability::RetransmissionAck)
+            || cfg.capabilities.contains(Capability::RetransmissionNack);
+        if flow_control.is_some() && (!cfg.capabilities.contains(Capability::Segmentation) || !can_retransmit) {
+            return Err(TransportSessionError::InvalidConfig(
+                "flow_control requires RetransmissionAck or RetransmissionNack capability".into(),
+            ));
+        }
+
         // Based on the requested capabilities, see if we should use the Session protocol
         let mut stream_progress = None;
+        let max_frame_age = cfg.max_frame_age.filter(|age| !age.is_zero());
         let inner: Box<dyn AsyncReadWrite> = if cfg.capabilities.contains(Capability::Segmentation) {
             let socket_cfg = SessionSocketConfig {
                 frame_size: cfg.frame_mtu,
@@ -868,15 +886,9 @@ impl HoprSession {
                 // datagram frame), so it keeps `NoDelay`'s buffering behavior only.
                 datagram: false,
                 max_buffered_segments: cfg.max_buffered_segments,
-                // Anti-bufferbloat bound; only meaningful when flow control is enabled, which is
-                // also where the honest clock that observes the resulting loss lives.
-                max_frame_age: flow_control.and_then(|c| c.max_frame_age),
-                // Head-of-line bound, and deliberately *not* gated on flow control the way
-                // `max_frame_age` is. The reasoning there runs backwards for this one: a session
-                // that can retransmit may still recover a missing frame, so waiting is
-                // productive, while a session without retransmission is waiting for something
-                // that is never coming and holds everything already received behind it. The
-                // sessions that need this bound most are exactly the ones flow control excludes.
+                // Anti-bufferbloat staleness bound; applies to both stateless and reliable sockets.
+                max_frame_age,
+                // Head-of-line bound for stateless sessions.
                 max_frames_behind_gap: cfg.max_frames_behind_gap,
                 stream_base: cfg.stream_base,
                 ..Default::default()
@@ -884,9 +896,7 @@ impl HoprSession {
 
             // Need to test the capabilities separately, because any Retransmission capability
             // implies Segmentation, and therefore `is_disjoint` would fail
-            if cfg.capabilities.contains(Capability::RetransmissionAck)
-                || cfg.capabilities.contains(Capability::RetransmissionNack)
-            {
+            if can_retransmit {
                 let fc = flow_control;
 
                 // TODO: update config values
@@ -909,7 +919,7 @@ impl HoprSession {
                     max_outgoing_frame_retries: fc.map(|c| c.frame_retries.max(1) as usize).unwrap_or(2),
                     // Retire an outgoing frame that is already too stale to be worth delivering,
                     // rather than spending the remaining retry budget on it.
-                    max_frame_age: fc.and_then(|c| c.max_frame_age),
+                    max_frame_age,
                     ..Default::default()
                 };
 
@@ -1807,6 +1817,88 @@ mod tests {
             .await
             .context("one frame acknowledgement must release a full frame's send window")??;
         assert_eq!(session.config().frame_mtu, SESSION_MTU);
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn session_flow_control_should_be_rejected_without_retransmission() {
+        for capabilities in [
+            Capabilities::empty(),
+            Capability::Segmentation.into(),
+            Capability::Segmentation | Capability::NoDelay,
+        ] {
+            let id = HoprPseudonym::random();
+            let (_tx, rx) = futures::channel::mpsc::channel(1);
+            let err = HoprSession::new_with_surb_state(
+                id,
+                DestinationRouting::Return(id.into()),
+                HoprSessionConfig {
+                    capabilities,
+                    ..Default::default()
+                },
+                (futures::sink::drain(), rx),
+                None,
+                None,
+                Some(FlowControlConfig::default()),
+                None,
+            )
+            .expect_err("flow_control must be rejected on sessions without retransmission");
+            assert!(
+                matches!(err, TransportSessionError::InvalidConfig(_)),
+                "expected InvalidConfig for capabilities {capabilities:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn stateless_session_should_apply_max_frame_age_without_flow_control() -> anyhow::Result<()> {
+        use hopr_protocol_session::types::{Segment, SessionMessage};
+
+        let id = HoprPseudonym::random();
+        let (mut incoming, rx) = futures::channel::mpsc::channel(4);
+        let mut session = HoprSession::new_with_surb_state(
+            id,
+            DestinationRouting::Return(id.into()),
+            HoprSessionConfig {
+                capabilities: Capability::Segmentation | Capability::NoDelay,
+                frame_timeout: Duration::from_millis(150),
+                max_frame_age: Some(Duration::from_millis(50)),
+                ..Default::default()
+            },
+            (futures::sink::drain(), rx),
+            None,
+            None,
+            None,
+            None,
+        )?;
+
+        // Send frame 2 before frame 1 so frame 2 sits in the sequencer behind the gap until it
+        // exceeds max_frame_age, then send frame 3 after the gap times out.
+        let send_frame = |frame_id: u32, payload: &[u8]| -> anyhow::Result<ApplicationDataIn> {
+            let msg = SessionMessage::<{ ApplicationData::PAYLOAD_SIZE }>::Segment(Segment {
+                frame_id,
+                seq_idx: 0,
+                seq_flags: SeqIndicator::new_with_flags(1, Default::default()),
+                data: payload.to_vec().into_boxed_slice(),
+            });
+            Ok(ApplicationDataIn {
+                data: ApplicationData::new(SESSION_APPLICATION_TAG, msg.into_encoded().into_vec())?,
+                packet_info: Default::default(),
+            })
+        };
+
+        incoming.send(send_frame(2, b"stale")?).await?;
+        let mut buf = [0u8; 32];
+        // Pump once so frame 2 enters the sequencer buffer before the gap expires.
+        assert!(session.read(&mut buf).now_or_never().is_none());
+
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        incoming.send(send_frame(3, b"fresh")?).await?;
+
+        let n = tokio::time::timeout(Duration::from_millis(200), session.read(&mut buf))
+            .await
+            .context("fresh frame 3 should be delivered after stale frame 2 is discarded")??;
+        assert_eq!(&buf[..n], b"fresh");
         Ok(())
     }
 

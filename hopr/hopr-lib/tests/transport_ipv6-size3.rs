@@ -116,6 +116,7 @@ async fn session_should_be_kept_alive_over_ipv6(ipv6_cluster: &Option<ClusterGua
                 surb_management: None,
                 max_surbs_per_data_packet: 1,
                 flow_control: None,
+                max_frame_age: None,
                 max_frames_behind_gap: None,
             },
         )
