@@ -4473,7 +4473,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-start"
-version = "4.1.1"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "aquamarine",

@@ -780,6 +780,24 @@ fn answer_while_draining(reason: ClosureReason) -> Option<bool> {
     matches!(reason, ClosureReason::WriteClosed | ClosureReason::EmptyRead).then_some(true)
 }
 
+/// The reason the Exit gives the Entry for a PIX supervisor close: an unpaid deposit is named, the rest are `Unknown`.
+fn pix_close_error_reason(reason: SessionPixCloseReason) -> StartErrorReason {
+    match reason {
+        SessionPixCloseReason::DepositTimeout | SessionPixCloseReason::DepositObserverClosed => {
+            StartErrorReason::DepositNotReceived
+        }
+        _ => StartErrorReason::Unknown,
+    }
+}
+
+/// How the Entry records the end of a Session its Exit reported as failed.
+fn closure_reason_of_exit_error(reason: StartErrorReason) -> ClosureReason {
+    match reason {
+        StartErrorReason::DepositNotReceived => ClosureReason::UnrealizedDeposit,
+        _ => ClosureReason::Eviction,
+    }
+}
+
 fn initiation_timeout_max_one_way(base: Duration, hops: usize) -> Duration {
     base * (hops as u32)
 }
@@ -8185,7 +8203,7 @@ where
                             session_id,
                             error_identifier_of(&slot, &session_id),
                             reply_routing,
-                            StartErrorReason::Unknown,
+                            pix_close_error_reason(reason),
                             "session error after pix failure",
                         )
                         .await;
@@ -11408,7 +11426,11 @@ where
                         "received post-establishment session error naming the challenge of this Session — closing it"
                     );
                     instance.refuse(reason);
-                    self.close_session_scoped(&pseudonym, ClosureReason::Eviction, CloseScope::Instance(&instance));
+                    self.close_session_scoped(
+                        &pseudonym,
+                        closure_reason_of_exit_error(reason),
+                        CloseScope::Instance(&instance),
+                    );
                 } else {
                     debug!(
                         %pseudonym, %challenge,
@@ -11437,7 +11459,11 @@ where
                     .map(|slot| slot.instance.clone());
                 if let Some(instance) = outgoing {
                     instance.refuse(reason);
-                    self.close_session_scoped(&session_id, ClosureReason::Eviction, CloseScope::Instance(&instance));
+                    self.close_session_scoped(
+                        &session_id,
+                        closure_reason_of_exit_error(reason),
+                        CloseScope::Instance(&instance),
+                    );
                 } else {
                     self.close_session(&session_id);
                 }
@@ -35967,6 +35993,36 @@ mod tests {
         Ok(())
     }
 
+    /// An unpaid-deposit error from the Exit closes the Entry's Session, and the app reads why.
+    #[test_log::test(tokio::test)]
+    async fn a_deposit_not_received_error_is_readable_from_the_session() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+        let challenge = rig.mgr.sessions.get(&pseudonym).context("slot")?.instance.challenge;
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::Challenge(challenge),
+                    reason: StartErrorReason::DepositNotReceived,
+                },
+            )
+            .await?;
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(Some(StartErrorReason::DepositNotReceived), session.refusal());
+        Ok(())
+    }
+
     /// An Exit error that names the Session by its ID, as it does for a Session that is not resumable, is
     /// readable from the app's handle too; one naming another Session changes nothing.
     #[test_log::test(tokio::test)]
@@ -38184,6 +38240,78 @@ mod tests {
         assert_eq!(vec![StartErrorReason::Unknown], seen.errors, "{seen:?}");
         assert_eq!(vec![expected], seen.error_identifiers, "{seen:?}");
         Ok(())
+    }
+
+    /// A PIX Session whose first deposit never arrives ends with `DepositNotReceived` toward the Entry; the other
+    /// supervisor closes stay `Unknown`.
+    #[test_log::test(tokio::test)]
+    async fn an_unpaid_deposit_is_reported_to_the_entry_as_not_received() -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions {
+            fund: false,
+            fill: crate::supervision::PixFillConfig {
+                min_surb_reserve: 1,
+                drain_after_close: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await?;
+        let slot = exit.slot()?;
+        let supervisor = slot.pix_supervisor.get().context("a PIX session has a supervisor")?;
+        let ssa_id = SsaId::new(exit.pseudonym, SsaIndex::new(1).context("index one is non-zero")?);
+        for event in [
+            SessionPixEvent::SsaRequestSent(ssa_id),
+            SessionPixEvent::CommitmentVerified(ssa_id),
+            SessionPixEvent::DepositObserverClosed(ssa_id),
+        ] {
+            supervisor
+                .send_event(event)
+                .await
+                .map_err(|()| anyhow!("the supervisor stopped accepting events"))?;
+        }
+
+        let seen = exit.originated(Duration::from_secs(2)).await;
+        assert_eq!(vec![StartErrorReason::DepositNotReceived], seen.errors, "{seen:?}");
+        assert!(wait_for_no_active_sessions(&exit.mgr).await, "the Session is closed");
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_unpaid_deposit_is_reported_as_not_received() {
+        for reason in [
+            SessionPixCloseReason::DepositTimeout,
+            SessionPixCloseReason::DepositObserverClosed,
+        ] {
+            assert_eq!(StartErrorReason::DepositNotReceived, pix_close_error_reason(reason));
+        }
+        for reason in [
+            SessionPixCloseReason::CommitmentTimeout,
+            SessionPixCloseReason::RecoveryIdle,
+            SessionPixCloseReason::RecoveryDeadline,
+            SessionPixCloseReason::UnverifiableShares,
+            SessionPixCloseReason::SupervisorUnavailable,
+        ] {
+            assert_eq!(StartErrorReason::Unknown, pix_close_error_reason(reason), "{reason}");
+        }
+    }
+
+    #[test]
+    fn the_entry_records_an_unpaid_deposit_as_unrealized() {
+        assert_eq!(
+            ClosureReason::UnrealizedDeposit,
+            closure_reason_of_exit_error(StartErrorReason::DepositNotReceived)
+        );
+        for reason in [
+            StartErrorReason::Unknown,
+            StartErrorReason::Busy,
+            StartErrorReason::NotResumable,
+        ] {
+            assert_eq!(
+                ClosureReason::Eviction,
+                closure_reason_of_exit_error(reason),
+                "{reason}"
+            );
+        }
     }
 
     /// After a takeover, the error names the successor's challenge.

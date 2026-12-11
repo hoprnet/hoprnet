@@ -52,6 +52,8 @@ pub enum StartErrorReason {
     /// The recipient cannot resume the Session under this pseudonym; open a new one under a fresh
     /// pseudonym.
     NotResumable = 5,
+    /// The Session was closed because a deposit the Entry owed for a PIX cycle was not received in time.
+    DepositNotReceived = 6,
 }
 
 impl StartErrorReason {
@@ -1632,6 +1634,7 @@ mod tests {
             StartErrorReason::UnacceptablePixParams,
             StartErrorReason::TargetNotAdmitted,
             StartErrorReason::NotResumable,
+            StartErrorReason::DepositNotReceived,
         ] {
             let sent = StartProtocol::SessionError(StartErrorType {
                 identifier: ErrorIdentifier::Challenge(10),
@@ -1662,9 +1665,20 @@ mod tests {
             StartErrorReason::Unknown,
             StartErrorReason::NoSlotsAvailable,
             StartErrorReason::Busy,
+            StartErrorReason::DepositNotReceived,
         ] {
             assert!(!reason.is_permanent(), "{reason}");
         }
+    }
+
+    #[test]
+    fn deposit_not_received_has_a_stable_wire_value() {
+        assert_eq!(StartErrorReason::DepositNotReceived as u8, 6);
+        assert_eq!(
+            StartErrorReason::from_repr(6),
+            Some(StartErrorReason::DepositNotReceived)
+        );
+        assert_eq!(None, StartErrorReason::from_repr(7));
     }
 
     /// A reason byte this build does not know must still decode, as `Unknown`.
