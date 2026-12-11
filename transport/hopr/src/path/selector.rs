@@ -174,21 +174,29 @@ where
     }
 }
 
-/// Trim the candidate set to lower median latency and minimise variance while
-/// preserving an anonymity floor and relayer diversity in every position.
+/// Trim the candidate set to an anonymity floor, keeping the candidates the planner values most
+/// and relayer diversity in every position.
 ///
 /// Behaviour:
 /// - If `candidates.len() <= floor`, returns all candidates unchanged (`min(found_count, floor)` semantics — the floor
 ///   is never a minimum to fabricate).
-/// - Sorts candidates with a known `total_latency_ms` ascending.
+/// - Orders the candidates by path value (`cost`), highest first. Among equal values, fully measured candidates come
+///   first, lowest `total_latency_ms` first, then the others in input order.
 /// - Keeps `floor` of them preferring distinct first relayers and bounding how often a relayer recurs in each later
-///   position (see `take_relayer_diverse` and `MIDDLE_HOP_SHARE`), lowest latency first within those rules.
-/// - If still over the floor with no populated candidates left, drops unpopulated candidates from the input-order tail.
+///   position (see `take_relayer_diverse` and `MIDDLE_HOP_SHARE`), in that order within those rules.
 ///
-/// A path is "fully measured" — and therefore preferred over unmeasured alternatives —
-/// when `total_latency_ms` is known AND either `hops == 0` (direct path, no channel
+/// A path is "fully measured" when `total_latency_ms` is known AND either `hops == 0` (direct path, no channel
 /// expected) OR `fundable_tickets_floor` is also known.  This prevents 0-hop direct paths from
 /// being demoted simply because they carry no channel-capacity data.
+///
+/// The value comes first because it is the only figure here that reflects what a relayer delivers:
+/// an edge that probes measured dead and a relayer the reply races hold against are both marked down
+/// in it, while a latency only says that a probe once came back. Filling the floor by latency and then
+/// by input order gave such a relayer a slot whenever the traversal happened to return it early, and
+/// the traversal shuffles on every search. A reply path through it is handed to the peer and used up
+/// long after the next rebuild has dropped it, so a lower draw weight inside the set does not make up
+/// for it (measured on six clients of one exit: with one such relayer in the set in under 10 % of the
+/// rebuilds of a 90 s download, the median download was 18 MB against 93 MB without it; see #8778).
 pub fn prune_for_consistency(candidates: Vec<PathWithMetrics>, floor: usize, hops: usize) -> Vec<PathWithMetrics> {
     // floor == 0 means "no pruning" — caller opts out entirely.
     if floor == 0 || candidates.len() <= floor {
@@ -200,21 +208,15 @@ pub fn prune_for_consistency(candidates: Vec<PathWithMetrics>, floor: usize, hop
 
     let (mut populated, unpopulated): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|p| fully_measured(p));
 
-    // Sort populated ascending by latency (lowest first → drop from the end).
+    // The order among equal values: measured candidates by latency, then the unmeasured ones as they came.
     populated.sort_by_key(|p| p.total_latency_ms.unwrap_or(u32::MAX));
+    let mut ordered = populated;
+    ordered.extend(unpopulated);
 
-    // Prefer measured paths: keep as many populated paths as fit within the floor,
-    // then fill the remaining slots with unpopulated paths.  This ensures that
-    // latency-measured candidates are never discarded when unprobed paths alone
-    // would satisfy the floor.
-    let target_populated = populated.len().min(floor);
-    let populated = take_relayer_diverse(populated, target_populated);
-    let remaining = floor - target_populated;
+    // Highest value first. The sort is stable, so equal values keep the order built above.
+    ordered.sort_by(|a, b| b.cost.partial_cmp(&a.cost).unwrap_or(Ordering::Equal));
 
-    let mut result = populated;
-    result.extend(unpopulated.into_iter().take(remaining));
-
-    result
+    take_relayer_diverse(ordered, floor)
 }
 
 /// A relayer may sit past the first position in at most `n.div_ceil(MIDDLE_HOP_SHARE)` of the `n`
@@ -2073,6 +2075,94 @@ mod tests {
         ];
         let result = prune_for_consistency(candidates, 0, 1);
         assert_eq!(result.len(), 3, "floor=0 must return all candidates");
+    }
+
+    /// A candidate whose first hop is relayer `relayer_idx`, with the given value and latency.
+    fn make_valued_path_via(relayer_idx: u8, cost: f64, latency_ms: Option<u32>) -> PathWithMetrics {
+        PathWithMetrics {
+            cost,
+            total_latency_ms: latency_ms,
+            ..make_path_via(relayer_idx, 0)
+        }
+    }
+
+    fn first_relayers_in_order(paths: &[PathWithMetrics]) -> Vec<OffchainPublicKey> {
+        paths.iter().filter_map(|p| p.path.first().copied()).collect()
+    }
+
+    #[test]
+    fn prune_should_keep_the_highest_valued_candidates_whatever_their_position() {
+        // Relayer 1 is marked down (an edge measured dead, or reply races held against it). The
+        // traversal returns it first, and none of the candidates has a latency: filling the floor in
+        // input order would give it a slot.
+        let marked_down = make_valued_path_via(1, 0.03, None);
+        let candidates = vec![
+            marked_down.clone(),
+            make_valued_path_via(2, 0.25, None),
+            make_valued_path_via(3, 0.25, None),
+            make_valued_path_via(4, 0.25, None),
+        ];
+
+        let result = prune_for_consistency(candidates, 3, 1);
+
+        assert_eq!(3, result.len());
+        assert!(
+            !first_relayers_in_order(&result).contains(&marked_down.path[0]),
+            "a marked-down relayer must not take a slot from a better candidate"
+        );
+    }
+
+    #[test]
+    fn prune_should_rank_value_above_measured_latency() {
+        // The marked-down relayer is the only fully measured candidate and has the lowest latency.
+        let marked_down = make_valued_path_via(1, 0.03, Some(10));
+        let candidates = vec![
+            make_valued_path_via(2, 0.25, None),
+            marked_down.clone(),
+            make_valued_path_via(3, 0.25, None),
+            make_valued_path_via(4, 0.25, None),
+        ];
+
+        let result = prune_for_consistency(candidates, 3, 1);
+
+        assert_eq!(3, result.len());
+        assert!(
+            !first_relayers_in_order(&result).contains(&marked_down.path[0]),
+            "a latency measurement must not outweigh the value"
+        );
+    }
+
+    #[test]
+    fn prune_should_fill_the_floor_with_a_marked_down_candidate_when_nothing_else_is_left() {
+        let marked_down = make_valued_path_via(1, 1e-9, None);
+        let candidates = vec![
+            marked_down.clone(),
+            make_valued_path_via(2, 0.25, None),
+            make_valued_path_via(3, 0.25, None),
+        ];
+
+        // Three candidates and a floor of two: the marked-down one goes. With a floor of three it stays.
+        let cut = prune_for_consistency(candidates.clone(), 2, 1);
+        assert_eq!(2, cut.len());
+        assert!(!first_relayers_in_order(&cut).contains(&marked_down.path[0]));
+
+        let all = prune_for_consistency(candidates, 3, 1);
+        assert_eq!(3, all.len(), "the floor is still filled from what there is");
+    }
+
+    #[test]
+    fn prune_should_order_equal_values_by_measured_latency_then_input_order() {
+        let candidates = vec![
+            make_valued_path_via(1, 0.25, None),
+            make_valued_path_via(2, 0.25, Some(80)),
+            make_valued_path_via(3, 0.25, None),
+            make_valued_path_via(4, 0.25, Some(20)),
+        ];
+        let expected = vec![candidates[3].path[0], candidates[1].path[0], candidates[0].path[0]];
+
+        let result = prune_for_consistency(candidates, 3, 1);
+
+        assert_eq!(expected, first_relayers_in_order(&result));
     }
 
     // ── path metrics aggregation tests ────────────────────────────────────────
