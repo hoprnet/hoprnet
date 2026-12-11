@@ -901,7 +901,6 @@ mod tests {
         let tag_allocators = hopr_transport_tag_allocator::create_allocators(
             ReservedTag::range().end..u16::MAX as u64 + 1,
             [
-                (hopr_transport_tag_allocator::Usage::Session, 2048),
                 (hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry, 4000),
                 (hopr_transport_tag_allocator::Usage::ProvingTelemetry, 10000),
             ],
@@ -1464,7 +1463,6 @@ mod tests {
         let probing_allocator = hopr_transport_tag_allocator::create_allocators(
             ReservedTag::range().end..u16::MAX as u64 + 1,
             [
-                (hopr_transport_tag_allocator::Usage::Session, 2048),
                 (hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry, 4000),
                 (hopr_transport_tag_allocator::Usage::ProvingTelemetry, 10000),
             ],
@@ -1543,7 +1541,6 @@ mod tests {
         let tag_allocators = hopr_transport_tag_allocator::create_allocators(
             ReservedTag::range().end..u16::MAX as u64 + 1,
             [
-                (hopr_transport_tag_allocator::Usage::Session, 2048),
                 (hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry, 4000),
                 (hopr_transport_tag_allocator::Usage::ProvingTelemetry, 10000),
             ],
