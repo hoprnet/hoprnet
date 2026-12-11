@@ -12,8 +12,8 @@ use crate::protocol::FrameId;
 ///
 /// A window that trusts its first samples is sized by whatever paths those happened to take: on a cluster, the Entry's
 /// first echo frames assembled within 24-66 ms while frames a second later took 330 ms, and the wait fell to its floor
-/// at once. The defaults wait for [`min_observation`](Self::min_observation) of samples, which spans the paths a
-/// Session's first refreshes plan.
+/// at once. The defaults wait for [`min_samples`](Self::min_samples) samples spanning
+/// [`min_observation`](Self::min_observation), which covers the paths a Session's first refreshes plan.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, smart_default::SmartDefault)]
 pub struct ReorderConfig {
     /// The gap wait as a multiple of the deepest reordering remembered. Default is 2.
