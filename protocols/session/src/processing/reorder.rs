@@ -8,32 +8,35 @@ use std::{
 
 use crate::protocol::FrameId;
 
-/// How long a reordering sample informs the gap wait.
+/// How the gap wait is sized by the reordering a Session has shown.
 ///
-/// Long enough to carry what a Session learned across an idle spell: a forward path that died
-/// while nothing was sent shows only once data resumes. Short enough that reordering on paths
-/// since replaced stops lengthening every later gap.
-const REORDER_MEMORY: Duration = Duration::from_secs(60);
-
-/// The gap wait as a multiple of the deepest reordering remembered.
-const REORDER_FACTOR: u32 = 2;
-
-/// The shortest gap wait reordering can bring the wait down to.
-pub(crate) const REORDER_FLOOR: Duration = Duration::from_millis(250);
+/// A window that trusts its first samples is sized by whatever paths those happened to take: on a cluster, the Entry's
+/// first echo frames assembled within 24-66 ms while frames a second later took 330 ms, and the wait fell to its floor
+/// at once. The defaults wait for [`min_observation`](Self::min_observation) of samples, which spans the paths a
+/// Session's first refreshes plan.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, smart_default::SmartDefault)]
+pub struct ReorderConfig {
+    /// The gap wait as a multiple of the deepest reordering remembered. Default is 2.
+    #[default(2)]
+    pub factor: u32,
+    /// The shortest gap wait reordering can bring the wait down to. Default is 250 ms.
+    #[default(Duration::from_millis(250))]
+    pub floor: Duration,
+    /// How long a reordering sample informs the gap wait: long enough to carry what a Session learned across an idle
+    /// spell, short enough that paths since replaced stop lengthening every gap. Default is 60 s.
+    #[default(Duration::from_secs(60))]
+    pub memory: Duration,
+    /// The fewest samples within the memory before the gap wait is sized by them rather than kept at `max_wait`.
+    /// Default is 8.
+    #[default(8)]
+    pub min_samples: u32,
+    /// The shortest time the samples must span within the memory before the gap wait is sized by them. Default is 5 s.
+    #[default(Duration::from_secs(5))]
+    pub min_observation: Duration,
+}
 
 /// Abandoned gaps remembered, to tell a frame that comes after its gap was given up.
 pub(crate) const ABANDONED_MEMORY: usize = 64;
-
-/// The fewest samples, and the shortest time they must span within [`REORDER_MEMORY`], before the
-/// gap wait is sized by them rather than kept at `max_wait`.
-///
-/// A window that trusts its first samples is sized by whatever paths those happened to take. On a
-/// cluster, the Entry's first echo frames assembled within 24–66 ms while frames a second later took
-/// 330 ms: the wait fell to its floor at once, and frames whose last segments came later than it
-/// were given up, then their segments dropped as already seen, 15 % of a warm-up lost. Five seconds
-/// span the paths a Session's first refreshes plan.
-const MIN_SAMPLES: u32 = 8;
-const MIN_OBSERVATION: Duration = Duration::from_secs(5);
 
 /// The reordering a Session's incoming frames have shown, and the gap wait it supports.
 ///
@@ -49,11 +52,12 @@ const MIN_OBSERVATION: Duration = Duration::from_secs(5);
 /// A late arrival counts too: a segment that comes after its frame's gap was given up is noticed
 /// where segments come in, since its frame never completes, and is a sample of how late it came.
 ///
-/// The gap wait is [`REORDER_FACTOR`] times the deepest sample of the last [`REORDER_MEMORY`],
-/// within `[REORDER_FLOOR, max_wait]`; it is `max_wait` until at least [`MIN_SAMPLES`] samples
-/// span [`MIN_OBSERVATION`] of that memory.
+/// The gap wait is [`ReorderConfig::factor`] times the deepest sample of the last [`ReorderConfig::memory`],
+/// within `[floor, max_wait]`; it is `max_wait` until at least `min_samples` samples span `min_observation`
+/// of that memory.
 #[derive(Debug, Default)]
 struct ReorderWindow {
+    cfg: ReorderConfig,
     /// The samples that are still the deepest of everything recorded after them, oldest first, so
     /// each is shallower than the one before it and the front is the deepest of the memory: a
     /// sliding-window maximum, constant time per sample however many frames arrive.
@@ -69,7 +73,8 @@ struct ReorderWindow {
 
 impl ReorderWindow {
     fn forget_before(&mut self, now: Instant) {
-        let gone = |at: &Instant| now.saturating_duration_since(*at) > REORDER_MEMORY;
+        let memory = self.cfg.memory;
+        let gone = |at: &Instant| now.saturating_duration_since(*at) > memory;
         while self.deepest.front().is_some_and(|(at, _)| gone(at)) {
             self.deepest.pop_front();
         }
@@ -78,17 +83,17 @@ impl ReorderWindow {
         }
     }
 
-    /// Whether the samples in the memory are enough to size the wait by: [`MIN_SAMPLES`] of them,
-    /// the first and the latest [`MIN_OBSERVATION`] apart. It is the span of the samples that counts,
+    /// Whether the samples in the memory are enough to size the wait by: `min_samples` of them,
+    /// the first and the latest `min_observation` apart. It is the span of the samples that counts,
     /// not the age of the oldest: samples that all came in the first second of a Session that then
     /// went quiet span that second, however long ago it was.
     fn seen_enough(&self) -> bool {
-        self.counts.iter().map(|(_, count)| *count).sum::<u32>() >= MIN_SAMPLES
+        self.counts.iter().map(|(_, count)| *count).sum::<u32>() >= self.cfg.min_samples
             && self
                 .counts
                 .front()
                 .zip(self.last)
-                .is_some_and(|((first, _), last)| last.saturating_duration_since(*first) >= MIN_OBSERVATION)
+                .is_some_and(|((first, _), last)| last.saturating_duration_since(*first) >= self.cfg.min_observation)
     }
 }
 
@@ -97,6 +102,14 @@ impl ReorderWindow {
 pub(crate) struct SharedReorder(Arc<parking_lot::Mutex<ReorderWindow>>);
 
 impl SharedReorder {
+    /// A window that sizes the gap wait as `cfg` says.
+    pub(crate) fn new(cfg: ReorderConfig) -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(ReorderWindow {
+            cfg,
+            ..Default::default()
+        })))
+    }
+
     /// Records a span over which data sent together arrived apart.
     pub(crate) fn record(&self, now: Instant, sample: Duration) {
         let mut window = self.0.lock();
@@ -117,6 +130,7 @@ impl SharedReorder {
     pub(crate) fn wait(&self, now: Instant, max_wait: Duration) -> Duration {
         let mut window = self.0.lock();
         window.forget_before(now);
+        let cfg = window.cfg;
         if !window.seen_enough() {
             return max_wait;
         }
@@ -126,8 +140,8 @@ impl SharedReorder {
             .map(|(_, deepest)| *deepest)
             .map_or(max_wait, |deepest| {
                 deepest
-                    .saturating_mul(REORDER_FACTOR)
-                    .clamp(REORDER_FLOOR.min(max_wait), max_wait)
+                    .saturating_mul(cfg.factor)
+                    .clamp(cfg.floor.min(max_wait), max_wait)
             })
     }
 
@@ -141,18 +155,24 @@ impl SharedReorder {
         window.abandoned.push_back((id, behind_since));
     }
 
-    /// A window that has already seen enough to size the wait by: [`MIN_SAMPLES`] samples of 1 ms
-    /// spread over the [`MIN_OBSERVATION`] before the last second.
+    /// A window that has already seen enough to size the wait by: the default `min_samples` samples of 1 ms
+    /// spread over the `min_observation` before the last second.
     #[cfg(test)]
     pub(crate) fn warmed() -> Self {
-        let window = Self::default();
+        Self::warmed_with(ReorderConfig::default())
+    }
+
+    /// As [`Self::warmed`], for a window sized by `cfg`.
+    #[cfg(test)]
+    pub(crate) fn warmed_with(cfg: ReorderConfig) -> Self {
+        let window = Self::new(cfg);
         let now = Instant::now();
         let first = now
-            .checked_sub(MIN_OBSERVATION + Duration::from_secs(1))
+            .checked_sub(cfg.min_observation + Duration::from_secs(1))
             .expect("monotonic clock older than the observation");
-        for i in 0..MIN_SAMPLES {
+        for i in 0..cfg.min_samples {
             window.record(
-                first + MIN_OBSERVATION * i / (MIN_SAMPLES - 1),
+                first + cfg.min_observation * i / (cfg.min_samples - 1),
                 Duration::from_millis(1),
             );
         }
@@ -183,16 +203,22 @@ mod tests {
         );
     }
 
-    /// A window that has seen [`MIN_SAMPLES`] shallow samples spread over [`MIN_OBSERVATION`],
+    const MIN_SAMPLES: u32 = 8;
+    const MIN_OBSERVATION: Duration = Duration::from_secs(5);
+    const REORDER_MEMORY: Duration = Duration::from_secs(60);
+    const REORDER_FLOOR: Duration = Duration::from_millis(250);
+
+    /// A window that has seen the default `min_samples` shallow samples spread over `min_observation`,
     /// ending at the returned instant.
     fn warmed(window: &SharedReorder, start: Instant) -> Instant {
-        for i in 0..MIN_SAMPLES {
+        let cfg = window.0.lock().cfg;
+        for i in 0..cfg.min_samples {
             window.record(
-                start + MIN_OBSERVATION * i / (MIN_SAMPLES - 1),
+                start + cfg.min_observation * i / (cfg.min_samples - 1),
                 Duration::from_millis(1),
             );
         }
-        start + MIN_OBSERVATION
+        start + cfg.min_observation
     }
 
     /// The first samples say little about the paths a Session will take: until enough of them span
@@ -327,5 +353,57 @@ mod tests {
         assert_eq!(None, window.late(1, now), "the oldest is dropped");
         assert_eq!(Some(Duration::from_millis(700)), window.late(2, now));
         assert_eq!(None, window.late(1000, now), "never abandoned");
+    }
+
+    #[test]
+    fn a_non_default_factor_should_scale_the_deepest_sample() {
+        let window = SharedReorder::new(ReorderConfig {
+            factor: 3,
+            ..Default::default()
+        });
+        let now = warmed(&window, Instant::now());
+        window.record(now, Duration::from_millis(400));
+        assert_eq!(Duration::from_millis(1200), window.wait(now, Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn a_non_default_floor_should_bound_the_wait_from_below() {
+        let window = SharedReorder::new(ReorderConfig {
+            floor: Duration::from_millis(600),
+            ..Default::default()
+        });
+        let now = warmed(&window, Instant::now());
+        window.record(now, Duration::from_millis(50));
+        assert_eq!(Duration::from_millis(600), window.wait(now, Duration::from_secs(3)));
+        assert_eq!(Duration::from_millis(100), window.wait(now, Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn a_non_default_memory_and_warm_up_should_be_honoured() {
+        let cfg = ReorderConfig {
+            memory: Duration::from_secs(10),
+            min_samples: 3,
+            min_observation: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let window = SharedReorder::new(cfg);
+        let start = Instant::now();
+        let max_wait = Duration::from_secs(3);
+
+        window.record(start, Duration::from_millis(400));
+        window.record(start + Duration::from_secs(1), Duration::from_millis(1));
+        assert_eq!(
+            max_wait,
+            window.wait(start + Duration::from_secs(1), max_wait),
+            "too few"
+        );
+        window.record(start + Duration::from_secs(2), Duration::from_millis(1));
+        assert_eq!(
+            Duration::from_millis(800),
+            window.wait(start + Duration::from_secs(2), max_wait),
+            "warmed after 3 samples over 2 s"
+        );
+        // Past the 10 s memory the deep sample is gone, and so are the rest.
+        assert_eq!(max_wait, window.wait(start + Duration::from_secs(13), max_wait));
     }
 }
