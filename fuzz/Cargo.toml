@@ -18,7 +18,9 @@ pix-secp256k1 = ["hopr-crypto-packet/pix-secp256k1"]
 
 [dependencies]
 libfuzzer-sys = "0.4"
-hopr-crypto-packet = { path = "../crypto/packet", default-features = false, features = ["ed25519"] }
+hopr-crypto-packet = { path = "../crypto/packet", default-features = false, features = [
+  "ed25519",
+] }
 hopr-protocol-app = { path = "../protocols/app", default-features = false }
 hopr-protocol-start = { path = "../protocols/start", default-features = false }
 hopr-transport-session = { path = "../transport/session", default-features = false }
