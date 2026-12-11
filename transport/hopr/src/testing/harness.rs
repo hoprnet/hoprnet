@@ -107,7 +107,8 @@ lazy_static! {
 fn create_dummy_channel(from: Address, to: Address) -> ChannelEntry {
     ChannelEntry::builder()
         .between(from, to)
-        .balance(*DEFAULT_PRICE_PER_PACKET * 100)
+        // Covers the stress tests' certain-win tickets in flight (200 packets, up to 3 hops each).
+        .balance(*DEFAULT_PRICE_PER_PACKET * 1000)
         .ticket_index(0)
         .status(ChannelStatus::Open)
         .epoch(0)
