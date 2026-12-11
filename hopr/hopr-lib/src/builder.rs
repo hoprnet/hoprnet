@@ -655,7 +655,7 @@ where
         suggested_minimum_balance = %*SUGGESTED_NATIVE_BALANCE,
         "node about to start, checking for funds",
     );
-    let funding_timeout = Duration::from_secs(200);
+    let funding_timeout = Duration::from_hours(1);
     crate::helpers::wait_for_balance(*MIN_NATIVE_BALANCE, funding_timeout, me_onchain, &chain_api)
         .await
         .map_err(|_| {
@@ -776,13 +776,15 @@ where
                     "the safe does not hold enough wxHOPR to pay the node announcement (key-binding) fee, waiting for \
                      it to be funded before announcing the node",
                 );
-                let announce_timeout = Duration::from_secs(200);
+                let announce_timeout = Duration::from_hours(1);
                 crate::helpers::wait_for_balance(key_binding_fee, announce_timeout, safe_addr, &chain_api)
                     .await
                     .map_err(|_| {
                         HoprLibError::InsufficientFunds(format!(
-                            "the safe {safe_addr} does not hold enough wxHOPR (needs at least {key_binding_fee}) to \
-                             announce the node on chain; fund the safe with wxHOPR and restart the node"
+                            "the safe {safe_addr} did not hold enough wxHOPR (needs at least {key_binding_fee}) to \
+                             announce the node on chain within {} seconds; fund the safe with wxHOPR and restart the \
+                             node",
+                            announce_timeout.as_secs()
                         ))
                     })?;
             }
