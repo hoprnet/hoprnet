@@ -689,6 +689,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn errors_when_balance_fetches_fail_until_deadline() {
+        const TIMEOUT: Duration = Duration::from_mins(10);
+
+        let chain = MockChain {
+            fail_first: usize::MAX,
+            ..Default::default()
+        };
+
+        let started = tokio::time::Instant::now();
+        let result = wait_for_balance(HoprBalance::new_base(50), TIMEOUT, Address::default(), &chain).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, Err(()), "expected the wait to time out, got {result:?}");
+        assert!(
+            elapsed >= TIMEOUT,
+            "expected the wait to use the whole budget, got {elapsed:?}"
+        );
+        assert!(
+            elapsed <= TIMEOUT + Duration::from_secs(1),
+            "expected the wait to end at the deadline apart from timer rounding, got {elapsed:?}"
+        );
+
+        // With jitter at least 0.8, the first five sleeps are 1.6 + 3.2 + 6.4 + 12.8 + 25.6 =
+        // 49.6 s, then 48 s each; ceil(550.4 / 48) = 12 more, so at most 17 sleeps and 18 reads.
+        // With jitter below 1.2, the first five are under 74.4 s, then under 72 s each, and
+        // (600 - 74.4) / 72 > 7, so at least 8 more sleeps before the clamped last one: at least
+        // 13 sleeps and 14 reads.
+        assert!(
+            (14..=18).contains(&chain.call_count()),
+            "expected between 14 and 18 balance reads within the timeout, got {}",
+            chain.call_count()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn succeeds_after_the_safe_gets_topped_up() {
         // Underfunded for the first two reads, then funded.
         let chain = MockChain {
