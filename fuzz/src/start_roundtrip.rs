@@ -196,7 +196,9 @@ fn round_trip(u: &mut Unstructured) -> AResult<Outcome> {
             } else {
                 ErrorIdentifier::SessionId(sid)
             };
-            let reason = StartErrorReason::from_repr(u.int_in_range(0..=5u8)?).expect("known reason");
+            // Every reason `from_repr` knows, so a new variant is covered without touching this target.
+            let reasons: Vec<_> = (0..=u8::MAX).filter_map(StartErrorReason::from_repr).collect();
+            let reason = *u.choose(&reasons)?;
             (
                 "SessionError",
                 P::SessionError(StartErrorType { identifier, reason }),
