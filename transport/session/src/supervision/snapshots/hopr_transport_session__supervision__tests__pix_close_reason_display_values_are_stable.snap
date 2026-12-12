@@ -7,6 +7,7 @@ expression: labels
     "deposit_timeout",
     "deposit_observer_closed",
     "recovery_idle",
+    "recovery_silence",
     "recovery_deadline",
     "unverifiable_shares",
     "batch_served_out_of_order",

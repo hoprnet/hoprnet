@@ -101,6 +101,9 @@
 //!   packets were served since the last progress snapshot, the timer re-arms instead of closing (prevents a
 //!   slow-but-honest Entry from being disconnected). Deliberately not "useful progress": a conforming Entry emits a
 //!   whole window's surplus in one run, none of it useful, and treating that as silence closes honest Sessions.
+//! * **Recovery silence** — time without *any share arriving* at a funded front cycle, whether or not service is
+//!   consumed. Armed with the other recovery clocks and only while fill is enabled, refreshed only when `shares_seen`
+//!   advances, never re-armed.
 //! * **Recovery hard deadline** — absolute per-SSA backstop, never extended. This is a resource guard (session slot +
 //!   reconstructor memory), not a liveliness mechanism.
 //!
@@ -348,14 +351,14 @@
 //! |---|---|
 //! | [`max_rate`](PixFillConfig::max_rate) | The instantaneous cost of one Session. Validated *upwards* too — `validate_incoming_session_pix_config` refuses a ceiling below the rate the widest accepted quota needs, because a filler that cannot finish is worse than none. |
 //! | [`min_surb_reserve`](PixFillConfig::min_surb_reserve) | Fill spending the SURBs the Session needs for its own replies. Not an optimisation: a return packet that finds no SURB holds every packet this node originates for `surb_resolution_wait`, so an over-eager filler stalls the Session it is saving. The SURB-level notification is exempt from the reserve, being the message that asks for more, but it still needs an Entry that refills and at least one SURB (see `PixFillControl::admit`). A ceiling rather than the figure used — the buffer it is measured against is the Entry's choice, so the effective reserve is never more than a quarter of the target the Entry announced. |
-//! | The stall rule | A doomed cycle, or a share-less SURB supply, burning `max_rate × max_recovery_time`. Once the target has not moved for [`max_recovery_idle`](SupervisorConfig::max_recovery_idle), fill drops to its heartbeat until the cycle moves again. |
+//! | The stall rule | A doomed cycle burning `max_rate × max_recovery_time`; a share-less SURB supply is ended by [`max_recovery_silence`](SupervisorConfig::max_recovery_silence). Once the target has not moved for [`max_recovery_idle`](SupervisorConfig::max_recovery_idle), fill drops to its heartbeat until the cycle moves again. |
 //! | The existing deadlines and the service gate | Unchanged. Fill is not a way around the backstop: an Exit with nothing to send strands exactly as it did before. |
 //!
 //! The stall rule cannot be delegated to `max_recovery_idle` itself, and that is worth being explicit
-//! about. The idle rule re-arms whenever no *gated* service was consumed since the last progress, and
-//! fill bypasses the gate exactly as the keep-alive stream it reuses does — so a Session whose only
-//! traffic is fill looks perfectly quiet to it and it never fires. The stall rule is the bound the
-//! gate-based one cannot supply.
+//! about (the silence bound, which is not service-gated, closes the Session at `max_recovery_silence`). The idle rule
+//! re-arms whenever no *gated* service was consumed since the last progress, and fill bypasses the gate exactly as the
+//! keep-alive stream it reuses does — so a Session whose only traffic is fill looks perfectly quiet to it and it never
+//! fires. The stall rule is the bound the gate-based one cannot supply.
 //!
 //! ### What it costs the client
 //!
@@ -572,6 +575,7 @@
 //! | `ssa_request_resend_interval` | 3 s | A *transient refusal* of a successor `SsaRequest` costing the whole Session. The Entry drops a request that is early or under-served by the returned packets it can see, without replying, and a request can also simply be lost on the return path; sent once, either ended in `CommitmentTimeout` although the Entry would have admitted the same request seconds later. While the batch is unanswered and behind the front, the identical request is re-sent on this interval and the commitment deadline pushed with it. Bounds nothing itself — the predecessor's clocks and one SURB per interval do. |
 //! | `max_deposit_wait` | 60 s | An Entry that commits but never deposits — typically after it has already drawn the predeposit budget. |
 //! | `max_recovery_idle` | 60 s | An Entry, or a colluding first return relayer, consuming service while returning no shares. Service-gated, so a Session that is merely quiet is never punished. |
+//! | `max_recovery_silence` | 360 s | A funded Entry supplying share-less SURBs, or none, while keeping the slot alive. Not service-gated and never re-armed; armed only with fill on, and must stay above the fill heartbeat. |
 //! | `max_recovery_time` | 4 h | A cycle that dribbles just enough progress to refresh the idle timer forever. A resource backstop for the slot and the reconstructor state, *not* the anti-drip rule. It must leave a whole cycle at the widest dimensions the node accepts — 454 656 packets of *full emission* at the defaults, the quantity `quota_range` prices — time to complete, or it closes honest Sessions instead. `validate_incoming_session_pix_config` judges that at `fill.max_rate` when fill is enabled (~42 min at the defaults) and at `MAX_ASSUMED_SESSION_PACKET_RATE` when it is not (~1.5 min). With fill it also sets the idle tariff; see "why four hours" on [`SupervisorConfig::max_recovery_time`]. |
 //! | `max_off_front_share_fraction` | 0.25 | An Entry spreading a batch's shares across all of its cycles, taking `ssas_per_request` quotas of service while completing none of them — and a cycle short of completion pays nothing at all. |
 //! | `min_share_order_sample` | 16384 | Convicting on a thin sample: the shares that legitimately cross a cycle boundary out of order while in flight. |
@@ -1051,6 +1055,21 @@ pub struct SupervisorConfig {
     #[serde(with = "humantime_serde")]
     pub max_recovery_idle: Duration,
 
+    /// Longest a funded front cycle may go without a single share arriving, whether or not service
+    /// is being consumed.
+    ///
+    /// Armed with the recovery clocks and refreshed only when `shares_seen` advances. Never re-armed
+    /// and not gated on service, so an Entry that supplies share-less SURBs, or no SURBs at all, cannot
+    /// hold the slot until [`max_recovery_time`](Self::max_recovery_time). Only armed when
+    /// [`fill`](Self::fill) is enabled, since without fill an honest idle Session receives no shares.
+    /// Must stay above [`max_recovery_idle`](Self::max_recovery_idle) and
+    /// [`PixFillConfig::heartbeat`], and below the reconstructor's `unused_verifier_lifetime`.
+    ///
+    /// Default: 360 s.
+    #[default(Duration::from_secs(360))]
+    #[serde(with = "humantime_serde")]
+    pub max_recovery_silence: Duration,
+
     /// Absolute per-SSA recovery deadline (immutable once set).
     ///
     /// This is a **resource backstop** (session slot + reconstructor memory),
@@ -1273,7 +1292,8 @@ pub struct SupervisorConfig {
 /// * [`min_surb_reserve`](Self::min_surb_reserve) stops fill from spending the SURBs the Session needs for its own
 ///   replies, as a ceiling on a reserve derived per Session from the Entry's announced buffer target.
 /// * The stall rule holds fill at the heartbeat once the target cycle stops making progress, so a doomed cycle or a
-///   share-less SURB supply cannot burn `max_rate × max_recovery_time` SURBs.
+///   doomed cycle cannot burn `max_rate × max_recovery_time` SURBs; a share-less SURB supply is ended by
+///   [`max_recovery_silence`](SupervisorConfig::max_recovery_silence).
 /// * The existing deadlines and the service gate are unchanged, and remain the backstop for a client that stops
 ///   supplying SURBs at all.
 #[derive(Debug, Clone, PartialEq, smart_default::SmartDefault, serde::Serialize, serde::Deserialize)]
@@ -1297,6 +1317,8 @@ pub struct PixFillConfig {
     /// and a Session whose Exit has gone quiet is one whose SURB balancer has no level report to act
     /// on. It is also what makes the ramp observable: a rate that is *only* ever the computed one
     /// cannot be told apart from a planner that has stopped planning.
+    ///
+    /// Must stay well below [`SupervisorConfig::max_recovery_silence`]: its shares are what refresh that clock.
     ///
     /// Expressed as a period rather than a rate because it is far below one packet per second and
     /// [`FillRate`] carries its own unit, so `1 / 60 s` is exact rather than a rounded fraction.
@@ -1688,6 +1710,8 @@ pub enum SessionPixCloseReason {
     DepositObserverClosed,
     /// Service was consumed but no useful progress was made — service-gated idle.
     RecoveryIdle,
+    /// No share reached a funded front cycle for `max_recovery_silence`, regardless of service.
+    RecoverySilence,
     /// The per-SSA hard recovery deadline expired.
     RecoveryDeadline,
     /// A polynomial's share set failed to open its commitment.
@@ -2016,6 +2040,27 @@ pub fn validate_pix_supervision(
             "max_recovery_idle must be < unused_verifier_lifetime".into(),
         ));
     }
+    // The share-silence bound is only useful between the idle rule and the reconstructor's reclaim: at or
+    // below `max_recovery_idle` it pre-empts the idle rule, and at or above `unused_verifier_lifetime`
+    // the reconstructor reclaims the cycle first (same reason as the idle bound above). With fill on,
+    // it must also clear the heartbeat, whose shares are what refresh it.
+    if cfg.max_recovery_silence <= cfg.max_recovery_idle {
+        return Err(TransportSessionError::InvalidConfig(format!(
+            "max_recovery_silence ({:?}) must be > max_recovery_idle ({:?})",
+            cfg.max_recovery_silence, cfg.max_recovery_idle
+        )));
+    }
+    if cfg.max_recovery_silence >= reconstructor_cfg.unused_verifier_lifetime {
+        return Err(TransportSessionError::InvalidConfig(
+            "max_recovery_silence must be < unused_verifier_lifetime".into(),
+        ));
+    }
+    if cfg.fill.enabled && cfg.max_recovery_silence <= cfg.fill.heartbeat {
+        return Err(TransportSessionError::InvalidConfig(format!(
+            "max_recovery_silence ({:?}) must be > fill.heartbeat ({:?}); the heartbeat's shares are what refresh it",
+            cfg.max_recovery_silence, cfg.fill.heartbeat
+        )));
+    }
     // Reject durations that would overflow the monotonic clock when used as
     // deadlines. See `MAX_SUPERVISOR_DURATION`.
     //
@@ -2040,6 +2085,7 @@ pub fn validate_pix_supervision(
             true,
         ),
         ("max_recovery_idle", cfg.max_recovery_idle, false),
+        ("max_recovery_silence", cfg.max_recovery_silence, false),
         ("max_recovery_time", cfg.max_recovery_time, false),
         ("tombstone_retention_window", cfg.tombstone_retention_window, false),
         ("fill.heartbeat", cfg.fill.heartbeat, false),
@@ -2191,6 +2237,7 @@ mod tests {
             max_opening_ssa_request_resends: 2,
             max_deposit_wait: Duration::from_secs(60),
             max_recovery_idle: Duration::from_secs(60),
+            max_recovery_silence: Duration::from_secs(360),
             max_recovery_time: Duration::from_secs(3600),
             max_predeposit_packets: 1024,
             max_served_without_progress: 256,
@@ -2592,8 +2639,49 @@ mod tests {
             validate_pix_supervision(&cfg, &rcn).is_err(),
             "equal must reject too — the supervisor has to act first, not at the same instant"
         );
-        cfg.max_recovery_idle = Duration::from_secs(599);
-        assert!(validate_pix_supervision(&cfg, &rcn).is_ok(), "599 < 600 must accept");
+        // The silence bound has to fit between the idle bound and the lifetime as well.
+        cfg.max_recovery_idle = Duration::from_secs(598);
+        cfg.max_recovery_silence = Duration::from_secs(599);
+        assert!(validate_pix_supervision(&cfg, &rcn).is_ok(), "598 < 600 must accept");
+    }
+
+    /// The silence bound has to sit above the idle rule, below the reconstructor's reclaim, and, with fill
+    /// on, above the heartbeat whose shares refresh it.
+    #[test]
+    fn validation_rejects_a_silence_bound_outside_its_window() {
+        let message_of = |cfg: &SupervisorConfig| match validate_pix_supervision(cfg, &valid_rcn_cfg()) {
+            Err(TransportSessionError::InvalidConfig(message)) => message,
+            other => panic!("expected an invalid-config error, got {other:?}"),
+        };
+
+        let mut cfg = valid_cfg();
+        cfg.max_recovery_silence = cfg.max_recovery_idle;
+        assert!(message_of(&cfg).contains("max_recovery_silence"), "at the idle bound");
+        cfg.max_recovery_silence = cfg.max_recovery_idle - Duration::from_secs(1);
+        assert!(
+            message_of(&cfg).contains("max_recovery_silence"),
+            "below the idle bound"
+        );
+
+        let mut cfg = valid_cfg();
+        cfg.max_recovery_silence = valid_rcn_cfg().unused_verifier_lifetime;
+        assert!(
+            message_of(&cfg).contains("max_recovery_silence must be < unused_verifier_lifetime"),
+            "at the reconstructor lifetime"
+        );
+
+        let mut cfg = valid_cfg();
+        cfg.fill.heartbeat = Duration::from_secs(120);
+        cfg.max_recovery_silence = Duration::from_secs(120);
+        assert!(
+            message_of(&cfg).contains("fill.heartbeat"),
+            "at the heartbeat with fill on"
+        );
+        cfg.fill.enabled = false;
+        assert!(
+            validate_pix_supervision(&cfg, &valid_rcn_cfg()).is_ok(),
+            "the heartbeat does not bind with fill off"
+        );
     }
 
     /// Durations are used as `Instant` offsets, so an absurd one would be silently lost to
@@ -2789,6 +2877,7 @@ mod tests {
             SessionPixCloseReason::DepositTimeout,
             SessionPixCloseReason::DepositObserverClosed,
             SessionPixCloseReason::RecoveryIdle,
+            SessionPixCloseReason::RecoverySilence,
             SessionPixCloseReason::RecoveryDeadline,
             SessionPixCloseReason::UnverifiableShares,
             SessionPixCloseReason::BatchServedOutOfOrder,
@@ -2806,6 +2895,7 @@ mod tests {
                 | SessionPixCloseReason::DepositTimeout
                 | SessionPixCloseReason::DepositObserverClosed
                 | SessionPixCloseReason::RecoveryIdle
+                | SessionPixCloseReason::RecoverySilence
                 | SessionPixCloseReason::RecoveryDeadline
                 | SessionPixCloseReason::UnverifiableShares
                 | SessionPixCloseReason::BatchServedOutOfOrder
