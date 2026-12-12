@@ -728,7 +728,7 @@ fn release_session_slot(
         if telemetry::owns_session_metrics(&session_id, owner) {
             set_session_state(&session_id, SessionLifecycleState::Closed);
         }
-        remove_session_metrics_state(&session_id, session_data.pix_egress_gate.get().is_some(), owner);
+        remove_session_metrics_state(&session_id, owner);
     }
 
     // The data plane is gone: a `HoprSession` still held for it must not send any more. Idempotent
@@ -37216,7 +37216,7 @@ mod tests {
         );
 
         // A late teardown of the old instance leaves the state alone.
-        remove_session_metrics_state(&exit.pseudonym, true, first.id());
+        remove_session_metrics_state(&exit.pseudonym, first.id());
         assert_eq!(Some(second.id()), telemetry::session_metrics_owner(&exit.pseudonym));
 
         assert!(exit.mgr.close_session_instance(&exit.pseudonym, second.id()));

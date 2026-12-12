@@ -243,5 +243,11 @@ split-debuginfo = "packed"
 insta.opt-level = 3
 similar.opt-level = 3
 
+# TODO(#8305): replace with a hopr-types release carrying the observable metric families
+# (hoprnet/hopr-types#164). This branch is v6.0.1 plus those commits only, because hopr-types main
+# has moved to multiaddr 0.19 and libp2p-identity 0.3, which the libp2p stack here cannot take yet.
+[patch.crates-io]
+hopr-types = { git = "https://github.com/hoprnet/hopr-types", branch = "feat/observable-multi-instruments-v6" }
+
 [workspace.metadata.cargo-shear]
 ignored = ["oas3", "hopr-session-server-forwarder", "hopr-utils-session"]

@@ -21,7 +21,7 @@ extract_metrics() {
     /^\.\/misc\/metrics\// { next }
 
     # ── new ::new( call → flush previous metric and start fresh ──
-    match($0, /(Simple|Multi)(Counter|Gauge|Histogram)::new\(/, t) {
+    match($0, /(Observable)?(Simple|Multi)(Counter|Gauge|Histogram)::new\(/, t) {
       if (name != "") {
         detail = ""
         if (keys != "") detail = detail "keys: " keys
@@ -29,7 +29,7 @@ extract_metrics() {
         printf "%s\t%s\t%s\t%s\n", name, type, desc, detail
       }
       name = ""; type = ""; desc = ""; buckets = ""; keys = ""
-      type = t[1] t[2]
+      type = t[1] t[2] t[3]
       # Try to extract name + description + keys + buckets from the same line
       if (match($0, /"(hopr_[a-z0-9_]+)"/, m)) name = m[1]
       if (name != "" && match($0, /hopr_[a-z0-9_]+",[ ]*"([^"]+)"/, d)) desc = d[1]
@@ -156,27 +156,34 @@ fi
 # never run. This script does run, on every commit, via the pre-commit hook.
 DENIED_LABELS='session_id|ssa_id|ssa_index|pseudonym|peer|peerid|address|safe_address|deposit_address|target|error'
 
+#
+# Outside `hopr_pix_*`, a `session_id` label is allowed only on an observable family
+# (`ObservableMulti*`), which exports live series only and removes a Session's
+# series when it closes. On a `Multi*` it would never be retired: the same #8305.
 check_cardinality() {
 	local violations=()
-	while IFS=$'\t' read -r name _type _desc detail; do
-		[[ $name == hopr_pix_* ]] || continue
+	while IFS=$'\t' read -r name type _desc detail; do
 		[[ $detail == keys:* ]] || continue
 		local keys="${detail#keys: }"
 		keys="${keys%%;*}"
 		local key
 		for key in ${keys//,/ }; do
-			if [[ $key =~ ^($DENIED_LABELS)$ ]]; then
+			if [[ $name == hopr_pix_* && $key =~ ^($DENIED_LABELS)$ ]]; then
 				violations+=("$name is labelled by '$key'")
+			elif [[ $key == session_id && $type != Observable* ]]; then
+				violations+=("$name is labelled by 'session_id' but is a $type, which never retires a series")
 			fi
 		done
 	done < <(extract_metrics)
 
 	if [[ ${#violations[@]} -gt 0 ]]; then
-		echo "ERROR: unbounded label on a hopr_pix_* aggregate:" >&2
+		echo "ERROR: unbounded metric label:" >&2
 		printf '  %s\n' "${violations[@]}" >&2
 		echo "" >&2
-		echo "These metrics are node-level aggregates and must not be keyed by an identifier." >&2
-		echo "See the metric contract in transport/session/src/telemetry/pix.rs." >&2
+		echo "hopr_pix_* metrics are node-level aggregates and must not be keyed by an identifier" >&2
+		echo "(see transport/session/src/telemetry/pix.rs). A per-Session metric must be an" >&2
+		echo "ObservableMultiGauge or ObservableMultiCounter whose series is removed on close" >&2
+		echo "(see transport/session/src/telemetry/mod.rs)." >&2
 		return 1
 	fi
 	return 0

@@ -51,173 +51,179 @@ impl From<SessionId> for SessionIdWrapper {
     }
 }
 
+// Every `session_id`-labelled instrument below is an observable family, never a `MultiGauge` or
+// `MultiCounter`: those keep each series for the life of the process, and the SDK folds every label
+// value past its 2000th into one overflow series, so after ~2000 Sessions new ones would stop
+// reporting (#8305). An observable family exports only live series, and a Session's teardown
+// removes its series (see `remove_session_metrics_state`), so the export is bounded by the number
+// of open Sessions.
 lazy_static::lazy_static! {
-    static ref METRIC_SESSION_SNAPSHOT_AT_MS: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_SNAPSHOT_AT_MS: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_snapshot_at_ms",
         "Session telemetry sample time in unix milliseconds",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_LIFETIME_CREATED_AT_MS: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_LIFETIME_CREATED_AT_MS: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_lifetime_created_at_ms",
         "Session creation time in unix milliseconds",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_LIFETIME_LAST_ACTIVITY_AT_MS: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_LIFETIME_LAST_ACTIVITY_AT_MS: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_lifetime_last_activity_at_ms",
         "Last session activity time in unix milliseconds",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_LIFETIME_UPTIME_MS: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_LIFETIME_UPTIME_MS: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_lifetime_uptime_ms",
         "Session uptime in milliseconds",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_LIFETIME_IDLE_MS: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_LIFETIME_IDLE_MS: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_lifetime_idle_ms",
         "Session idle time in milliseconds",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_LIFETIME_STATE: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_LIFETIME_STATE: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_lifetime_state",
         "Session lifecycle state encoded as Active=0, Closing=1, Closed=2",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_LIFETIME_PIPELINE_ERRORS_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_LIFETIME_PIPELINE_ERRORS_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_lifetime_pipeline_errors_total",
         "Session pipeline processing errors",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_FRAME_MTU_BYTES: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_FRAME_MTU_BYTES: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_frame_mtu_bytes",
         "Configured frame MTU in bytes",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_FRAME_TIMEOUT_MS: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_FRAME_TIMEOUT_MS: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_frame_timeout_ms",
         "Configured frame timeout in milliseconds",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_FRAME_FRAME_CAPACITY: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_FRAME_FRAME_CAPACITY: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_frame_frame_capacity",
         "Configured frame buffer capacity",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_FRAME_BEING_ASSEMBLED: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_FRAME_BEING_ASSEMBLED: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_frame_being_assembled",
         "Number of frames currently being assembled",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_FRAME_COMPLETED_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_FRAME_COMPLETED_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_frame_completed_total",
         "Number of frames successfully completed",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_FRAME_EMITTED_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_FRAME_EMITTED_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_frame_emitted_total",
         "Number of frames emitted from the sequencer",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_FRAME_DISCARDED_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_FRAME_DISCARDED_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_frame_discarded_total",
         "Number of frames discarded by the session protocol",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_ACK_MODE: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_ACK_MODE: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_ack_mode",
         "Configured ack mode encoded as None=0, Partial=1, Full=2, Both=3",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_ACK_INCOMING_SEGMENTS_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_ACK_INCOMING_SEGMENTS_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_ack_incoming_segments_total",
         "Incoming session segments",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_ACK_INCOMING_RETRANSMISSION_REQUESTS_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_ACK_INCOMING_RETRANSMISSION_REQUESTS_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_ack_incoming_retransmission_requests_total",
         "Incoming session retransmission requests",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_ACK_INCOMING_ACKNOWLEDGED_FRAMES_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_ACK_INCOMING_ACKNOWLEDGED_FRAMES_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_ack_incoming_acknowledged_frames_total",
         "Incoming session acknowledgements",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_ACK_OUTGOING_SEGMENTS_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_ACK_OUTGOING_SEGMENTS_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_ack_outgoing_segments_total",
         "Outgoing session segments",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_ACK_OUTGOING_RETRANSMISSION_REQUESTS_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_ACK_OUTGOING_RETRANSMISSION_REQUESTS_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_ack_outgoing_retransmission_requests_total",
         "Outgoing session retransmission requests",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_ACK_OUTGOING_ACKNOWLEDGED_FRAMES_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_ACK_OUTGOING_ACKNOWLEDGED_FRAMES_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_ack_outgoing_acknowledged_frames_total",
         "Outgoing session acknowledgements",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_SURB_PRODUCED_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_SURB_PRODUCED_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_surb_produced_total",
         "Produced SURBs per session",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_SURB_CONSUMED_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_SURB_CONSUMED_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_surb_consumed_total",
         "Consumed SURBs per session",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_SURB_BUFFER_ESTIMATE: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_SURB_BUFFER_ESTIMATE: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_surb_buffer_estimate",
         "Balancer estimate of the SURBs the counterparty holds, bounded by its store and corrected by its reports",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_SURB_TARGET_BUFFER: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_SURB_TARGET_BUFFER: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_surb_target_buffer",
         "Configured SURB target buffer size",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_SURB_RATE_PER_SEC: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_SURB_RATE_PER_SEC: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_surb_rate_per_sec",
         "SURB production rate per second, averaged over at least one second; see hopr_surb_balancer_surbs_rate for the net rate",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_SURB_REFILL_IN_FLIGHT: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_SURB_REFILL_IN_FLIGHT: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_surb_refill_in_flight",
         "Whether SURB refill is currently configured for a session (1 or 0)",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_TRANSPORT_BYTES_IN_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_TRANSPORT_BYTES_IN_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_transport_bytes_in_total",
         "Session ingress bytes",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_TRANSPORT_BYTES_OUT_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_TRANSPORT_BYTES_OUT_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_transport_bytes_out_total",
         "Session egress bytes",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_TRANSPORT_PACKETS_IN_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_TRANSPORT_PACKETS_IN_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_transport_packets_in_total",
         "Session ingress packets",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_TRANSPORT_PACKETS_OUT_TOTAL: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    static ref METRIC_SESSION_TRANSPORT_PACKETS_OUT_TOTAL: hopr_api::types::telemetry::ObservableMultiCounter = hopr_api::types::telemetry::ObservableMultiCounter::new(
         "hopr_session_transport_packets_out_total",
         "Session egress packets",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_PIX_GATE_MODE: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_PIX_GATE_MODE: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_pix_gate_mode",
         "PIX egress gate mode encoded as Predeposit=0, Funded=1",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_PIX_RECOVERY_PROGRESS: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_PIX_RECOVERY_PROGRESS: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_pix_recovery_progress",
         "Recovery progress of a session's most recently advanced SSA, as a ratio of useful shares to target",
         &["session_id"]
     ).unwrap();
-    static ref METRIC_SESSION_PIX_FILL_RATE: hopr_api::types::telemetry::MultiGauge = hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SESSION_PIX_FILL_RATE: hopr_api::types::telemetry::ObservableMultiGauge = hopr_api::types::telemetry::ObservableMultiGauge::new(
         "hopr_session_pix_fill_rate",
         "Planned rate in packets per second for the Exit's own PIX fill keep-alives; emission is bounded by the SURB reserve, so see hopr_session_pix_fill_packets_total for what went out",
         &["session_id"]
@@ -360,8 +366,12 @@ pub fn adopt_session_metrics(session_id: &SessionId, owner: u64) {
 }
 
 /// Removes the metrics state of `session_id` on behalf of `owner`, unless a successor has taken it.
-pub fn remove_session_metrics_state(session_id: &SessionId, has_pix: bool, owner: u64) {
-    // Before the zeroing below: a concurrent touch landing in between would refresh the gauges back to nonzero.
+///
+/// This removes every per-Session series of the Session from the export, which keeps the number of
+/// exported series bounded by the number of open Sessions.
+pub fn remove_session_metrics_state(session_id: &SessionId, owner: u64) {
+    // Before the removal below: once the state is gone, a concurrent touch no longer refreshes the
+    // gauges, so it cannot put the series back.
     {
         let mut state = SESSION_RUNTIME.lock();
         if state.get(session_id).is_some_and(|s| s.owner != 0 && s.owner != owner) {
@@ -370,21 +380,48 @@ pub fn remove_session_metrics_state(session_id: &SessionId, has_pix: bool, owner
         state.remove(session_id);
     }
 
-    let session_id_str: &str = session_id.as_ref();
-    METRIC_SESSION_FRAME_BEING_ASSEMBLED.set(&[session_id_str], 0.0);
-    // Unconditional unlike PIX below: minted for every Session anyway, and a closed one must stop reporting them.
-    METRIC_SESSION_SURB_BUFFER_ESTIMATE.set(&[session_id_str], 0.0);
-    METRIC_SESSION_SURB_RATE_PER_SEC.set(&[session_id_str], 0.0);
-    METRIC_SESSION_SURB_REFILL_IN_FLIGHT.set(&[session_id_str], 0.0);
-    if has_pix {
-        // Only for a Session that had a gate: setting these unconditionally would mint a
-        // `hopr_session_pix_*` series for every non-PIX Session that ever closed.
-        METRIC_SESSION_PIX_GATE_MODE.set(&[session_id_str], 0.0);
-        METRIC_SESSION_PIX_RECOVERY_PROGRESS.set(&[session_id_str], 0.0);
-        // Zeroed rather than left where it was, because this gauge is the one an operator would read
-        // as "this node is currently sending". A closed Session that kept its last rate would be
-        // indistinguishable from one that is still filling at it.
-        METRIC_SESSION_PIX_FILL_RATE.set(&[session_id_str], 0.0);
+    let labels: &[&str] = &[session_id.as_ref()];
+    for gauge in [
+        &*METRIC_SESSION_SNAPSHOT_AT_MS,
+        &*METRIC_SESSION_LIFETIME_CREATED_AT_MS,
+        &*METRIC_SESSION_LIFETIME_LAST_ACTIVITY_AT_MS,
+        &*METRIC_SESSION_LIFETIME_UPTIME_MS,
+        &*METRIC_SESSION_LIFETIME_IDLE_MS,
+        &*METRIC_SESSION_LIFETIME_STATE,
+        &*METRIC_SESSION_FRAME_MTU_BYTES,
+        &*METRIC_SESSION_FRAME_TIMEOUT_MS,
+        &*METRIC_SESSION_FRAME_FRAME_CAPACITY,
+        &*METRIC_SESSION_FRAME_BEING_ASSEMBLED,
+        &*METRIC_SESSION_ACK_MODE,
+        &*METRIC_SESSION_SURB_BUFFER_ESTIMATE,
+        &*METRIC_SESSION_SURB_TARGET_BUFFER,
+        &*METRIC_SESSION_SURB_RATE_PER_SEC,
+        &*METRIC_SESSION_SURB_REFILL_IN_FLIGHT,
+        &*METRIC_SESSION_PIX_GATE_MODE,
+        &*METRIC_SESSION_PIX_RECOVERY_PROGRESS,
+        &*METRIC_SESSION_PIX_FILL_RATE,
+    ] {
+        gauge.remove(labels);
+    }
+    for counter in [
+        &*METRIC_SESSION_LIFETIME_PIPELINE_ERRORS_TOTAL,
+        &*METRIC_SESSION_FRAME_COMPLETED_TOTAL,
+        &*METRIC_SESSION_FRAME_EMITTED_TOTAL,
+        &*METRIC_SESSION_FRAME_DISCARDED_TOTAL,
+        &*METRIC_SESSION_ACK_INCOMING_SEGMENTS_TOTAL,
+        &*METRIC_SESSION_ACK_INCOMING_RETRANSMISSION_REQUESTS_TOTAL,
+        &*METRIC_SESSION_ACK_INCOMING_ACKNOWLEDGED_FRAMES_TOTAL,
+        &*METRIC_SESSION_ACK_OUTGOING_SEGMENTS_TOTAL,
+        &*METRIC_SESSION_ACK_OUTGOING_RETRANSMISSION_REQUESTS_TOTAL,
+        &*METRIC_SESSION_ACK_OUTGOING_ACKNOWLEDGED_FRAMES_TOTAL,
+        &*METRIC_SESSION_SURB_PRODUCED_TOTAL,
+        &*METRIC_SESSION_SURB_CONSUMED_TOTAL,
+        &*METRIC_SESSION_TRANSPORT_BYTES_IN_TOTAL,
+        &*METRIC_SESSION_TRANSPORT_BYTES_OUT_TOTAL,
+        &*METRIC_SESSION_TRANSPORT_PACKETS_IN_TOTAL,
+        &*METRIC_SESSION_TRANSPORT_PACKETS_OUT_TOTAL,
+    ] {
+        counter.remove(labels);
     }
 }
 
@@ -821,7 +858,7 @@ mod tests {
         surb.last_snapshot_us = at_us;
     }
 
-    fn gauge(metric: &hopr_api::types::telemetry::MultiGauge, session_id: &SessionId) -> f64 {
+    fn gauge(metric: &hopr_api::types::telemetry::ObservableMultiGauge, session_id: &SessionId) -> f64 {
         let session_id_str: &str = session_id.as_ref();
         metric.get(&[session_id_str]).expect("gauge must have been set")
     }
@@ -883,21 +920,56 @@ mod tests {
         assert_eq!(gauge(&METRIC_SESSION_SURB_RATE_PER_SEC, &id), 100.0);
     }
 
-    /// A closed Session must not go on reporting the level and rate it died with.
+    /// A closed Session leaves the export entirely, rather than reporting zeros under its id.
     #[test]
-    fn closing_a_session_zeroes_its_surb_gauges() {
-        let (id, estimator, state) = session_with_balancer();
+    fn closing_a_session_removes_its_series_from_the_export() -> anyhow::Result<()> {
+        let (id, _estimator, _state) = session_with_balancer();
+        record_session_read(&id, 10);
+        set_pix_gate_mode(&id, true);
+        let session_id: &str = id.as_ref();
+        let text = hopr_api::types::telemetry::gather_all_metrics().context("must gather metrics")?;
+        assert!(text.contains(&format!("session_id=\"{session_id}\"")));
 
-        estimator
-            .produced
-            .fetch_add(3_000, std::sync::atomic::Ordering::Relaxed);
-        state.buffer_level.store(3_000, std::sync::atomic::Ordering::Relaxed);
-        refresh_at(&id, now_us());
+        remove_session_metrics_state(&id, 0);
 
-        remove_session_metrics_state(&id, false, 0);
+        assert_eq!(None, METRIC_SESSION_SURB_BUFFER_ESTIMATE.get(&[session_id]));
+        let text = hopr_api::types::telemetry::gather_all_metrics().context("must gather metrics")?;
+        let left: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(&format!("session_id=\"{session_id}\"")))
+            .collect();
+        assert!(left.is_empty(), "series left behind for a closed Session: {left:?}");
+        Ok(())
+    }
 
-        assert_eq!(gauge(&METRIC_SESSION_SURB_BUFFER_ESTIMATE, &id), 0.0);
-        assert_eq!(gauge(&METRIC_SESSION_SURB_RATE_PER_SEC, &id), 0.0);
-        assert_eq!(gauge(&METRIC_SESSION_SURB_REFILL_IN_FLIGHT, &id), 0.0);
+    /// More Sessions over a node's life than the SDK's 2000-series limit per instrument: each one
+    /// still gets its own series, because each closed one frees its place (#8305).
+    #[test]
+    fn sessions_beyond_the_sdk_series_limit_are_still_reported() -> anyhow::Result<()> {
+        for _ in 0..2100 {
+            let id: SessionId = HoprPseudonym::random();
+            initialize_session_metrics(id, HoprSessionConfig::default(), 0);
+            record_session_read(&id, 1);
+            remove_session_metrics_state(&id, 0);
+        }
+        let id: SessionId = HoprPseudonym::random();
+        initialize_session_metrics(id, HoprSessionConfig::default(), 0);
+        record_session_read(&id, 7);
+
+        let text = hopr_api::types::telemetry::gather_all_metrics().context("must gather metrics")?;
+        let session_id: &str = id.as_ref();
+        assert_eq!(
+            Some(7.0),
+            series_value(
+                &text,
+                &format!("hopr_session_transport_bytes_in_total{{session_id=\"{session_id}\"}}")
+            )
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("hopr_session_") && line.contains("overflow"))
+        );
+        Ok(())
     }
 }

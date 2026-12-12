@@ -20,32 +20,32 @@ use crate::SessionId;
 
 #[cfg(all(feature = "telemetry", not(test)))]
 lazy_static::lazy_static! {
-    static ref METRIC_TARGET_ERROR_ESTIMATE: hopr_api::types::telemetry::MultiGauge =
-        hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_TARGET_ERROR_ESTIMATE: hopr_api::types::telemetry::ObservableMultiGauge =
+        hopr_api::types::telemetry::ObservableMultiGauge::new(
             "hopr_surb_balancer_target_error_estimate",
             "Target error estimation by the SURB balancer",
             &["session_id"]
     ).unwrap();
-    static ref METRIC_CONTROL_OUTPUT: hopr_api::types::telemetry::MultiGauge =
-        hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_CONTROL_OUTPUT: hopr_api::types::telemetry::ObservableMultiGauge =
+        hopr_api::types::telemetry::ObservableMultiGauge::new(
             "hopr_surb_balancer_control_output",
             "Control output of the SURB balancer",
             &["session_id"]
     ).unwrap();
-    static ref METRIC_CURRENT_BUFFER: hopr_api::types::telemetry::MultiGauge =
-        hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_CURRENT_BUFFER: hopr_api::types::telemetry::ObservableMultiGauge =
+        hopr_api::types::telemetry::ObservableMultiGauge::new(
             "hopr_surb_balancer_current_buffer_estimate",
             "Estimated number of SURBs in the buffer",
             &["session_id"]
     ).unwrap();
-    static ref METRIC_CURRENT_TARGET: hopr_api::types::telemetry::MultiGauge =
-        hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_CURRENT_TARGET: hopr_api::types::telemetry::ObservableMultiGauge =
+        hopr_api::types::telemetry::ObservableMultiGauge::new(
             "hopr_surb_balancer_current_buffer_target",
             "Current target (setpoint) number of SURBs in the buffer",
             &["session_id"]
     ).unwrap();
-    static ref METRIC_SURB_RATE: hopr_api::types::telemetry::MultiGauge =
-        hopr_api::types::telemetry::MultiGauge::new(
+    static ref METRIC_SURB_RATE: hopr_api::types::telemetry::ObservableMultiGauge =
+        hopr_api::types::telemetry::ObservableMultiGauge::new(
             "hopr_surb_balancer_surbs_rate",
             "Estimation of SURB rate per second (positive is buffer surplus, negative is buffer loss)",
             &["session_id"]
@@ -1212,6 +1212,24 @@ where
         );
 
         (level_rx, abort_handle)
+    }
+}
+
+/// Takes the balancer's `session_id` series out of the export, so they are bounded by the number
+/// of live balancers rather than by every Session the node has ever balanced (#8305).
+#[cfg(all(feature = "telemetry", not(test)))]
+impl<C, E, F> Drop for SurbBalancer<C, E, F> {
+    fn drop(&mut self) {
+        let sid: &[&str] = &[self.session_id.as_ref()];
+        for gauge in [
+            &*METRIC_TARGET_ERROR_ESTIMATE,
+            &*METRIC_CONTROL_OUTPUT,
+            &*METRIC_CURRENT_BUFFER,
+            &*METRIC_CURRENT_TARGET,
+            &*METRIC_SURB_RATE,
+        ] {
+            gauge.remove(sid);
+        }
     }
 }
 
