@@ -5915,11 +5915,25 @@ where
             // saturating subtraction keeps a pathologically short lifetime from wrapping. The lower
             // bound is not clamped: raising a too-small value would be inventing a policy rather than
             // bounding one, and it is what `validate_pix_supervision` reports.
-            let idle_cap = SsaReconstructorConfig::default()
-                .unused_verifier_lifetime
-                .saturating_sub(Duration::from_secs(1))
-                .min(cap);
+            let lifetime = SsaReconstructorConfig::default().unused_verifier_lifetime;
+            let idle_cap = lifetime.saturating_sub(Duration::from_secs(1)).min(cap);
+            // The silence bound only has to stay strictly below the lifetime.
+            let silence_cap = lifetime.saturating_sub(Duration::from_nanos(1)).min(cap);
             sup.max_recovery_idle = sup.max_recovery_idle.min(idle_cap);
+            // A config that predates the silence bound keeps its idle/heartbeat, so lift silence past them only when it
+            // does not already clear them.
+            let floor = sup
+                .fill
+                .enabled
+                .then_some(sup.fill.heartbeat)
+                .into_iter()
+                .chain([sup.max_recovery_idle])
+                .max()
+                .unwrap_or_default();
+            if sup.max_recovery_silence <= floor {
+                sup.max_recovery_silence = floor.saturating_add(Duration::from_secs(1));
+            }
+            sup.max_recovery_silence = sup.max_recovery_silence.min(silence_cap);
 
             // The fill heartbeat is armed as a deadline like the rest, so it takes the same cap. The
             // rate ceiling is clamped for a different reason: `RateController::MIN_DELAY` makes
@@ -25812,6 +25826,7 @@ mod tests {
                         max_ssa_delivery_time: Duration::MAX,
                         max_deposit_wait: Duration::MAX,
                         max_recovery_idle: Duration::MAX,
+                        max_recovery_silence: Duration::MAX,
                         max_recovery_time: Duration::MAX,
                         tombstone_retention_window: Duration::MAX,
                         ..Default::default()
@@ -25884,6 +25899,7 @@ mod tests {
             pix_config: IncomingSessionPixConfig {
                 supervision: SupervisorConfig {
                     max_recovery_idle: Duration::from_secs(600),
+                    max_recovery_silence: Duration::from_secs(700),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -26046,6 +26062,7 @@ mod tests {
                 pix_config: IncomingSessionPixConfig {
                     supervision: SupervisorConfig {
                         max_recovery_idle: Duration::MAX,
+                        max_recovery_silence: Duration::MAX,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -26060,6 +26077,72 @@ mod tests {
         .expect(
             "normalizing a programmatic config must not leave recovery-idle beyond the reconstructor's state lifetime",
         );
+    }
+
+    /// A programmatic config that only raised `max_recovery_idle` (or the fill heartbeat) predates the silence
+    /// bound and keeps its default one, so normalization has to lift the silence bound past what the caller set.
+    #[test]
+    fn programmatic_configs_that_predate_the_silence_bound_stay_valid() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let with = |idle: Duration, heartbeat: Duration, silence: Option<Duration>| {
+            let mut supervision = SupervisorConfig {
+                max_recovery_idle: idle,
+                ..Default::default()
+            };
+            if let Some(silence) = silence {
+                supervision.max_recovery_silence = silence;
+            }
+            supervision.fill.heartbeat = heartbeat;
+            let mgr: SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>> =
+                SessionManager::new(SessionManagerConfig {
+                    pix_config: IncomingSessionPixConfig {
+                        supervision,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            mgr.cfg.pix_config.supervision.clone()
+        };
+
+        let secs = Duration::from_secs;
+        let lifetime = SsaReconstructorConfig::default().unused_verifier_lifetime;
+        for (idle, heartbeat, silence) in [
+            (Duration::MAX, secs(60), None),
+            (secs(600), secs(60), None),
+            (secs(60), secs(400), None),
+            (secs(60), secs(60), Some(secs(60) + Duration::from_millis(500))),
+            (secs(60), secs(1799), Some(secs(1799) + Duration::from_millis(500))),
+            (
+                secs(60),
+                lifetime - Duration::from_millis(1),
+                Some(lifetime - Duration::from_micros(500)),
+            ),
+            (
+                secs(60),
+                lifetime - Duration::from_nanos(2),
+                Some(lifetime - Duration::from_nanos(1)),
+            ),
+        ] {
+            let sup = with(idle, heartbeat, silence);
+            if let Some(silence) = silence {
+                assert_eq!(
+                    sup.max_recovery_silence, silence,
+                    "a valid silence must be kept unchanged"
+                );
+            }
+            assert!(
+                sup.max_recovery_silence > sup.max_recovery_idle,
+                "silence ({:?}) must exceed idle ({:?})",
+                sup.max_recovery_silence,
+                sup.max_recovery_idle
+            );
+            assert!(sup.max_recovery_silence > sup.fill.heartbeat);
+            crate::supervision::validate_pix_supervision(&sup, &SsaReconstructorConfig::default())
+                .with_context(|| format!("idle {idle:?} and heartbeat {heartbeat:?} must stay valid"))?;
+        }
+
+        Ok(())
     }
 
     /// Verifies that an incoming Session whose PIX quota cannot reach the acceptable range within
