@@ -1,0 +1,44 @@
+[package]
+name = "hopr-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "cargo-fuzz targets for the HOPR protocol codecs; not part of the release workspace"
+
+# Own workspace: keeps this package out of the root workspace and its release builds.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+# Exactly one PIX curve layout must be selected; the harness refuses to build or run otherwise.
+pix-bjj = ["hopr-crypto-packet/pix-bjj"]
+pix-secp256k1 = ["hopr-crypto-packet/pix-secp256k1"]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hopr-crypto-packet = { path = "../crypto/packet", default-features = false, features = [
+  "ed25519",
+] }
+hopr-protocol-app = { path = "../protocols/app", default-features = false }
+hopr-protocol-start = { path = "../protocols/start", default-features = false }
+hopr-transport-session = { path = "../transport/session", default-features = false }
+
+[[bin]]
+name = "start_decode"
+path = "fuzz_targets/start_decode.rs"
+test = false
+doc = false
+bench = false
+
+# Writes the checked-in seed corpus; run manually (see README.md).
+[[bin]]
+name = "gen_seeds"
+path = "src/gen_seeds.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
