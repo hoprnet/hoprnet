@@ -59,6 +59,9 @@ pub fn create_decoder(receiver: &Node) -> TestDecoder {
         HoprTicketFactory::new(RedbStore::new_temp().unwrap()),
         Hash::default(),
         HoprCodecConfig::default(),
+        Arc::new(hopr_protocol_hopr::UnackedValueLedger::new(
+            std::time::Duration::from_secs(30),
+        )),
     )
 }
 

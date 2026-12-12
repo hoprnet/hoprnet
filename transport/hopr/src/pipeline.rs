@@ -74,6 +74,7 @@ pub struct HoprPacketPipelineBuilder<
     counters: PeerProtocolCounterRegistry,
     surb_telemetry: (SurbRoundTripRegistry, PathSlotResolver),
     channels_dst: Option<Hash>,
+    unacked_value_ledger: Option<std::sync::Arc<hopr_protocol_hopr::UnackedValueLedger>>,
     cfg: HoprPacketPipelineConfig,
     ticket_events: Option<TEvt>,
     exit_ack_proc: A,
@@ -130,6 +131,7 @@ impl
             counters: PeerProtocolCounterRegistry::default(),
             surb_telemetry: (SurbRoundTripRegistry::default(), surb_telemetry::no_path_slots()),
             channels_dst: None,
+            unacked_value_ledger: None,
             cfg: HoprPacketPipelineConfig::default(),
             ticket_events: None,
             exit_ack_proc: NopExitAcknowledgementShareProcessor,
@@ -183,6 +185,15 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
         self
     }
 
+    /// Sets the ledger of unacknowledged ticket values shared with whoever releases winning tickets.
+    ///
+    /// Without it the pipeline creates its own, so a win then stays reserved until the ledger TTL.
+    #[must_use]
+    pub fn unacked_value_ledger(mut self, ledger: std::sync::Arc<hopr_protocol_hopr::UnackedValueLedger>) -> Self {
+        self.unacked_value_ledger = Some(ledger);
+        self
+    }
+
     /// Sets the underlying wire-message transport (outgoing sink, incoming stream).
     #[must_use]
     pub fn transport<WIn2, WOut2>(
@@ -201,6 +212,7 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             counters: self.counters,
             surb_telemetry: self.surb_telemetry,
             channels_dst: self.channels_dst,
+            unacked_value_ledger: self.unacked_value_ledger,
             cfg: self.cfg,
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
@@ -226,6 +238,7 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             counters: self.counters,
             surb_telemetry: self.surb_telemetry,
             channels_dst: self.channels_dst,
+            unacked_value_ledger: self.unacked_value_ledger,
             cfg: self.cfg,
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
@@ -251,6 +264,7 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             counters: self.counters,
             surb_telemetry: self.surb_telemetry,
             channels_dst: self.channels_dst,
+            unacked_value_ledger: self.unacked_value_ledger,
             cfg: self.cfg,
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
@@ -276,6 +290,7 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             counters: self.counters,
             surb_telemetry: self.surb_telemetry,
             channels_dst: self.channels_dst,
+            unacked_value_ledger: self.unacked_value_ledger,
             cfg: self.cfg,
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
@@ -301,6 +316,7 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             counters: self.counters,
             surb_telemetry: self.surb_telemetry,
             channels_dst: self.channels_dst,
+            unacked_value_ledger: self.unacked_value_ledger,
             cfg: self.cfg,
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
@@ -326,6 +342,7 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             counters: self.counters,
             surb_telemetry: self.surb_telemetry,
             channels_dst: self.channels_dst,
+            unacked_value_ledger: self.unacked_value_ledger,
             cfg: self.cfg,
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
@@ -352,6 +369,7 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             counters: self.counters,
             surb_telemetry: self.surb_telemetry,
             channels_dst: self.channels_dst,
+            unacked_value_ledger: self.unacked_value_ledger,
             cfg: self.cfg,
             ticket_events: Some(ticket_events),
             exit_ack_proc: self.exit_ack_proc,
@@ -384,6 +402,7 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             counters: self.counters,
             surb_telemetry: self.surb_telemetry,
             channels_dst: self.channels_dst,
+            unacked_value_ledger: self.unacked_value_ledger,
             cfg: self.cfg,
             ticket_events: self.ticket_events,
             exit_ack_proc,
@@ -447,6 +466,7 @@ where
             counters,
             surb_telemetry,
             channels_dst,
+            unacked_value_ledger,
             cfg,
             ticket_events,
             exit_ack_proc,
@@ -457,12 +477,15 @@ where
         let chain_key = chain_key.expect("identity() must be called before building the pipeline");
         let channels_dst = channels_dst.expect("channels_dst() must be called before building the pipeline");
 
-        let unack_ticket_proc = HoprUnacknowledgedTicketProcessor::new(
+        let mut unack_ticket_proc = HoprUnacknowledgedTicketProcessor::new(
             chain_api.clone(),
             chain_key.clone(),
             channels_dst,
             cfg.ack_processor,
         );
+        if let Some(ledger) = unacked_value_ledger {
+            unack_ticket_proc = unack_ticket_proc.with_unacked_value_ledger(ledger);
+        }
 
         let encoder = HoprEncoder::new(
             chain_key.clone(),
@@ -481,6 +504,7 @@ where
             ticket_factory.clone(),
             channels_dst,
             cfg.codec,
+            unack_ticket_proc.unacked_value_ledger(),
         );
 
         // Wrapped unconditionally: with no resolver configured nothing places a node, so no leg is
