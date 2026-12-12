@@ -94,6 +94,9 @@ struct PerSsaState {
     commitment_seen: bool,
     deposit_deadline: Option<Instant>,
     recovery_idle_deadline: Option<Instant>,
+    /// Armed with the recovery clocks (only when fill is enabled), refreshed only when `shares_seen`
+    /// advances, and never re-armed or service-gated. See [`SupervisorConfig::max_recovery_silence`].
+    recovery_silence_deadline: Option<Instant>,
     recovery_hard_deadline: Option<Instant>,
 
     /// What the Entry deposited for this cycle, in µHOPR, or zero until the deposit confirms.
@@ -163,6 +166,7 @@ impl PerSsaState {
             deposit_uhopr: 0,
             deposit_deadline: None,
             recovery_idle_deadline: None,
+            recovery_silence_deadline: None,
             recovery_hard_deadline: None,
             largest_useful_shares: 0,
             largest_shares_seen: 0,
@@ -856,6 +860,13 @@ impl SessionPixSupervisor {
 
         ssa.recovery_idle_deadline = now.checked_add(self.cfg.max_recovery_idle);
         ssa.recovery_hard_deadline = now.checked_add(self.cfg.max_recovery_time);
+        // Without fill an honest idle Session receives no shares, so the bound would close it.
+        ssa.recovery_silence_deadline = self
+            .cfg
+            .fill
+            .enabled
+            .then(|| now.checked_add(self.cfg.max_recovery_silence))
+            .flatten();
         ssa.served_total_at_last_progress = served_total;
         // The same instant, for the same reason: this is when the cycle starts being served, so it
         // is when its own egress begins. `get_or_insert` rather than a plain assignment because a
@@ -1179,6 +1190,7 @@ impl SessionPixSupervisor {
                     .chain(ssa.recommit_deadline)
                     .chain(ssa.deposit_deadline)
                     .chain(ssa.recovery_idle_deadline)
+                    .chain(ssa.recovery_silence_deadline)
                     .chain(ssa.recovery_hard_deadline)
                     .min()
             })
@@ -1967,6 +1979,10 @@ impl SessionPixSupervisor {
         // through the refresh path instead of the deposit one. The clocks arm together or not at all.
         if ssa.phase == SsaPhase::Recovering && ssa.recovery_hard_deadline.is_some() {
             ssa.recovery_idle_deadline = now.checked_add(self.cfg.max_recovery_idle);
+            // Only armed silence clocks are refreshed; one never armed (fill off) stays off.
+            if ssa.recovery_silence_deadline.is_some() {
+                ssa.recovery_silence_deadline = now.checked_add(self.cfg.max_recovery_silence);
+            }
         }
 
         // Payment tier. Only shares that advanced reconstruction are worth anything, so only they move
@@ -2301,6 +2317,7 @@ impl SessionPixSupervisor {
         self.ssas[idx].commitment_deadline = None;
         self.ssas[idx].deposit_deadline = None;
         self.ssas[idx].recovery_idle_deadline = None;
+        self.ssas[idx].recovery_silence_deadline = None;
         self.ssas[idx].recovery_hard_deadline = None;
         self.ssas[idx].recovered_pending = false;
 
@@ -2562,6 +2579,7 @@ impl SessionPixSupervisor {
         self.ssas[idx].commitment_deadline = None;
         self.ssas[idx].deposit_deadline = None;
         self.ssas[idx].recovery_idle_deadline = None;
+        self.ssas[idx].recovery_silence_deadline = None;
         self.ssas[idx].recovery_hard_deadline = None;
 
         // If all SSAs are terminal, close the session.
@@ -2740,7 +2758,13 @@ impl PerSsaState {
         match self.phase {
             SsaPhase::AwaitingCommitment => self.commitment_deadline,
             SsaPhase::AwaitingDeposit => self.deposit_deadline,
-            SsaPhase::Recovering => self.recovery_hard_deadline,
+            // The share-silence deadline included, being not service-gated; a share refreshes it, which
+            // like leaving the phase only ever ends a pause early.
+            SsaPhase::Recovering => self
+                .recovery_hard_deadline
+                .into_iter()
+                .chain(self.recovery_silence_deadline)
+                .min(),
             SsaPhase::Recovered { .. } | SsaPhase::Closing => None,
         }
     }
@@ -2763,6 +2787,12 @@ impl PerSsaState {
                 {
                     return Some(SessionPixCloseReason::RecoveryDeadline);
                 }
+                // Share silence — not service-gated and never re-armed.
+                if let Some(d) = self.recovery_silence_deadline
+                    && now >= d
+                {
+                    return Some(SessionPixCloseReason::RecoverySilence);
+                }
                 // Idle deadline — service gating happens in handle_deadline.
                 if let Some(d) = self.recovery_idle_deadline
                     && now >= d
@@ -2784,6 +2814,7 @@ impl PerSsaState {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use anyhow::Context;
     use hopr_api::{
         HoprBalance,
         types::{crypto_random::Randomizable, internal::prelude::HoprPseudonym},
@@ -2812,6 +2843,7 @@ mod tests {
             max_opening_ssa_request_resends: 0,
             max_deposit_wait: Duration::from_secs(60),
             max_recovery_idle: Duration::from_secs(60),
+            max_recovery_silence: Duration::from_secs(360),
             max_recovery_time: Duration::from_secs(3600),
             max_off_front_share_fraction: 0.25,
             min_share_order_sample: 16384,
@@ -2925,6 +2957,171 @@ mod tests {
 
     fn _small_balance() -> HoprBalance {
         HoprBalance::new_base(1)
+    }
+
+    /// Drives cycle 1 of a one-cycle supervisor to `Recovering` at the front and returns its state.
+    fn funded_front(cfg: SupervisorConfig, start: Instant) -> (SessionPixSupervisor, SsaId<HoprPseudonym>) {
+        let p = pseudonym();
+        let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(10, 5), p, start);
+        fund_batch(&mut sup, p, 1, start);
+        (sup, ssa_id(p, 1))
+    }
+
+    fn silence_of(sup: &SessionPixSupervisor, id: SsaId<HoprPseudonym>) -> anyhow::Result<Option<Instant>> {
+        Ok(sup
+            .ssas
+            .iter()
+            .find(|s| s.ssa_id == id)
+            .context("the cycle must be supervised")?
+            .recovery_silence_deadline)
+    }
+
+    /// The idle rule only re-arms for an Entry that consumes no service, so the silence bound is what
+    /// ends a funded front cycle that is fed nothing.
+    #[test]
+    fn a_funded_front_cycle_receiving_no_shares_closes_on_recovery_silence() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let cfg = default_cfg();
+        let (idle, silence) = (cfg.max_recovery_idle, cfg.max_recovery_silence);
+        let (mut sup, id) = funded_front(cfg, start);
+
+        let before_idle = sup.handle_deadline(start + idle, 0);
+        assert!(before_idle.is_empty(), "the idle rule only re-arms: {before_idle:?}");
+        let rearmed = sup
+            .ssas
+            .iter()
+            .find(|s| s.ssa_id == id)
+            .context("the cycle must be supervised")?
+            .recovery_idle_deadline;
+        assert_eq!(rearmed, (start + idle).checked_add(idle), "idle re-armed, not closed");
+
+        let early = sup.handle_deadline(start + silence - Duration::from_secs(1), 0);
+        assert!(
+            !early
+                .iter()
+                .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::RecoverySilence))),
+            "not before the bound: {early:?}"
+        );
+
+        let actions = sup.handle_deadline(start + silence, 0);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::RecoverySilence))),
+            "expected RecoverySilence, got {actions:?}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_share_that_advances_shares_seen_refreshes_the_silence_deadline() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let cfg = default_cfg();
+        let silence = cfg.max_recovery_silence;
+        let (mut sup, id) = funded_front(cfg, start);
+        assert_eq!(silence_of(&sup, id)?, start.checked_add(silence));
+
+        let t1 = start + Duration::from_secs(100);
+        sup.handle_event(&SessionPixEvent::RecoveryProgress(make_progress(id, 1, 50, 0)), t1, 0);
+        assert_eq!(silence_of(&sup, id)?, t1.checked_add(silence));
+
+        Ok(())
+    }
+
+    #[test]
+    fn progress_without_movement_in_shares_seen_does_not_refresh_the_silence_deadline() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let (mut sup, id) = funded_front(default_cfg(), start);
+        let t1 = start + Duration::from_secs(100);
+        sup.handle_event(&SessionPixEvent::RecoveryProgress(make_progress(id, 3, 50, 0)), t1, 0);
+        let armed = silence_of(&sup, id)?;
+
+        // The same snapshot again and an older one: both stale, neither moves `shares_seen`.
+        let t2 = start + Duration::from_secs(200);
+        sup.handle_event(&SessionPixEvent::RecoveryProgress(make_progress(id, 3, 50, 0)), t2, 0);
+        sup.handle_event(&SessionPixEvent::RecoveryProgress(make_progress(id, 2, 50, 0)), t2, 0);
+        assert_eq!(silence_of(&sup, id)?, armed);
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_queued_successor_never_arms_the_silence_deadline() -> anyhow::Result<()> {
+        let p = pseudonym();
+        let start = Instant::now();
+        let cfg = SupervisorConfig {
+            ssas_per_request: 2,
+            ..default_cfg()
+        };
+        let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(10, 5), p, start);
+        fund_batch(&mut sup, p, 2, start);
+
+        assert!(silence_of(&sup, ssa_id(p, 1))?.is_some(), "the front arms it");
+        assert_eq!(silence_of(&sup, ssa_id(p, 2))?, None);
+
+        // A stray share for the queued cycle refreshes nothing into existence either.
+        let target = sup.dims.target_useful_shares();
+        sup.handle_event(
+            &SessionPixEvent::RecoveryProgress(make_progress(ssa_id(p, 2), 1, target, 0)),
+            start + Duration::from_secs(1),
+            0,
+        );
+        assert_eq!(silence_of(&sup, ssa_id(p, 2))?, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn the_silence_deadline_is_never_armed_with_fill_disabled() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let mut cfg = default_cfg();
+        cfg.fill.enabled = false;
+        let silence = cfg.max_recovery_silence;
+        let (mut sup, id) = funded_front(cfg, start);
+        assert_eq!(silence_of(&sup, id)?, None);
+
+        sup.handle_event(
+            &SessionPixEvent::RecoveryProgress(make_progress(id, 1, 50, 0)),
+            start + Duration::from_secs(5),
+            0,
+        );
+        assert_eq!(silence_of(&sup, id)?, None, "a share must not arm it either");
+
+        let actions = sup.handle_deadline(start + silence + Duration::from_secs(1), 0);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::RecoverySilence))),
+            "{actions:?}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn next_deadline_returns_the_silence_deadline_when_it_is_the_earliest() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let mut cfg = default_cfg();
+        // Idle is service-gated but still a deadline; push it past the silence bound to make silence earliest.
+        cfg.max_recovery_idle = Duration::from_secs(400);
+        cfg.max_recovery_silence = Duration::from_secs(300);
+        let (sup, id) = funded_front(cfg, start);
+        let silence = silence_of(&sup, id)?.context("the silence deadline must be armed")?;
+
+        assert_eq!(sup.next_deadline(), Some(silence));
+
+        Ok(())
+    }
+
+    #[test]
+    fn the_silence_deadline_is_cleared_when_the_cycle_recovers() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let (mut sup, id) = funded_front(default_cfg(), start);
+        sup.handle_event(&SessionPixEvent::Recovered(id), start + Duration::from_secs(5), 0);
+        assert_eq!(silence_of(&sup, id)?, None);
+
+        Ok(())
     }
 
     /// Each phase is timed from when it was entered to when it was left, and only on leaving.
