@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-session"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "aquamarine",
  "asynchronous-codec",
@@ -3124,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-start"
-version = "4.1.1"
+version = "5.0.0"
 dependencies = [
  "aquamarine",
  "flagset",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-session"
-version = "0.38.2"
+version = "0.39.0"
 dependencies = [
  "anyhow",
  "async-trait",
