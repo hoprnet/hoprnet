@@ -31,6 +31,7 @@ pub type StartChallenge = u64;
 
 /// Lists all Start protocol error reasons.
 #[repr(u8)]
+#[non_exhaustive]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, strum::Display, strum::FromRepr)]
 pub enum StartErrorReason {
     /// Unknown error.
@@ -52,6 +53,8 @@ pub enum StartErrorReason {
     /// The recipient cannot resume the Session under this pseudonym; open a new one under a fresh
     /// pseudonym.
     NotResumable = 5,
+    /// The Session was closed because a deposit the Entry owed for a PIX cycle was not received in time.
+    DepositNotReceived = 6,
 }
 
 impl StartErrorReason {
@@ -1632,6 +1635,7 @@ mod tests {
             StartErrorReason::UnacceptablePixParams,
             StartErrorReason::TargetNotAdmitted,
             StartErrorReason::NotResumable,
+            StartErrorReason::DepositNotReceived,
         ] {
             let sent = StartProtocol::SessionError(StartErrorType {
                 identifier: ErrorIdentifier::Challenge(10),
@@ -1662,9 +1666,30 @@ mod tests {
             StartErrorReason::Unknown,
             StartErrorReason::NoSlotsAvailable,
             StartErrorReason::Busy,
+            StartErrorReason::DepositNotReceived,
         ] {
             assert!(!reason.is_permanent(), "{reason}");
         }
+    }
+
+    /// The wire value of every reason is fixed. An unknown byte is read back as `Unknown` by
+    /// `a_session_error_reason_this_build_does_not_know_decodes_as_unknown`.
+    #[rstest::rstest]
+    #[case::unknown(StartErrorReason::Unknown, 0)]
+    #[case::no_slots_available(StartErrorReason::NoSlotsAvailable, 1)]
+    #[case::busy(StartErrorReason::Busy, 2)]
+    #[case::unacceptable_pix_params(StartErrorReason::UnacceptablePixParams, 3)]
+    #[case::target_not_admitted(StartErrorReason::TargetNotAdmitted, 4)]
+    #[case::not_resumable(StartErrorReason::NotResumable, 5)]
+    #[case::deposit_not_received(StartErrorReason::DepositNotReceived, 6)]
+    fn every_error_reason_has_a_stable_wire_value(#[case] reason: StartErrorReason, #[case] wire: u8) {
+        assert_eq!(reason as u8, wire);
+        assert_eq!(StartErrorReason::from_repr(wire), Some(reason));
+    }
+
+    #[test]
+    fn a_byte_past_the_last_error_reason_is_not_a_reason() {
+        assert_eq!(None, StartErrorReason::from_repr(7));
     }
 
     /// A reason byte this build does not know must still decode, as `Unknown`.
