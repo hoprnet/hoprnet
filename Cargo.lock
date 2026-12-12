@@ -2823,7 +2823,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4147,9 +4147,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-api"
-version = "6.1.0"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52fa34d384c9a17f088253c7f9292f940fef017f357f044ebcf67bb28a99ad05"
+checksum = "09a7865571bd951fada671fea44d2ceb3a96860f84e7fc9f554236c61efb9cc5"
 dependencies = [
  "async-trait",
  "atomic_enum",
@@ -4248,9 +4248,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-ct-full-network"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07a2c52b431d77db92e3382a94f2a9b2d6933b0ddd8a1e06efb9f615ee8a4f9f"
+version = "0.13.0"
+source = "git+https://github.com/hoprnet/hopr-impls?branch=kauki%2Fperf%2Fgraph%2Foptimize-operations-and-search#1908577643f84f69eaa293f077177bb57e3ebc4d"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -4258,7 +4257,7 @@ dependencies = [
  "futures-time",
  "hopr-api",
  "hopr-network-graph",
- "hopr-utilities 0.20.0",
+ "hopr-utilities 0.21.0",
  "smart-default",
  "tokio",
  "tracing",
@@ -4317,16 +4316,15 @@ dependencies = [
 
 [[package]]
 name = "hopr-network-graph"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d4f9e796207f6ea3812f22b7c4f16a33d0d5fbadc086e5f5d8765f00b5e017a"
+version = "0.16.0"
+source = "git+https://github.com/hoprnet/hopr-impls?branch=kauki%2Fperf%2Fgraph%2Foptimize-operations-and-search#1908577643f84f69eaa293f077177bb57e3ebc4d"
 dependencies = [
  "anyhow",
  "bimap",
  "futures",
  "futures-time",
  "hopr-api",
- "hopr-utilities 0.20.0",
+ "hopr-utilities 0.21.0",
  "humantime-serde",
  "indexmap 2.14.2",
  "lazy_static",
@@ -4853,12 +4851,10 @@ dependencies = [
  "libp2p-identity",
  "multiaddr",
  "pin-project",
- "rand 0.10.4",
  "serde_json",
  "socket2 0.6.5",
  "strum",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
 ]
 
@@ -7497,7 +7493,7 @@ dependencies = [
  "quinn-udp 0.5.16",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -7537,7 +7533,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -7550,7 +7546,7 @@ checksum = "47091c86514c2e11452cb228dee77037334b99d92a23e4c69aa5982261f39247"
 dependencies = [
  "cfg_aliases",
  "libc",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "windows-sys 0.61.2",
 ]
 
@@ -9032,7 +9028,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
