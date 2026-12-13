@@ -16,8 +16,10 @@ use hopr_protocol_pix::SsaRecoveryProgress;
 use hopr_utils::runtime::prelude::spawn;
 
 use super::{
-    PixParams, SessionPixAction, SessionPixCloseReason, SessionPixEvent, SupervisorConfig, gate::ServiceGate,
-    supervisor::SessionPixSupervisor, telemetry::PixSessionTelemetry,
+    PixParams, SessionPixAction, SessionPixCloseReason, SessionPixEvent, SupervisorConfig,
+    gate::ServiceGate,
+    supervisor::{SessionPixSupervisor, emitted_shares_per_ssa},
+    telemetry::PixSessionTelemetry,
 };
 
 // ---------------------------------------------------------------------------
@@ -217,7 +219,11 @@ pub fn spawn_supervisor_worker(
         dims.target_useful_shares().saturating_sub(1),
         cfg.max_predeposit_packets,
     );
-    let gate = ServiceGate::new(predeposit_budget, cfg.max_served_without_progress);
+    let gate = ServiceGate::with_quota(
+        predeposit_budget,
+        cfg.max_served_without_progress,
+        emitted_shares_per_ssa(&dims),
+    );
     let telemetry = Arc::new(PixSessionTelemetry::new(gate.clone()));
 
     let handle = SessionPixSupervisorHandle {
@@ -497,9 +503,9 @@ fn dispatch(actions: &[SessionPixAction], closed: bool, action_tx: &ActionTx, ga
         .take_while(|action| !matches!(action, SessionPixAction::Close(_)))
     {
         match action {
-            SessionPixAction::ReleaseService => gate.release_service(),
-            SessionPixAction::WithholdService => gate.withhold_service(),
-            SessionPixAction::ProgressNotification => gate.notify_progress(),
+            SessionPixAction::ReleaseService { front } => gate.release_service(*front),
+            SessionPixAction::WithholdService { front } => gate.withhold_service(*front),
+            SessionPixAction::ProgressNotification { front, credit } => gate.credit_progress(*front, *credit),
             _ => {}
         }
     }
@@ -554,7 +560,7 @@ fn send_actions(actions: &[SessionPixAction], action_tx: &ActionTx) -> bool {
 fn is_coalescible(action: &SessionPixAction) -> bool {
     matches!(
         action,
-        SessionPixAction::ProgressNotification
+        SessionPixAction::ProgressNotification { .. }
             | SessionPixAction::RefreshHeldShares
             | SessionPixAction::ResendSsaRequest { .. }
     )
@@ -728,7 +734,7 @@ mod tests {
         assert_eq!(handle.gate.served_total(), 0);
 
         // What the action driver does when it carries out `ReleaseService`.
-        handle.gate.release_service();
+        handle.gate.release_service(None);
         assert_eq!(
             GateVerdict::Admitted,
             handle.gate.try_acquire_sync().expect("a funded gate is not poisoned"),
@@ -1304,12 +1310,17 @@ mod tests {
 
         // Fill the channel so the next send hits TrySendError::Full.
         action_tx
-            .try_send(SessionPixAction::ReleaseService)
+            .try_send(SessionPixAction::ReleaseService { front: None })
             .context("filling the action channel before testing saturation")?;
 
         // Flood with coalescible actions — silently dropped, send_actions
         // returns true (session survives).
-        let progress: Vec<_> = (0..100).map(|_| SessionPixAction::ProgressNotification).collect();
+        let progress: Vec<_> = (0..100)
+            .map(|n| SessionPixAction::ProgressNotification {
+                front: SsaIndex::MIN,
+                credit: n,
+            })
+            .collect();
         assert!(send_actions(&progress, &action_tx));
 
         // A held-shares refresh is telemetry only, and the next one replaces it.
@@ -1340,7 +1351,10 @@ mod tests {
             &action_tx
         ));
 
-        assert!(!send_actions(&[SessionPixAction::WithholdService], &action_tx));
+        assert!(!send_actions(
+            &[SessionPixAction::WithholdService { front: None }],
+            &action_tx
+        ));
 
         // Non-coalescible action on the same full channel → returns false
         // (session must be terminated).

@@ -1777,7 +1777,7 @@ mod tests {
         );
 
         // Funded service lands in the other bucket, and the allowance total is untouched.
-        gate.release_service();
+        gate.release_service(None);
         for _ in 0..3 {
             assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         }
@@ -1836,7 +1836,7 @@ mod tests {
         probe::reset();
         let gate = ServiceGate::new(0, 100);
         let telemetry = PixSessionTelemetry::new(gate.clone());
-        gate.release_service();
+        gate.release_service(None);
 
         for _ in 0..6 {
             assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);

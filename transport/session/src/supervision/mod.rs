@@ -742,7 +742,7 @@
 use std::time::Duration;
 
 use hopr_api::{HoprBalance, OffchainPublicKey, types::internal::prelude::HoprPseudonym};
-use hopr_protocol_pix::{SsaId, SsaReconstructorConfig, SsaRecoveryProgress};
+use hopr_protocol_pix::{SsaId, SsaIndex, SsaReconstructorConfig, SsaRecoveryProgress};
 
 use crate::errors::TransportSessionError;
 
@@ -1227,26 +1227,13 @@ pub struct SupervisorConfig {
     #[default(10000)]
     pub max_predeposit_packets: u64,
 
-    /// Maximum packets served without a single share coming back, before the gate blocks further
-    /// service as a defence-in-depth backstop.
+    /// Pipeline slack of the egress credit: packets the gate serves for a front cycle beyond what its
+    /// returned shares have earned.
     ///
-    /// A ceiling enforced by `ServiceGate::acquire` while the current front is funded. A
-    /// [`crate::HoprSessionInPixEvent::RecoveryProgress`] snapshot resets it only for that funded
-    /// front. The sole recovered predecessor temporarily remains that paid front while its
-    /// per-polynomial negotiated remainder drains; progress on an unfunded, queued, older, or
-    /// over-budget cycle does not grant service.
-    ///
-    /// Those events now follow `shares_seen` rather than `useful_shares`, which is what makes a flat
-    /// 2048 safe at any dimensions. Keyed on useful shares, this had to exceed
-    /// `surplus x min(polys, SHARE_EMISSION_WINDOW)` — 40 448 at the shipped dimensions, nearly twenty
-    /// times this value — because a conforming Entry emits a whole window's surplus in one contiguous run
-    /// during which no share is useful. The gate parked the writer partway through, and a parked
-    /// writer spends no SURBs, so nothing could arrive to release it. See
-    /// [`SsaRecoveryProgress::shares_seen`](hopr_protocol_pix::SsaRecoveryProgress::shares_seen).
-    ///
-    /// What it bounds now is genuine silence, and that is rate-independent: it is a count of
-    /// *packets*, so unlike [`max_recovery_idle`](Self::max_recovery_idle) it implies no throughput
-    /// floor.
+    /// The funded gate admits packets for the front cycle while the number served stays below
+    /// `min(quota, shares_seen x emitted / threshold) + slack`, so the slack covers packets that carry
+    /// none of the cycle's shares (SURBs and shares in flight), and it is also the credit a front starts with. The key
+    /// keeps its old name for configuration compatibility.
     ///
     /// Default: 2048 packets.
     #[default(2048)]
@@ -1679,13 +1666,17 @@ pub enum SessionPixAction {
         ssa_id: SsaId<HoprPseudonym>,
         params: PixParams,
     },
-    /// Put the service gate in funded mode for the front cycle, or rebaseline a funded successor.
-    ReleaseService,
-    /// Return the service gate to an unfunded successor's predeposit allowance after a paid handoff.
-    WithholdService,
-    /// Notifies the gate that the funded front made recovery progress, resetting its
-    /// served-without-progress ceiling.
-    ProgressNotification,
+    /// Put the service gate in funded mode for the `front` cycle, or give a funded successor its own
+    /// credit window.
+    ReleaseService { front: Option<SsaIndex> },
+    /// Return the service gate to the predeposit allowance of the unfunded `front` cycle after a paid
+    /// handoff.
+    WithholdService { front: Option<SsaIndex> },
+    /// Raises the gate's egress credit for the funded `front` cycle to the absolute `credit`.
+    ///
+    /// Coalescible: the credit is a high-water mark, so a later notification for the same cycle
+    /// subsumes an earlier one, and one for another cycle is ignored by the gate.
+    ProgressNotification { front: SsaIndex, credit: u64 },
     /// Shares were taken on a cycle whose progress tells the gate nothing: one behind the front, or one
     /// not recovering. Telemetry only: the driver refreshes the `hopr_pix_held_shares` gauge as it does
     /// on a [`ProgressNotification`](Self::ProgressNotification), and the gate is not touched.
