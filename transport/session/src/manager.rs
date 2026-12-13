@@ -1732,7 +1732,7 @@ const PIX_LEDGER_IDLE_RETENTION: Duration = Duration::from_secs(1800);
 /// How many last challenges the cache holds per permitted Session. A challenge outlives its Session
 /// by [`PIX_LEDGER_IDLE_RETENTION`] and is a few words, so the bound only has to stop a churn of
 /// pseudonyms from growing the cache without limit.
-const PIX_LEDGER_CAPACITY_FACTOR: u64 = 8;
+const LAST_CHALLENGE_CAPACITY_FACTOR: u64 = 8;
 
 /// How many parked PIX ledgers the Entry keeps, and with them the generator state of as many
 /// pseudonyms. Evicting one releases that state, so this bounds the parked share of its memory.
@@ -1775,27 +1775,41 @@ impl EntryPixLedger {
 /// The retention cache of ledgers no live Session holds.
 type PixLedgerCache = moka::sync::Cache<HoprPseudonym, EntryPixLedger>;
 
-/// Builds the retention cache. A ledger that expires or is size-evicted releases the generator's state
-/// for its pseudonym, unless a live Session holds the pseudonym; a claim's removal does not.
+/// Whether a live Session or an initiation in flight holds `pseudonym`, so its generator state must stay.
 ///
-/// `sessions` is held weakly, because live slots own this cache and a strong handle would form a cycle; once
-/// the manager is gone the ledger is simply forgotten.
+/// `sessions` is held weakly, because live slots own the ledger cache and a strong handle would form a
+/// cycle; once the manager is gone nothing holds the pseudonym. `pending_outgoing` holds no slots, so it
+/// is held strongly.
+fn pseudonym_in_use(
+    sessions: &std::sync::Weak<moka::sync::Cache<SessionId, SessionSlot>>,
+    pending_outgoing: &moka::sync::Cache<HoprPseudonym, PendingOutgoingToken>,
+    pseudonym: &HoprPseudonym,
+) -> bool {
+    sessions
+        .upgrade()
+        .is_some_and(|sessions| sessions.contains_key(pseudonym))
+        || pending_outgoing.contains_key(pseudonym)
+}
+
+/// Builds the retention cache. A ledger that expires or is size-evicted releases the generator's state
+/// for its pseudonym, unless [`pseudonym_in_use`]; a claim's removal does not.
 fn new_pix_ledger_cache(
     capacity: u64,
     idle: Duration,
     sessions: std::sync::Weak<moka::sync::Cache<SessionId, SessionSlot>>,
+    pending_outgoing: moka::sync::Cache<HoprPseudonym, PendingOutgoingToken>,
     pix_toolbox: Arc<OnceLock<PixToolbox>>,
 ) -> PixLedgerCache {
     moka::sync::Cache::builder()
         .max_capacity(capacity)
         .time_to_idle(idle)
+        // Plain LRU: nothing reads this cache, so TinyLFU admission would reject every new park at the cap.
+        .eviction_policy(moka::policy::EvictionPolicy::lru())
         .eviction_listener(move |pseudonym: Arc<HoprPseudonym>, _ledger, reason| {
             if matches!(
                 reason,
                 moka::notification::RemovalCause::Expired | moka::notification::RemovalCause::Size
-            ) && sessions
-                .upgrade()
-                .is_none_or(|sessions| !sessions.contains_key(pseudonym.as_ref()))
+            ) && !pseudonym_in_use(&sessions, &pending_outgoing, pseudonym.as_ref())
                 && let Some(toolbox) = pix_toolbox.get()
             {
                 toolbox.share_generator.forget(pseudonym.as_ref());
@@ -4984,7 +4998,7 @@ pub struct SessionManager<S> {
     ///
     /// Kept apart from [`pix_ledgers`](Self::pix_ledgers) because that exists only for PIX Sessions,
     /// while the first Session under a pseudonym may be a random one that is reused later. Same idle
-    /// retention and capacity rule as the ledger.
+    /// retention as the ledger, and a capacity of [`LAST_CHALLENGE_CAPACITY_FACTOR`] per permitted Session.
     last_challenges: moka::sync::Cache<HoprPseudonym, StartChallenge>,
     /// Live reconstructor-cycle bytes this node has committed to, summed over every PIX Session.
     ///
@@ -6094,10 +6108,15 @@ where
             })
             .build();
         let sessions_anchor = Arc::new(sessions.clone());
+        let pending_outgoing: moka::sync::Cache<HoprPseudonym, PendingOutgoingToken> = moka::sync::Cache::builder()
+            .max_capacity(maximum_sessions as u64)
+            .time_to_live(initiation_timeout)
+            .build();
         let pix_ledgers = new_pix_ledger_cache(
             MAX_PARKED_PIX_LEDGERS,
             PIX_LEDGER_IDLE_RETENTION,
             Arc::downgrade(&sessions_anchor),
+            pending_outgoing.clone(),
             pix_toolbox.clone(),
         );
         Self {
@@ -6117,10 +6136,7 @@ where
             live_cycle_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cfg,
             slot_allocated: Arc::new(Mutex::new(HashMap::new())),
-            pending_outgoing: moka::sync::Cache::builder()
-                .max_capacity(maximum_sessions as u64)
-                .time_to_live(initiation_timeout)
-                .build(),
+            pending_outgoing,
             incoming_openings: moka::sync::Cache::builder()
                 .max_capacity(maximum_sessions as u64)
                 .time_to_live(initiation_timeout)
@@ -6133,7 +6149,7 @@ where
                 .build(),
             pix_ledgers,
             last_challenges: moka::sync::Cache::builder()
-                .max_capacity((maximum_sessions as u64).saturating_mul(PIX_LEDGER_CAPACITY_FACTOR))
+                .max_capacity((maximum_sessions as u64).saturating_mul(LAST_CHALLENGE_CAPACITY_FACTOR))
                 .time_to_idle(PIX_LEDGER_IDLE_RETENTION)
                 .build(),
             admission_tx: Arc::new(OnceLock::new()),
@@ -6666,7 +6682,16 @@ where
         params: PixParams,
         live: Option<EntryPixLedger>,
     ) -> LedgerClaim {
-        let parked = self.pix_ledgers.remove(&pseudonym);
+        // `and_compute_with` sees an expired-but-unswept entry as `None`, so an expired ledger is treated as no
+        // ledger. A live one is removed as `Explicit`, which the eviction listener ignores.
+        let mut parked = None;
+        self.pix_ledgers.entry(pseudonym).and_compute_with(|entry| match entry {
+            Some(entry) => {
+                parked = Some(entry.into_value());
+                moka::ops::compute::Op::Remove
+            }
+            None => moka::ops::compute::Op::Nop,
+        });
         let ledger = match live.or(parked) {
             Some(ledger) if ledger.params() == Some(params) => ledger,
             _ => {
@@ -34836,6 +34861,7 @@ mod tests {
             MAX_PARKED_PIX_LEDGERS,
             retention,
             Arc::downgrade(&mgr.sessions_anchor),
+            mgr.pending_outgoing.clone(),
             mgr.pix_toolbox.clone(),
         );
         mgr.last_challenges = moka::sync::Cache::builder()
@@ -35267,7 +35293,10 @@ mod tests {
             .expect_err("a successor the ledger cannot measure must be refused at connect time");
         // The claim found no ledger and forgot the generator's state, so the Entry offers no resume.
         assert!(
-            err.to_string().contains("did not offer to resume"),
+            matches!(
+                err.downcast_ref::<TransportSessionError>(),
+                Some(TransportSessionError::Manager(SessionManagerError::Unacceptable(_)))
+            ),
             "expected the unoffered resume to be refused, got {err:?}"
         );
         assert!(rig.mgr.active_sessions().is_empty(), "no slot is created");
@@ -35368,6 +35397,76 @@ mod tests {
         }
         assert!(remembered <= MAX_PARKED_PIX_LEDGERS as usize);
         assert!(remembered < pseudonyms.len(), "some state was released");
+        Ok(())
+    }
+
+    /// Parks a ledger and generator state for a new pseudonym.
+    fn park_with_state(rig: &ReconnectRig) -> anyhow::Result<HoprPseudonym> {
+        let pseudonym = HoprPseudonym::random();
+        rig.generator.new_ssa_commitment(&pseudonym, SsaIndex::MIN)?;
+        rig.mgr.pix_ledgers.insert(pseudonym, EntryPixLedger::new(rig.params));
+        rig.mgr.pix_ledgers.run_pending_tasks();
+        Ok(pseudonym)
+    }
+
+    /// At the cap the oldest parked ledger is evicted, not the one just parked.
+    #[test_log::test(tokio::test)]
+    async fn a_new_park_at_the_cap_evicts_the_oldest() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let parked = (0..MAX_PARKED_PIX_LEDGERS)
+            .map(|_| park_with_state(&rig))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let newest = park_with_state(&rig)?;
+
+        assert!(rig.mgr.pix_ledgers.contains_key(&newest), "the new park is kept");
+        assert!(rig.generator.emission_progress(&newest).is_some(), "with its state");
+        assert!(!rig.mgr.pix_ledgers.contains_key(&parked[0]), "the oldest is evicted");
+        assert!(rig.generator.emission_progress(&parked[0]).is_none());
+        Ok(())
+    }
+
+    /// A ledger that expired but was not yet swept is no ledger: its claim forgets the generator's state
+    /// and a new Session commits its first SSA.
+    #[test_log::test(tokio::test)]
+    async fn a_claim_of_an_unswept_expired_ledger_finds_no_ledger() -> anyhow::Result<()> {
+        let retention = Duration::from_millis(300);
+        let rig = reconnect_rig_retaining(small_pix_params(), Default::default(), retention).await?;
+        let pseudonym = HoprPseudonym::random();
+        let _first = rig.hold_state(pseudonym).await?;
+        assert!(rig.mgr.close_session(&pseudonym));
+        assert!(rig.generator.emission_progress(&pseudonym).is_some());
+
+        // No `run_pending_tasks`: the entry is expired but still in the cache.
+        tokio::time::sleep(retention * 3).await;
+        let claim = rig.mgr.claim_pix_ledger(pseudonym, rig.params, None);
+        assert!(!claim.ledger.has_watermark(), "a fresh ledger");
+        assert!(
+            rig.generator.emission_progress(&pseudonym).is_none(),
+            "the stale generator state is forgotten"
+        );
+        drop(claim);
+
+        rig.reply_with(StubReply::Established);
+        let _second = rig.connect_pix(Some(pseudonym)).await?;
+        rig.request(pseudonym, 1)
+            .await
+            .context("the first SSA of the new Session")?;
+        Ok(())
+    }
+
+    /// An eviction in the gap between a reconnect's removal of the predecessor's slot and its claim
+    /// of the ledger leaves the generator's state alone.
+    #[test_log::test(tokio::test)]
+    async fn an_eviction_while_an_initiation_is_pending_keeps_the_generator_state() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = park_with_state(&rig)?;
+        rig.mgr.pending_outgoing.insert(pseudonym, PendingOutgoingToken::next());
+        for _ in 0..MAX_PARKED_PIX_LEDGERS {
+            park_with_state(&rig)?;
+        }
+
+        assert!(!rig.mgr.pix_ledgers.contains_key(&pseudonym), "the ledger was evicted");
+        assert!(rig.generator.emission_progress(&pseudonym).is_some());
         Ok(())
     }
 
