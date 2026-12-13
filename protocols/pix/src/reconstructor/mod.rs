@@ -178,7 +178,8 @@ pub struct SsaReconstructorConfig {
     pub unused_verifier_lifetime: std::time::Duration,
     /// Maximum number of peers that can be tracked simultaneously with unacknowledged shares.
     ///
-    /// Default is 2000, minimum is 10.
+    /// Default is 2000, minimum is 10. At the cap, shares from new peers are refused
+    /// ([`PixError::TrackedPeersFull`]) until a tracked peer goes idle.
     ///
     /// This is a per-*peer* fan-out bound, and it guards the opposite concentration to
     /// [`max_awaiting_acks`](Self::max_awaiting_acks): traffic spread thinly across many
@@ -795,7 +796,10 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                 .time_to_idle(cfg.unused_verifier_lifetime)
                 .build(),
             retirement_frontiers: parking_lot::Mutex::new(HashMap::new()),
-            awaiting_acks: moka::sync::CacheBuilder::new(cfg.max_tracked_peers as u64)
+            // Unbounded in size: `max_tracked_peers` is enforced by refusing new peers in
+            // `insert_encrypted_share`, because a size eviction here would silently drop a peer's
+            // buffered shares.
+            awaiting_acks: moka::sync::Cache::builder()
                 .time_to_idle(cfg.max_ack_await_time)
                 // Dropping a peer entry drops its whole inner cache, and dropping a moka handle
                 // does not run that cache's eviction listener — so without this, every entry the
@@ -1480,6 +1484,23 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
             .sum()
     }
 
+    /// Refuses a new peer when [`max_tracked_peers`](SsaReconstructorConfig::max_tracked_peers) are
+    /// already tracked, after one resync pass has let expired peers leave.
+    ///
+    /// The count is moka's and concurrent new peers can overshoot the cap by their own number.
+    fn admit_new_peer(&self, peer: &OffchainPublicKey) -> Result<(), PixError<S::Pseudonym>> {
+        let cap = self.cfg.max_tracked_peers as u64;
+        // moka's count lags recent inserts until its pending tasks run, so settle it first. Only a
+        // new peer pays for this, never the per-share path of a tracked one.
+        self.awaiting_acks.run_pending_tasks();
+        if self.awaiting_acks.entry_count() >= cap {
+            self.resync_ack_buffer();
+            tracing::error!(%peer, cap, "tracked-peers cap reached — dropping share");
+            return Err(PixError::TrackedPeersFull);
+        }
+        Ok(())
+    }
+
     /// The published cycle, if it is still live.
     #[cfg(test)]
     fn cycle(&self, ssa_id: &SsaId<S::Pseudonym>) -> Option<std::sync::Arc<RegisteredCycle<S>>> {
@@ -1918,26 +1939,33 @@ impl<S: PixSpec + Clone> ExitAcknowledgementShareProcessor<S> for SsaReconstruct
             }
         }
 
+        // A hit is a single lookup; only a new peer pays for the cap check.
+        let shares = match self.awaiting_acks.get(peer) {
+            Some(shares) => shares,
+            None => {
+                self.admit_new_peer(peer)?;
+                self.awaiting_acks.get_with_by_ref(peer, || {
+                    // Inner cache keyed by HalfKeyChallenge — each entry gets its own TTL
+                    // so a late-arriving share gets the full max_ack_await_time window.
+                    let released = self.ack_buffer_entries.clone();
+                    moka::sync::CacheBuilder::new(self.cfg.max_awaiting_acks as u64)
+                        .time_to_live(self.cfg.max_ack_await_time)
+                        // Every way an entry can leave this cache — redeemed by its acknowledgement,
+                        // expired, or size-evicted — arrives here, which is what keeps the global count
+                        // falling without the removal sites having to know about it.
+                        .eviction_listener(move |_, _, _| {
+                            released.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        })
+                        .build()
+                })
+            }
+        };
+
         // Incremented unconditionally, including when this replaces an entry under the same
         // challenge. The inner listener fires for `Replaced` too, so the pair nets to zero.
         self.ack_buffer_entries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.awaiting_acks
-            .get_with_by_ref(peer, || {
-                // Inner cache keyed by HalfKeyChallenge — each entry gets its own TTL
-                // so a late-arriving share gets the full max_ack_await_time window.
-                let released = self.ack_buffer_entries.clone();
-                moka::sync::CacheBuilder::new(self.cfg.max_awaiting_acks as u64)
-                    .time_to_live(self.cfg.max_ack_await_time)
-                    // Every way an entry can leave this cache — redeemed by its acknowledgement,
-                    // expired, or size-evicted — arrives here, which is what keeps the global count
-                    // falling without the removal sites having to know about it.
-                    .eviction_listener(move |_, _, _| {
-                        released.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    })
-                    .build()
-            })
-            .insert(challenge, tagged_enc_share);
+        shares.insert(challenge, tagged_enc_share);
 
         Ok(())
     }
@@ -2358,54 +2386,66 @@ mod tests {
         Ok(())
     }
 
-    /// The counter is a hint; this asserts it does not become a lying one.
-    ///
-    /// The churn below deliberately includes the drift source no listener can catch — evicting a
-    /// peer's whole entry from `awaiting_acks`, which drops its inner cache rather than draining
-    /// it. Over-counting is the dangerous direction: it would eventually refuse every share while
-    /// the buffer sat empty. `count_ack_buffer_entries` recomputes from the caches instead of
-    /// reading the counter, so this compares the counter against the truth rather than against
-    /// itself.
+    /// New peers are refused at `max_tracked_peers`, known peers are not, and an idle peer frees
+    /// its slot. The ack-buffer counter must agree with the caches throughout.
     #[test]
-    fn the_ack_buffer_counter_does_not_inflate_as_peers_churn() -> anyhow::Result<()> {
-        const PEERS: usize = 40;
+    fn new_peers_are_refused_at_the_tracked_peers_cap() -> anyhow::Result<()> {
         const TRACKED: usize = 10;
         const PER_PEER: usize = 5;
+        const WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
         let reconstructor = SsaReconstructor::<TestSpec>::new(SsaReconstructorConfig {
-            // Well above anything inserted here: the point is peer churn, not the ceiling.
             max_ack_buffer_bytes: 4096 * AWAITING_ACK_ENTRY_BYTES,
-            // Forces the outer cache to evict peers — and with them, whole inner caches — four
-            // times over.
             max_tracked_peers: TRACKED,
+            max_ack_await_time: WINDOW,
             ..Default::default()
         });
         let spi = SsaPolynomialId::new(SsaId::new(SimplePseudonym::random(), 1.try_into()?), 0);
+        let counter = || {
+            reconstructor
+                .ack_buffer_entries
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
 
-        for _ in 0..PEERS {
-            let peer = OffchainKeypair::random();
+        let peers = (0..TRACKED).map(|_| OffchainKeypair::random()).collect::<Vec<_>>();
+        for peer in &peers {
             for _ in 0..PER_PEER {
                 let (_, challenge, share) = budget_share(&spi)?;
-                reconstructor.insert_encrypted_share(peer.public(), challenge, share)?;
+                reconstructor
+                    .insert_encrypted_share(peer.public(), challenge, share)
+                    .context("a tracked peer must be admitted")?;
             }
         }
 
-        let held = reconstructor.count_ack_buffer_entries();
+        let newcomer = OffchainKeypair::random();
+        let (_, challenge, share) = budget_share(&spi)?;
         assert!(
-            held <= TRACKED * PER_PEER,
-            "the outer cache bounds what can be held: {held} entries across at most {TRACKED} peers"
+            matches!(
+                reconstructor.insert_encrypted_share(newcomer.public(), challenge, share),
+                Err(PixError::TrackedPeersFull)
+            ),
+            "peer {TRACKED}+1 must be refused"
         );
+        assert_eq!(TRACKED * PER_PEER, reconstructor.count_ack_buffer_entries());
+        assert_eq!(TRACKED * PER_PEER, counter(), "a refusal must not touch the counter");
 
-        // A resync is what makes the counter authoritative again; without the backstop the residue
-        // from dropped inner caches would sit on it permanently.
+        // Known peers keep their shares and can still insert.
+        let (_, challenge, share) = budget_share(&spi)?;
+        reconstructor
+            .insert_encrypted_share(peers[0].public(), challenge, share)
+            .context("a known peer must never be refused")?;
+        assert_eq!(TRACKED * PER_PEER + 1, reconstructor.count_ack_buffer_entries());
+        assert_eq!(TRACKED * PER_PEER + 1, counter());
+
+        // Once every peer has idled out, the newcomer is admitted.
+        std::thread::sleep(WINDOW * 2);
+        let (_, challenge, share) = budget_share(&spi)?;
+        reconstructor
+            .insert_encrypted_share(newcomer.public(), challenge, share)
+            .context("an idle peer must free its slot")?;
         reconstructor.resync_ack_buffer();
-        assert_eq!(
-            held,
-            reconstructor
-                .ack_buffer_entries
-                .load(std::sync::atomic::Ordering::Relaxed),
-            "the counter must agree with what the caches actually hold after churn"
-        );
+        assert_eq!(1, reconstructor.count_ack_buffer_entries());
+        assert_eq!(1, counter(), "the counter must agree with the caches after expiry");
 
         Ok(())
     }
