@@ -1081,7 +1081,7 @@ const MIN_FRAME_TIMEOUT: Duration = Duration::from_millis(10);
 ///
 /// The current maximum value of 9 is based on the current available pool limitations.
 ///
-/// Deliberately far below the wire limit (`StartProtocol::MAX_SSAS_PER_REQUEST`, 27), which only
+/// Deliberately far below the wire limit (`StartProtocol::MAX_RECEIVED_SSAS_PER_REQUEST`), which only
 /// bounds what can be *decoded*. The real cost is paid on both sides of the exchange and neither is
 /// small at the profiled dimensions:
 ///
@@ -12121,12 +12121,13 @@ where
 
         // Cap how many SSAs a single request may ask us to commit to.
         //
-        // The wire format alone permits `MAX_SSAS_PER_REQUEST` (27) commitments per message, and
+        // The wire format alone permits `MAX_RECEIVED_SSAS_PER_REQUEST` commitments per message, and
         // every accepted entry costs a full `new_ssa_commitment` (hundreds of thousands of EC
         // commitments) plus thousands of outbound `SsaCommit` packets, and emits its own
         // `ReadyToDeposit` — i.e. its own on-chain deposit. Without a cap, a single packet from a
-        // misbehaving Exit amplifies into minutes of Entry CPU, a large packet burst, and up to 27
-        // simultaneous deposits bounded only by the per-deposit allocation limit.
+        // misbehaving Exit amplifies into minutes of Entry CPU, a large packet burst, and up to
+        // `MAX_RECEIVED_SSAS_PER_REQUEST` simultaneous deposits bounded only by the per-deposit allocation
+        // limit.
         //
         // Rejecting the whole message rather than the surplus is deliberate: a truncated batch would
         // leave the Exit holding reconstructor cycles for indices it will never receive commitments
@@ -30114,7 +30115,7 @@ mod tests {
     /// raising the knob is what actually admits a larger batch.
     ///
     /// Each accepted entry costs a full client commitment plus its own on-chain deposit, so without
-    /// this cap one inbound packet could amplify into up to `MAX_SSAS_PER_REQUEST` (27) deposits.
+    /// this cap one inbound packet could amplify into up to `MAX_RECEIVED_SSAS_PER_REQUEST` deposits.
     #[test_log::test(tokio::test)]
     async fn entry_rejects_ssa_request_exceeding_configured_ssa_cap() -> anyhow::Result<()> {
         use std::collections::BTreeMap;
