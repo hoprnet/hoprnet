@@ -3811,11 +3811,10 @@ pub struct IncomingSessionPixConfig {
     ///
     /// Default is 3 GiB. At the default dimensions a Session reserves ≈30.7 MiB — two overlapping
     /// batches of one cycle's peak each — so this admits 100 concurrent PIX Sessions with ≈1.7 MiB to
-    /// spare, comfortably covering the 10–30 clients per Exit the calibration profile models. That
-    /// is exactly the 100 Sessions a node manages by default (`maximum_managed_sessions`), which at
-    /// these dimensions reserve ≈2.998 GiB — so with every default in place the two limits meet and
-    /// this budget is what binds as soon as peers offer a costlier split of the same quota or that
-    /// limit is raised. The margin is pinned by
+    /// spare, comfortably covering the 10–30 clients per Exit the calibration profile models. With the
+    /// default outgoing reserve an Exit takes at most 90 incoming Sessions (≈2.70 GiB), so the Session
+    /// limit is reached about 10 Sessions before this budget, which binds first only when peers offer a
+    /// costlier split of the same quota or the limit is raised. The 100-Session capacity is pinned by
     /// `default_live_cycle_budget_admits_the_default_managed_session_count`.
     ///
     /// A ceiling on *reservations*, not an allocation: nothing is claimed up front, and because the
@@ -6533,7 +6532,7 @@ where
         self.allocate_session_slot_within(self.cfg.maximum_sessions, session_id, slot)
     }
 
-    /// The number of active Sessions up to which an incoming Session is accepted.
+    /// The number of active Sessions below which an incoming Session is accepted.
     ///
     /// This is `maximum_sessions` less the outgoing reserve, which is at most `maximum_sessions - 1`.
     fn incoming_session_limit(&self) -> usize {
@@ -27027,7 +27026,8 @@ mod tests {
 
     /// The default live-cycle budget must admit at least as many PIX Sessions as a node manages by
     /// default, or the Session limit stops being the first one reached and the documented default
-    /// no longer holds.
+    /// no longer holds. An Exit takes fewer incoming Sessions than that (the outgoing reserve), so the
+    /// budget keeps about 10 Sessions of headroom at the default.
     ///
     /// The per-Session figure is what admission reserves at the default batch of one, not the bare
     /// peak of one cycle: `cycle_budget_for` multiplies by `MAX_OVERLAPPING_BATCHES`.
@@ -31925,8 +31925,11 @@ mod tests {
         // The replies are sent from a background task: count them, so the test waits for all three.
         let (sent_tx, mut sent_rx) = futures::channel::mpsc::unbounded();
         let mut transport = MockMsgSender::new();
-        transport.expect_send_message().times(3).returning(move |_, _| {
-            let _ = sent_tx.unbounded_send(());
+        transport.expect_send_message().times(3).returning(move |_, data| {
+            let _ = sent_tx.unbounded_send(HoprStartProtocol::decode(
+                data.data.application_tag,
+                &data.data.plain_text,
+            ));
             futures::future::ok(()).boxed()
         });
 
@@ -31950,15 +31953,23 @@ mod tests {
             )
             .await?;
         }
+        let mut last_reply = None;
         for _ in 0..3 {
-            tokio::time::timeout(Duration::from_secs(5), sent_rx.next())
-                .await
-                .context("two establishments and one refusal must be sent")?
-                .context("the reply channel must stay open")?;
+            last_reply = Some(
+                tokio::time::timeout(Duration::from_secs(5), sent_rx.next())
+                    .await
+                    .context("two establishments and one refusal must be sent")?
+                    .context("the reply channel must stay open")??,
+            );
         }
+        assert!(
+            matches!(last_reply, Some(HoprStartProtocol::SessionError(ref e)) if e.reason == StartErrorReason::NoSlotsAvailable),
+            "the third reply must refuse with NoSlotsAvailable, got {last_reply:?}"
+        );
         assert_eq!(2, mgr.num_active_sessions());
 
-        // The reserved slot is still there for an outgoing Session.
+        // The reserved slot is still there for an outgoing Session. `new_session` would need a peer
+        // answering its `StartSession`, which this fixture lacks, so the slot is claimed directly.
         let id = HoprPseudonym::random();
         let _guard = mgr
             .allocate_session_slot(id, unregistered_slot(id))
