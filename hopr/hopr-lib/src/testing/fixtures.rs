@@ -1487,6 +1487,8 @@ pub async fn establish_pix_session_with_capabilities(
 /// A PIX lifecycle milestone the fill tests wait on, with when it happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixMilestone {
+    /// The supervisor asked for the deposit data of a cycle.
+    Requested(hopr_api::node::PixAddressId),
     /// A deposit was asked for and signalled.
     Funded(hopr_api::node::PixAddressId),
     /// A cycle recovered its private key — the thing fill exists to make happen.
@@ -1542,6 +1544,7 @@ pub fn spawn_exit_pix_driver(
                 PixEvent::DepositDataRequest(request) => {
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
+                        let _ = tx.unbounded_send((PixMilestone::Requested(id), std::time::Instant::now()));
                         if created
                             .send(PixDepositData {
                                 id,

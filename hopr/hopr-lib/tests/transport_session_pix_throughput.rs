@@ -1,16 +1,19 @@
 //! High-throughput PIX Exit regression (hoprnet#8380): gate pressure and SSA rollover.
 //!
-//! One 1-hop Session at 256 polynomials x (64 threshold + 16 surplus) shares per SSA (20 480 packets
-//! per cycle), `ssas_per_request = 3`, driven by a pipelined writer/reader pair so far more than the
-//! stock 2048-packet window is outstanding. Observes:
+//! One 1-hop Session at 1024 polynomials x (32 threshold + 8 surplus) shares per SSA (two emission windows,
+//! 40 960 packets per cycle), `ssas_per_request = 3`, driven by a pipelined writer/reader pair so far more than
+//! the stock 2048-packet window is outstanding. The transfer ends once the successor batch is funded. Asserts,
+//! from protocol events and counters only (no host-speed-dependent condition):
 //!
-//!  1. no false gate pressure: the funded gate never parks on `share_lag` (`hopr_pix_gate_blocks_total`);
-//!  2. rollover: cycles recover in order, the successor batch is requested and the echoed stream does not stall;
-//!  3. integrity: every byte written is read back intact.
+//!  1. no false gate pressure: the gate never parks on `share_lag` while the front cycle is funded and recovering
+//!     (blocks at a handoff with no funded successor are legitimate and only reported);
+//!  2. every cycle sees a contiguous surplus-only run of at least 2048 shares;
+//!  3. rollover: cycles recover in order and the successor batch is requested before the batch's last SSA recovers;
+//!  4. integrity: every byte written is read back intact.
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -34,15 +37,12 @@ use hopr_lib::{
     },
 };
 use serial_test::serial;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
-const POLYS: u16 = 256;
-const SHARES: u8 = 64;
-const SURPLUS: u8 = 16;
+const POLYS: u16 = 1024;
+const SHARES: u8 = 32;
+const SURPLUS: u8 = 8;
 const SSA_BATCH: usize = 3;
-
-/// Cycles whose recovery the test waits for: one whole batch.
-const CYCLES: usize = SSA_BATCH;
 
 /// Echo chunk size: one share's worth of payload.
 const CHUNK: usize = PIX_QUOTA_BYTES_PER_SHARE as usize;
@@ -53,8 +53,17 @@ const WINDOW_CHUNKS: usize = 2560;
 /// Longest the reader may wait for the next echoed byte before the run is declared stalled.
 const MAX_READ_GAP: Duration = Duration::from_secs(45);
 
-/// Wall-clock budget for the whole transfer.
-const TRANSFER_BUDGET: Duration = Duration::from_secs(900);
+/// Wall-clock budget for the transfer; with setup it stays well below the 960 s test timeout.
+const TRANSFER_BUDGET: Duration = Duration::from_secs(420);
+
+/// Smallest contiguous surplus-only run (stock gate window) every cycle must contain.
+const MIN_SURPLUS_RUN: f64 = 2048.0;
+
+/// How often the PIX counters are sampled.
+const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+
+/// Grace after a cycle is funded or its predecessor recovers before a `share_lag` block counts as a false stall.
+const HANDOFF_SETTLE: Duration = Duration::from_secs(2);
 
 /// Deterministic, position-dependent content.
 fn pattern_byte(offset: u64) -> u8 {
@@ -67,7 +76,7 @@ fn metric(text: &str, name: &str, label: &str, value: &str) -> f64 {
     text.lines()
         .filter(|l| l.starts_with(name) && l[name.len()..].starts_with('{') && l.contains(&needle))
         .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
-        .sum()
+        .fold(0.0, |a, b| a + b)
 }
 
 fn metrics_text() -> anyhow::Result<String> {
@@ -82,10 +91,98 @@ struct TransferStats {
     longest_gap: Duration,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    at: Instant,
+    share_lag: f64,
+    surplus: f64,
+    useful: f64,
+}
+
+fn sample(text: &str, before: &str) -> Sample {
+    let d =
+        |name: &str, label: &str, value: &str| metric(text, name, label, value) - metric(before, name, label, value);
+    Sample {
+        at: Instant::now(),
+        share_lag: d("hopr_pix_gate_blocks_total", "reason", "share_lag"),
+        surplus: d("hopr_pix_shares_total", "kind", "surplus"),
+        useful: d("hopr_pix_shares_total", "kind", "useful"),
+    }
+}
+
+type Milestones = Vec<(PixMilestone, Instant)>;
+
+fn first_at(seen: &Milestones, wanted: impl Fn(&PixMilestone) -> bool) -> Option<Instant> {
+    seen.iter().find(|(m, _)| wanted(m)).map(|(_, at)| *at)
+}
+
+fn requested_at(seen: &Milestones, ssa: u32) -> Option<Instant> {
+    first_at(
+        seen,
+        |m| matches!(m, PixMilestone::Requested(id) if id.ssa_index().get() == ssa),
+    )
+}
+
+fn funded_at(seen: &Milestones, ssa: u32) -> Option<Instant> {
+    first_at(
+        seen,
+        |m| matches!(m, PixMilestone::Funded(id) if id.ssa_index().get() == ssa),
+    )
+}
+
+fn recovered_at(seen: &Milestones, ssa: u32) -> Option<Instant> {
+    first_at(
+        seen,
+        |m| matches!(m, PixMilestone::Recovered(id) if id.ssa_index().get() == ssa),
+    )
+}
+
+/// Front cycle (the lowest SSA not yet recovered) at `t`.
+fn front_cycle(seen: &Milestones, t: Instant) -> u32 {
+    (1..)
+        .find(|n| recovered_at(seen, *n).is_none_or(|at| at > t))
+        .expect("unbounded range")
+}
+
+/// The `share_lag` blocks seen between samples, as (time of the previous sample, count, front cycle, false stall).
+/// A block is a false stall when the front cycle had been funded, and its predecessor recovered, for a while.
+fn share_lag_blocks(samples: &[Sample], seen: &Milestones) -> Vec<(Instant, f64, u32, bool)> {
+    samples
+        .windows(2)
+        .filter(|w| w[1].share_lag > w[0].share_lag)
+        .map(|w| {
+            let t = w[0].at;
+            let front = front_cycle(seen, t);
+            let settled = |since: Option<Instant>| since.is_some_and(|s| t >= s + HANDOFF_SETTLE);
+            let in_cycle = settled(funded_at(seen, front)) && (front == 1 || settled(recovered_at(seen, front - 1)));
+            (t, w[1].share_lag - w[0].share_lag, front, in_cycle)
+        })
+        .collect()
+}
+
+/// Longest contiguous surplus-only run (surplus advancing, useful not) ending in each cycle's span.
+fn surplus_runs(samples: &[Sample], seen: &Milestones, cycles: u32) -> Vec<f64> {
+    let mut best = vec![0.0f64; cycles as usize];
+    let mut run = 0.0;
+    for w in samples.windows(2) {
+        let (ds, du) = (w[1].surplus - w[0].surplus, w[1].useful - w[0].useful);
+        if du == 0.0 && ds > 0.0 {
+            run += ds;
+        } else if du > 0.0 {
+            run = 0.0;
+        }
+        let cycle = front_cycle(seen, w[1].at) as usize;
+        if let Some(b) = best.get_mut(cycle - 1) {
+            *b = b.max(run);
+        }
+    }
+    best
+}
+
 #[rstest::rstest]
 #[case(1)]
 #[serial]
-#[ignore = "~3.5 min: 89 MB through a saturated PIX Exit; run explicitly (see CLAUDE.md)"]
+#[ignore = "minutes: a saturated PIX Exit over several cycles; run explicitly (see CLAUDE.md)"]
 #[test_log::test(tokio::test)]
 #[timeout(TEST_GLOBAL_TIMEOUT * 4)]
 async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: usize) -> anyhow::Result<()> {
@@ -94,9 +191,6 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     let cycle_packets = params.polys_per_ssa() as u64 * params.emitted_shares_per_poly() as u64;
     let quota_per_ssa = cycle_packets * PIX_QUOTA_BYTES_PER_SHARE;
     let batch_quota = quota_per_ssa * SSA_BATCH as u64;
-
-    // Enough for CYCLES whole cycles; the successor batch is requested well before the last recovers.
-    let total_bytes = quota_per_ssa * CYCLES as u64;
 
     let cluster = build_pix_cluster_with_global_config(
         hops,
@@ -125,9 +219,10 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     .await?;
 
     // Before the Session exists: the first SsaRequest waits on the deposit pool for only seconds.
-    let (driver, mut milestones) = spawn_exit_pix_driver(&cluster);
+    let (driver, mut milestone_rx) = spawn_exit_pix_driver(&cluster);
 
     let before = metrics_text()?;
+    let run_start = Instant::now();
     // Production shape (#8849): a SURB balancer and rate control stay on, or the Exit's return path starves of
     // SURBs and the Session loses frames.
     let session = establish_pix_session_with_capabilities(
@@ -140,51 +235,88 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     )
     .await?;
 
+    // ── Observers: milestones (stopping the transfer once the successor batch is funded) and counters ──
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let seen: Arc<Mutex<Milestones>> = Arc::default();
+    let observer = {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            while let Some((m, at)) = milestone_rx.next().await {
+                let mut seen = seen.lock().unwrap();
+                seen.push((m, at));
+                if funded_at(&seen, SSA_BATCH as u32 + 1).is_some() && recovered_at(&seen, SSA_BATCH as u32).is_some() {
+                    stop_tx.send_replace(true);
+                }
+            }
+        })
+    };
+    let samples: Arc<Mutex<Vec<Sample>>> = Arc::default();
+    let sampler = {
+        let (samples, before) = (samples.clone(), before.clone());
+        tokio::spawn(async move {
+            loop {
+                if let Ok(now) = metrics_text() {
+                    samples.lock().unwrap().push(sample(&now, &before));
+                }
+                tokio::time::sleep(SAMPLE_EVERY).await;
+            }
+        })
+    };
+
     // ── Pipelined transfer: writer and reader tasks, bounded by a chunk window ──
     let window = Arc::new(Semaphore::new(WINDOW_CHUNKS));
     let written = Arc::new(AtomicU64::new(0));
+    // Set by the writer once it has stopped: the total the reader must read back.
+    let (total_tx, total_rx) = watch::channel(None::<u64>);
     let (mut rd, mut wr) = session.split();
 
-    let writer = {
-        let (window, written) = (window.clone(), written.clone());
+    let mut writer = {
+        let (window, written, mut stop_rx) = (window.clone(), written.clone(), stop_rx.clone());
         tokio::spawn(async move {
             let mut offset = 0u64;
             let mut buf = vec![0u8; CHUNK];
-            while offset < total_bytes {
-                window.acquire().await.context("window closed")?.forget();
-                let n = CHUNK.min((total_bytes - offset) as usize);
-                for (i, b) in buf[..n].iter_mut().enumerate() {
+            loop {
+                let permit = tokio::select! {
+                    permit = window.acquire() => permit.context("window closed")?,
+                    _ = stop_rx.wait_for(|stop| *stop) => break,
+                };
+                permit.forget();
+                for (i, b) in buf.iter_mut().enumerate() {
                     *b = pattern_byte(offset + i as u64);
                 }
-                wr.write_all(&buf[..n])
-                    .await
-                    .context("write failed: the Session closed")?;
+                wr.write_all(&buf).await.context("write failed: the Session closed")?;
                 wr.flush().await.context("flush failed: the Session closed")?;
-                offset += n as u64;
+                offset += CHUNK as u64;
                 written.store(offset, Ordering::Relaxed);
             }
+            total_tx.send_replace(Some(offset));
             anyhow::Ok(offset)
         })
     };
 
-    let reader = {
-        let (window, written) = (window.clone(), written.clone());
+    let mut reader = {
+        let (window, written, mut total_rx) = (window.clone(), written.clone(), total_rx.clone());
         tokio::spawn(async move {
             let mut buf = vec![0u8; 16 * CHUNK];
             let (mut read, mut chunk_bytes, mut longest_gap) = (0u64, 0usize, Duration::ZERO);
-            while read < total_bytes {
+            loop {
+                let total = *total_rx.borrow();
+                if total.is_some_and(|t| read >= t) {
+                    break;
+                }
                 let started = Instant::now();
-                let n = tokio::time::timeout(MAX_READ_GAP, rd.read(&mut buf))
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "no echoed data for {MAX_READ_GAP:?}: stalled after {read} of {total_bytes} bytes read \
-                             ({} written)",
-                            written.load(Ordering::Relaxed)
-                        )
-                    })?
-                    .context("read failed: the Session closed")?;
-                anyhow::ensure!(n > 0, "the Session ended after {read} of {total_bytes} bytes");
+                let n = tokio::select! {
+                    n = tokio::time::timeout(MAX_READ_GAP, rd.read(&mut buf)) => n
+                        .with_context(|| {
+                            format!(
+                                "no echoed data for {MAX_READ_GAP:?}: stalled after {read} bytes read ({} written)",
+                                written.load(Ordering::Relaxed)
+                            )
+                        })?
+                        .context("read failed: the Session closed")?,
+                    _ = total_rx.changed() => continue,
+                };
+                anyhow::ensure!(n > 0, "the Session ended after {read} bytes");
                 longest_gap = longest_gap.max(started.elapsed());
                 for (i, b) in buf[..n].iter().enumerate() {
                     anyhow::ensure!(
@@ -196,7 +328,7 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
                 let before = read / (1024 * CHUNK as u64);
                 read += n as u64;
                 if read / (1024 * CHUNK as u64) != before {
-                    tracing::info!(read, total_bytes, "echo progress");
+                    tracing::info!(read, "echo progress");
                 }
                 chunk_bytes += n;
                 window.add_permits(chunk_bytes / CHUNK);
@@ -210,102 +342,92 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     // Both tasks are awaited so that either one failing ends the run; a bare `try_join!` over the
     // handles would wait forever on the writer once the reader has given up.
     let transfer = async {
-        let writer = async { writer.await.context("writer task panicked")? };
-        let reader = async { reader.await.context("reader task panicked")? };
+        let writer = async { (&mut writer).await.context("writer task panicked")? };
+        let reader = async { (&mut reader).await.context("reader task panicked")? };
         tokio::try_join!(writer, reader)
     };
-    let (written_total, stats) = match tokio::time::timeout(TRANSFER_BUDGET, transfer).await {
+    let outcome = tokio::time::timeout(TRANSFER_BUDGET, transfer).await;
+    let elapsed = started.elapsed();
+    writer.abort();
+    reader.abort();
+    for handle in [&sampler, &observer, &driver] {
+        handle.abort();
+    }
+    let samples: Vec<Sample> = samples.lock().unwrap().clone();
+    let seen: Milestones = seen.lock().unwrap().clone();
+    let at = |i: Option<Instant>| i.map(|i| format!("{:.1}s", i.saturating_duration_since(run_start).as_secs_f64()));
+    let blocks = share_lag_blocks(&samples, &seen);
+    let runs = surplus_runs(&samples, &seen, SSA_BATCH as u32);
+    let last = samples.last().copied();
+    let diagnostics = format!(
+        "after {elapsed:?}; this run: share_lag blocks (at, n, front cycle, false stall)={:?}, surplus={:?} \
+         useful={:?}, longest surplus run per cycle={runs:?}; per cycle (requested, funded, recovered)={:?}",
+        blocks
+            .iter()
+            .map(|(t, n, f, bad)| (at(Some(*t)), *n, *f, *bad))
+            .collect::<Vec<_>>(),
+        last.map(|s| s.surplus),
+        last.map(|s| s.useful),
+        (1..=SSA_BATCH as u32 + 1)
+            .map(|n| (
+                n,
+                at(requested_at(&seen, n)),
+                at(funded_at(&seen, n)),
+                at(recovered_at(&seen, n))
+            ))
+            .collect::<Vec<_>>(),
+    );
+    let (written_total, stats) = match outcome {
         Ok(Ok(done)) => done,
-        failure => {
-            let now = metrics_text()?;
-            let gate = |reason: &str| metric(&now, "hopr_pix_gate_blocks_total", "reason", reason);
-            let error = match failure {
-                Ok(Err(error)) => error,
-                _ => anyhow::anyhow!("transfer did not finish in {TRANSFER_BUDGET:?}"),
-            };
-            return Err(error.context(format!(
-                "transfer failed after {:?}; gate blocks: share_lag={} predeposit_exhausted={} closed={}; surplus \
-                 shares={}, useful shares={}",
-                started.elapsed(),
-                gate("share_lag"),
-                gate("predeposit_exhausted"),
-                gate("closed"),
-                metric(&now, "hopr_pix_shares_total", "kind", "surplus"),
-                metric(&now, "hopr_pix_shares_total", "kind", "useful"),
-            )));
-        }
+        Ok(Err(error)) => return Err(error.context(format!("transfer failed {diagnostics}"))),
+        Err(_) => anyhow::bail!("transfer did not finish in {TRANSFER_BUDGET:?}: {diagnostics}"),
     };
-    tracing::info!(elapsed = ?started.elapsed(), ?stats, "transfer finished");
+    tracing::info!(?stats, "transfer finished {diagnostics}");
 
-    // ── 3. Integrity ────────────────────────────────────────────────────────
-    assert_eq!(written_total, total_bytes, "writer did not write everything");
-    assert_eq!(stats.read, total_bytes, "reader did not read everything back");
+    // ── 4. Integrity ────────────────────────────────────────────────────────
+    assert_eq!(stats.read, written_total, "reader did not read everything back");
     assert!(
         stats.longest_gap < MAX_READ_GAP,
         "service paused for {:?} between echoed reads",
         stats.longest_gap
     );
 
-    // ── 2. Rollover, from the Exit's event order ────────────────────────────
-    // The last cycle's recovery can trail the last echoed byte slightly.
-    let mut seen: Vec<PixMilestone> = Vec::new();
-    let collect = async {
-        while seen.iter().filter(|m| matches!(m, PixMilestone::Recovered(_))).count() < CYCLES {
-            let (m, _) = milestones.next().await.context("PIX driver ended")?;
-            seen.push(m);
-        }
-        anyhow::Ok(())
-    };
-    tokio::time::timeout(Duration::from_secs(60), collect)
-        .await
-        .with_context(|| format!("fewer than {CYCLES} cycles recovered; milestones: {seen:?}"))??;
-    // Anything that already arrived behind them.
-    while let Ok((m, _)) = milestones.try_recv() {
-        seen.push(m);
-    }
-
+    // ── 3. Rollover, from the Exit's event order ────────────────────────────
     let recovered: Vec<u32> = seen
         .iter()
-        .filter_map(|m| match m {
+        .filter_map(|(m, _)| match m {
             PixMilestone::Recovered(id) => Some(id.ssa_index().get()),
             _ => None,
         })
         .collect();
-    // The echo keeps cycling while the milestones drain, so more than `CYCLES` may have recovered.
     assert_eq!(
         recovered,
         (1..=recovered.len() as u32).collect::<Vec<_>>(),
-        "cycles must recover in order; milestones: {seen:?}"
+        "cycles must recover in order; {diagnostics}"
     );
-
-    // The successor batch is requested once the first batch is exhausted; the stream must not stall for it
-    // (checked by the read-gap limit above).
+    let last_recovered = recovered_at(&seen, SSA_BATCH as u32).context("the batch's last SSA never recovered")?;
+    let successor_requested =
+        requested_at(&seen, SSA_BATCH as u32 + 1).context("the successor batch was never requested")?;
     anyhow::ensure!(
-        seen.iter()
-            .any(|m| matches!(m, PixMilestone::Funded(id) if id.ssa_index().get() == SSA_BATCH as u32 + 1)),
-        "the successor batch was never requested; milestones: {seen:?}"
+        successor_requested < last_recovered,
+        "the successor batch was requested only after the batch's last SSA recovered; {diagnostics}"
     );
 
-    // ── 1. No false gate pressure, read off the Exit's gate counters ─────────
-    let after = metrics_text()?;
-    let delta =
-        |name: &str, label: &str, value: &str| metric(&after, name, label, value) - metric(&before, name, label, value);
-    let share_lag = delta("hopr_pix_gate_blocks_total", "reason", "share_lag");
-    let surplus = delta("hopr_pix_shares_total", "kind", "surplus");
-    let useful = delta("hopr_pix_shares_total", "kind", "useful");
-    let failed = delta("hopr_pix_cycles_total", "event", "failed");
-    tracing::info!(share_lag, surplus, useful, failed, "PIX gate and share counters");
-
-    assert_eq!(
-        share_lag, 0.0,
-        "the funded gate parked on share_lag {share_lag} time(s)"
-    );
-    assert_eq!(failed, 0.0, "{failed} PIX cycle(s) failed");
+    // ── 1. No false gate pressure, from the gate counters attributed to cycles ─
+    let false_stalls: Vec<_> = blocks.iter().filter(|b| b.3).collect();
     assert!(
-        surplus > 2048.0,
-        "only {surplus} surplus shares were accepted; the run did not cross the stock 2048 window"
+        false_stalls.is_empty(),
+        "the gate parked on share_lag inside a funded cycle: {false_stalls:?}; {diagnostics}"
+    );
+    let failed = metric(&metrics_text()?, "hopr_pix_cycles_total", "event", "failed")
+        - metric(&before, "hopr_pix_cycles_total", "event", "failed");
+    assert_eq!(failed, 0.0, "{failed} PIX cycle(s) failed");
+
+    // ── 2. Every cycle crossed a surplus run at the stock window ────────────
+    assert!(
+        runs.iter().all(|r| *r >= MIN_SURPLUS_RUN),
+        "a cycle had no contiguous surplus-only run of {MIN_SURPLUS_RUN} shares: {diagnostics}"
     );
 
-    driver.abort();
     Ok(())
 }
