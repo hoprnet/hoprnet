@@ -301,8 +301,11 @@ pub struct SessionPixSupervisor {
     /// Session" in this module's documentation for why each of those follows from the Session having
     /// left rather than being separate policy.
     pub(crate) draining: bool,
-    /// Largest absolute total of share-less SURBs reported for the Session; a lower report is stale.
-    shareless_total: u64,
+    /// The Session's running total of share-less SURBs, counted by the manager and read here, never sent.
+    shareless_counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Share-less SURBs tolerated after the front's clocks arm: the configured cap, or twice the Entry's announced
+    /// SURB target if that is more.
+    shareless_allowance: u64,
     next_ssa_index: u32,
     /// The cycle the two share-order counters below are measured against — the earliest unrecovered
     /// cycle, i.e. the one the Entry should currently be serving. `None` before the first batch exists.
@@ -520,7 +523,8 @@ impl SessionPixSupervisor {
             off_front_useful: 0,
             closed: false,
             draining: false,
-            shareless_total: 0,
+            shareless_counter: None,
+            shareless_allowance: 0,
             service_open: false,
             service_front: None,
             paid_front_handoff: false,
@@ -559,7 +563,7 @@ impl SessionPixSupervisor {
                 self.on_deposit_observer_closed(ssa_id, now, served_total)
             }
             SessionPixEvent::RecoveryProgress(progress) => self.on_recovery_progress(progress, now, served_total),
-            SessionPixEvent::ShareLessSurbs { total } => self.on_shareless_surbs(*total),
+            SessionPixEvent::SharelessSurbs => self.on_shareless_surbs(),
             SessionPixEvent::AlmostRecovered(ssa_id) => self.on_almost_recovered(ssa_id, now),
             SessionPixEvent::Recovered(ssa_id) => self.on_recovered(ssa_id, now, served_total),
             SessionPixEvent::UnverifiableShares {
@@ -768,6 +772,28 @@ impl SessionPixSupervisor {
             .saturating_mul(crate::MAX_OVERLAPPING_BATCHES as usize)
     }
 
+    /// Gives the supervisor the Session's share-less SURB counter and the SURB target its Entry announced.
+    ///
+    /// The allowance becomes `max(max_shareless_surbs, 2 * announced_surb_target)`, so an Entry with a deep buffer
+    /// can finish spending it before the next commitment.
+    pub fn attach_shareless(
+        &mut self,
+        counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        announced_surb_target: u64,
+    ) {
+        self.shareless_allowance = self
+            .cfg
+            .max_shareless_surbs
+            .max(announced_surb_target.saturating_mul(2));
+        self.shareless_counter = Some(counter);
+    }
+
+    fn shareless_total(&self) -> u64 {
+        self.shareless_counter
+            .as_ref()
+            .map_or(0, |counter| counter.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// Gives the supervisor the gate whose detached flag the successor-request decision consults live.
     pub fn attach_gate(&mut self, gate: std::sync::Arc<super::gate::ServiceGate>) {
         self.detach_gate = Some(gate);
@@ -860,6 +886,7 @@ impl SessionPixSupervisor {
             return;
         };
 
+        let shareless_total = self.shareless_total();
         let ssa = &mut self.ssas[idx];
         if ssa.phase != SsaPhase::Recovering || ssa.recovery_hard_deadline.is_some() {
             return;
@@ -876,7 +903,7 @@ impl SessionPixSupervisor {
             .flatten();
         ssa.served_total_at_last_progress = served_total;
         // Share-less SURBs sent before this instant, the pre-commitment stock among them, are not held against it.
-        ssa.shareless_at_front = Some(self.shareless_total);
+        ssa.shareless_at_front = Some(shareless_total);
         // The same instant, for the same reason: this is when the cycle starts being served, so it
         // is when its own egress begins. `get_or_insert` rather than a plain assignment because a
         // cycle reaches the front once — the guard above returns early for one that already armed —
@@ -2413,14 +2440,12 @@ impl SessionPixSupervisor {
         self.with_fill_stopped(vec![SessionPixAction::Close(SessionPixCloseReason::UnverifiableShares)])
     }
 
-    /// Closes the Session once the Entry has supplied more than `max_shareless_surbs` SURBs without a share
+    /// Closes the Session once the Entry has supplied more than the share-less allowance of SURBs without a share
     /// since the funded front cycle's clocks armed.
     ///
     /// Only a `Recovering` front with its hard deadline armed is judged: a queued successor, the paid recovery
     /// tail, an unfunded front and a draining Session are left alone. Applies whether or not fill is enabled.
-    fn on_shareless_surbs(&mut self, total: u64) -> Vec<SessionPixAction> {
-        // Totals are absolute and may arrive out of order; a lower one is stale.
-        self.shareless_total = self.shareless_total.max(total);
+    fn on_shareless_surbs(&mut self) -> Vec<SessionPixAction> {
         if self.draining {
             return Vec::new();
         }
@@ -2433,19 +2458,20 @@ impl SessionPixSupervisor {
         else {
             return Vec::new();
         };
-        let since_front = self.shareless_total.saturating_sub(baseline);
-        if since_front <= self.cfg.max_shareless_surbs {
+        let total = self.shareless_total();
+        let since_front = total.saturating_sub(baseline);
+        if since_front <= self.shareless_allowance {
             return Vec::new();
         }
 
         tracing::warn!(
             ssa_id = %ssa.ssa_id,
-            shareless_total = self.shareless_total,
+            shareless_total = total,
             since_front,
             "closing PIX session: the funded front cycle is being supplied share-less SURBs"
         );
 
-        self.with_fill_stopped(vec![SessionPixAction::Close(SessionPixCloseReason::ShareLessSurbs)])
+        self.with_fill_stopped(vec![SessionPixAction::Close(SessionPixCloseReason::SharelessSurbs)])
     }
 
     /// Decides whether a Session closed at the Exit is worth draining its buffered SURBs into.
@@ -3171,6 +3197,8 @@ mod tests {
 
     const SHARELESS_ALLOWANCE: u64 = 100;
 
+    type Counter = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
     fn shareless_cfg(fill_enabled: bool) -> SupervisorConfig {
         let mut cfg = default_cfg();
         cfg.max_shareless_surbs = SHARELESS_ALLOWANCE;
@@ -3178,65 +3206,128 @@ mod tests {
         cfg
     }
 
-    fn shareless_close(sup: &mut SessionPixSupervisor, total: u64, now: Instant) -> bool {
-        sup.handle_event(&SessionPixEvent::ShareLessSurbs { total }, now, 0)
+    /// An unfunded supervisor reading a fresh share-less counter, for an Entry that announced `target`.
+    fn shareless_sup(
+        cfg: SupervisorConfig,
+        target: u64,
+        start: Instant,
+    ) -> (SessionPixSupervisor, Counter, HoprPseudonym) {
+        let p = pseudonym();
+        let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(10, 5), p, start);
+        let counter = Counter::default();
+        sup.attach_shareless(counter.clone(), target);
+        (sup, counter, p)
+    }
+
+    /// A supervisor whose first cycle is funded and at the front, its counter at zero.
+    fn shareless_front(cfg: SupervisorConfig, target: u64, start: Instant) -> (SessionPixSupervisor, Counter) {
+        let (mut sup, counter, p) = shareless_sup(cfg, target, start);
+        fund_batch(&mut sup, p, 1, start);
+        (sup, counter)
+    }
+
+    /// Sets the Session's total to `total` and tells the supervisor, returning whether it closed.
+    fn shareless_close(sup: &mut SessionPixSupervisor, counter: &Counter, total: u64, now: Instant) -> bool {
+        counter.store(total, std::sync::atomic::Ordering::Relaxed);
+        sup.handle_event(&SessionPixEvent::SharelessSurbs, now, 0)
             .iter()
-            .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::ShareLessSurbs)))
+            .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::SharelessSurbs)))
     }
 
     #[test]
     fn share_less_surbs_over_the_allowance_close_a_funded_front_cycle() {
         let start = Instant::now();
-        let (mut sup, _) = funded_front(shareless_cfg(true), start);
+        let (mut sup, counter) = shareless_front(shareless_cfg(true), 0, start);
 
         assert!(
-            !shareless_close(&mut sup, SHARELESS_ALLOWANCE, start),
+            !shareless_close(&mut sup, &counter, SHARELESS_ALLOWANCE, start),
             "exactly the allowance"
         );
-        assert!(shareless_close(&mut sup, SHARELESS_ALLOWANCE + 1, start), "one over it");
+        assert!(
+            shareless_close(&mut sup, &counter, SHARELESS_ALLOWANCE + 1, start),
+            "one over it"
+        );
     }
 
     #[test]
     fn share_less_surbs_close_a_funded_front_cycle_with_fill_disabled() {
         let start = Instant::now();
-        let (mut sup, _) = funded_front(shareless_cfg(false), start);
+        let (mut sup, counter) = shareless_front(shareless_cfg(false), 0, start);
 
-        assert!(shareless_close(&mut sup, SHARELESS_ALLOWANCE + 1, start));
+        assert!(shareless_close(&mut sup, &counter, SHARELESS_ALLOWANCE + 1, start));
     }
 
     #[test]
     fn share_less_surbs_sent_before_the_clocks_armed_are_not_counted() {
-        let p = pseudonym();
         let start = Instant::now();
-        let (mut sup, _) = SessionPixSupervisor::new(shareless_cfg(true), dims(10, 5), p, start);
+        let (mut sup, counter, p) = shareless_sup(shareless_cfg(true), 0, start);
 
         // The pre-commitment stock, far above the allowance, arrives while the cycle is unfunded.
         let stock = 10 * SHARELESS_ALLOWANCE;
-        assert!(!shareless_close(&mut sup, stock, start));
+        assert!(!shareless_close(&mut sup, &counter, stock, start));
         fund_batch(&mut sup, p, 1, start);
 
-        assert!(!shareless_close(&mut sup, stock + SHARELESS_ALLOWANCE, start));
-        assert!(shareless_close(&mut sup, stock + SHARELESS_ALLOWANCE + 1, start));
+        assert!(!shareless_close(&mut sup, &counter, stock + SHARELESS_ALLOWANCE, start));
+        assert!(shareless_close(
+            &mut sup,
+            &counter,
+            stock + SHARELESS_ALLOWANCE + 1,
+            start
+        ));
+    }
+
+    #[test]
+    fn the_baseline_is_the_counter_at_arming_even_if_no_event_was_delivered() {
+        let start = Instant::now();
+        let (mut sup, counter, p) = shareless_sup(shareless_cfg(true), 0, start);
+
+        // The stock arrived and every notification of it was dropped.
+        counter.store(10 * SHARELESS_ALLOWANCE, std::sync::atomic::Ordering::Relaxed);
+        fund_batch(&mut sup, p, 1, start);
+
+        assert!(!shareless_close(
+            &mut sup,
+            &counter,
+            10 * SHARELESS_ALLOWANCE + SHARELESS_ALLOWANCE,
+            start
+        ));
+        assert!(shareless_close(
+            &mut sup,
+            &counter,
+            10 * SHARELESS_ALLOWANCE + SHARELESS_ALLOWANCE + 1,
+            start
+        ));
+    }
+
+    #[test]
+    fn the_allowance_scales_with_the_announced_surb_target() {
+        let start = Instant::now();
+        let target = 10 * SHARELESS_ALLOWANCE;
+        let (mut sup, counter) = shareless_front(shareless_cfg(true), target, start);
+
+        assert!(
+            !shareless_close(&mut sup, &counter, 2 * target, start),
+            "twice the target is tolerated"
+        );
+        assert!(shareless_close(&mut sup, &counter, 2 * target + 1, start));
     }
 
     #[test]
     fn share_less_surbs_are_ignored_while_the_front_is_not_funded() {
-        let p = pseudonym();
         let start = Instant::now();
-        let (mut sup, _) = SessionPixSupervisor::new(shareless_cfg(true), dims(10, 5), p, start);
+        let (mut sup, counter, p) = shareless_sup(shareless_cfg(true), 0, start);
         commit_unfunded(&mut sup, p, 1..=1, start);
 
-        assert!(!shareless_close(&mut sup, 10 * SHARELESS_ALLOWANCE, start));
+        assert!(!shareless_close(&mut sup, &counter, 10 * SHARELESS_ALLOWANCE, start));
         assert!(!sup.closed);
     }
 
     #[test]
     fn share_less_surbs_are_ignored_for_a_queued_successor_behind_a_paid_tail() -> anyhow::Result<()> {
-        let p = pseudonym();
         let start = Instant::now();
         let mut cfg = shareless_cfg(true);
         cfg.ssas_per_request = 2;
-        let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(10, 5), p, start);
+        let (mut sup, counter, p) = shareless_sup(cfg, 0, start);
         fund_batch(&mut sup, p, 2, start);
         sup.handle_event(&SessionPixEvent::Recovered(ssa_id(p, 1)), start, 0);
         assert!(sup.paid_recovery_tail.is_some(), "the predecessor's paid tail is live");
@@ -3250,7 +3341,7 @@ mod tests {
             "the successor is queued without clocks"
         );
 
-        assert!(!shareless_close(&mut sup, 10 * SHARELESS_ALLOWANCE, start));
+        assert!(!shareless_close(&mut sup, &counter, 10 * SHARELESS_ALLOWANCE, start));
         assert!(!sup.closed);
         Ok(())
     }
@@ -3258,21 +3349,10 @@ mod tests {
     #[test]
     fn share_less_surbs_are_ignored_while_draining() {
         let start = Instant::now();
-        let (mut sup, _) = funded_front(shareless_cfg(true), start);
+        let (mut sup, counter) = shareless_front(shareless_cfg(true), 0, start);
         sup.draining = true;
 
-        assert!(!shareless_close(&mut sup, 10 * SHARELESS_ALLOWANCE, start));
-        assert!(!sup.closed);
-    }
-
-    #[test]
-    fn a_lower_share_less_total_is_ignored_as_stale() {
-        let start = Instant::now();
-        let (mut sup, _) = funded_front(shareless_cfg(true), start);
-
-        assert!(!shareless_close(&mut sup, SHARELESS_ALLOWANCE, start));
-        assert!(!shareless_close(&mut sup, 3, start));
-        assert_eq!(SHARELESS_ALLOWANCE, sup.shareless_total, "the largest total stays");
+        assert!(!shareless_close(&mut sup, &counter, 10 * SHARELESS_ALLOWANCE, start));
         assert!(!sup.closed);
     }
 

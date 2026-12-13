@@ -2098,22 +2098,29 @@ pub(crate) struct PixPlane {
     /// Set when the slot is removed or evicted, never by a mere change of instance. Lets a lingering
     /// driver check ownership without a cache lookup, which would refresh a successor's idle timer.
     torn_down: std::sync::atomic::AtomicBool,
-    /// Running total of share-less SURBs the Entry has supplied to this Session, from data and Start messages.
-    shareless_surbs: std::sync::atomic::AtomicU64,
+    /// Running total of share-less SURBs the Entry has supplied, counted in `dispatch_message` before any drop.
+    /// The supervisor reads it, so a lost notice costs nothing.
+    shareless_surbs: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// The counter advances by this many before the supervisor is told, which bounds both the notices a flood sends
+/// and how far past its allowance an Entry gets before the Session closes.
+const SHARELESS_NOTICE_STEP: u64 = 1024;
+
 impl PixPlane {
-    /// Adds `count` share-less SURBs to the total and tells the supervisor the new absolute total.
+    /// Adds `count` share-less SURBs to the total and, each time it crosses a multiple of
+    /// [`SHARELESS_NOTICE_STEP`], notifies the supervisor.
     fn note_shareless_surbs(&self, count: u64) {
         if count == 0 {
             return;
         }
-        let total = self
+        let before = self
             .shareless_surbs
-            .fetch_add(count, std::sync::atomic::Ordering::Relaxed)
-            .saturating_add(count);
-        if let Some(supervisor) = self.supervisor.get() {
-            supervisor.try_send_shareless(total);
+            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        if before / SHARELESS_NOTICE_STEP != before.saturating_add(count) / SHARELESS_NOTICE_STEP
+            && let Some(supervisor) = self.supervisor.get()
+        {
+            supervisor.try_send_shareless();
         }
     }
 
@@ -4525,8 +4532,6 @@ struct SurbsStored {
     /// SURBs the store lost on arrival: dropped for capacity, and, since a newer SURB generation clears
     /// the store, the stock that generation wiped (`IncomingPacketInfo::num_evicted_surbs`).
     evicted: u64,
-    /// SURBs the packet carried without a PIX share (`IncomingPacketInfo::num_shareless_surbs`).
-    shareless: u64,
 }
 
 impl SurbsStored {
@@ -4534,7 +4539,6 @@ impl SurbsStored {
         Self {
             saved: data.num_surbs_with_msg() as u64,
             evicted: data.packet_info.num_evicted_surbs as u64,
-            shareless: data.packet_info.num_shareless_surbs as u64,
         }
     }
 }
@@ -5243,7 +5247,6 @@ fn book_start_message_surbs(slot: &SessionSlot, session_id: &SessionId, stored: 
         return false;
     }
     account_incoming_surbs(&slot.surb_estimator, stored.saved, stored.evicted);
-    slot.pix_supervisor.note_shareless_surbs(stored.shareless);
     if stored.evicted > 0 {
         // The stock may have fallen to the reserve, which ends the idle report backoff.
         if let Some(control) = slot.pix_fill.get() {
@@ -5375,7 +5378,6 @@ fn book_replay_surbs(opening: &InFlightOpening, slot: &SessionSlot, pseudonym: &
     let total = SurbsStored {
         saved: stored.saved + carried.saved,
         evicted: stored.evicted + carried.evicted,
-        shareless: stored.shareless + carried.shareless,
     };
     if total != SurbsStored::default() {
         let _ = book_start_message_surbs(slot, pseudonym, total);
@@ -6401,7 +6403,6 @@ where
                                                     SurbsStored {
                                                         saved: stored.saved + carried.saved,
                                                         evicted: carried.evicted,
-                                                        shareless: stored.shareless + carried.shareless,
                                                     },
                                                 );
                                             }
@@ -7661,7 +7662,6 @@ where
             Some(carried) => {
                 carried.saved += stored.saved;
                 carried.evicted += stored.evicted;
-                carried.shareless += stored.shareless;
             }
             None => {
                 if let Some(slot) = self.sessions.get(pseudonym) {
@@ -8270,8 +8270,7 @@ where
             #[cfg(feature = "telemetry")]
             crate::telemetry::pix::set_held_shares(share_processor.held_shares());
 
-            #[cfg(feature = "telemetry")]
-            crate::telemetry::pix::record_pix_closure(reason);
+            crate::supervision::telemetry::emit_pix_closure(reason);
 
             // Return this Session's share of the node-level aggregates now, rather than leaving it
             // to `close_session` below. The notification between here and there is a network send
@@ -9647,6 +9646,17 @@ where
             .is_some()
     }
 
+    /// Counts the share-less SURBs of a packet that is not Session data, if an Exit-side Session holds the pseudonym.
+    fn note_shareless_surbs_of(&self, pseudonym: &HoprPseudonym, in_data: &ApplicationDataIn) {
+        if in_data.packet_info.num_shareless_surbs > 0
+            && let Some(slot) = self.sessions.get(pseudonym)
+            && matches!(slot.routing_opts, DestinationRouting::Return(_))
+        {
+            slot.pix_supervisor
+                .note_shareless_surbs(in_data.packet_info.num_shareless_surbs as u64);
+        }
+    }
+
     /// The main method to be called whenever data are received.
     ///
     /// It tries to recognize the message and correctly dispatches either
@@ -9658,6 +9668,14 @@ where
         pseudonym: HoprPseudonym,
         in_data: ApplicationDataIn,
     ) -> errors::Result<DispatchResult> {
+        // The pipeline stored a packet's SURBs under the pseudonym whatever its tag, and whether or not the Session
+        // reads it, so each packet is counted once, before anything below can drop it. The Session-data branch does
+        // it with its own lookup; the opening `StartSession` finds no slot, which is fine, as it precedes every
+        // commitment.
+        if in_data.data.application_tag != SESSION_APPLICATION_TAG {
+            self.note_shareless_surbs_of(&pseudonym, &in_data);
+        }
+
         if in_data.data.application_tag == HoprStartProtocol::START_PROTOCOL_MESSAGE_TAG {
             // Start-protocol traffic bypasses `session_rx`, but an Exit → Entry message still
             // consumed one return SURB and unlocked one PIX share. Count it on outgoing Sessions
@@ -9826,6 +9844,12 @@ where
 
             return if let Some(session_slot) = self.sessions.get(&session_id) {
                 trace!(%session_id, "received data for a registered session");
+
+                if matches!(session_slot.routing_opts, DestinationRouting::Return(_)) {
+                    session_slot
+                        .pix_supervisor
+                        .note_shareless_surbs(in_data.packet_info.num_shareless_surbs as u64);
+                }
 
                 // Recorded here rather than once the Session reads the packet, because the send
                 // below can drop it for local backpressure and the reader would never see it. What
@@ -10401,7 +10425,6 @@ where
         let activity_tx = slot.pix_fill.clone();
         let activity_egress = slot.pix_fill.clone();
         let activity_rx = slot.pix_fill.clone();
-        let shareless_rx = slot.pix_supervisor.clone();
 
         let session = if let Some(egress_rate_control) = slot
             .exit_resume
@@ -10453,7 +10476,6 @@ where
                         let produced = data.num_surbs_with_msg() as u64;
                         let evicted = data.packet_info.num_evicted_surbs as u64;
                         account_incoming_surbs(&surb_estimator_rx, produced, evicted);
-                        shareless_rx.note_shareless_surbs(data.packet_info.num_shareless_surbs as u64);
                         #[cfg(feature = "telemetry")]
                         telemetry::record_session_surb_produced(&session_id, produced);
                     }),
@@ -10497,7 +10519,6 @@ where
                         let produced = data.num_surbs_with_msg() as u64;
                         let evicted = data.packet_info.num_evicted_surbs as u64;
                         account_incoming_surbs(&surb_estimator_rx, produced, evicted);
-                        shareless_rx.note_shareless_surbs(data.packet_info.num_shareless_surbs as u64);
                         #[cfg(feature = "telemetry")]
                         telemetry::record_session_surb_produced(&session_id, produced);
                     }),
@@ -11238,8 +11259,17 @@ where
                 ssas_per_request,
                 ..self.cfg.pix_config.supervisor_config()
             };
-            let (handle, action_rx) =
-                spawn_supervisor_worker(supervisor_config, client_params, session_id, std::time::Instant::now());
+            // The Entry's announced SURB target is read once here; the allowance does not follow a later raise.
+            let announced_surb_target =
+                self.resolved_surb_target(initiation_options(session_req.additional_data) as u32);
+            let (handle, action_rx) = spawn_supervisor_worker(
+                supervisor_config,
+                client_params,
+                session_id,
+                std::time::Instant::now(),
+                slot.pix_supervisor.shareless_surbs.clone(),
+                announced_surb_target,
+            );
 
             let _ = slot.pix_egress_gate.set(handle.gate.clone());
             let _ = slot.pix_supervisor.set(handle);
@@ -16749,7 +16779,6 @@ mod tests {
             SurbsStored {
                 saved: 0,
                 evicted: 10_000,
-                ..Default::default()
             }
         ));
 
@@ -24127,7 +24156,7 @@ mod tests {
     /// The SURBs a keep-alive delivers without a share count towards the Session's share-less total, as
     /// they do when a data packet delivers them.
     #[test_log::test(tokio::test)]
-    async fn share_less_surbs_on_a_keep_alive_count_towards_the_session_total() -> anyhow::Result<()> {
+    async fn shareless_surbs_on_a_keep_alive_count_towards_the_session_total() -> anyhow::Result<()> {
         let (mgr, _msg_rx, _new_session_rx, pseudonym) = exit_session_reporting_levels_with(
             Capabilities::empty(),
             64,
@@ -24164,6 +24193,56 @@ mod tests {
         keep_alive(7)?;
         keep_alive(5)?;
         assert_eq!(12, total());
+        Ok(())
+    }
+
+    /// An Entry feeding a funded Session share-less SURBs on data packets gets it closed, however fast it sends
+    /// them: they are counted in `dispatch_message`, ahead of the inbox that can drop a packet.
+    #[test_log::test(tokio::test)]
+    async fn shareless_surbs_on_data_packets_close_a_funded_session() -> anyhow::Result<()> {
+        crate::supervision::telemetry::probe::reset();
+        let (mgr, _msg_rx, pseudonym) = recovering_exit_pix_session(
+            Capabilities::empty(),
+            None,
+            crate::supervision::PixFillConfig::default(),
+            None,
+        )
+        .await?;
+        assert!(
+            mgr.active_sessions().contains(&pseudonym),
+            "the funded session starts open"
+        );
+        // The fixture only queues the funding events; the front's clocks, which take the baseline, arm as they are
+        // handled.
+        let gate = mgr
+            .sessions
+            .get(&pseudonym)
+            .and_then(|slot| slot.pix_supervisor.get().map(|supervisor| supervisor.gate.clone()))
+            .context("the session must have a supervisor")?;
+        timeout(Duration::from_secs(5), async {
+            while !gate.funded() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the front cycle was never funded")?;
+
+        // Past the default allowance of 20 000, in a burst the Session's reader cannot keep up with.
+        for _ in 0..22 {
+            let mut packet = session_data_packet(b"x")?;
+            packet.packet_info.num_shareless_surbs = 1_000;
+            mgr.dispatch_message(pseudonym, packet)?;
+        }
+
+        assert!(
+            wait_for_no_active_sessions(&mgr).await,
+            "the supervisor must close the session on share-less SURBs"
+        );
+        assert_eq!(
+            1,
+            crate::supervision::telemetry::probe::get("closures/shareless_surbs"),
+            "the close reason must be the share-less SURBs"
+        );
         Ok(())
     }
 
@@ -24686,11 +24765,7 @@ mod tests {
             pseudonym,
             HoprStartProtocol::StartSession(pix_offer()),
             Default::default(),
-            SurbsStored {
-                saved: 3,
-                evicted: 1,
-                ..Default::default()
-            },
+            SurbsStored { saved: 3, evicted: 1 },
             tracing::Span::none(),
         ))
         .map_err(|error| anyhow!("the lane refused the repeat: {error}"))?;
@@ -24723,11 +24798,7 @@ mod tests {
             pseudonym,
             HoprStartProtocol::StartSession(pix_offer()),
             Default::default(),
-            SurbsStored {
-                saved: 4,
-                evicted: 1,
-                ..Default::default()
-            },
+            SurbsStored { saved: 4, evicted: 1 },
             tracing::Span::none(),
         ))
         .map_err(|error| anyhow!("the lane refused the repeat: {error}"))?;
@@ -24767,40 +24838,15 @@ mod tests {
         };
 
         // A second repeat lands on the replay's claim while the replay is in flight: carried, not booked.
-        mgr.carry_or_book_repeat_surbs(
-            &claim,
-            &pseudonym,
-            SurbsStored {
-                saved: 3,
-                evicted: 1,
-                ..Default::default()
-            },
-        );
+        mgr.carry_or_book_repeat_surbs(&claim, &pseudonym, SurbsStored { saved: 3, evicted: 1 });
         assert_eq!((produced, evicted), booked());
 
         // The replay books its own and the carried counts together.
-        book_replay_surbs(
-            &claim,
-            &slot,
-            &pseudonym,
-            SurbsStored {
-                saved: 2,
-                evicted: 0,
-                ..Default::default()
-            },
-        );
+        book_replay_surbs(&claim, &slot, &pseudonym, SurbsStored { saved: 2, evicted: 0 });
         assert_eq!((produced + 5, evicted + 1), booked());
 
         // Once drained, a later repeat books directly.
-        mgr.carry_or_book_repeat_surbs(
-            &claim,
-            &pseudonym,
-            SurbsStored {
-                saved: 4,
-                evicted: 0,
-                ..Default::default()
-            },
-        );
+        mgr.carry_or_book_repeat_surbs(&claim, &pseudonym, SurbsStored { saved: 4, evicted: 0 });
         assert_eq!((produced + 9, evicted + 1), booked());
         Ok(())
     }
@@ -38900,6 +38946,7 @@ mod tests {
             SessionPixCloseReason::RecoveryIdle,
             SessionPixCloseReason::RecoveryDeadline,
             SessionPixCloseReason::UnverifiableShares,
+            SessionPixCloseReason::SharelessSurbs,
             SessionPixCloseReason::SupervisorUnavailable,
         ] {
             assert_eq!(StartErrorReason::Unknown, StartErrorReason::from(reason), "{reason}");

@@ -151,16 +151,17 @@ impl SessionPixSupervisorHandle {
             .is_ok()
     }
 
-    /// Deliver the Session's running total of share-less SURBs without blocking, dropping it if the channel is
-    /// full.
+    /// Tell the supervisor, without blocking, that the Session's share-less SURB counter advanced.
     ///
-    /// Returns `true` if the total was queued. Dropping is harmless: the value is absolute, so the next one
-    /// supersedes it.
-    pub fn try_send_shareless(&self, total: u64) -> bool {
+    /// Returns `true` if the notice was queued. Dropping is harmless: the supervisor reads the shared counter, not
+    /// the event, and the manager sends another one a step further on.
+    pub fn try_send_shareless(&self) -> bool {
         self.cmd_tx
-            .try_send(WorkerCommand::Event(SessionPixEvent::ShareLessSurbs { total }))
+            .try_send(WorkerCommand::Event(SessionPixEvent::SharelessSurbs))
             .inspect_err(|e| match e {
-                TrySendError::Full(_) => tracing::debug!("supervisor command channel full — dropping share-less total"),
+                TrySendError::Full(_) => {
+                    tracing::debug!("supervisor command channel full — dropping share-less notice")
+                }
                 TrySendError::Disconnected(_) => tracing::warn!("PIX supervisor command channel closed"),
             })
             .is_ok()
@@ -195,11 +196,16 @@ impl WorkerCommand {
 // ---------------------------------------------------------------------------
 
 /// Spawn a supervisor worker and return its handle and action driver receiver.
+///
+/// The worker reads the Session's share-less SURB `shareless_counter` and applies the allowance for the SURB target
+/// its Entry announced.
 pub fn spawn_supervisor_worker(
     cfg: SupervisorConfig,
     dims: PixParams,
     pseudonym: hopr_api::types::internal::prelude::HoprPseudonym,
     now: Instant,
+    shareless_counter: Arc<std::sync::atomic::AtomicU64>,
+    announced_surb_target: u64,
 ) -> (SessionPixSupervisorHandle, ActionRx) {
     let (cmd_tx, cmd_rx) = crossfire::mpsc::bounded_async::<WorkerCommand>(64);
     let (action_tx, action_rx) = crossfire::mpsc::bounded_async::<SessionPixAction>(64);
@@ -219,6 +225,7 @@ pub fn spawn_supervisor_worker(
 
     let (mut supervisor, initial_actions) = SessionPixSupervisor::new(cfg, dims, pseudonym, now);
     supervisor.attach_gate(gate.clone());
+    supervisor.attach_shareless(shareless_counter, announced_surb_target);
 
     // Published here rather than left to the worker's first turn, because the worker is spawned and
     // this function returns before it is scheduled. A Session torn down inside that window —
@@ -566,7 +573,8 @@ mod tests {
 
         probe::reset();
         let p = HoprPseudonym::random();
-        let (handle, _action_rx) = spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now());
+        let (handle, _action_rx) =
+            spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now(), Default::default(), 0);
 
         // Nothing has been polled yet: the census must already be published.
         assert_eq!(
@@ -644,8 +652,14 @@ mod tests {
 
     #[tokio::test]
     async fn worker_creates_and_forwards_initial_request() {
-        let (_handle, action_rx) =
-            spawn_supervisor_worker(default_cfg(), dims(), HoprPseudonym::random(), Instant::now());
+        let (_handle, action_rx) = spawn_supervisor_worker(
+            default_cfg(),
+            dims(),
+            HoprPseudonym::random(),
+            Instant::now(),
+            Default::default(),
+            0,
+        );
 
         let action = tokio::time::timeout(Duration::from_secs(1), action_rx.recv())
             .await
@@ -675,7 +689,14 @@ mod tests {
             max_served_without_progress: 1,
             ..default_cfg()
         };
-        let (handle, _action_rx) = spawn_supervisor_worker(cfg, dims(), HoprPseudonym::random(), Instant::now());
+        let (handle, _action_rx) = spawn_supervisor_worker(
+            cfg,
+            dims(),
+            HoprPseudonym::random(),
+            Instant::now(),
+            Default::default(),
+            0,
+        );
 
         assert_ne!(
             GateVerdict::Admitted,
@@ -705,7 +726,14 @@ mod tests {
             max_predeposit_packets: 10_000,
             ..default_cfg()
         };
-        let (handle, _action_rx) = spawn_supervisor_worker(cfg, dims(), HoprPseudonym::random(), Instant::now());
+        let (handle, _action_rx) = spawn_supervisor_worker(
+            cfg,
+            dims(),
+            HoprPseudonym::random(),
+            Instant::now(),
+            Default::default(),
+            0,
+        );
 
         for i in 0..49 {
             assert_eq!(
@@ -724,7 +752,8 @@ mod tests {
     #[tokio::test]
     async fn dropped_action_driver_fails_closed_and_poisons_gate() {
         let p = HoprPseudonym::random();
-        let (handle, action_rx) = spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now());
+        let (handle, action_rx) =
+            spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now(), Default::default(), 0);
 
         // Drop the action receiver — worker should detect and close.
         drop(action_rx);
@@ -747,7 +776,8 @@ mod tests {
             ..default_cfg()
         };
         let p = HoprPseudonym::random();
-        let (handle, _stalled_action_rx) = spawn_supervisor_worker(cfg, dims(), p, Instant::now());
+        let (handle, _stalled_action_rx) =
+            spawn_supervisor_worker(cfg, dims(), p, Instant::now(), Default::default(), 0);
         let first = SsaId::new(
             p,
             SsaIndex::new(1).ok_or_else(|| anyhow::anyhow!("SSA index 1 must be valid"))?,
@@ -818,7 +848,8 @@ mod tests {
     #[tokio::test]
     async fn event_sent_via_handle_reaches_core() {
         let p = HoprPseudonym::random();
-        let (handle, action_rx) = spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now());
+        let (handle, action_rx) =
+            spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now(), Default::default(), 0);
 
         // Consume initial RequestSsa.
         let _initial = tokio::time::timeout(Duration::from_secs(1), action_rx.recv())
@@ -842,7 +873,8 @@ mod tests {
     #[tokio::test]
     async fn action_result_feedback_processed() {
         let p = HoprPseudonym::random();
-        let (handle, action_rx) = spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now());
+        let (handle, action_rx) =
+            spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now(), Default::default(), 0);
 
         // Consume initial RequestSsa.
         let _initial = tokio::time::timeout(Duration::from_secs(1), action_rx.recv())
@@ -874,7 +906,7 @@ mod tests {
         let mut cfg = default_cfg();
         cfg.max_ssa_delivery_time = Duration::from_millis(10);
         let p = HoprPseudonym::random();
-        let (handle, action_rx) = spawn_supervisor_worker(cfg, dims(), p, Instant::now());
+        let (handle, action_rx) = spawn_supervisor_worker(cfg, dims(), p, Instant::now(), Default::default(), 0);
 
         // Consume initial RequestSsa.
         let _initial = tokio::time::timeout(Duration::from_secs(1), action_rx.recv())
@@ -903,8 +935,14 @@ mod tests {
 
     #[tokio::test]
     async fn worker_terminates_when_all_command_senders_dropped() {
-        let (handle, _action_rx) =
-            spawn_supervisor_worker(default_cfg(), dims(), HoprPseudonym::random(), Instant::now());
+        let (handle, _action_rx) = spawn_supervisor_worker(
+            default_cfg(),
+            dims(),
+            HoprPseudonym::random(),
+            Instant::now(),
+            Default::default(),
+            0,
+        );
 
         // Clone the gate before dropping the handle so we can assert the worker
         // poisoned it on exit.
@@ -924,7 +962,7 @@ mod tests {
         let mut cfg = default_cfg();
         cfg.max_ssa_delivery_time = Duration::from_millis(10);
         let p = HoprPseudonym::random();
-        let (handle, action_rx) = spawn_supervisor_worker(cfg, dims(), p, Instant::now());
+        let (handle, action_rx) = spawn_supervisor_worker(cfg, dims(), p, Instant::now(), Default::default(), 0);
 
         // Consume initial RequestSsa.
         let _initial = tokio::time::timeout(Duration::from_secs(1), action_rx.recv())
@@ -961,7 +999,8 @@ mod tests {
     #[tokio::test]
     async fn a_close_the_supervisor_did_not_flag_still_poisons_the_gate() {
         let p = HoprPseudonym::random();
-        let (handle, action_rx) = spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now());
+        let (handle, action_rx) =
+            spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now(), Default::default(), 0);
 
         // Consume the initial RequestSsa so the close below is unambiguous.
         let _initial = tokio::time::timeout(Duration::from_secs(1), action_rx.recv())
@@ -996,7 +1035,8 @@ mod tests {
     #[tokio::test]
     async fn worker_terminates_on_action_send_failure() {
         let p = HoprPseudonym::random();
-        let (handle, action_rx) = spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now());
+        let (handle, action_rx) =
+            spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now(), Default::default(), 0);
 
         // Drop the action receiver — worker's next send_actions will fail.
         drop(action_rx);
@@ -1221,7 +1261,8 @@ mod tests {
     #[tokio::test]
     async fn an_event_queued_before_a_detach_does_not_request_a_successor_during_the_window() -> anyhow::Result<()> {
         let p = HoprPseudonym::random();
-        let (handle, action_rx) = spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now());
+        let (handle, action_rx) =
+            spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now(), Default::default(), 0);
         let first = SsaId::new(p, SsaIndex::new(1).expect("index one is non-zero"));
 
         let initial = tokio::time::timeout(Duration::from_secs(1), action_rx.recv()).await??;
@@ -1269,7 +1310,8 @@ mod tests {
     #[tokio::test]
     async fn the_worker_emits_a_fill_rate_within_two_ticks_of_funding() -> anyhow::Result<()> {
         let p = HoprPseudonym::random();
-        let (handle, action_rx) = spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now());
+        let (handle, action_rx) =
+            spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now(), Default::default(), 0);
 
         // Two sampling intervals, so the check spans a tick the planner could have emitted on. At
         // 200 ms the first tick had not happened yet, so the assertion held for a Session that fills
@@ -1296,7 +1338,8 @@ mod tests {
     #[tokio::test]
     async fn the_worker_delivers_a_zero_fill_rate_ahead_of_the_close() -> anyhow::Result<()> {
         let p = HoprPseudonym::random();
-        let (handle, action_rx) = spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now());
+        let (handle, action_rx) =
+            spawn_supervisor_worker(default_cfg(), dims(), p, Instant::now(), Default::default(), 0);
 
         fund_first_cycle(&handle, p)
             .await

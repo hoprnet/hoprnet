@@ -521,6 +521,15 @@ pub fn dispatch_session_hit(c: &mut Criterion) {
             });
         });
 
+        // The same packet carrying share-less SURBs, which the Exit counts on every one.
+        let mut shareless_data = in_data.clone();
+        shareless_data.packet_info.num_shareless_surbs = 2;
+        group.bench_with_input(BenchmarkId::new("cache_hit_shareless", size), &size, |b, _| {
+            b.iter(|| {
+                let _ = manager.dispatch_message(session_id, shareless_data.clone()).ok();
+            });
+        });
+
         drop(std::mem::ManuallyDrop::into_inner(msg_rx));
         drop(std::mem::ManuallyDrop::into_inner(sn_rx));
         runtime.shutdown_timeout(std::time::Duration::from_millis(100));
