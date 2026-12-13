@@ -1729,8 +1729,8 @@ impl SessionSsaState {
 /// measured against, and one outliving the other is a mismatch the Entry has to repair.
 const PIX_LEDGER_IDLE_RETENTION: Duration = Duration::from_secs(1800);
 
-/// How many ledgers the cache holds per permitted Session. A ledger outlives its Session by
-/// [`PIX_LEDGER_IDLE_RETENTION`] and is a few words, so the bound only has to stop a churn of
+/// How many last challenges the cache holds per permitted Session. A challenge outlives its Session
+/// by [`PIX_LEDGER_IDLE_RETENTION`] and is a few words, so the bound only has to stop a churn of
 /// pseudonyms from growing the cache without limit.
 const PIX_LEDGER_CAPACITY_FACTOR: u64 = 8;
 
