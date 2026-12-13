@@ -1421,14 +1421,11 @@ pub async fn open_path_channels_funded(cluster: &RoleClusterGuard, hops: usize, 
     Ok(())
 }
 
-/// As [`establish_pix_session_with`], but with the number of SURBs each organic data packet may carry
-/// under the caller's control (`HoprSessionClientConfig::max_surbs_per_data_packet`).
+/// Opens a PIX Session with the caller choosing how many SURBs each data packet may carry
+/// (`HoprSessionClientConfig::max_surbs_per_data_packet`).
 ///
-/// Everything else here pins it to `1`, which follows the Entry's SURB balancer: a packet carries a
-/// SURB only while the Exit is estimated to be below the balancer's target. `usize::MAX` lifts the cap,
-/// so every packet carries as many SURBs as fit beside its payload, whatever the balancer says. That is
-/// the production shape [`capture_n_hop_pix_session`] needs to reproduce an Entry that out-produces its
-/// Exit.
+/// `1` follows the Entry's SURB balancer; `usize::MAX` fills every packet with SURBs regardless, the
+/// shape that reproduces an Entry out-producing its Exit.
 pub async fn establish_pix_session_with_surbs(
     cluster: &RoleClusterGuard,
     hops: usize,
