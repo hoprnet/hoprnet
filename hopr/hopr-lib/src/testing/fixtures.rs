@@ -1,6 +1,7 @@
 use std::{convert::identity, ops::Div, str::FromStr, sync::Arc, time::Duration};
 
-use futures::StreamExt as _;
+use anyhow::Context as _;
+use futures::{SinkExt as _, StreamExt as _};
 use futures_time::future::FutureExt as _;
 use hex_literal::hex;
 use hopr_chain_connector::{
@@ -22,7 +23,10 @@ use crate::{
     HopRouting, HoprSessionClientConfig, SessionCapabilities, SurbBalancerConfig,
     api::{
         network::NetworkView,
-        node::{HasNetworkView, HoprNodeOperations, HoprSessionClientOperations, HoprState},
+        node::{
+            HasChainApi, HasExitIncentivization, HasNetworkView, HoprNodeOperations, HoprSessionClientOperations,
+            HoprState, IncentiveChannelOperations, PixDepositData, PixEvent,
+        },
         types::{
             crypto::{
                 keypairs::Keypair,
@@ -35,7 +39,7 @@ use crate::{
     config::TransitLatencyConfig,
     exports::{
         network::types::prelude::{IpOrHost, SealedHost},
-        transport::{HoprSession, SessionTarget},
+        transport::{HoprSession, SessionCapability, SessionTarget},
     },
     testing::{
         TestingConnector,
@@ -979,6 +983,48 @@ where
         + Sync
         + 'static,
 {
+    build_role_cluster_on_chain(entry_cfg, relay_cfgs, exit_cfg, exit_server, build_blokli_client()).await
+}
+
+/// [`build_role_cluster_with_exit_server`] on the stress chain: [`STRESS_INITIAL_SAFE_TOKEN`] per safe and a network
+/// minimum winning probability of [`STRESS_WIN_PROB`], so high-volume runs do not exhaust their channels.
+pub async fn build_stress_role_cluster_with_exit_server<Srv>(
+    entry_cfg: TestNodeConfig,
+    relay_cfgs: Vec<TestNodeConfig>,
+    exit_cfg: TestNodeConfig,
+    exit_server: Srv,
+) -> anyhow::Result<RoleClusterGuard>
+where
+    Srv: hopr_api::node::HoprSessionServer<Session = hopr_transport::IncomingSession, Error: std::fmt::Display>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    build_role_cluster_on_chain(
+        entry_cfg,
+        relay_cfgs,
+        exit_cfg,
+        exit_server,
+        build_stress_blokli_client(),
+    )
+    .await
+}
+
+async fn build_role_cluster_on_chain<Srv>(
+    entry_cfg: TestNodeConfig,
+    relay_cfgs: Vec<TestNodeConfig>,
+    exit_cfg: TestNodeConfig,
+    exit_server: Srv,
+    chain_client: BlokliTestClient<FullStateEmulator>,
+) -> anyhow::Result<RoleClusterGuard>
+where
+    Srv: hopr_api::node::HoprSessionServer<Session = hopr_transport::IncomingSession, Error: std::fmt::Display>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
     let total_size = 1 + relay_cfgs.len() + 1;
     if !(3..=SWARM_N).contains(&total_size) {
         anyhow::bail!("total cluster size {total_size} must be between 3 and {SWARM_N}");
@@ -991,8 +1037,6 @@ where
         // threads with their own runtimes afterwards).
         unsafe { std::env::set_var("HOPR_INTERNAL_MIXER_DELAY_RANGE_IN_MS", "20") };
     });
-
-    let chain_client = build_blokli_client();
 
     // Assign onchain keys: entry = 0, relays = 1..N, exit = N
     let all_cfgs = {
@@ -1256,4 +1300,268 @@ pub async fn wait_for_status<TMgr: 'static + Send + Sync>(instance: &TestedHopr<
         tracing::trace!("{status} on {}, waiting for {expected_status}", instance.address());
         sleep(Duration::from_millis(200)).await;
     }
+}
+
+// ── PIX cluster helpers ──────────────────────────────────────────────────────
+
+/// Funding for each channel [`open_path_channels`] opens on the default chain.
+const PIX_CLUSTER_CHANNEL_FUNDING: &str = "15000 wxHOPR";
+
+/// Funding for each channel on the stress chain, enough for ~100k packets per direction.
+const PIX_STRESS_CHANNEL_FUNDING: &str = "1000000 wxHOPR";
+
+/// Which chain a PIX cluster runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixClusterChain {
+    /// The default test chain: small safes, 100% winning probability.
+    Default,
+    /// The stress chain ([`STRESS_INITIAL_SAFE_TOKEN`], [`STRESS_WIN_PROB`]) for volumes that would drain a default
+    /// channel.
+    Stress,
+}
+
+/// Builds an Entry → N relays → Exit cluster with the Exit's PIX config and the Entry's global PIX
+/// dimensions, opens bidirectional channels along the path and waits for the graph.
+///
+/// `idle_timeout` applies to both ends and `entry_establish_retry_timeout` overrides the Entry's
+/// Session establishment retry delay when set.
+pub async fn build_pix_cluster_with_global_config<Srv>(
+    hops: usize,
+    exit_pix: crate::exports::transport::session::IncomingSessionPixConfig,
+    idle_timeout: Duration,
+    entry_pix_global_config: crate::exports::transport::config::PixGlobalConfig,
+    exit_server: Srv,
+    entry_establish_retry_timeout: Option<Duration>,
+    chain: PixClusterChain,
+) -> anyhow::Result<RoleClusterGuard>
+where
+    Srv: hopr_api::node::HoprSessionServer<Session = hopr_transport::IncomingSession, Error: std::fmt::Display>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    let (win_prob, relay_prob) = match chain {
+        PixClusterChain::Default => (1.0, MINIMUM_INCOMING_WIN_PROB),
+        PixClusterChain::Stress => (STRESS_WIN_PROB, STRESS_WIN_PROB),
+    };
+    let entry_cfg = TestNodeConfig {
+        win_prob,
+        pix_global_config: Some(entry_pix_global_config),
+        idle_timeout_ms: idle_timeout.as_millis() as u64,
+        establish_retry_timeout: entry_establish_retry_timeout,
+        ..Default::default()
+    };
+    let relay_cfgs = vec![TestNodeConfig::with_probability(relay_prob); hops];
+    let exit_cfg = TestNodeConfig {
+        win_prob,
+        incoming_pix_config: Some(exit_pix),
+        idle_timeout_ms: idle_timeout.as_millis() as u64,
+        ..Default::default()
+    };
+    let (cluster, funding) = match chain {
+        PixClusterChain::Default => (
+            build_role_cluster_with_exit_server(entry_cfg, relay_cfgs, exit_cfg, exit_server).await?,
+            PIX_CLUSTER_CHANNEL_FUNDING,
+        ),
+        PixClusterChain::Stress => (
+            build_stress_role_cluster_with_exit_server(entry_cfg, relay_cfgs, exit_cfg, exit_server).await?,
+            PIX_STRESS_CHANNEL_FUNDING,
+        ),
+    };
+
+    open_path_channels_funded(&cluster, hops, funding).await?;
+    Ok(cluster)
+}
+
+/// Opens bidirectional channels along Entry → relays → Exit and waits for the graph.
+pub async fn open_path_channels(cluster: &RoleClusterGuard, hops: usize) -> anyhow::Result<()> {
+    open_path_channels_funded(cluster, hops, PIX_CLUSTER_CHANNEL_FUNDING).await
+}
+
+/// As [`open_path_channels`], funding every channel with `funding` (a `HoprBalance` string).
+pub async fn open_path_channels_funded(cluster: &RoleClusterGuard, hops: usize, funding: &str) -> anyhow::Result<()> {
+    // `hops.saturating_sub(1)` below shows the zero case was considered, but the two `relays`
+    // indices around it are unguarded and `hops - 1` underflows before either can fail. No caller
+    // passes zero today; this is a shared helper taking `hops` as a parameter, so say so rather
+    // than leaving the next one an arithmetic panic.
+    if hops == 0 {
+        anyhow::bail!("open_path_channels needs at least one relay; a zero-hop path has no channels to open");
+    }
+
+    tracing::info!("opening channels");
+    let funding = funding.parse::<HoprBalance>()?;
+
+    macro_rules! open_chan {
+        ($from:expr, $to:expr) => {{
+            IncentiveChannelOperations::open_channel(&*$from.instance, $to.instance.identity().node_address, funding)
+                .await
+                .context("opening channel must succeed")?;
+        }};
+    }
+
+    // Forward: Entry → Relay[0] → ... → Exit
+    open_chan!(cluster.entry, cluster.relays[0]);
+    for i in 0..hops.saturating_sub(1) {
+        open_chan!(cluster.relays[i], cluster.relays[i + 1]);
+    }
+    open_chan!(cluster.relays[hops - 1], cluster.exit);
+
+    // Backward: Exit → Relay[N-1] → ... → Entry
+    open_chan!(cluster.exit, cluster.relays[hops - 1]);
+    for i in (1..hops).rev() {
+        open_chan!(cluster.relays[i], cluster.relays[i - 1]);
+    }
+    open_chan!(cluster.relays[0], cluster.entry);
+
+    let chain_info = cluster.chain_client.query_chain_info().await?;
+    tracing::info!("waiting for channel graph");
+    tokio::time::sleep(chain_propagation_delay(&chain_info) * 6).await;
+    tracing::info!("channel graph ready");
+    Ok(())
+}
+
+/// As [`establish_pix_session_with`], but with the number of SURBs each organic data packet may carry
+/// under the caller's control (`HoprSessionClientConfig::max_surbs_per_data_packet`).
+///
+/// Everything else here pins it to `1`, which follows the Entry's SURB balancer: a packet carries a
+/// SURB only while the Exit is estimated to be below the balancer's target. `usize::MAX` lifts the cap,
+/// so every packet carries as many SURBs as fit beside its payload, whatever the balancer says. That is
+/// the production shape [`capture_n_hop_pix_session`] needs to reproduce an Entry that out-produces its
+/// Exit.
+pub async fn establish_pix_session_with_surbs(
+    cluster: &RoleClusterGuard,
+    hops: usize,
+    surb_management: Option<crate::SurbBalancerConfig>,
+    rate_control: bool,
+    max_surbs_per_data_packet: usize,
+) -> anyhow::Result<crate::HoprSession> {
+    let capabilities = if rate_control {
+        SessionCapability::Segmentation | SessionCapability::UsePIX
+    } else {
+        SessionCapability::Segmentation | SessionCapability::NoRateControl | SessionCapability::UsePIX
+    };
+    establish_pix_session_with_capabilities(
+        cluster,
+        hops,
+        surb_management,
+        capabilities,
+        max_surbs_per_data_packet,
+        None,
+    )
+    .await
+}
+
+/// As [`establish_pix_session_with_surbs`], with the Session's capabilities under the caller's control.
+///
+/// `UsePIX` must be among them. A test that needs a lossless stream adds `RetransmissionAck`.
+pub async fn establish_pix_session_with_capabilities(
+    cluster: &RoleClusterGuard,
+    hops: usize,
+    surb_management: Option<crate::SurbBalancerConfig>,
+    capabilities: SessionCapabilities,
+    max_surbs_per_data_packet: usize,
+    flow_control: Option<crate::FlowControlConfig>,
+) -> anyhow::Result<crate::HoprSession> {
+    let routing = hops.try_into()?;
+    let ip = IpOrHost::from_str(":0")?;
+    let (session, _) = tokio::time::timeout(
+        Duration::from_secs(120),
+        cluster.entry.inner().connect_to(
+            cluster.exit.address(),
+            SessionTarget::UdpStream(SealedHost::Plain(ip)),
+            HoprSessionClientConfig {
+                forward_path: routing,
+                return_path: routing,
+                capabilities,
+                pseudonym: None,
+                surb_management,
+                max_surbs_per_data_packet,
+                flow_control,
+                max_frames_behind_gap: None,
+            },
+        ),
+    )
+    .await
+    .context("session connection timed out after 120s")??;
+    Ok(session)
+}
+
+/// A PIX lifecycle milestone the fill tests wait on, with when it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixMilestone {
+    /// A deposit was asked for and signalled.
+    Funded(hopr_api::node::PixAddressId),
+    /// A cycle recovered its private key — the thing fill exists to make happen.
+    Recovered(hopr_api::node::PixAddressId),
+}
+
+/// Drives the Exit's PIX event stream in the background, reporting milestones as they land.
+///
+/// Started *before* the Session is established, and that ordering is load-bearing rather than tidy:
+/// the Exit blocks its first `SsaRequest` on the deposit pool with a three-second budget, while
+/// `connect_to` on a Session with a SURB balancer does not return until the balancer has filled —
+/// comfortably longer than that. A test that only begins answering once it holds the Session has
+/// already lost the first cycle to a deposit-data timeout, which the Entry is told as `Busy`, and would report that as
+/// a fill failure.
+///
+/// Every deposit is signalled and every deposit-data request is answered with empty data, which is
+/// what the deposit pool this cluster does not have would do. The tests then only have to say which
+/// milestones they are waiting for.
+pub fn spawn_exit_pix_driver(
+    cluster: &RoleClusterGuard,
+) -> (
+    tokio::task::JoinHandle<()>,
+    futures::channel::mpsc::UnboundedReceiver<(PixMilestone, std::time::Instant)>,
+) {
+    let mut events = Box::pin(cluster.exit.inner().subscribe_pix_events());
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let handle = tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+            match event {
+                PixEvent::DepositAddressReceived(data) => {
+                    tracing::info!(id = ?data.id, "Exit: DepositAddressReceived");
+                    let mut notifier = data.deposit_updated;
+                    if notifier.send((data.id, HoprBalance::new_base(1))).await.is_err() {
+                        tracing::warn!(id = ?data.id, "the deposit notifier is gone");
+                        break;
+                    }
+                    if tx
+                        .unbounded_send((PixMilestone::Funded(data.id), std::time::Instant::now()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                PixEvent::PrivateKeyRecovered(data) => {
+                    tracing::info!(id = ?data.id, "Exit: PrivateKeyRecovered");
+                    if tx
+                        .unbounded_send((PixMilestone::Recovered(data.id), std::time::Instant::now()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                PixEvent::DepositDataRequest(request) => {
+                    let mut created = request.deposit_data_created;
+                    for id in request.deposit_ids {
+                        if created
+                            .send(PixDepositData {
+                                id,
+                                data: Box::default(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!("the deposit-data channel is gone");
+                            break;
+                        }
+                    }
+                }
+                other => tracing::debug!("Exit PixEvent: {other:?}"),
+            }
+        }
+        tracing::info!("exit PIX driver exited");
+    });
+    (handle, rx)
 }

@@ -66,6 +66,10 @@ name = "transport_session_pix"
 required-features = ["testing"]
 
 [[test]]
+name = "transport_session_pix_throughput"
+required-features = ["testing"]
+
+[[test]]
 name = "transport_tickets"
 required-features = ["testing"]
 
@@ -146,6 +150,7 @@ utils_parallel = [] # utility parallelization functionality
 profiling = ["dep:pprof"]
 
 testing = [
+  "telemetry",                          # the PIX throughput test reads `hopr_pix_*` metrics in-process
   "session-server",
   "session-client",
   "runtime-tokio",

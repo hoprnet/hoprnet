@@ -58,6 +58,9 @@ cargo nextest run -p hopr-lib --features testing --test 'cluster_throughput-size
 # OFAT matrices (all variants, ~60–120 s bootstrap). Needs `testing` too — the target declares it
 # as a required-feature, so `--features session-client` alone fails before anything is built:
 cargo nextest run -p hopr-lib --features testing,session-client --test 'cluster_throughput-matrix' -j 1 --run-ignored all
+
+# PIX Exit throughput/SSA-rollover regression (#8380, ~3.5 min, ignored by default):
+cargo nextest run -p hopr-lib --features testing --test transport_session_pix_throughput -j 1 --run-ignored all
 ```
 
 For profiling the packet pipeline against a real-QUIC cluster (mock chain):
