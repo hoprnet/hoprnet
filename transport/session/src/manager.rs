@@ -11722,7 +11722,7 @@ where
 
         // Insert the newly received coefficients into the SSA Reconstructor, off the shared CPU pool
         let pix_toolbox_clone = pix_toolbox.clone();
-        let ssa_client_commitment_state =
+        let ingested =
             crate::pix_pool::spawn_pix_blocking(crate::pix_pool::PixPoolOperation::CommitmentIngest, move || {
                 pix_toolbox_clone
                     .share_processor
@@ -11739,7 +11739,28 @@ where
                 SessionManagerError::Other(anyhow::anyhow!(
                     "failed to insert SSA coefficients into the SSA reconstructor"
                 ))
-            })??;
+            })?;
+        let ssa_client_commitment_state = match ingested {
+            Ok(state) => state,
+            // Only the Entry can send an unproven commitment, and the builder stays in place, so
+            // every later message would fail again: close the Session instead of leaving it lingering.
+            Err(SessionManagerError::PixError(hopr_protocol_pix::errors::PixError::UnprovenSsaCommitment)) => {
+                error!(%session_id, %ssa_id, "closing the session: its SSA commitment carries no valid proof");
+                let (control_plane, routing) = (session_slot.pix_supervisor.clone(), session_slot.routing_opts.clone());
+                drop(session_slot);
+                self.close_session_scoped_and_notify(
+                    &session_id,
+                    ClosureReason::PixFailure,
+                    &control_plane,
+                    routing,
+                    StartErrorReason::Unknown,
+                    "session error after an unproven SSA commitment",
+                )
+                .await;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         // A verifiable commitment is what starts the deposit clock, so tell the supervisor before
         // the observer below can report anything against it.
@@ -30837,6 +30858,66 @@ mod tests {
         bob_sender.close_channel();
         bob_handle.await??;
 
+        Ok(())
+    }
+
+    /// An SSA commitment without a valid proof closes the Exit's Session and tells the Entry (hoprnet#8513).
+    ///
+    /// The builder stays in place after the refusal, so a Session left open would fail on every later
+    /// message; a message arriving after the close must not bring it back.
+    #[test_log::test(tokio::test)]
+    async fn an_unproven_ssa_commitment_closes_the_session() -> anyhow::Result<()> {
+        use std::collections::HashMap;
+
+        use hopr_crypto_packet::prelude::HoprPixGroupElement;
+        use hopr_protocol_pix::{PixGroup, PolynomialIndex};
+
+        let (mut exit, _first) = paid_exit(PaidExitOptions::default()).await?;
+        let toolbox = exit.mgr.pix_toolbox.get().cloned().context("the exit has a toolbox")?;
+        let ssa_id = SsaId::new(exit.pseudonym, SsaIndex::MIN);
+        eventually(Duration::from_secs(2), || {
+            toolbox.share_processor.contains_builder(&ssa_id)
+        })
+        .await
+        .then_some(())
+        .context("the opening SSA request never registered an exit commitment")?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+
+        let identity = {
+            let g: PixGroup<HoprPixSpec> = Default::default();
+            HoprPixGroupElement::try_from(g.to_bytes().as_ref()).context("identity element must be valid")?
+        };
+        let (pseudonym, polys) = (exit.pseudonym, exit.params.polys_per_ssa());
+        let commit = move |coefficient_index| SsaClientCommitmentMessage {
+            session_id: pseudonym,
+            ssa_index: SsaIndex::MIN,
+            coefficient_index,
+            commitment_proof: None,
+            coefficient_commitments: (0..polys)
+                .map(|poly| (poly as PolynomialIndex, identity))
+                .collect::<HashMap<_, _>>(),
+        };
+
+        // The Exit closes the Session as soon as it finds the proof missing; stop sending once it has.
+        for coefficient_index in 0..exit.params.shares_per_poly() {
+            if exit.mgr.sessions.get(&exit.pseudonym).is_none() {
+                break;
+            }
+            exit.mgr
+                .handle_ssa_commit(exit.pseudonym, commit(coefficient_index.into()))
+                .await?;
+        }
+
+        assert!(
+            exit.mgr.sessions.get(&exit.pseudonym).is_none(),
+            "the session must be closed"
+        );
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(vec![StartErrorReason::Unknown], seen.errors, "{seen:?}");
+
+        // A later message finds no Session and does not resurrect one.
+        assert!(exit.mgr.handle_ssa_commit(exit.pseudonym, commit(0)).await.is_err());
+        assert!(exit.mgr.sessions.get(&exit.pseudonym).is_none());
         Ok(())
     }
 
