@@ -1452,6 +1452,7 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
             return;
         }
 
+        self.drop_empty_peers();
         let held = self.count_ack_buffer_entries();
         let previous = self.ack_buffer_entries.swap(held, std::sync::atomic::Ordering::Relaxed);
         *last_run = Some(std::time::Instant::now());
@@ -1462,6 +1463,20 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                 held,
                 "resynchronised the awaiting-acknowledgement buffer count"
             );
+        }
+    }
+
+    /// Drops tracked peers whose cache holds no shares, so a share-less peer cannot keep its slot
+    /// by refreshing it with unrelated acknowledgements.
+    ///
+    /// A share racing into a cache at the moment it is dropped can be lost (at most one share).
+    fn drop_empty_peers(&self) {
+        self.awaiting_acks.run_pending_tasks();
+        for (peer, shares) in self.awaiting_acks.iter() {
+            shares.run_pending_tasks();
+            if shares.entry_count() == 0 {
+                self.awaiting_acks.invalidate(&*peer);
+            }
         }
     }
 
@@ -1485,8 +1500,7 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
     }
 
     /// Refuses a new peer when [`max_tracked_peers`](SsaReconstructorConfig::max_tracked_peers) are
-    /// already tracked, once pending maintenance has let expired peers leave. The resync on the
-    /// refusal path only reconciles the counter; it never frees a place.
+    /// already tracked, once expired and share-less peers have been dropped by the resync.
     ///
     /// The count is moka's and concurrent new peers can overshoot the cap by their own number.
     fn admit_new_peer(&self, peer: &OffchainPublicKey) -> Result<(), PixError<S::Pseudonym>> {
@@ -1496,8 +1510,12 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
         self.awaiting_acks.run_pending_tasks();
         if self.awaiting_acks.entry_count() >= cap {
             self.resync_ack_buffer();
-            tracing::error!(%peer, cap, "tracked-peers cap reached — dropping share");
-            return Err(PixError::TrackedPeersFull);
+            self.awaiting_acks.run_pending_tasks();
+            // A concurrent first share of this same peer may have been tracked meanwhile.
+            if self.awaiting_acks.entry_count() >= cap && !self.awaiting_acks.contains_key(peer) {
+                tracing::debug!(%peer, cap, "tracked-peers cap reached — dropping share");
+                return Err(PixError::TrackedPeersFull);
+            }
         }
         Ok(())
     }
@@ -2393,7 +2411,7 @@ mod tests {
     fn new_peers_are_refused_at_the_tracked_peers_cap() -> anyhow::Result<()> {
         const TRACKED: usize = 10;
         const PER_PEER: usize = 5;
-        const WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+        const WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
 
         let reconstructor = SsaReconstructor::<TestSpec>::new(SsaReconstructorConfig {
             max_ack_buffer_bytes: 4096 * AWAITING_ACK_ENTRY_BYTES,
@@ -2447,6 +2465,59 @@ mod tests {
         reconstructor.resync_ack_buffer();
         assert_eq!(1, reconstructor.count_ack_buffer_entries());
         assert_eq!(1, counter(), "the counter must agree with the caches after expiry");
+
+        Ok(())
+    }
+
+    /// Peers whose shares have all expired but which keep being touched (as an unrelated
+    /// acknowledgement does) must not hold their slot forever; peers that still hold shares keep it.
+    #[test]
+    fn share_less_peers_do_not_hold_tracked_peer_slots() -> anyhow::Result<()> {
+        const TRACKED: usize = 10;
+        const WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+
+        for with_shares in [false, true] {
+            let reconstructor = SsaReconstructor::<TestSpec>::new(SsaReconstructorConfig {
+                max_ack_buffer_bytes: 4096 * AWAITING_ACK_ENTRY_BYTES,
+                max_tracked_peers: TRACKED,
+                max_ack_await_time: WINDOW,
+                ..Default::default()
+            });
+            let spi = SsaPolynomialId::new(SsaId::new(SimplePseudonym::random(), 1.try_into()?), 0);
+            let peers = (0..TRACKED).map(|_| OffchainKeypair::random()).collect::<Vec<_>>();
+            let insert = |peer: &OffchainKeypair| -> anyhow::Result<()> {
+                let (_, challenge, share) = budget_share(&spi)?;
+                reconstructor
+                    .insert_encrypted_share(peer.public(), challenge, share)
+                    .context("a tracked peer must be admitted")
+            };
+
+            for peer in &peers {
+                insert(peer)?;
+            }
+            // Midway, touch every peer the way `verify_expected_acknowledgements` does for any ack.
+            std::thread::sleep(WINDOW / 2);
+            for peer in &peers {
+                reconstructor.awaiting_acks.get(peer.public());
+                if with_shares {
+                    insert(peer)?;
+                }
+            }
+            // The first shares have expired; the peers have not.
+            std::thread::sleep(WINDOW * 2 / 3);
+
+            let newcomer = OffchainKeypair::random();
+            let (_, challenge, share) = budget_share(&spi)?;
+            let result = reconstructor.insert_encrypted_share(newcomer.public(), challenge, share);
+            if with_shares {
+                assert!(
+                    matches!(result, Err(PixError::TrackedPeersFull)),
+                    "peers holding shares keep their slots"
+                );
+            } else {
+                result.context("share-less peers must free their slots")?;
+            }
+        }
 
         Ok(())
     }
