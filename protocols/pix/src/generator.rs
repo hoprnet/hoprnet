@@ -377,6 +377,12 @@ pub struct SsaGeneratorConfig {
 }
 
 /// Generator for Session Stealth Address (SSA) shares distributed over Single Use Reply Blocks (SURBs).
+///
+/// # Memory
+/// State is kept per pseudonym until [`forget`](Self::forget). Live state is bounded by the caller's
+/// maximum number of Sessions times its per-request batch cap, plus the successor gate; state of
+/// closed Sessions by the caller's cap on parked pseudonyms (`MAX_PARKED_PIX_LEDGERS` in
+/// `hopr-transport-session`). The cache's own 1800 s idle timeout is only a backstop.
 pub struct SsaShareGenerator<S: PixSpec> {
     polynomials:
         moka::sync::Cache<S::Pseudonym, std::sync::Arc<parking_lot::Mutex<SsaPseudonymEntry<S>>>, ahash::RandomState>,
