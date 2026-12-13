@@ -145,34 +145,48 @@ fn front_cycle(seen: &Milestones, t: Instant) -> u32 {
 }
 
 /// The `share_lag` blocks seen between samples, as (time of the previous sample, count, front cycle, false stall).
-/// A block is a false stall when the front cycle had been funded, and its predecessor recovered, for a while.
+/// A block is a false stall only when the same front cycle was funded, unrecovered and past the grace period
+/// at both ends of the sample interval; an interval that spans a recovery is ambiguous and accepted.
 fn share_lag_blocks(samples: &[Sample], seen: &Milestones) -> Vec<(Instant, f64, u32, bool)> {
+    let settled = |t: Instant, since: Option<Instant>| since.is_some_and(|s| t >= s + HANDOFF_SETTLE);
     samples
         .windows(2)
         .filter(|w| w[1].share_lag > w[0].share_lag)
         .map(|w| {
-            let t = w[0].at;
-            let front = front_cycle(seen, t);
-            let settled = |since: Option<Instant>| since.is_some_and(|s| t >= s + HANDOFF_SETTLE);
-            let in_cycle = settled(funded_at(seen, front)) && (front == 1 || settled(recovered_at(seen, front - 1)));
-            (t, w[1].share_lag - w[0].share_lag, front, in_cycle)
+            let front = front_cycle(seen, w[0].at);
+            let in_cycle = front_cycle(seen, w[1].at) == front
+                && w.iter().all(|s| {
+                    settled(s.at, funded_at(seen, front))
+                        && (front == 1 || settled(s.at, recovered_at(seen, front - 1)))
+                });
+            (w[0].at, w[1].share_lag - w[0].share_lag, front, in_cycle)
         })
         .collect()
 }
 
-/// Longest contiguous surplus-only run (surplus advancing, useful not) ending in each cycle's span.
+/// Longest contiguous surplus-only run (surplus advancing, useful not) inside each cycle's own span.
+/// The harness sees only aggregate counters, not per-SSA progress, so a run counts for a cycle only after that
+/// cycle's own useful shares started advancing: the predecessor's recovered tail (which precedes them) is
+/// excluded, and intervals spanning a recovery are skipped. It proves a mid-cycle run, not which SSA id sent it.
 fn surplus_runs(samples: &[Sample], seen: &Milestones, cycles: u32) -> Vec<f64> {
     let mut best = vec![0.0f64; cycles as usize];
-    let mut run = 0.0;
+    let (mut run, mut started, mut current) = (0.0, false, 1);
     for w in samples.windows(2) {
-        let (ds, du) = (w[1].surplus - w[0].surplus, w[1].useful - w[0].useful);
-        if du == 0.0 && ds > 0.0 {
-            run += ds;
-        } else if du > 0.0 {
-            run = 0.0;
+        let (front, end) = (front_cycle(seen, w[0].at), front_cycle(seen, w[1].at));
+        if front != current {
+            (run, started, current) = (0.0, false, front);
         }
-        let cycle = front_cycle(seen, w[1].at) as usize;
-        if let Some(b) = best.get_mut(cycle - 1) {
+        if end != front {
+            run = 0.0;
+            continue;
+        }
+        let (ds, du) = (w[1].surplus - w[0].surplus, w[1].useful - w[0].useful);
+        if du > 0.0 {
+            (run, started) = (0.0, true);
+        } else if ds > 0.0 && started {
+            run += ds;
+        }
+        if let Some(b) = best.get_mut(front as usize - 1) {
             *b = b.max(run);
         }
     }
@@ -314,7 +328,10 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
                             )
                         })?
                         .context("read failed: the Session closed")?,
-                    _ = total_rx.changed() => continue,
+                    changed = total_rx.changed(), if total.is_none() => {
+                        changed.context("the writer ended without publishing a total")?;
+                        continue;
+                    }
                 };
                 anyhow::ensure!(n > 0, "the Session ended after {read} bytes");
                 longest_gap = longest_gap.max(started.elapsed());
