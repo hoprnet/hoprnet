@@ -1469,7 +1469,8 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
     /// Drops tracked peers whose cache holds no shares, so a share-less peer cannot keep its slot
     /// by refreshing it with unrelated acknowledgements.
     ///
-    /// A share racing into a cache at the moment it is dropped can be lost (at most one share).
+    /// Shares inserted concurrently into a cache while it is dropped can be lost. The packet pipeline inserts
+    /// from one task, where an insert and this drop cannot interleave.
     fn drop_empty_peers(&self) {
         self.awaiting_acks.run_pending_tasks();
         for (peer, shares) in self.awaiting_acks.iter() {
