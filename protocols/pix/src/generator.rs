@@ -382,7 +382,8 @@ pub struct SsaGeneratorConfig {
 /// State is kept per pseudonym until [`forget`](Self::forget). Live state is bounded by the caller's
 /// maximum number of Sessions times its per-request batch cap, plus the successor gate; state of
 /// closed Sessions by the caller's cap on parked pseudonyms (`MAX_PARKED_PIX_LEDGERS` in
-/// `hopr-transport-session`). The cache's own 1800 s idle timeout is only a backstop.
+/// `hopr-transport-session`). A request still generating when its Session closes can re-create an entry after
+/// the parked ledger was evicted; that entry is released only by the cache's own 1800 s idle timeout.
 pub struct SsaShareGenerator<S: PixSpec> {
     polynomials:
         moka::sync::Cache<S::Pseudonym, std::sync::Arc<parking_lot::Mutex<SsaPseudonymEntry<S>>>, ahash::RandomState>,
