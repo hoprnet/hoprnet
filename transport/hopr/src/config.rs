@@ -1373,7 +1373,7 @@ pub struct SessionGlobalConfig {
 
     /// Maximum number of Sessions that can be managed by the Session manager.
     ///
-    /// An Exit accepts at most `maximum_managed_sessions` minus the outgoing reserve incoming Sessions.
+    /// An Exit accepts incoming Sessions only up to `maximum_managed_sessions` minus the outgoing reserve.
     /// Default is 100, minimum is 2, maximum is 100 000.
     #[validate(range(min = 2, max = 100_000))]
     #[default(default_max_managed_sessions())]
