@@ -1485,7 +1485,8 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
     }
 
     /// Refuses a new peer when [`max_tracked_peers`](SsaReconstructorConfig::max_tracked_peers) are
-    /// already tracked, after one resync pass has let expired peers leave.
+    /// already tracked, once pending maintenance has let expired peers leave. The resync on the
+    /// refusal path only reconciles the counter; it never frees a place.
     ///
     /// The count is moka's and concurrent new peers can overshoot the cap by their own number.
     fn admit_new_peer(&self, peer: &OffchainPublicKey) -> Result<(), PixError<S::Pseudonym>> {
