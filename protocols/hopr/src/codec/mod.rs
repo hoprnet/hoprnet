@@ -803,6 +803,77 @@ mod tests {
         Ok(())
     }
 
+    /// The decoder reports how many of a packet's SURBs carry no PIX share: all of them before the sender has
+    /// committed, none once it has.
+    #[test_log::test(tokio::test)]
+    async fn decode_should_count_the_surbs_that_carry_no_share() -> anyhow::Result<()> {
+        let f = PixTestFixture::new().await?;
+        let pseudonym = HoprPseudonym::random();
+        let ssa_id = SsaId::new(pseudonym, 1.try_into()?);
+
+        let receive_with = |paths: usize| -> anyhow::Result<AuxiliaryPacketInfo> {
+            let out_packet = f.sender_encoder.encode_packet(
+                b"some random message to encode and decode",
+                ResolvedTransportRouting::Forward {
+                    pseudonym,
+                    forward_path: f.forward_path.clone(),
+                    return_paths: vec![f.return_path.clone(); paths],
+                },
+                None,
+                None,
+            )?;
+            let fwd_packet = f
+                .relay_decoder
+                .decode(f.sender.offchain_key.public().into(), out_packet.data)?;
+            let fwd_packet = fwd_packet
+                .try_as_forwarded()
+                .ok_or(anyhow::anyhow!("packet is not forwarded"))?;
+            let in_packet = f
+                .receiver_decoder
+                .decode(f.relay.offchain_key.public().into(), fwd_packet.data)?;
+            Ok(in_packet
+                .try_as_final()
+                .ok_or(anyhow::anyhow!("packet is not final"))?
+                .info)
+        };
+
+        let receive = || receive_with(1);
+        let before = receive()?;
+        assert!(before.num_surbs > 0, "the packet must carry a return path");
+        assert_eq!(before.num_surbs, before.num_shareless_surbs, "no commitment yet");
+
+        let _ = f.receiver.ssa_rcn.new_exit_commitment(
+            ssa_id,
+            hopr_protocol_pix::PixParams::try_from_config::<HoprPixSpec>(f.sender.ssa_gen.config())?,
+        )?;
+        f.sender
+            .ssa_gen
+            .new_ssa_commitment(&pseudonym, ssa_id.ssa_index())?
+            .process_into_reconstructor(&f.receiver.ssa_rcn)?;
+
+        let after = receive()?;
+        assert!(after.num_surbs > 0, "the packet must carry a return path");
+        assert_eq!(
+            0, after.num_shareless_surbs,
+            "every SURB carries a share once committed"
+        );
+
+        // Spend all but one of the committed shares, so the next packet's two SURBs split.
+        let config = f.sender.ssa_gen.config();
+        let total_shares =
+            config.polynomials_per_ssa as usize * (config.threshold as usize + config.surplus_shares as usize);
+        for _ in 0..total_shares - 2 {
+            assert_eq!(0, receive()?.num_shareless_surbs);
+        }
+        let mixed = receive_with(2)?;
+        assert_eq!(2, mixed.num_surbs);
+        assert_eq!(
+            1, mixed.num_shareless_surbs,
+            "one SURB carries the last share, the other none"
+        );
+        Ok(())
+    }
+
     #[test_log::test(tokio::test)]
     async fn encode_decode_packet_full_round_trip_with_pix() -> anyhow::Result<()> {
         let f = PixTestFixture::new().await?;

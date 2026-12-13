@@ -150,6 +150,21 @@ impl SessionPixSupervisorHandle {
             })
             .is_ok()
     }
+
+    /// Deliver the Session's running total of share-less SURBs without blocking, dropping it if the channel is
+    /// full.
+    ///
+    /// Returns `true` if the total was queued. Dropping is harmless: the value is absolute, so the next one
+    /// supersedes it.
+    pub fn try_send_shareless(&self, total: u64) -> bool {
+        self.cmd_tx
+            .try_send(WorkerCommand::Event(SessionPixEvent::ShareLessSurbs { total }))
+            .inspect_err(|e| match e {
+                TrySendError::Full(_) => tracing::debug!("supervisor command channel full — dropping share-less total"),
+                TrySendError::Disconnected(_) => tracing::warn!("PIX supervisor command channel closed"),
+            })
+            .is_ok()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -593,6 +608,7 @@ mod tests {
             max_deposit_wait: Duration::from_secs(60),
             max_recovery_idle: Duration::from_secs(10),
             max_recovery_silence: Duration::from_secs(120),
+            max_shareless_surbs: 20_000,
             max_recovery_time: Duration::from_secs(3600),
             max_off_front_share_fraction: 0.25,
             min_share_order_sample: 16384,

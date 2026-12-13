@@ -162,6 +162,8 @@ pub struct IncomingPacketInfo {
     /// buffer just as a spent one has — so the level it reports tracks what the store actually holds.
     /// See `hopr-transport-session`'s `BalancerStateValues::counterparty_buffer_capacity`.
     pub num_evicted_surbs: usize,
+    /// How many of the SURBs the packet carried had no PIX share, including the ones the store refused or evicted.
+    pub num_shareless_surbs: usize,
     /// Fewest intermediate hops on the return path of any SURB the HOPR packet was carrying, or
     /// `None` if it carried none.
     ///

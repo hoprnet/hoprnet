@@ -98,6 +98,8 @@ struct PerSsaState {
     /// advances, and never re-armed or service-gated. See [`SupervisorConfig::max_recovery_silence`].
     recovery_silence_deadline: Option<Instant>,
     recovery_hard_deadline: Option<Instant>,
+    /// The Session's share-less SURB total when this cycle's recovery clocks armed, or `None` before.
+    shareless_at_front: Option<u64>,
 
     /// What the Entry deposited for this cycle, in µHOPR, or zero until the deposit confirms.
     deposit_uhopr: u64,
@@ -168,6 +170,7 @@ impl PerSsaState {
             recovery_idle_deadline: None,
             recovery_silence_deadline: None,
             recovery_hard_deadline: None,
+            shareless_at_front: None,
             largest_useful_shares: 0,
             largest_shares_seen: 0,
             target_useful_shares,
@@ -298,6 +301,8 @@ pub struct SessionPixSupervisor {
     /// Session" in this module's documentation for why each of those follows from the Session having
     /// left rather than being separate policy.
     pub(crate) draining: bool,
+    /// Largest absolute total of share-less SURBs reported for the Session; a lower report is stale.
+    shareless_total: u64,
     next_ssa_index: u32,
     /// The cycle the two share-order counters below are measured against — the earliest unrecovered
     /// cycle, i.e. the one the Entry should currently be serving. `None` before the first batch exists.
@@ -515,6 +520,7 @@ impl SessionPixSupervisor {
             off_front_useful: 0,
             closed: false,
             draining: false,
+            shareless_total: 0,
             service_open: false,
             service_front: None,
             paid_front_handoff: false,
@@ -553,6 +559,7 @@ impl SessionPixSupervisor {
                 self.on_deposit_observer_closed(ssa_id, now, served_total)
             }
             SessionPixEvent::RecoveryProgress(progress) => self.on_recovery_progress(progress, now, served_total),
+            SessionPixEvent::ShareLessSurbs { total } => self.on_shareless_surbs(*total),
             SessionPixEvent::AlmostRecovered(ssa_id) => self.on_almost_recovered(ssa_id, now),
             SessionPixEvent::Recovered(ssa_id) => self.on_recovered(ssa_id, now, served_total),
             SessionPixEvent::UnverifiableShares {
@@ -868,6 +875,8 @@ impl SessionPixSupervisor {
             .then(|| now.checked_add(self.cfg.max_recovery_silence))
             .flatten();
         ssa.served_total_at_last_progress = served_total;
+        // Share-less SURBs sent before this instant, the pre-commitment stock among them, are not held against it.
+        ssa.shareless_at_front = Some(self.shareless_total);
         // The same instant, for the same reason: this is when the cycle starts being served, so it
         // is when its own egress begins. `get_or_insert` rather than a plain assignment because a
         // cycle reaches the front once — the guard above returns early for one that already armed —
@@ -2404,6 +2413,41 @@ impl SessionPixSupervisor {
         self.with_fill_stopped(vec![SessionPixAction::Close(SessionPixCloseReason::UnverifiableShares)])
     }
 
+    /// Closes the Session once the Entry has supplied more than `max_shareless_surbs` SURBs without a share
+    /// since the funded front cycle's clocks armed.
+    ///
+    /// Only a `Recovering` front with its hard deadline armed is judged: a queued successor, the paid recovery
+    /// tail, an unfunded front and a draining Session are left alone. Applies whether or not fill is enabled.
+    fn on_shareless_surbs(&mut self, total: u64) -> Vec<SessionPixAction> {
+        // Totals are absolute and may arrive out of order; a lower one is stale.
+        self.shareless_total = self.shareless_total.max(total);
+        if self.draining {
+            return Vec::new();
+        }
+        let Some(idx) = self.earliest_live_idx() else {
+            return Vec::new();
+        };
+        let ssa = &self.ssas[idx];
+        let (SsaPhase::Recovering, Some(_), Some(baseline)) =
+            (&ssa.phase, ssa.recovery_hard_deadline, ssa.shareless_at_front)
+        else {
+            return Vec::new();
+        };
+        let since_front = self.shareless_total.saturating_sub(baseline);
+        if since_front <= self.cfg.max_shareless_surbs {
+            return Vec::new();
+        }
+
+        tracing::warn!(
+            ssa_id = %ssa.ssa_id,
+            shareless_total = self.shareless_total,
+            since_front,
+            "closing PIX session: the funded front cycle is being supplied share-less SURBs"
+        );
+
+        self.with_fill_stopped(vec![SessionPixAction::Close(SessionPixCloseReason::ShareLessSurbs)])
+    }
+
     /// Decides whether a Session closed at the Exit is worth draining its buffered SURBs into.
     ///
     /// `available` is the manager's estimate of the SURBs still spendable, already net of the fill
@@ -2844,6 +2888,7 @@ mod tests {
             max_deposit_wait: Duration::from_secs(60),
             max_recovery_idle: Duration::from_secs(60),
             max_recovery_silence: Duration::from_secs(360),
+            max_shareless_surbs: 20_000,
             max_recovery_time: Duration::from_secs(3600),
             max_off_front_share_fraction: 0.25,
             min_share_order_sample: 16384,
@@ -3122,6 +3167,113 @@ mod tests {
         assert_eq!(silence_of(&sup, id)?, None);
 
         Ok(())
+    }
+
+    const SHARELESS_ALLOWANCE: u64 = 100;
+
+    fn shareless_cfg(fill_enabled: bool) -> SupervisorConfig {
+        let mut cfg = default_cfg();
+        cfg.max_shareless_surbs = SHARELESS_ALLOWANCE;
+        cfg.fill.enabled = fill_enabled;
+        cfg
+    }
+
+    fn shareless_close(sup: &mut SessionPixSupervisor, total: u64, now: Instant) -> bool {
+        sup.handle_event(&SessionPixEvent::ShareLessSurbs { total }, now, 0)
+            .iter()
+            .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::ShareLessSurbs)))
+    }
+
+    #[test]
+    fn share_less_surbs_over_the_allowance_close_a_funded_front_cycle() {
+        let start = Instant::now();
+        let (mut sup, _) = funded_front(shareless_cfg(true), start);
+
+        assert!(
+            !shareless_close(&mut sup, SHARELESS_ALLOWANCE, start),
+            "exactly the allowance"
+        );
+        assert!(shareless_close(&mut sup, SHARELESS_ALLOWANCE + 1, start), "one over it");
+    }
+
+    #[test]
+    fn share_less_surbs_close_a_funded_front_cycle_with_fill_disabled() {
+        let start = Instant::now();
+        let (mut sup, _) = funded_front(shareless_cfg(false), start);
+
+        assert!(shareless_close(&mut sup, SHARELESS_ALLOWANCE + 1, start));
+    }
+
+    #[test]
+    fn share_less_surbs_sent_before_the_clocks_armed_are_not_counted() {
+        let p = pseudonym();
+        let start = Instant::now();
+        let (mut sup, _) = SessionPixSupervisor::new(shareless_cfg(true), dims(10, 5), p, start);
+
+        // The pre-commitment stock, far above the allowance, arrives while the cycle is unfunded.
+        let stock = 10 * SHARELESS_ALLOWANCE;
+        assert!(!shareless_close(&mut sup, stock, start));
+        fund_batch(&mut sup, p, 1, start);
+
+        assert!(!shareless_close(&mut sup, stock + SHARELESS_ALLOWANCE, start));
+        assert!(shareless_close(&mut sup, stock + SHARELESS_ALLOWANCE + 1, start));
+    }
+
+    #[test]
+    fn share_less_surbs_are_ignored_while_the_front_is_not_funded() {
+        let p = pseudonym();
+        let start = Instant::now();
+        let (mut sup, _) = SessionPixSupervisor::new(shareless_cfg(true), dims(10, 5), p, start);
+        commit_unfunded(&mut sup, p, 1..=1, start);
+
+        assert!(!shareless_close(&mut sup, 10 * SHARELESS_ALLOWANCE, start));
+        assert!(!sup.closed);
+    }
+
+    #[test]
+    fn share_less_surbs_are_ignored_for_a_queued_successor_behind_a_paid_tail() -> anyhow::Result<()> {
+        let p = pseudonym();
+        let start = Instant::now();
+        let mut cfg = shareless_cfg(true);
+        cfg.ssas_per_request = 2;
+        let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(10, 5), p, start);
+        fund_batch(&mut sup, p, 2, start);
+        sup.handle_event(&SessionPixEvent::Recovered(ssa_id(p, 1)), start, 0);
+        assert!(sup.paid_recovery_tail.is_some(), "the predecessor's paid tail is live");
+        let successor = sup
+            .ssas
+            .iter()
+            .find(|s| s.ssa_id == ssa_id(p, 2))
+            .context("the successor must be supervised")?;
+        assert_eq!(
+            None, successor.recovery_hard_deadline,
+            "the successor is queued without clocks"
+        );
+
+        assert!(!shareless_close(&mut sup, 10 * SHARELESS_ALLOWANCE, start));
+        assert!(!sup.closed);
+        Ok(())
+    }
+
+    #[test]
+    fn share_less_surbs_are_ignored_while_draining() {
+        let start = Instant::now();
+        let (mut sup, _) = funded_front(shareless_cfg(true), start);
+        sup.draining = true;
+
+        assert!(!shareless_close(&mut sup, 10 * SHARELESS_ALLOWANCE, start));
+        assert!(!sup.closed);
+    }
+
+    #[test]
+    fn a_lower_share_less_total_is_ignored_as_stale() {
+        let start = Instant::now();
+        let (mut sup, _) = funded_front(shareless_cfg(true), start);
+
+        assert!(!shareless_close(&mut sup, SHARELESS_ALLOWANCE, start));
+        assert!(!shareless_close(&mut sup, 3, start));
+        assert_eq!(SHARELESS_ALLOWANCE, sup.shareless_total, "the largest total stays");
+        assert!(!sup.closed);
     }
 
     /// Each phase is timed from when it was entered to when it was left, and only on leaving.

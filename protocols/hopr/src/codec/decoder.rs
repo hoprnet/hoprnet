@@ -11,7 +11,7 @@ use hopr_utils::trace_timed;
 use crate::{
     AuxiliaryPacketInfo, HoprCodecConfig, IncomingAcknowledgementPacket, IncomingFinalPacket, IncomingForwardedPacket,
     IncomingPacket, IncomingPacketError, PacketDecoder, SurbStore, errors::HoprProtocolError, peer_id_mapper,
-    replay_filter::TagReplayFilter,
+    replay_filter::TagReplayFilter, surb_store::SurbShareInfo,
 };
 
 /// Default [decoder](PacketDecoder) implementation for HOPR packets.
@@ -268,6 +268,12 @@ where
                     packet_signals: incoming.signals,
                     num_surbs: incoming.surbs.len(),
                     num_evicted_surbs: 0,
+                    // Counted before the store sees them, so refused and evicted SURBs count too.
+                    num_shareless_surbs: incoming
+                        .surbs
+                        .iter()
+                        .filter(|(_, surb)| surb.ssa_index().is_none())
+                        .count(),
                     // Taken before the SURBs move into the store. A malformed chain length of 0
                     // saturates to a direct return path, the reading that refuses rather than admits.
                     min_return_path_hops: incoming
