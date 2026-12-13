@@ -1342,6 +1342,15 @@ fn validate_refusal_reply_budget(value: &RefusalReplyBudget) -> Result<(), Valid
     }
 }
 
+fn validate_reserved_outgoing_sessions(cfg: &SessionGlobalConfig) -> Result<(), ValidationError> {
+    match cfg.reserved_outgoing_sessions {
+        Some(reserve) if reserve >= cfg.maximum_managed_sessions => Err(ValidationError::new(
+            "reserved outgoing sessions must be lower than the maximum number of managed sessions",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Global configuration of Sessions and the Session manager.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Validate, smart_default::SmartDefault)]
 #[cfg_attr(
@@ -1349,6 +1358,7 @@ fn validate_refusal_reply_budget(value: &RefusalReplyBudget) -> Result<(), Valid
     derive(serde::Serialize, serde::Deserialize),
     serde(deny_unknown_fields)
 )]
+#[validate(schema(function = "validate_reserved_outgoing_sessions", skip_on_field_errors = true))]
 pub struct SessionGlobalConfig {
     /// Maximum time before an idle Session is closed.
     ///
@@ -1363,11 +1373,19 @@ pub struct SessionGlobalConfig {
 
     /// Maximum number of Sessions that can be managed by the Session manager.
     ///
+    /// An Exit accepts incoming Sessions only up to `maximum_managed_sessions` minus the outgoing reserve.
     /// Default is 100, minimum is 2, maximum is 100 000.
     #[validate(range(min = 2, max = 100_000))]
     #[default(default_max_managed_sessions())]
     #[cfg_attr(feature = "serde", serde(default = "default_max_managed_sessions"))]
     pub maximum_managed_sessions: usize,
+
+    /// How many of the `maximum_managed_sessions` slots only outgoing Sessions may use.
+    ///
+    /// Must be lower than `maximum_managed_sessions`. Default (`None`) is `max(1, maximum_managed_sessions / 10)`.
+    #[default(None)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reserved_outgoing_sessions: Option<usize>,
 
     /// Maximum retries to attempt to establish the Session
     /// Set 0 for no retries.
@@ -1648,6 +1666,19 @@ mod tests {
             serde_saphyr::from_str("forward_receipts: false\n").context("config turning it off must parse")?;
         assert!(!off.forward_receipts);
         Ok(())
+    }
+
+    #[test]
+    fn reserved_outgoing_sessions_must_be_lower_than_the_maximum() {
+        let with = |maximum_managed_sessions, reserved_outgoing_sessions| SessionGlobalConfig {
+            maximum_managed_sessions,
+            reserved_outgoing_sessions,
+            ..Default::default()
+        };
+        assert!(with(100, None).validate().is_ok());
+        assert!(with(100, Some(99)).validate().is_ok());
+        assert!(with(100, Some(100)).validate().is_err());
+        assert!(with(2, Some(5)).validate().is_err());
     }
 
     #[test]
