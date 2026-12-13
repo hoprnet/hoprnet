@@ -1184,6 +1184,17 @@ pub const DEFAULT_MAX_SSAS_PER_SSA_REQUEST: usize = 2;
 /// same supervisor deadlines, same Start protocol channel capacity.
 pub const DEFAULT_SSAS_PER_SSA_REQUEST: usize = 1;
 
+/// Default for [`SessionManagerConfig::exit_egress_buffer_cap`].
+pub const DEFAULT_EXIT_EGRESS_BUFFER_CAP: usize = 1_024;
+
+/// Capacity of an Exit's egress buffer: twice the Entry's announced SURB target, but at most `cap` and at least 1.
+fn exit_egress_buffer_size(announced_surb_target: u64, cap: usize) -> usize {
+    usize::try_from(announced_surb_target.saturating_mul(2))
+        .unwrap_or(usize::MAX)
+        .min(cap)
+        .max(1)
+}
+
 /// Timeout when sending Start protocol messages to the sink
 const EXTERNAL_SEND_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -4420,6 +4431,15 @@ pub struct SessionManagerConfig {
     /// Default is 10 000.
     #[default(10000)]
     pub session_forward_capacity: usize,
+
+    /// Capacity of the egress buffer an Exit holds for each incoming Session's replies.
+    ///
+    /// Sized from the Entry's announced SURB target, but never above this value, so the Entry cannot
+    /// make the Exit pre-allocate more than this per Session. At least 1.
+    ///
+    /// Defaults to [`DEFAULT_EXIT_EGRESS_BUFFER_CAP`].
+    #[default(DEFAULT_EXIT_EGRESS_BUFFER_CAP)]
+    pub exit_egress_buffer_cap: usize,
 
     /// Configuration of the PIX protocol for the Exit nodes.
     pub pix_config: IncomingSessionPixConfig,
@@ -10433,7 +10453,10 @@ where
                         futures::future::ready(Ok::<_, std::io::Error>(item))
                     })
                     .rate_limit_with_controller(egress_rate_control)
-                    .buffer((2 * announced_surb_target) as usize)
+                    .buffer(exit_egress_buffer_size(
+                        announced_surb_target,
+                        self.cfg.exit_egress_buffer_cap,
+                    ))
                     // Outermost, so the write is noted on entry, ahead of the limiter that holds replies while
                     // the stock is thin.
                     .with(move |item: EgressItem| {
@@ -40326,5 +40349,27 @@ mod tests {
         assert_eq!(Some(10), mgr.last_challenges.get(&pseudonym));
         mgr.note_challenge(pseudonym, 12);
         assert_eq!(Some(12), mgr.last_challenges.get(&pseudonym));
+    }
+
+    #[test]
+    fn exit_egress_buffer_size_should_follow_the_target_up_to_the_cap() {
+        assert_eq!(
+            exit_egress_buffer_size(7_000, DEFAULT_EXIT_EGRESS_BUFFER_CAP),
+            DEFAULT_EXIT_EGRESS_BUFFER_CAP
+        );
+        assert_eq!(
+            exit_egress_buffer_size(133_332, DEFAULT_EXIT_EGRESS_BUFFER_CAP),
+            DEFAULT_EXIT_EGRESS_BUFFER_CAP
+        );
+        assert_eq!(exit_egress_buffer_size(100, DEFAULT_EXIT_EGRESS_BUFFER_CAP), 200);
+        assert_eq!(exit_egress_buffer_size(2_048, 4_096), 4_096);
+        assert_eq!(exit_egress_buffer_size(u64::MAX, 4_096), 4_096);
+    }
+
+    #[test]
+    fn exit_egress_buffer_size_should_be_at_least_one() {
+        assert_eq!(exit_egress_buffer_size(0, DEFAULT_EXIT_EGRESS_BUFFER_CAP), 1);
+        assert_eq!(exit_egress_buffer_size(7_000, 1), 1);
+        assert_eq!(exit_egress_buffer_size(7_000, 0), 1);
     }
 }

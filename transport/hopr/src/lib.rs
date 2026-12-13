@@ -679,6 +679,10 @@ where
             refusal_reply_budget: cfg.session.refusal_reply_budget,
             maximum_sessions: cfg.session.maximum_managed_sessions,
             reserved_outgoing_sessions: cfg.session.reserved_outgoing_sessions,
+            exit_egress_buffer_cap: cfg
+                .session
+                .exit_egress_buffer_cap
+                .unwrap_or(hopr_transport_session::DEFAULT_EXIT_EGRESS_BUFFER_CAP),
             pix_config: cfg.incoming_session_pix_config.clone(),
             max_ssas_per_ssa_request: cfg.pix.max_ssas_per_request,
             // Threaded rather than re-derived in the session crate: the deferred retire of a closing
