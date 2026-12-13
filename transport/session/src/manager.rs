@@ -1777,10 +1777,13 @@ type PixLedgerCache = moka::sync::Cache<HoprPseudonym, EntryPixLedger>;
 
 /// Builds the retention cache. A ledger that expires or is size-evicted releases the generator's state
 /// for its pseudonym, unless a live Session holds the pseudonym; a claim's removal does not.
+///
+/// `sessions` is held weakly, because live slots own this cache and a strong handle would form a cycle; once
+/// the manager is gone the ledger is simply forgotten.
 fn new_pix_ledger_cache(
     capacity: u64,
     idle: Duration,
-    sessions: moka::sync::Cache<SessionId, SessionSlot>,
+    sessions: std::sync::Weak<moka::sync::Cache<SessionId, SessionSlot>>,
     pix_toolbox: Arc<OnceLock<PixToolbox>>,
 ) -> PixLedgerCache {
     moka::sync::Cache::builder()
@@ -1790,7 +1793,9 @@ fn new_pix_ledger_cache(
             if matches!(
                 reason,
                 moka::notification::RemovalCause::Expired | moka::notification::RemovalCause::Size
-            ) && !sessions.contains_key(pseudonym.as_ref())
+            ) && sessions
+                .upgrade()
+                .is_none_or(|sessions| !sessions.contains_key(pseudonym.as_ref()))
                 && let Some(toolbox) = pix_toolbox.get()
             {
                 toolbox.share_generator.forget(pseudonym.as_ref());
@@ -4920,6 +4925,8 @@ pub struct SessionManager<S> {
     /// and decremented at every removal path (explicit close, eviction, guard rollback).
     active_sessions: Arc<std::sync::atomic::AtomicUsize>,
     sessions: moka::sync::Cache<SessionId, SessionSlot>,
+    /// A handle to `sessions` that lives as long as the manager, for the parked-ledger cache to hold weakly.
+    sessions_anchor: Arc<moka::sync::Cache<SessionId, SessionSlot>>,
     msg_sender: Arc<OnceLock<S>>,
     pix_toolbox: Arc<OnceLock<PixToolbox>>,
     cfg: SessionManagerConfig,
@@ -5027,6 +5034,7 @@ impl<S> Clone for SessionManager<S> {
             active_sessions: self.active_sessions.clone(),
             live_cycle_bytes: self.live_cycle_bytes.clone(),
             sessions: self.sessions.clone(),
+            sessions_anchor: self.sessions_anchor.clone(),
             cfg: self.cfg.clone(),
             msg_sender: self.msg_sender.clone(),
             pix_toolbox: self.pix_toolbox.clone(),
@@ -6085,10 +6093,11 @@ where
                 }
             })
             .build();
+        let sessions_anchor = Arc::new(sessions.clone());
         let pix_ledgers = new_pix_ledger_cache(
             MAX_PARKED_PIX_LEDGERS,
             PIX_LEDGER_IDLE_RETENTION,
-            sessions.clone(),
+            Arc::downgrade(&sessions_anchor),
             pix_toolbox.clone(),
         );
         Self {
@@ -6098,6 +6107,7 @@ where
                 .time_to_live(initiation_timeout)
                 .build(),
             sessions,
+            sessions_anchor,
             pix_toolbox,
             session_notifiers: Arc::new(OnceLock::new()),
             start_session_tx: Arc::new(OnceLock::new()),
@@ -34825,7 +34835,7 @@ mod tests {
         mgr.pix_ledgers = new_pix_ledger_cache(
             MAX_PARKED_PIX_LEDGERS,
             retention,
-            mgr.sessions.clone(),
+            Arc::downgrade(&mgr.sessions_anchor),
             mgr.pix_toolbox.clone(),
         );
         mgr.last_challenges = moka::sync::Cache::builder()
@@ -35063,6 +35073,29 @@ mod tests {
         credit_returned_packets(&rig.mgr, &pseudonym, required_returned_packets(&rig.params, 1));
         rig.request(pseudonym, 2).await.context("served, so admitted")?;
         assert_eq!(1, rig.deposits().await);
+        Ok(())
+    }
+
+    /// The parked-ledger cache's listener must hold the sessions cache weakly: live slots own the ledger cache,
+    /// so a strong handle would be a cycle that outlives the manager.
+    #[test_log::test(tokio::test)]
+    async fn the_ledger_cache_holds_the_sessions_cache_weakly() -> anyhow::Result<()> {
+        let mgr = RecordingManager::new(Default::default());
+        assert_eq!(1, Arc::strong_count(&mgr.sessions_anchor));
+        assert_eq!(
+            1,
+            Arc::weak_count(&mgr.sessions_anchor),
+            "only the ledger cache's listener"
+        );
+        let anchor = Arc::downgrade(&mgr.sessions_anchor);
+        let pseudonym = HoprPseudonym::random();
+        mgr.pix_ledgers
+            .insert(pseudonym, EntryPixLedger::new(small_pix_params()));
+        drop(mgr);
+        assert!(
+            anchor.upgrade().is_none(),
+            "nothing else keeps the sessions cache alive"
+        );
         Ok(())
     }
 
