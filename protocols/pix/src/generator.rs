@@ -379,7 +379,8 @@ pub struct SsaGeneratorConfig {
 /// Generator for Session Stealth Address (SSA) shares distributed over Single Use Reply Blocks (SURBs).
 ///
 /// # Memory
-/// State is kept per pseudonym until [`forget`](Self::forget). Live state is bounded by the caller's
+/// State is kept per pseudonym until [`forget`](Self::forget). Per cycle, the queued polynomials are the dominant
+/// term; commitments retained for retransmission add a smaller one. Live state is bounded by the caller's
 /// maximum number of Sessions times its per-request batch cap, plus the successor gate; state of
 /// closed Sessions by the caller's cap on parked pseudonyms (`MAX_PARKED_PIX_LEDGERS` in
 /// `hopr-transport-session`). A request still generating when its Session closes can re-create an entry after
