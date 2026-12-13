@@ -11742,8 +11742,8 @@ where
             })?;
         let ssa_client_commitment_state = match ingested {
             Ok(state) => state,
-            // Only the Entry can send an unproven commitment, and the builder stays in place, so
-            // every later message would fail again: close the Session instead of leaving it lingering.
+            // Only the Entry can send an unproven commitment, and nothing it sends later revives the SSA:
+            // constant-term messages keep failing and the rest are ignored. Close the Session instead.
             Err(SessionManagerError::PixError(hopr_protocol_pix::errors::PixError::UnprovenSsaCommitment)) => {
                 error!(%session_id, %ssa_id, "closing the session: its SSA commitment carries no valid proof");
                 let (control_plane, routing) = (session_slot.pix_supervisor.clone(), session_slot.routing_opts.clone());
@@ -30863,8 +30863,8 @@ mod tests {
 
     /// An SSA commitment without a valid proof closes the Exit's Session and tells the Entry (hoprnet#8513).
     ///
-    /// The builder stays in place after the refusal, so a Session left open would fail on every later
-    /// message; a message arriving after the close must not bring it back.
+    /// Nothing the Entry sends later can revive the SSA, so a Session left open would only linger; a message
+    /// arriving after the close must not bring it back.
     #[test_log::test(tokio::test)]
     async fn an_unproven_ssa_commitment_closes_the_session() -> anyhow::Result<()> {
         use std::collections::HashMap;
