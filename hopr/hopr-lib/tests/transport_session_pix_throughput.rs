@@ -109,6 +109,13 @@ fn sample(text: &str, before: &str) -> Sample {
 
 type Milestones = Vec<(PixMilestone, Instant)>;
 
+/// Useful shares counted at the moment each milestone was observed.
+type Baselines = Vec<(PixMilestone, f64)>;
+
+fn useful_at(baselines: &Baselines, wanted: impl Fn(&PixMilestone) -> bool) -> Option<f64> {
+    baselines.iter().find(|(m, _)| wanted(m)).map(|(_, useful)| *useful)
+}
+
 fn first_at(seen: &Milestones, wanted: impl Fn(&PixMilestone) -> bool) -> Option<Instant> {
     seen.iter().find(|(m, _)| wanted(m)).map(|(_, at)| *at)
 }
@@ -142,29 +149,33 @@ fn front_cycle(seen: &Milestones, t: Instant) -> u32 {
 }
 
 /// The `share_lag` blocks seen between samples, as (time of the previous sample, count, front cycle, false stall).
-/// A block is a false stall only when the same front cycle was funded, unrecovered and had gained useful shares since
-/// its funding and its predecessor's recovery, at both ends of the sample interval. Under load the first share round
-/// trip after funding can outlast the 2048-packet window, so a block before that progress is legitimate gating.
-fn share_lag_blocks(samples: &[Sample], seen: &Milestones) -> Vec<(Instant, f64, u32, bool)> {
-    // Whether the useful-share counter advanced between `since` and `t`.
-    let progressed = |t: Instant, since: Option<Instant>| {
-        since.is_some_and(|since| {
-            let mut span = samples.iter().filter(|s| s.at >= since && s.at <= t);
-            span.next().is_some_and(|first| span.any(|s| s.useful > first.useful))
-        })
+/// A block is a false stall only when the same front cycle's useful shares had grown past their count at its funding
+/// and its predecessor's recovery, at both ends of the sample interval and without spanning a recovery: under load
+/// the first share round trip after funding can outlast the 2048-packet window, so a block before it is legitimate.
+fn share_lag_blocks(samples: &[Sample], seen: &Milestones, baselines: &Baselines) -> Vec<(Instant, f64, u32, bool)> {
+    let boundary = |front: u32| {
+        let funded = useful_at(
+            baselines,
+            |m| matches!(m, PixMilestone::Funded(id) if id.ssa_index().get() == front),
+        );
+        match front {
+            1 => funded,
+            _ => funded
+                .zip(useful_at(
+                    baselines,
+                    |m| matches!(m, PixMilestone::Recovered(id) if id.ssa_index().get() == front - 1),
+                ))
+                .map(|(funded, recovered)| funded.max(recovered)),
+        }
     };
     samples
         .windows(2)
         .filter(|w| w[1].share_lag > w[0].share_lag)
         .map(|w| {
             let front = front_cycle(seen, w[0].at);
-            let since = match front {
-                1 => funded_at(seen, front),
-                _ => funded_at(seen, front)
-                    .zip(recovered_at(seen, front - 1))
-                    .map(|(funded, recovered)| funded.max(recovered)),
-            };
-            let in_cycle = front_cycle(seen, w[1].at) == front && w.iter().all(|s| progressed(s.at, since));
+            let baseline = boundary(front);
+            let in_cycle = front_cycle(seen, w[1].at) == front
+                && w.iter().all(|s| baseline.is_some_and(|baseline| s.useful > baseline));
             (w[0].at, w[1].share_lag - w[0].share_lag, front, in_cycle)
         })
         .collect()
@@ -258,10 +269,15 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     // ── Observers: milestones (stopping the transfer once the successor batch is funded) and counters ──
     let (stop_tx, stop_rx) = watch::channel(false);
     let seen: Arc<Mutex<Milestones>> = Arc::default();
+    let baselines: Arc<Mutex<Baselines>> = Arc::default();
     let observer = {
-        let seen = seen.clone();
+        let (seen, baselines, before) = (seen.clone(), baselines.clone(), before.clone());
         tokio::spawn(async move {
             while let Some((m, at)) = milestone_rx.next().await {
+                // Read at the boundary itself: a sampler tick after it may already include the cycle's first progress.
+                if let Ok(now) = metrics_text() {
+                    baselines.lock().unwrap().push((m, sample(&now, &before).useful));
+                }
                 let mut seen = seen.lock().unwrap();
                 seen.push((m, at));
                 if funded_at(&seen, SSA_BATCH as u32 + 1).is_some() && recovered_at(&seen, SSA_BATCH as u32).is_some() {
@@ -378,8 +394,9 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     }
     let samples: Vec<Sample> = samples.lock().unwrap().clone();
     let seen: Milestones = seen.lock().unwrap().clone();
+    let baselines: Baselines = baselines.lock().unwrap().clone();
     let at = |i: Option<Instant>| i.map(|i| format!("{:.1}s", i.saturating_duration_since(run_start).as_secs_f64()));
-    let blocks = share_lag_blocks(&samples, &seen);
+    let blocks = share_lag_blocks(&samples, &seen, &baselines);
     let runs = surplus_runs(&samples, &seen, SSA_BATCH as u32);
     let last = samples.last().copied();
     let diagnostics = format!(
