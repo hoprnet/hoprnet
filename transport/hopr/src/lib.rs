@@ -678,6 +678,7 @@ where
             surb_target_notify: cfg.session.surb_target_notify,
             refusal_reply_budget: cfg.session.refusal_reply_budget,
             maximum_sessions: cfg.session.maximum_managed_sessions,
+            reserved_outgoing_sessions: cfg.session.reserved_outgoing_sessions,
             pix_config: cfg.incoming_session_pix_config.clone(),
             max_ssas_per_ssa_request: cfg.pix.max_ssas_per_request,
             // Threaded rather than re-derived in the session crate: the deferred retire of a closing

@@ -119,7 +119,7 @@ flagset::flags! {
         ///
         /// This applies only to the recipient of the Session (Exit).
         ///
-        /// If not set, the lower half of additional data may contain information about the desired SURB buffer size.
+        /// If not set, the lower 32 bits of the upper half of `additional_data` can carry the desired SURB buffer size.
         NoRateControl = 0b0001_0000,
         /// Indicates to the Session recipient (Exit) that this Session should use the PIX protocol.
         ///
