@@ -32,7 +32,7 @@ use hopr_lib::{
         dummies::EchoServer,
         fixtures::{
             PixClusterChain, PixMilestone, TEST_GLOBAL_TIMEOUT, build_pix_cluster_with_global_config,
-            establish_pix_session_with_capabilities, spawn_exit_pix_driver,
+            establish_pix_session_with_capabilities, spawn_exit_pix_driver_with_probe,
         },
     },
 };
@@ -109,11 +109,20 @@ fn sample(text: &str, before: &str) -> Sample {
 
 type Milestones = Vec<(PixMilestone, Instant)>;
 
-/// Useful shares counted at the moment each milestone was observed.
-type Baselines = Vec<(PixMilestone, f64)>;
+/// Useful shares counted by the driver as it emitted each milestone, or why it could not count them.
+type Baselines = Vec<(PixMilestone, Result<f64, String>)>;
 
-fn useful_at(baselines: &Baselines, wanted: impl Fn(&PixMilestone) -> bool) -> Option<f64> {
-    baselines.iter().find(|(m, _)| wanted(m)).map(|(_, useful)| *useful)
+/// The baseline taken at the milestone `wanted`, `None` if it never happened, and an error if it could not be read.
+fn useful_at(baselines: &Baselines, wanted: impl Fn(&PixMilestone) -> bool) -> anyhow::Result<Option<f64>> {
+    baselines
+        .iter()
+        .find(|(m, _)| wanted(m))
+        .map(|(m, useful)| {
+            useful
+                .clone()
+                .map_err(|error| anyhow::anyhow!("no useful-share baseline at {m:?}: {error}"))
+        })
+        .transpose()
 }
 
 fn first_at(seen: &Milestones, wanted: impl Fn(&PixMilestone) -> bool) -> Option<Instant> {
@@ -152,31 +161,39 @@ fn front_cycle(seen: &Milestones, t: Instant) -> u32 {
 /// A block is a false stall only when the same front cycle's useful shares had grown past their count at its funding
 /// and its predecessor's recovery, at both ends of the sample interval and without spanning a recovery: under load
 /// the first share round trip after funding can outlast the 2048-packet window, so a block before it is legitimate.
-fn share_lag_blocks(samples: &[Sample], seen: &Milestones, baselines: &Baselines) -> Vec<(Instant, f64, u32, bool)> {
-    let boundary = |front: u32| {
-        let funded = useful_at(
+/// Fails when a boundary the classification needs has no baseline.
+fn share_lag_blocks(
+    samples: &[Sample],
+    seen: &Milestones,
+    baselines: &Baselines,
+) -> anyhow::Result<Vec<(Instant, f64, u32, bool)>> {
+    let boundary = |front: u32| -> anyhow::Result<Option<f64>> {
+        let Some(funded) = useful_at(
             baselines,
             |m| matches!(m, PixMilestone::Funded(id) if id.ssa_index().get() == front),
-        );
-        match front {
-            1 => funded,
-            _ => funded
-                .zip(useful_at(
-                    baselines,
-                    |m| matches!(m, PixMilestone::Recovered(id) if id.ssa_index().get() == front - 1),
-                ))
-                .map(|(funded, recovered)| funded.max(recovered)),
+        )?
+        else {
+            return Ok(None);
+        };
+        if front == 1 {
+            return Ok(Some(funded));
         }
+        let recovered = useful_at(
+            baselines,
+            |m| matches!(m, PixMilestone::Recovered(id) if id.ssa_index().get() == front - 1),
+        )?
+        .with_context(|| format!("cycle {} recovered without a recorded milestone", front - 1))?;
+        Ok(Some(funded.max(recovered)))
     };
     samples
         .windows(2)
         .filter(|w| w[1].share_lag > w[0].share_lag)
         .map(|w| {
             let front = front_cycle(seen, w[0].at);
-            let baseline = boundary(front);
+            let baseline = boundary(front)?;
             let in_cycle = front_cycle(seen, w[1].at) == front
                 && w.iter().all(|s| baseline.is_some_and(|baseline| s.useful > baseline));
-            (w[0].at, w[1].share_lag - w[0].share_lag, front, in_cycle)
+            Ok((w[0].at, w[1].share_lag - w[0].share_lag, front, in_cycle))
         })
         .collect()
 }
@@ -249,10 +266,18 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     )
     .await?;
 
-    // Before the Session exists: the first SsaRequest waits on the deposit pool for only seconds.
-    let (driver, mut milestone_rx) = spawn_exit_pix_driver(&cluster);
-
     let before = metrics_text()?;
+    // Before the Session exists: the first SsaRequest waits on the deposit pool for only seconds. Each milestone
+    // carries the useful-share count read as it is emitted, before it waits in the channel.
+    let (driver, mut milestone_rx) = {
+        let before = before.clone();
+        spawn_exit_pix_driver_with_probe(&cluster, move |_| {
+            metrics_text()
+                .map(|now| sample(&now, &before).useful)
+                .map_err(|error| format!("{error:#}"))
+        })
+    };
+
     let run_start = Instant::now();
     // Production shape (#8849): a SURB balancer and rate control stay on, or the Exit's return path starves of
     // SURBs and the Session loses frames.
@@ -271,13 +296,10 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     let seen: Arc<Mutex<Milestones>> = Arc::default();
     let baselines: Arc<Mutex<Baselines>> = Arc::default();
     let observer = {
-        let (seen, baselines, before) = (seen.clone(), baselines.clone(), before.clone());
+        let (seen, baselines) = (seen.clone(), baselines.clone());
         tokio::spawn(async move {
-            while let Some((m, at)) = milestone_rx.next().await {
-                // Read at the boundary itself: a sampler tick after it may already include the cycle's first progress.
-                if let Ok(now) = metrics_text() {
-                    baselines.lock().unwrap().push((m, sample(&now, &before).useful));
-                }
+            while let Some((m, at, useful)) = milestone_rx.next().await {
+                baselines.lock().unwrap().push((m, useful));
                 let mut seen = seen.lock().unwrap();
                 seen.push((m, at));
                 if funded_at(&seen, SSA_BATCH as u32 + 1).is_some() && recovered_at(&seen, SSA_BATCH as u32).is_some() {
@@ -396,7 +418,7 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     let seen: Milestones = seen.lock().unwrap().clone();
     let baselines: Baselines = baselines.lock().unwrap().clone();
     let at = |i: Option<Instant>| i.map(|i| format!("{:.1}s", i.saturating_duration_since(run_start).as_secs_f64()));
-    let blocks = share_lag_blocks(&samples, &seen, &baselines);
+    let blocks = share_lag_blocks(&samples, &seen, &baselines)?;
     let runs = surplus_runs(&samples, &seen, SSA_BATCH as u32);
     let last = samples.last().copied();
     let diagnostics = format!(

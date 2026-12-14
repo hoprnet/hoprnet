@@ -1513,9 +1513,39 @@ pub fn spawn_exit_pix_driver(
     tokio::task::JoinHandle<()>,
     futures::channel::mpsc::UnboundedReceiver<(PixMilestone, std::time::Instant)>,
 ) {
-    let mut events = Box::pin(cluster.exit.inner().subscribe_pix_events());
     let (tx, rx) = futures::channel::mpsc::unbounded();
-    let handle = tokio::spawn(async move {
+    (
+        drive_exit_pix(cluster, move |m, at| tx.unbounded_send((m, at)).is_ok()),
+        rx,
+    )
+}
+
+/// As [`spawn_exit_pix_driver`], carrying `probe`'s reading with each milestone.
+///
+/// `probe` runs as the milestone is emitted, before it waits in the channel, so the reading is taken at the event
+/// itself.
+pub fn spawn_exit_pix_driver_with_probe<T: Send + 'static>(
+    cluster: &RoleClusterGuard,
+    mut probe: impl FnMut(&PixMilestone) -> T + Send + 'static,
+) -> (
+    tokio::task::JoinHandle<()>,
+    futures::channel::mpsc::UnboundedReceiver<(PixMilestone, std::time::Instant, T)>,
+) {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let emit = move |m, at| {
+        let reading = probe(&m);
+        tx.unbounded_send((m, at, reading)).is_ok()
+    };
+    (drive_exit_pix(cluster, emit), rx)
+}
+
+/// The driver loop shared by both spawners; `emit` reports a milestone and returns whether anyone still listens.
+fn drive_exit_pix(
+    cluster: &RoleClusterGuard,
+    mut emit: impl FnMut(PixMilestone, std::time::Instant) -> bool + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let mut events = Box::pin(cluster.exit.inner().subscribe_pix_events());
+    tokio::spawn(async move {
         while let Some(event) = events.next().await {
             match event {
                 PixEvent::DepositAddressReceived(data) => {
@@ -1525,26 +1555,20 @@ pub fn spawn_exit_pix_driver(
                         tracing::warn!(id = ?data.id, "the deposit notifier is gone");
                         break;
                     }
-                    if tx
-                        .unbounded_send((PixMilestone::Funded(data.id), std::time::Instant::now()))
-                        .is_err()
-                    {
+                    if !emit(PixMilestone::Funded(data.id), std::time::Instant::now()) {
                         break;
                     }
                 }
                 PixEvent::PrivateKeyRecovered(data) => {
                     tracing::info!(id = ?data.id, "Exit: PrivateKeyRecovered");
-                    if tx
-                        .unbounded_send((PixMilestone::Recovered(data.id), std::time::Instant::now()))
-                        .is_err()
-                    {
+                    if !emit(PixMilestone::Recovered(data.id), std::time::Instant::now()) {
                         break;
                     }
                 }
                 PixEvent::DepositDataRequest(request) => {
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
-                        let _ = tx.unbounded_send((PixMilestone::Requested(id), std::time::Instant::now()));
+                        let _ = emit(PixMilestone::Requested(id), std::time::Instant::now());
                         if created
                             .send(PixDepositData {
                                 id,
@@ -1562,6 +1586,5 @@ pub fn spawn_exit_pix_driver(
             }
         }
         tracing::info!("exit PIX driver exited");
-    });
-    (handle, rx)
+    })
 }
