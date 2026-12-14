@@ -214,7 +214,7 @@ impl PartialHoprPacket {
                 let partial_share = if surb_por_values.chain_length() > 1 {
                     surb.additional_data_receiver.encrypted_partial_ssa_share()
                 } else {
-                    tracing::debug!("ignoring the PIX share of a direct SURB");
+                    tracing::trace!("ignoring the PIX share of a direct SURB");
                     Default::default()
                 };
 
