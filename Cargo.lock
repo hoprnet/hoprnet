@@ -4440,7 +4440,6 @@ dependencies = [
  "criterion",
  "dashmap",
  "futures",
- "futures-concurrency",
  "futures-time",
  "hashbrown 0.17.2",
  "hex-literal",
