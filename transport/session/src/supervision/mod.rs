@@ -630,13 +630,14 @@
 //! max_ssa_delivery_time` and `< incomplete_commitment_lifetime / 2`; `max_opening_ssa_request_resends <=
 //! MAX_COMMITMENT_RETRANSMISSIONS`; the scaled delivery window (`max_ssa_delivery_time * ssas_per_request`) `<
 //! incomplete_commitment_lifetime`, so that a request answered late in its window still finds its registration — at the
-//! defaults (20 s, 120 s) a `ssas_per_request` of 6 or more is rejected unless the deadline is lowered or the lifetime
-//! raised; `ssas_per_request` in `1..=MAX_SSA_BATCH_SIZE`; both scaled deadlines under 24
-//! h; non-zero durations; a share fraction in `0.0..=1.0`; and non-zero `max_served_without_progress`,
-//! `min_share_order_sample` and `max_failed_cycles`. The 3 s default of `ssa_request_resend_interval` fails its two
-//! upper bounds for a configuration whose `max_ssa_delivery_time` is 3 s or less, or whose
-//! `incomplete_commitment_lifetime` is 6 s or less, which was valid before the interval existed: such a configuration
-//! must also set the interval below the one and below half of the other, and is rejected otherwise rather than clamped.
+//! defaults (20 s, 150 s) a `ssas_per_request` of 8 or more is rejected unless the deadline is lowered or the lifetime
+//! raised, which is why the Entry's default cap of 7 fits; `ssas_per_request` in `1..=MAX_SSA_BATCH_SIZE`; both scaled
+//! deadlines under 24 h; non-zero durations; a share fraction in `0.0..=1.0`; and non-zero
+//! `max_served_without_progress`, `min_share_order_sample` and `max_failed_cycles`. The 3 s default of
+//! `ssa_request_resend_interval` fails its two upper bounds for a configuration whose `max_ssa_delivery_time` is 3 s or
+//! less, or whose `incomplete_commitment_lifetime` is 6 s or less, which was valid before the interval existed: such a
+//! configuration must also set the interval below the one and below half of the other, and is rejected otherwise rather
+//! than clamped.
 //!
 //! For [`fill`](SupervisorConfig::fill) it enforces a non-zero `heartbeat` under the same 24 h cap, a
 //! finite `finish_fraction` in `(0, 1]`, a finite `loss_margin` in `[0, 1)`, a `max_rate` inside
@@ -732,7 +733,7 @@
 //! | `SsaReconstructorConfig::max_ack_await_time` | 30 s | Bounds how long an unacknowledged share is held; both `max_recovery_idle` and `tombstone_retention_window` must clear it |
 //! | `SsaReconstructorConfig::unused_verifier_lifetime` | 1800 s | Must exceed `max_recovery_idle`, so the supervisor gives up on a stalled cycle before the reconstructor reclaims what it would need to finish |
 //! | `SsaReconstructorConfig::early_recovery_threshold` | 0.85 | Sets the pipelining runway derived for `ssas_per_request` above — 8 499 packets, 14 s. Bounded below by `MIN_EARLY_RECOVERY_THRESHOLD` and equal to it today: the Entry's successor gate is computed at that floor, so a lower value asks for the next batch before any conforming Entry admits the request. Raising it shortens the runway |
-//! | `PixGlobalConfig::max_ssas_per_request` (Entry) | 2 | Must be ≥ every peer Exit's `ssas_per_request`; not negotiated, and an over-cap batch is refused in full |
+//! | `PixGlobalConfig::max_ssas_per_request` (Entry) | 7 | One Curvy aggregation proof, and the cap an Entry announces with `Capability::LargeSsaBatches`. An Exit raises its batch only for an Entry that announced the bit, so a batch above the Entry's cap is still refused in full — the bit says "7 or more", not how much more |
 //! | `IncomingSessionPixConfig::max_live_cycle_bytes` | 3 GiB | Shipped value. At `2048 × 64 + 16` a Session reserves ≈23.4 MiB, so this profile admits ≈131 concurrent PIX Sessions, where the default dimensions admit exactly 100. It is the ceiling on live reconstructor state; this profile's ≈131 sits above the default incoming Session limit (90 of `maximum_managed_sessions` 100, after the outgoing reserve), which is reached first unless raised, and past that it — not `maximum_managed_sessions` — is what decides how many PIX Sessions this Exit accepts |
 
 use std::time::Duration;
@@ -789,13 +790,16 @@ pub struct SupervisorConfig {
     ///   deposit deadlines cover this many SSA quotas rather than one. The front-aware service gate still grants only
     ///   the current cycle's bounded predeposit allowance.
     ///
-    /// **Must not exceed the peer Entry's `max_ssas_per_request`.** The batch size is not negotiated
-    /// — the options word in the most significant 64 bits of `StartSession.additional_data` is fully
-    /// allocated (PIX dimensions and SURB balancer target), and its least significant 64 bits are not
-    /// yet used for this, so the Entry does not advertise its cap and the Exit cannot learn it. An Entry that finds a
-    /// batch too large refuses it in full and replies with an `UnacceptablePixParams` `SessionError`, which closes
-    /// the Session on both sides in about a round trip. Every such Session is still lost; the reply only makes the
-    /// failure immediate and attributable instead of surfacing as a commitment timeout.
+    /// **Must not exceed the peer Entry's `max_ssas_per_request`.** The Entry does not advertise the
+    /// value itself — the options word in the most significant 64 bits of
+    /// `StartSession.additional_data` is fully allocated (PIX dimensions and SURB balancer target) —
+    /// but an Entry whose cap is at least `LARGE_SSA_BATCH_SIZE` announces
+    /// `Capability::LargeSsaBatches`, and the runtime batch floor only raises a Session above the
+    /// batch its offer needs for an Entry that announced it. An Exit configured above the Entry's cap
+    /// still has every request refused in full, answered with an `UnacceptablePixParams`
+    /// `SessionError` that closes the Session on both sides in about a round trip. Every such Session
+    /// is still lost; the reply only makes the failure immediate and attributable instead of
+    /// surfacing as a commitment timeout.
     ///
     /// Range-checked by [`validate_pix_supervision`] and clamped where it is read, so it can never
     /// exceed `MAX_SSA_BATCH_SIZE`.
@@ -810,7 +814,8 @@ pub struct SupervisorConfig {
     /// [`ssas_per_request`](Self::ssas_per_request) and selects the first whose total quota is inside
     /// `IncomingSessionPixConfig::quota_range`. If none fits, the Session is refused with
     /// `UnacceptablePixParams`. Choosing the smallest fit limits Entry work, deposits, Exit memory,
-    /// and the chance of exceeding the Entry's unadvertised `max_ssas_per_request` cap.
+    /// and the chance of exceeding the Entry's `max_ssas_per_request` cap, which the Entry announces
+    /// only as a lower bound (`Capability::LargeSsaBatches`).
     ///
     /// When disabled, the offered per-SSA quota itself must be inside `quota_range`, and the Exit
     /// requests exactly `ssas_per_request` SSAs, matching the behavior before dynamic batching.
@@ -861,7 +866,7 @@ pub struct SupervisorConfig {
     /// ([`validate_pix_supervision`] rejects it otherwise): a silent batch's pending registration is last
     /// refreshed by its last (re-)send, so a longer window lets the Entry answer in time but after the
     /// registration is gone. This holds for the initial request too: it refreshes the registration around its
-    /// send, so a slow deposit pool does not shorten it. At the defaults that rejects an `ssas_per_request` of 6 or
+    /// send, so a slow deposit pool does not shorten it. At the defaults that rejects an `ssas_per_request` of 8 or
     /// more.
     ///
     /// Default: 20 s.
@@ -2394,6 +2399,28 @@ mod tests {
         }
         batched.ssas_per_request = 5;
         validate_pix_supervision(&batched, &long_lived).context("5 x 20 s = 100 s fits inside 120 s")?;
+
+        // The shipped default lifetime is what lets the Entry's default batch of seven through: a
+        // batch of seven at the default 20 s delivery window is 140 s, and eight is 160 s. The
+        // Entry's default cap is meaningless if the Exit refuses every Session that uses it.
+        let defaults = SsaReconstructorConfig::default();
+        assert_eq!(
+            Duration::from_secs(150),
+            defaults.incomplete_commitment_lifetime,
+            "the default lifetime is sized against the default Entry cap"
+        );
+        let mut at_entry_default = valid_cfg();
+        at_entry_default.ssas_per_request = 7;
+        validate_pix_supervision(&at_entry_default, &defaults)
+            .context("7 x 20 s = 140 s fits inside the default 150 s lifetime")?;
+        at_entry_default.ssas_per_request = 8;
+        match validate_pix_supervision(&at_entry_default, &defaults) {
+            Err(TransportSessionError::InvalidConfig(message)) => assert!(
+                message.contains("delivery window of"),
+                "8 x 20 s = 160 s is not shorter than 150 s, got {message}"
+            ),
+            other => anyhow::bail!("expected an invalid-config error, got {other:?}"),
+        }
         Ok(())
     }
 

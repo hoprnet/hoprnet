@@ -648,13 +648,21 @@ pub struct PixGlobalConfig {
     /// as many simultaneous deposits as the wire format admits (27). An over-cap request is rejected
     /// in full before any of that work starts.
     ///
-    /// **Must be at least the `ssas_per_request` of every Exit this node uses.** The batch size is not
-    /// negotiated — the Exit cannot learn this value — so an Exit batching above it has every request
-    /// rejected, and every such Session is lost. The refusal is reported to the Exit as an
-    /// `UnacceptablePixParams` `SessionError` so it fails in about a round trip rather than as a
-    /// deposit timeout minutes later, but raising the Exit side still requires raising this in step.
+    /// **Announced, not inferred.** At or above
+    /// [`LARGE_SSA_BATCH_SIZE`](hopr_transport_session::LARGE_SSA_BATCH_SIZE) — 7, one Curvy
+    /// aggregation proof — every PIX Session this node opens carries
+    /// `Capability::LargeSsaBatches`, and an Exit may then raise the batch above what the offer
+    /// alone needs, up to this cap. An Exit that predates the bit ignores it; one that honours it
+    /// still never asks for more than this, and only from an Entry that announced the bit. Below 7
+    /// the bit stays clear and every Exit keeps the batch it derives from the offer.
     ///
-    /// Defaults to 2, minimum 1, maximum 9 (`MAX_SSA_BATCH_SIZE`).
+    /// **An Exit configured above this loses every Session it batches with.** The cap is still not
+    /// something the Exit can learn — the bit says "7 or more", not how much more — so an Exit
+    /// asking for more than this has every request rejected, and every such Session is lost. The
+    /// refusal is reported to the Exit as an `UnacceptablePixParams` `SessionError` so it fails in
+    /// about a round trip rather than as a deposit timeout minutes later.
+    ///
+    /// Defaults to 7, minimum 1, maximum 9 (`MAX_SSA_BATCH_SIZE`).
     #[validate(range(min = 1, max = 9))]
     #[default(DEFAULT_MAX_SSAS_PER_SSA_REQUEST)]
     pub max_ssas_per_request: usize,
@@ -734,7 +742,7 @@ fn validate_pix_reconstructor_config(cfg: &PixReconstructorConfig) -> Result<(),
 pub struct PixReconstructorConfig {
     /// Time until the complete commitment to an SSA must be received.
     ///
-    /// Defaults to 2 minutes. See
+    /// Defaults to 150 seconds. See
     /// [`SsaReconstructorConfig::incomplete_commitment_lifetime`].
     #[default(SsaReconstructorConfig::DEFAULT_INCOMPLETE_COMMITMENT_LIFETIME)]
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
@@ -1709,6 +1717,36 @@ mod tests {
         HoprProtocolConfig::default()
             .validate()
             .expect("default HoprProtocolConfig must be valid");
+    }
+
+    /// An Exit that batches at the Entry's default cap must validate against the shipped
+    /// reconstructor, or the default cap would be unusable by the Exit that honours it.
+    ///
+    /// `DEFAULT_MAX_SSAS_PER_SSA_REQUEST` is what an Entry announces with
+    /// `Capability::LargeSsaBatches`, and an Exit that raises its batch to that size has its delivery
+    /// window scaled by it: 7 × 20 s must fit the default `incomplete_commitment_lifetime`. One more
+    /// must not, or the lifetime is longer than the rule needs.
+    #[test]
+    fn the_entry_default_cap_is_valid_on_the_exit_side_too() {
+        let with_batch = |ssas_per_request| HoprProtocolConfig {
+            incoming_session_pix_config: IncomingSessionPixConfig {
+                supervision: SupervisorConfig {
+                    ssas_per_request,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        with_batch(DEFAULT_MAX_SSAS_PER_SSA_REQUEST)
+            .validate()
+            .expect("an Exit batching at the Entry's default cap must be a valid configuration");
+
+        assert!(
+            with_batch(DEFAULT_MAX_SSAS_PER_SSA_REQUEST + 1).validate().is_err(),
+            "one SSA above the default cap exceeds the default commitment lifetime and must be rejected"
+        );
     }
 
     /// At the end of each emission-window block, every polynomial emits all of its surplus shares

@@ -1650,6 +1650,20 @@ where
         self.probe_control.clone()
     }
 
+    /// Sets the SSA batch floor this Exit prefers for incoming PIX Sessions.
+    ///
+    /// While chain gas is high an operator can ask for larger batches: a Session admitted while the
+    /// floor is `n` asks an Entry that announced `Capability::LargeSsaBatches` for
+    /// `min(n, ssas_per_request)` SSAs per request, so the deposit cost per SSA drops. Entries that
+    /// did not announce it keep the batch their own offer needs, and so does a Session whose larger
+    /// reservation the live-cycle budget cannot hold.
+    ///
+    /// Admission-time only: a Session already running keeps the batch it was admitted with. Clamped
+    /// to `1..=MAX_SSA_BATCH_SIZE`; `1` (the default) disables the floor.
+    pub fn set_ssa_batch_floor(&self, floor: usize) {
+        self.smgr.set_ssa_batch_floor(floor);
+    }
+
     /// Returns the per-relayer health, so connectivity events can report neighbours we lost or regained.
     pub fn relayer_health(&self) -> std::sync::Arc<protocol::surb_telemetry::RelayerHealth> {
         self.surb_round_trips.relayer_health()

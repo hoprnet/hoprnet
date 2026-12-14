@@ -76,15 +76,16 @@ const PIX_QUOTA_PER_SSA: u64 = PIX_POLYS as u64
 
 /// Number of SSAs the Exit packs into one `SsaRequest` in [`batched_ssa_request_drives_pix_cycles`].
 ///
-/// Deliberately above the Entry's default cap of 2, so the test also proves that
+/// Deliberately above the Entry's default cap of 7, so the test also proves that
 /// `pix.max_ssas_per_request` is really plumbed from node configuration through to the
-/// `SessionManager`: a batch of 2 would be accepted even by an Entry that ignored the knob entirely,
-/// whereas a batch of 3 is refused outright unless the raised cap takes effect.
-const SSA_BATCH: usize = 3;
+/// `SessionManager`: a batch of 7 or less would be accepted even by an Entry that ignored the knob
+/// entirely, whereas a batch of 8 is refused outright unless the raised cap takes effect. It stays
+/// under `MAX_SSA_BATCH_SIZE` (9), which is the hard ceiling on both sides.
+const SSA_BATCH: usize = 8;
 
 /// Budget for observing two full SSA batches, measured from a live session.
 ///
-/// Generous next to the ~3 cycles of traffic it actually takes — the 1-hop
+/// Generous next to the handful of cycles of traffic it actually takes — the 1-hop
 /// [`capture_n_hop_pix_session`] case completes 3 cycles well inside a minute — because the point of
 /// the bound is not to be tight. It is to turn "the Exit stopped requesting SSAs" into a named
 /// failure instead of a bare `rstest` timeout that says only that the test did not finish.
@@ -1944,7 +1945,7 @@ async fn enforce_pix_rejects_non_pix_session(#[case] hops: usize) -> anyhow::Res
 ///
 ///  1. **The batch is allocated up front** — at least `SSA_BATCH` deposit addresses reach the Exit before it recovers
 ///     its first private key. Unbatched, the Exit learns of the next address only once the current cycle is nearly
-///     recovered, so this count would be one or two, never three.
+///     recovered, so this count would be one or two.
 ///  2. **Batch N+1 follows batch N** — enforced by [`BATCH_OBSERVATION_BUDGET`] rather than an `assert!`, since the
 ///     failure mode is a stall, not a wrong value. A batch is requested once per recovered cycle at most, so an
 ///     off-by-one in the supervisor's index bookkeeping leaves the Session with no further SSAs and it quietly stops

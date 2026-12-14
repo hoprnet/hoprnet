@@ -33,9 +33,10 @@ pub use hopr_protocol_session::{AcknowledgementMode, flow_control::FlowControlCo
 pub use hopr_utils::network_types::types::*;
 pub use manager::{
     DEFAULT_MAX_SSAS_PER_SSA_REQUEST, DEFAULT_SSAS_PER_SSA_REQUEST, DEPOSIT_DATA_REQUEST_TIMEOUT, DispatchResult,
-    DropReason, IncomingSessionPixConfig, MAX_ASSUMED_SESSION_PACKET_RATE, MAX_OVERLAPPING_BATCHES, MAX_SSA_BATCH_SIZE,
-    MIN_SURB_BUFFER_DURATION, PixToolbox, START_SESSION_ADMISSION_CONCURRENCY, SessionManager, SessionManagerConfig,
-    cycle_budget_for, max_cycle_budget_for_quota, validate_incoming_session_pix_config,
+    DropReason, IncomingSessionPixConfig, LARGE_SSA_BATCH_SIZE, MAX_ASSUMED_SESSION_PACKET_RATE,
+    MAX_OVERLAPPING_BATCHES, MAX_SSA_BATCH_SIZE, MIN_SURB_BUFFER_DURATION, PixToolbox,
+    START_SESSION_ADMISSION_CONCURRENCY, SessionManager, SessionManagerConfig, cycle_budget_for,
+    max_cycle_budget_for_quota, validate_incoming_session_pix_config,
 };
 pub use supervision::{FillRate, PixFillConfig, SupervisorConfig, validate_pix_supervision};
 /// The supervisor state machine and its event/action vocabulary, for `benches/supervisor_bench.rs`,
@@ -133,6 +134,20 @@ flagset::flags! {
         /// The session manager sets it on every PIX Session. An Exit that predates it ignores it, because
         /// unknown capability bits are ignored since hoprnet#8736.
         Resumable = 0b0100_0000,
+        /// Announces that the Entry accepts a PIX SSA batch of at least
+        /// [`LARGE_SSA_BATCH_SIZE`] SSAs in one request.
+        ///
+        /// The session manager sets it on every PIX Session of an Entry whose
+        /// [`max_ssas_per_ssa_request`](SessionManagerConfig::max_ssas_per_ssa_request) is at least
+        /// [`LARGE_SSA_BATCH_SIZE`]. An Exit that predates it ignores it, because unknown capability bits
+        /// are ignored since hoprnet#8736; one that honours it may raise the batch it asks for above what
+        /// the Entry's offer alone needs, up to the smaller of its own runtime floor and its configured
+        /// `ssas_per_request`. It never raises the batch of an Entry that did not announce it, which is
+        /// what keeps a batch of seven away from an Entry that still caps at two.
+        ///
+        /// It says "at least seven", not how much more: the Entry's cap is not negotiated, and an Exit
+        /// configured above it still has every request rejected.
+        LargeSsaBatches = 0b1000_0000,
     }
 }
 
@@ -237,27 +252,47 @@ mod tests {
         assert_eq!(1452, SESSION_MTU); // Needs to be changed when the Session MTU cap changes
     }
 
+    /// `LargeSsaBatches` takes the last free bit of the capability byte, and it survives the wire.
+    ///
+    /// The byte is now fully allocated: there is no spare bit left for an older peer to ignore, so a
+    /// further capability needs a Start protocol version bump rather than another flag. What still
+    /// has to hold is that the bit this release adds reaches the Exit — an Exit that knows it sees it
+    /// in the `StartSession`, and one that predates it drops it (hoprnet#8736).
     #[test]
-    fn start_session_with_unknown_capability_bits_decodes_with_them_dropped() -> anyhow::Result<()> {
+    fn start_session_carries_the_large_ssa_batch_capability() -> anyhow::Result<()> {
+        assert_eq!(
+            u8::MAX,
+            Capabilities::full().bits(),
+            "every capability bit is allocated; a further capability needs a Start protocol version bump"
+        );
+
         let init = StartInitiation {
             challenge: 0x0102_0304_0506_0708,
             target: SessionTarget::TcpStream(SealedHost::Plain("example.com:80".parse()?)),
-            capabilities: HoprSessionCapabilities::from(Capability::Segmentation | Capability::UsePIX),
+            capabilities: HoprSessionCapabilities::from(
+                Capability::Segmentation | Capability::UsePIX | Capability::LargeSsaBatches,
+            ),
             additional_data: 0xdead_beef_u128,
         };
-        let known_byte = u8::from(init.capabilities);
+        let byte = u8::from(init.capabilities);
+        assert_eq!(0b1010_1000, byte, "the large-batch bit must be on the wire");
 
-        let (tag, mut bytes) = HoprStartProtocol::StartSession(init.clone()).encode()?;
+        let (tag, bytes) = HoprStartProtocol::StartSession(init.clone()).encode()?;
 
         // Header (version, discriminant, u16 length) is followed by the challenge, then the capability byte
         let offset = 4 + size_of::<StartChallenge>();
-        assert_eq!(bytes[offset], known_byte);
+        assert_eq!(bytes[offset], byte);
 
-        let unknown = !Capabilities::full().bits();
-        assert_ne!(unknown, 0, "all capability bits are now in use; revisit this test");
-        bytes[offset] |= unknown;
         let decoded = HoprStartProtocol::decode(tag, &bytes)?;
         assert_eq!(decoded, HoprStartProtocol::StartSession(init));
+        assert!(
+            matches!(
+                decoded,
+                HoprStartProtocol::StartSession(StartInitiation { capabilities, .. })
+                    if capabilities.0.contains(Capability::LargeSsaBatches)
+            ),
+            "the Exit must see the bit, not just the byte"
+        );
         Ok(())
     }
 

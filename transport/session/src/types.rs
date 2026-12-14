@@ -1399,40 +1399,24 @@ mod tests {
         Ok(())
     }
 
-    /// Bits of the capability byte that no known flag uses. Non-zero while the byte has spare bits.
-    fn unknown_capability_bits() -> u8 {
-        let unknown = !Capabilities::full().bits();
-        assert_ne!(
-            unknown, 0,
-            "all capability bits are now in use; revisit the unknown-bit tests"
+    /// The capability byte is fully allocated now that `LargeSsaBatches` has taken its last free bit.
+    ///
+    /// This is the constraint the next capability runs into: with no spare bit there is nothing for an
+    /// older peer to ignore (hoprnet#8736), so adding one needs a Start protocol version bump rather
+    /// than another flag. The decoder still masks off bits it does not know, which is what would keep
+    /// such an addition readable — it simply has no bit left to exercise here.
+    #[test]
+    fn byte_capabilities_are_fully_allocated() {
+        assert_eq!(
+            u8::MAX,
+            Capabilities::full().bits(),
+            "a further capability needs a Start protocol version bump, not another bit"
         );
-        unknown
-    }
-
-    #[test]
-    fn byte_capabilities_unknown_bits_alone_are_empty() -> anyhow::Result<()> {
-        let unknown = unknown_capability_bits();
-        let single_bits = (0..u8::BITS).map(|i| 1_u8 << i).filter(|b| b & unknown != 0);
-        for bits in single_bits.chain([unknown]) {
-            assert_eq!(HoprSessionCapabilities::try_from(bits)?.0, Capabilities::empty());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn byte_capabilities_unknown_bits_are_dropped_from_known_flags() -> anyhow::Result<()> {
-        let known: Capabilities = Capability::Segmentation | Capability::UsePIX;
-        let bits = u8::from(HoprSessionCapabilities::from(known)) | unknown_capability_bits();
-        assert_eq!(HoprSessionCapabilities::try_from(bits)?.0, known);
-        Ok(())
     }
 
     #[test]
     fn byte_capabilities_all_bits_set_is_full() -> anyhow::Result<()> {
-        assert_eq!(
-            HoprSessionCapabilities::try_from(Capabilities::full().bits() | unknown_capability_bits())?.0,
-            Capabilities::full()
-        );
+        assert_eq!(HoprSessionCapabilities::try_from(u8::MAX)?.0, Capabilities::full());
         Ok(())
     }
 

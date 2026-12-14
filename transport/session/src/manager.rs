@@ -1171,10 +1171,33 @@ pub fn max_cycle_budget_for_quota(quota_bytes: u64, ssas_per_request: usize) -> 
 /// Default for [`SessionManagerConfig::max_ssas_per_ssa_request`] — how many SSA commitments an Entry
 /// accepts in a single [`SsaServerCommitmentMessage`].
 ///
-/// Pipelining needs at most one cycle in flight ahead of the active one, so 2 leaves room for an Exit
-/// batching at the default without turning one inbound packet into an unbounded amount of Entry work
-/// and on-chain deposits.
-pub const DEFAULT_MAX_SSAS_PER_SSA_REQUEST: usize = 2;
+/// Seven, matching [`LARGE_SSA_BATCH_SIZE`] — one Curvy aggregation proof. The deposit pool
+/// aggregates at most seven allocations into one proof, so this is the largest batch that still
+/// divides the per-SSA deposit cost without splitting a proof; Entry work stays bounded, because a
+/// batch is that many sequential commitments, each with its own burst of `SsaCommit` packets and its
+/// own on-chain deposit.
+///
+/// An Entry at this value (or above) announces [`Capability::LargeSsaBatches`] on every PIX Session
+/// it opens, which is what lets an Exit batch above what the offer alone needs. Lowering it below
+/// [`LARGE_SSA_BATCH_SIZE`] keeps today's behaviour for such an Entry: Exits derive the batch from
+/// the offer and the bit stays clear.
+pub const DEFAULT_MAX_SSAS_PER_SSA_REQUEST: usize = 7;
+
+/// The SSA batch size an Entry announces as acceptable, and the size one Curvy aggregation proof
+/// covers.
+///
+/// Seven is `MAX_ALLOCATIONS_PER_PROOF` in `hopr-strategy`: the deposit pool aggregates at most that
+/// many allocations into a single proof, so batching seven SSAs cuts the per-SSA gas cost by more
+/// than half while still costing exactly one proof per commitment round. Beyond it the proof splits
+/// and the saving stops improving, which is why this is the announced size rather than
+/// [`MAX_SSA_BATCH_SIZE`].
+///
+/// It is a *capability*, not a term: an Entry whose
+/// [`max_ssas_per_ssa_request`](SessionManagerConfig::max_ssas_per_ssa_request) is at least this
+/// sets [`Capability::LargeSsaBatches`] on every PIX Session, and an Exit may then raise its batch
+/// up to the smaller of its own runtime floor and its configured `ssas_per_request`. An Entry below
+/// it announces nothing and keeps the batch the offer alone produces.
+pub const LARGE_SSA_BATCH_SIZE: usize = 7;
 
 /// Default for [`SupervisorConfig::ssas_per_request`](crate::SupervisorConfig::ssas_per_request) —
 /// how many SSAs an Exit may ask for in a single [`SsaServerCommitmentMessage`]. It is the maximum
@@ -3895,6 +3918,9 @@ impl IncomingSessionPixConfig {
             quota_range,
             allow_dynamic_ssa_batches: self.supervision.allow_dynamic_ssa_batches,
             ssas_per_request: self.supervision.ssas_per_request,
+            // Not configuration: the manager applies its runtime floor with
+            // `EffectivePixAdmission::with_ssa_batch_floor`.
+            ssa_batch_floor: 1,
         }
     }
 
@@ -3910,6 +3936,9 @@ impl IncomingSessionPixConfig {
 /// Session: everything else the supervisor enforces is validated as a set at startup and stays
 /// node-wide. Narrowing the quota only makes those deadlines more generous, which is why they need
 /// not travel with it.
+///
+/// The runtime SSA batch floor travels here too, though it is node state rather than configuration:
+/// it is read once per initiation, and the Session it admits must not see it move afterwards.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EffectivePixAdmission {
     /// Whether this Session must offer PIX at all.
@@ -3920,15 +3949,50 @@ pub(crate) struct EffectivePixAdmission {
     allow_dynamic_ssa_batches: bool,
     /// Largest batch the Exit will ask for.
     ssas_per_request: usize,
+    /// Batch the Exit prefers when the Entry announced [`Capability::LargeSsaBatches`], clamped to
+    /// `ssas_per_request` when it is applied. One until an operator sets it.
+    ssa_batch_floor: usize,
 }
 
 impl EffectivePixAdmission {
+    /// Applies the node's runtime SSA batch floor, read once per initiation.
+    fn with_ssa_batch_floor(mut self, ssa_batch_floor: usize) -> Self {
+        self.ssa_batch_floor = ssa_batch_floor.clamp(1, MAX_SSA_BATCH_SIZE);
+        self
+    }
+
     /// Selects the batch size with which an Entry's per-SSA quota is acceptable.
     ///
     /// Dynamic mode walks from one upwards so it asks for no more Entry work, deposits or Exit
     /// reconstructor state than necessary. Fixed mode is the legacy rule: validate one SSA against
     /// the range, then request exactly the configured batch size.
-    fn ssa_batch_size_for_quota(&self, quota_per_ssa: SsaQuota) -> Option<usize> {
+    ///
+    /// `large_batches` is whether the Entry announced [`Capability::LargeSsaBatches`]. Only then may
+    /// the runtime floor raise the dynamic result, and only to `min(floor, ssas_per_request)`: the
+    /// floor never exceeds what this Exit is configured to ask for, and an Entry that did not
+    /// announce the bit keeps the batch its own offer implies. The per-SSA quota must also be inside
+    /// the accepted range on its own, which is what keeps a floor from admitting dimensions the node
+    /// would refuse at a batch of one.
+    fn ssa_batch_size_for_quota(&self, quota_per_ssa: SsaQuota, large_batches: bool) -> Option<usize> {
+        let dynamic = self.dynamic_ssa_batch_size_for_quota(quota_per_ssa)?;
+
+        if !large_batches || self.ssa_batch_floor <= dynamic || !self.quota_range.contains(&quota_per_ssa) {
+            return Some(dynamic);
+        }
+
+        // `min(floor, ssas_per_request)`: the floor is this Exit's preference, the configured batch
+        // is its ceiling, and a floor set above that ceiling must not raise a batch past it.
+        Some(
+            self.ssa_batch_floor
+                .min(self.ssas_per_request.clamp(1, MAX_SSA_BATCH_SIZE)),
+        )
+    }
+
+    /// The batch the Entry's offer alone needs, ignoring the runtime floor.
+    ///
+    /// Also the batch a Session falls back to when the node's live-cycle budget cannot hold the
+    /// floor's larger reservation: the floor is a preference, not a term of admission.
+    fn dynamic_ssa_batch_size_for_quota(&self, quota_per_ssa: SsaQuota) -> Option<usize> {
         let configured_batch = self.ssas_per_request.clamp(1, MAX_SSA_BATCH_SIZE);
 
         if !self.allow_dynamic_ssa_batches {
@@ -4411,11 +4475,13 @@ pub struct SessionManagerConfig {
     ///
     /// It must be at least the `ssas_per_request` of every Exit this node connects to — see
     /// [`SupervisorConfig::ssas_per_request`](crate::SupervisorConfig::ssas_per_request) for why a mismatch
-    /// loses every Session.
+    /// loses every Session. At or above [`LARGE_SSA_BATCH_SIZE`] the manager announces
+    /// [`Capability::LargeSsaBatches`] on every PIX Session, which is how an Exit learns that this
+    /// Entry can take a batch above what the offer alone needs.
     ///
     /// Clamped to `1..=`[`MAX_SSA_BATCH_SIZE`] in [`SessionManager::new`].
     ///
-    /// Defaults to [`DEFAULT_MAX_SSAS_PER_SSA_REQUEST`] (2).
+    /// Defaults to [`DEFAULT_MAX_SSAS_PER_SSA_REQUEST`] (7).
     #[default(DEFAULT_MAX_SSAS_PER_SSA_REQUEST)]
     pub max_ssas_per_ssa_request: usize,
 
@@ -4964,6 +5030,18 @@ pub struct SessionManager<S> {
     /// peer offered. Charged in `handle_incoming_session_initiation` and returned by
     /// [`CycleBudgetReservation`]'s `Drop`, so no removal path has to remember to decrement it.
     live_cycle_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Runtime floor on the SSA batch this node selects for an incoming PIX Session (Exit only).
+    ///
+    /// Admission normally derives the batch from the Entry's per-SSA offer, which is the least work
+    /// and the least reconstructor state the Session can run on. An operator whose chain is
+    /// expensive may prefer a larger batch anyway — fewer deposits per unit of traffic — and can
+    /// raise this at runtime without restarting the node. It is applied only where a Session is
+    /// admitted, and only for an Entry that announced [`Capability::LargeSsaBatches`], so a running
+    /// Session's terms (and therefore its deadlines and takeover terms) never change under it.
+    ///
+    /// At its default of one the floor never binds, since the dynamic selection is at least one:
+    /// nothing is raised unless an operator sets it.
+    ssa_batch_floor: Arc<std::sync::atomic::AtomicUsize>,
     /// Where incoming Sessions are put to the session server for an admission decision.
     ///
     /// Unset on a node that runs no session server — an Entry, or a relay — where there is nobody to
@@ -5004,6 +5082,7 @@ impl<S> Clone for SessionManager<S> {
             start_commit_tx: self.start_commit_tx.clone(),
             active_sessions: self.active_sessions.clone(),
             live_cycle_bytes: self.live_cycle_bytes.clone(),
+            ssa_batch_floor: self.ssa_batch_floor.clone(),
             sessions: self.sessions.clone(),
             cfg: self.cfg.clone(),
             msg_sender: self.msg_sender.clone(),
@@ -6076,6 +6155,8 @@ where
             start_commit_tx: Arc::new(OnceLock::new()),
             active_sessions,
             live_cycle_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            // Never raises a batch until an operator sets it; see `set_ssa_batch_floor`.
+            ssa_batch_floor: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
             cfg,
             slot_allocated: Arc::new(Mutex::new(HashMap::new())),
             pending_outgoing: moka::sync::Cache::builder()
@@ -6701,11 +6782,19 @@ where
         target: SessionTarget,
         mut cfg: SessionClientConfig,
     ) -> errors::Result<HoprSession> {
-        // Every PIX Session is resumable and no other is, whatever the caller passed.
+        // Every PIX Session is resumable and no other is, whatever the caller passed. A PIX Session
+        // also announces this Entry's SSA batch cap when it is large enough to be worth an Exit
+        // raising its batch — the Exit has no other way to learn it (see `Capability::LargeSsaBatches`).
         if cfg.capabilities.contains(Capability::UsePIX) {
             cfg.capabilities |= Capability::Resumable;
+            if self.cfg.max_ssas_per_ssa_request >= LARGE_SSA_BATCH_SIZE {
+                cfg.capabilities |= Capability::LargeSsaBatches;
+            } else {
+                cfg.capabilities -= Capability::LargeSsaBatches;
+            }
         } else {
             cfg.capabilities -= Capability::Resumable;
+            cfg.capabilities -= Capability::LargeSsaBatches;
         }
 
         // Evicts a slot that idled out but that the cache has not yet evicted, running its eviction
@@ -8952,6 +9041,30 @@ where
         self.active_sessions.load(Ordering::Relaxed)
     }
 
+    /// The runtime floor on the SSA batch this Exit selects for an incoming PIX Session.
+    ///
+    /// One means "no floor": the batch is whatever the Entry's per-SSA offer needs.
+    pub fn ssa_batch_floor(&self) -> usize {
+        self.ssa_batch_floor.load(Ordering::Relaxed)
+    }
+
+    /// Sets the runtime floor on the SSA batch this Exit selects for an incoming PIX Session.
+    ///
+    /// A Session admitted while the floor is `n` asks an Entry that announced
+    /// [`Capability::LargeSsaBatches`] for `min(n, ssas_per_request)` SSAs per request, provided the
+    /// Entry's per-SSA quota is itself acceptable and the node's live-cycle budget can hold the
+    /// larger reservation. Otherwise the Session is admitted on the batch its offer needs, as
+    /// without a floor.
+    ///
+    /// Admission-time only: a Session already running keeps the batch it was admitted with, so its
+    /// supervisor deadlines, its cycle reservation and its takeover terms stay put.
+    ///
+    /// Clamped to `1..=`[`MAX_SSA_BATCH_SIZE`]; `1` disables the floor.
+    pub fn set_ssa_batch_floor(&self, floor: usize) {
+        self.ssa_batch_floor
+            .store(floor.clamp(1, MAX_SSA_BATCH_SIZE), Ordering::Relaxed);
+    }
+
     /// Returns [`SessionIds`](SessionId) of all currently active sessions.
     pub fn active_sessions(&self) -> Vec<SessionId> {
         self.sessions.run_pending_tasks();
@@ -10098,6 +10211,9 @@ where
     /// `offered` is what [`decode_pix_offer`] read, so this is only the
     /// policy question; the wire has already been judged.
     ///
+    /// `large_batches` is whether the Entry announced [`Capability::LargeSsaBatches`], which is the
+    /// only thing that lets the node's runtime batch floor raise the selected batch.
+    ///
     /// Returns the validated parameters and selected SSA batch size, or `None` if the offer cannot
     /// satisfy that policy.
     fn check_pix_params(
@@ -10105,10 +10221,11 @@ where
         challenge: StartChallenge,
         offered: Option<PixParams>,
         policy: &EffectivePixAdmission,
+        large_batches: bool,
     ) -> Option<(PixParams, usize)> {
         if let Some(params) = offered {
             let quota_per_ssa = pix_params_to_quota(&params);
-            let ssas_per_request = policy.ssa_batch_size_for_quota(quota_per_ssa);
+            let ssas_per_request = policy.ssa_batch_size_for_quota(quota_per_ssa, large_batches);
             let accepted_quota = ssas_per_request.and_then(|batch_size| quota_per_ssa.checked_mul(batch_size as u64));
             debug!(
                 challenge,
@@ -10117,6 +10234,8 @@ where
                 node_range = ?self.cfg.pix_config.quota_range,
                 dynamic_batches = policy.allow_dynamic_ssa_batches,
                 configured_max_ssas_per_request = policy.ssas_per_request,
+                ssa_batch_floor = policy.ssa_batch_floor,
+                large_batches_announced = large_batches,
                 selected_ssas_per_request = ?ssas_per_request,
                 offered_quota_mb_per_ssa = quota_per_ssa as f64 / (1024.0 * 1024.0),
                 accepted_quota_mb = ?accepted_quota.map(|quota| quota as f64 / (1024.0 * 1024.0)),
@@ -11011,12 +11130,19 @@ where
                     .await;
             }
         };
-        let pix_policy = self.cfg.pix_config.effective_for(&admission);
+        let pix_policy = self
+            .cfg
+            .pix_config
+            .effective_for(&admission)
+            .with_ssa_batch_floor(self.ssa_batch_floor());
 
         // Verify the offer against the terms this Session was admitted on.
-        let Some((client_params, ssas_per_request)) =
-            self.check_pix_params(session_req.challenge, offered, &pix_policy)
-        else {
+        let Some((client_params, mut ssas_per_request)) = self.check_pix_params(
+            session_req.challenge,
+            offered,
+            &pix_policy,
+            session_req.capabilities.0.contains(Capability::LargeSsaBatches),
+        ) else {
             debug!(
                 challenge = session_req.challenge,
                 "client offered unacceptable PIX parameters"
@@ -11052,6 +11178,16 @@ where
         // Decided before anything is reserved, so that nothing is reserved twice: a takeover keeps the
         // slot's cycle budget, and a refusal reserves nothing. A request that is not an attempt never takes over.
         if let Some(held) = held {
+            // A takeover continues the held Session, so it keeps the batch that Session was admitted
+            // with. The runtime floor is an admission-time preference and must not re-price a Session
+            // that is already running and funded: a floor moved while a client was away would
+            // otherwise refuse its resume, and the client would pay a second deposit for a quota it
+            // has not used up.
+            let ssas_per_request = held
+                .exit_resume
+                .terms
+                .get()
+                .map_or(ssas_per_request, |terms| terms.ssas_per_request);
             return self
                 .take_over_session(session_id, &session_req, client_params, ssas_per_request, held)
                 .await;
@@ -11066,7 +11202,29 @@ where
         // could be applied: by then the Entry has funded a cycle and refusing costs it that deposit,
         // whereas a Session refused now is one the peer can retry elsewhere at no charge.
         let cycle_budget = if session_req.capabilities.0.contains(Capability::UsePIX) {
-            let Some(reservation) = self.reserve_cycle_budget(&client_params, ssas_per_request) else {
+            // The runtime batch floor is a preference, not a term of admission. When the node's
+            // live-cycle budget cannot hold the floor's larger reservation, the Session is served on
+            // the batch its offer alone needs instead of being refused: nothing has been allocated
+            // yet, so the fallback costs the peer nothing and keeps a Session the floor would
+            // otherwise have turned away.
+            let mut reservation = self.reserve_cycle_budget(&client_params, ssas_per_request);
+            if reservation.is_none()
+                && let Some(dynamic) = pix_policy
+                    .dynamic_ssa_batch_size_for_quota(pix_params_to_quota(&client_params))
+                    .filter(|dynamic| *dynamic < ssas_per_request)
+            {
+                debug!(
+                    challenge = session_req.challenge,
+                    floored = ssas_per_request,
+                    dynamic,
+                    "the live-cycle budget cannot hold the runtime batch floor, so the session is admitted on the \\
+                     batch its offer needs"
+                );
+                ssas_per_request = dynamic;
+                reservation = self.reserve_cycle_budget(&client_params, dynamic);
+            }
+
+            let Some(reservation) = reservation else {
                 debug!(
                     challenge = session_req.challenge,
                     requested = cycle_budget_for(&client_params, ssas_per_request),
@@ -14178,6 +14336,86 @@ mod tests {
 
         assert!(matches!(result, Err(TransportSessionError::Timeout)), "got {result:?}");
         assert_eq!(1, entry.sent.lock().len());
+        Ok(())
+    }
+
+    /// An Entry announces `Capability::LargeSsaBatches` exactly when its SSA cap can take one.
+    ///
+    /// The Exit has no other way to learn the cap — it is not in the options word — so the bit is
+    /// what lets an Exit raise its batch without risking a refusal from an Entry that still caps at
+    /// two. Below the threshold it must stay clear, or every such Entry would lose the Sessions an
+    /// Exit batched for it.
+    #[test_log::test(tokio::test)]
+    async fn an_entry_announces_large_ssa_batches_exactly_at_the_threshold() -> anyhow::Result<()> {
+        for (cap, announced) in [
+            (LARGE_SSA_BATCH_SIZE, true),
+            (MAX_SSA_BATCH_SIZE, true),
+            (LARGE_SSA_BATCH_SIZE - 1, false),
+            (1, false),
+        ] {
+            let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let recorded = sent.clone();
+            let mgr: SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>> =
+                SessionManager::new(SessionManagerConfig {
+                    max_ssas_per_ssa_request: cap,
+                    // One attempt, no repeat: only what went on the wire is under test.
+                    initiation_timeout_base: Duration::from_millis(100),
+                    max_initiation_resends: 0,
+                    ..Default::default()
+                });
+
+            let (pix_toolbox, _pix_events_rx) = PixToolbox::new(
+                SsaShareGenerator::new(SsaGeneratorConfig::default()).into(),
+                SsaReconstructor::new(SsaReconstructorConfig::default()).into(),
+            );
+            let mut transport = MockMsgSender::new();
+            transport.expect_send_message().returning(move |_, data| {
+                recorded.lock().push(data.data.plain_text.to_vec());
+                Box::pin(async { Ok(()) })
+            });
+            let (new_session_tx, _) = futures::channel::mpsc::channel(1024);
+            let (sender, handle) = mock_packet_planning(transport);
+            mgr.start(sender, new_session_tx, Some(pix_toolbox), None)?;
+
+            // Nobody answers, so this times out; the assertion is about what it sent.
+            let _ = mgr
+                .new_session(
+                    (&ChainKeypair::random()).into(),
+                    SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                    SessionClientConfig {
+                        capabilities: Capability::UsePIX | Capability::Segmentation,
+                        pseudonym: Some(HoprPseudonym::random()),
+                        surb_management: None,
+                        return_path_options: RoutingOptions::Hops(1.try_into()?),
+                        ..Default::default()
+                    },
+                )
+                .await;
+
+            let bytes = sent
+                .lock()
+                .first()
+                .cloned()
+                .context("a StartSession must have been sent")?;
+            let Some(HoprStartProtocol::StartSession(request)) =
+                HoprStartProtocol::decode(HoprStartProtocol::START_PROTOCOL_MESSAGE_TAG, &bytes).ok()
+            else {
+                anyhow::bail!("the first message must be a StartSession");
+            };
+
+            assert_eq!(
+                announced,
+                request.capabilities.0.contains(Capability::LargeSsaBatches),
+                "an Entry capped at {cap} must {}announce large SSA batches",
+                if announced { "" } else { "not " }
+            );
+            assert!(
+                request.capabilities.0.contains(Capability::Resumable),
+                "every PIX Session is resumable"
+            );
+
+            handle.abort();
+        }
         Ok(())
     }
 
@@ -20842,6 +21080,187 @@ mod tests {
         Ok(())
     }
 
+    /// A started Exit for the runtime SSA batch floor tests, admitting at one set of PIX dimensions.
+    struct FloorRig {
+        mgr: SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>,
+        params: PixParams,
+        transport: tokio::task::JoinHandle<anyhow::Result<()>>,
+    }
+
+    impl FloorRig {
+        /// Builds an Exit with `ssas_per_request`, the runtime floor set, and `max_live_cycle_bytes`
+        /// of reconstructor budget.
+        fn new(
+            params: PixParams,
+            ssas_per_request: usize,
+            floor: usize,
+            max_live_cycle_bytes: u64,
+        ) -> anyhow::Result<Self> {
+            let quota = pix_params_to_quota(&params);
+            let mgr: SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>> =
+                SessionManager::new(SessionManagerConfig {
+                    pix_config: IncomingSessionPixConfig {
+                        // Exactly one SSA fits, so the dynamic selection is one and any raise is the floor.
+                        quota_range: quota..=quota,
+                        max_live_cycle_bytes,
+                        supervision: SupervisorConfig {
+                            ssas_per_request,
+                            allow_dynamic_ssa_batches: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            mgr.set_ssa_batch_floor(floor);
+
+            let (pix_toolbox, _pix_events_rx) = PixToolbox::new(
+                SsaShareGenerator::new(SsaGeneratorConfig {
+                    polynomials_per_ssa: params.polys_per_ssa(),
+                    threshold: params.shares_per_poly(),
+                    surplus_shares: params.surplus_shares(),
+                })
+                .into(),
+                SsaReconstructor::new(SsaReconstructorConfig::default()).into(),
+            );
+
+            let mut transport = MockMsgSender::new();
+            transport
+                .expect_send_message()
+                .returning(|_, _| futures::future::ok(()).boxed());
+            let (sender, transport) = mock_packet_planning(transport);
+            let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
+            let _notifications = tokio::spawn(async move {
+                pin_mut!(new_session_rx);
+                while let Some(_session) = new_session_rx.next().await {}
+            });
+            mgr.start(sender, new_session_tx, Some(pix_toolbox), None)?;
+
+            Ok(Self { mgr, params, transport })
+        }
+
+        /// Admits one PIX Session and returns the batch it was admitted on.
+        async fn admit(&self, announced: bool) -> anyhow::Result<usize> {
+            let pseudonym = HoprPseudonym::random();
+            let capabilities: Capabilities = if announced {
+                Capability::UsePIX | Capability::LargeSsaBatches
+            } else {
+                Capability::UsePIX.into()
+            };
+            self.mgr
+                .handle_incoming_session_initiation(
+                    pseudonym,
+                    StartInitiation {
+                        challenge: MIN_CHALLENGE,
+                        target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                        capabilities: HoprSessionCapabilities(capabilities),
+                        additional_data: into_initiation_additional_data(
+                            self.params.into_additional_data(0),
+                            Duration::ZERO,
+                        ),
+                    },
+                )
+                .await?;
+
+            let slot = self
+                .mgr
+                .sessions
+                .get(&pseudonym)
+                .context("the session must be admitted")?;
+            Ok(slot
+                .exit_resume
+                .terms
+                .get()
+                .context("an admitted session has terms")?
+                .ssas_per_request)
+        }
+
+        /// Live reconstructor-cycle bytes the node has committed to.
+        fn reserved(&self) -> u64 {
+            self.mgr.live_cycle_bytes.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for FloorRig {
+        fn drop(&mut self) {
+            self.transport.abort();
+        }
+    }
+
+    /// The runtime SSA batch floor is applied at admission, and only for an Entry that announced it
+    /// accepts the larger batch.
+    ///
+    /// The reservation follows the batch the Session was admitted on, so each case pins that the
+    /// larger batch is also what the node charges itself for.
+    #[test_log::test(tokio::test)]
+    async fn the_runtime_batch_floor_selects_the_floor_only_for_an_entry_that_announced_it() -> anyhow::Result<()> {
+        let params = PixParams::try_new(2, 2, 0, LOCAL_PIX_SUITE)?;
+        // The smallest budget a config with `ssas_per_request = 7` validates against, so every case
+        // below is affordable and only the floor can change the outcome.
+        let budget = cycle_budget_for(&params, 7);
+
+        let unannounced = FloorRig::new(params, 7, 7, budget)?;
+        assert_eq!(
+            1,
+            unannounced.admit(false).await?,
+            "without the capability bit the Session keeps the batch its offer needs"
+        );
+        assert_eq!(cycle_budget_for(&params, 1), unannounced.reserved());
+
+        let announced = FloorRig::new(params, 7, 7, budget)?;
+        assert_eq!(
+            7,
+            announced.admit(true).await?,
+            "with it, the Session is admitted on the floor"
+        );
+        assert_eq!(
+            cycle_budget_for(&params, 7),
+            announced.reserved(),
+            "and reserves for the larger batch"
+        );
+
+        let capped = FloorRig::new(params, 3, 7, budget)?;
+        assert_eq!(
+            3,
+            capped.admit(true).await?,
+            "and never above the Exit's configured ssas_per_request"
+        );
+        assert_eq!(cycle_budget_for(&params, 3), capped.reserved());
+        Ok(())
+    }
+
+    /// A node whose live-cycle budget cannot hold the floor's batch admits the Session on the batch
+    /// its offer needs rather than refusing it.
+    ///
+    /// The budget is the smallest a valid config allows at `ssas_per_request = 7` — one Session at
+    /// the floor — and a Session without the capability has already taken a batch of one out of it,
+    /// so the floored reservation no longer fits while the dynamic one still does.
+    #[test_log::test(tokio::test)]
+    async fn an_unaffordable_batch_floor_falls_back_to_the_dynamic_batch() -> anyhow::Result<()> {
+        let params = PixParams::try_new(2, 2, 0, LOCAL_PIX_SUITE)?;
+        let dynamic = cycle_budget_for(&params, 1);
+        let rig = FloorRig::new(params, 7, 7, cycle_budget_for(&params, 7))?;
+
+        assert_eq!(
+            1,
+            rig.admit(false).await?,
+            "the first Session leaves the floor unaffordable"
+        );
+        assert_eq!(dynamic, rig.reserved());
+
+        assert_eq!(
+            1,
+            rig.admit(true).await?,
+            "the Session must be admitted rather than refused"
+        );
+        assert_eq!(
+            2 * dynamic,
+            rig.reserved(),
+            "and must reserve only the batch it fell back to"
+        );
+        Ok(())
+    }
+
     /// A Session is charged for the dimensions its *peer* offered, not for this node's defaults.
     ///
     /// The Exit accepts a range of dimensions, and the reconstructor state behind them differs by
@@ -21050,7 +21469,7 @@ mod tests {
         let policy = mgr.cfg.pix_config.effective_for(&SessionAdmissionDecision::default());
         decode_pix_offer(req)
             .ok()
-            .and_then(|offered| mgr.check_pix_params(req.challenge, offered, &policy))
+            .and_then(|offered| mgr.check_pix_params(req.challenge, offered, &policy, false))
     }
 
     /// The offer must reach the session server decoded, and the capability bits verbatim.
@@ -21356,14 +21775,14 @@ mod tests {
         // The node's own window accepts a single SSA of 100.
         assert_eq!(
             cfg.effective_for(&SessionAdmissionDecision::default())
-                .ssa_batch_size_for_quota(100),
+                .ssa_batch_size_for_quota(100, false),
             Some(1)
         );
 
         // Narrowed to a floor of 250, the smallest batch that reaches it is three.
         assert_eq!(
             cfg.effective_for(&SessionAdmissionDecision::default().with_pix_quota_range(250..=400))
-                .ssa_batch_size_for_quota(100),
+                .ssa_batch_size_for_quota(100, false),
             Some(3)
         );
 
@@ -21371,7 +21790,7 @@ mod tests {
         // total 400, with nothing in between — so no batch fits and the Session is refused.
         assert_eq!(
             cfg.effective_for(&SessionAdmissionDecision::default().with_pix_quota_range(310..=390))
-                .ssa_batch_size_for_quota(100),
+                .ssa_batch_size_for_quota(100, false),
             None
         );
     }
@@ -21992,19 +22411,104 @@ mod tests {
             .effective_for(&SessionAdmissionDecision::default())
         };
 
-        assert_eq!(Some(1), config(100..=350, 4).ssa_batch_size_for_quota(100));
-        assert_eq!(Some(3), config(250..=350, 4).ssa_batch_size_for_quota(100));
-        assert_eq!(None, config(250..=350, 2).ssa_batch_size_for_quota(100));
+        assert_eq!(Some(1), config(100..=350, 4).ssa_batch_size_for_quota(100, false));
+        assert_eq!(Some(3), config(250..=350, 4).ssa_batch_size_for_quota(100, false));
+        assert_eq!(None, config(250..=350, 2).ssa_batch_size_for_quota(100, false));
         assert_eq!(
             None,
-            config(150..=175, 4).ssa_batch_size_for_quota(100),
+            config(150..=175, 4).ssa_batch_size_for_quota(100, false),
             "the first multiple jumps over the range and every later one is larger"
         );
-        assert_eq!(None, config(100..=350, 4).ssa_batch_size_for_quota(400));
+        assert_eq!(None, config(100..=350, 4).ssa_batch_size_for_quota(400, false));
         assert_eq!(
             None,
-            config(u64::MAX..=u64::MAX, 2).ssa_batch_size_for_quota(u64::MAX / 2 + 1),
+            config(u64::MAX..=u64::MAX, 2).ssa_batch_size_for_quota(u64::MAX / 2 + 1, false),
             "an overflowing batch quota must not wrap into the accepted range"
+        );
+    }
+
+    /// The runtime SSA batch floor raises the dynamic selection only where the Entry announced it can
+    /// take the larger batch, and never above the Exit's configured `ssas_per_request`.
+    ///
+    /// The floor exists for a high-gas chain, so every way it can be wrong is a way to lose a Session
+    /// or to ask an Entry for more than it will accept: applied to an Entry that did not announce the
+    /// capability, applied above the configured batch, or applied to dimensions the node would refuse
+    /// at a batch of one.
+    #[test]
+    fn the_runtime_batch_floor_raises_only_announced_batches_and_never_past_the_configured_one() {
+        let dynamic = |quota_range, ssas_per_request, floor| {
+            IncomingSessionPixConfig {
+                quota_range,
+                supervision: SupervisorConfig {
+                    ssas_per_request,
+                    allow_dynamic_ssa_batches: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .effective_for(&SessionAdmissionDecision::default())
+            .with_ssa_batch_floor(floor)
+        };
+
+        // One SSA of 100 is inside the window, so the dynamic selection is one.
+        assert_eq!(
+            Some(1),
+            dynamic(100..=1000, 7, 7).ssa_batch_size_for_quota(100, false),
+            "an Entry that did not announce large batches keeps the dynamic batch"
+        );
+        assert_eq!(
+            Some(7),
+            dynamic(100..=1000, 7, 7).ssa_batch_size_for_quota(100, true),
+            "an announced Entry is raised to the floor"
+        );
+        assert_eq!(
+            Some(1),
+            dynamic(100..=1000, 7, 1).ssa_batch_size_for_quota(100, true),
+            "the default floor of one never raises anything"
+        );
+        assert_eq!(
+            Some(3),
+            dynamic(100..=1000, 3, 7).ssa_batch_size_for_quota(100, true),
+            "the floor must not exceed the configured ssas_per_request"
+        );
+        assert_eq!(
+            Some(7),
+            dynamic(100..=1000, 7, 9).ssa_batch_size_for_quota(100, true),
+            "a floor above MAX_SSA_BATCH_SIZE is clamped, and the configured batch is still the ceiling"
+        );
+        assert_eq!(
+            Some(3),
+            dynamic(250..=1000, 7, 2).ssa_batch_size_for_quota(100, true),
+            "a floor at or below the dynamic batch changes nothing"
+        );
+        assert_eq!(
+            Some(2),
+            dynamic(100..=400, 7, 7).ssa_batch_size_for_quota(50, true),
+            "the per-SSA quota must itself be acceptable, so a floor cannot admit dimensions a batch of one would \
+             refuse"
+        );
+        assert_eq!(
+            None,
+            dynamic(100..=350, 7, 7).ssa_batch_size_for_quota(400, true),
+            "and a floor cannot rescue an offer no batch fits"
+        );
+
+        // Fixed mode is the legacy rule: the configured batch exactly, floor or not.
+        let fixed = IncomingSessionPixConfig {
+            quota_range: 100..=1000,
+            supervision: SupervisorConfig {
+                ssas_per_request: 3,
+                allow_dynamic_ssa_batches: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .effective_for(&SessionAdmissionDecision::default())
+        .with_ssa_batch_floor(7);
+        assert_eq!(
+            Some(3),
+            fixed.ssa_batch_size_for_quota(100, true),
+            "fixed mode ignores the floor"
         );
     }
 
@@ -22027,12 +22531,12 @@ mod tests {
 
         assert_eq!(
             None,
-            fixed(250..=350).ssa_batch_size_for_quota(100),
+            fixed(250..=350).ssa_batch_size_for_quota(100, false),
             "fixed mode must not rescue a sub-range SSA even when three of them total 300"
         );
         assert_eq!(
             Some(3),
-            fixed(100..=100).ssa_batch_size_for_quota(100),
+            fixed(100..=100).ssa_batch_size_for_quota(100, false),
             "an individually accepted SSA must retain the configured exact batch"
         );
     }

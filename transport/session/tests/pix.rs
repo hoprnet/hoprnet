@@ -63,8 +63,9 @@ fn cycle_quota(params: &PixParams) -> u64 {
 ///    - `SsaRequest` (from Bob) → delivered to Alice
 ///    - `SsaCommit` messages (from Alice, one per polynomial group) → each delivered to Bob
 ///    - terminating segment (from Alice) → delivered to Bob
-/// 4. Both sessions are established and `UsePIX | Segmentation | NoRateControl | Resumable` capabilities are confirmed
-///    on both sides. The session manager adds `Resumable` to every PIX Session.
+/// 4. Both sessions are established and `UsePIX | Segmentation | NoRateControl | Resumable | LargeSsaBatches`
+///    capabilities are confirmed on both sides. The session manager adds `Resumable` to every PIX Session, and
+///    `LargeSsaBatches` because Alice's Entry cap is the default, which accepts one Curvy aggregation proof's worth.
 /// 5. Alice receives a `HoprSessionOutPixEvent::ReadyToDeposit` on her PIX event stream, and Bob receives
 ///    `DepositNeeded`, confirming the SSA handshake produced events on both sides.
 /// 6. Alice closes the session; `ping_session` on the closed session returns `NonExistingSession`.
@@ -299,7 +300,11 @@ async fn session_manager_should_follow_start_protocol_to_establish_new_session_a
 
     assert_eq!(
         alice_session.config().capabilities,
-        Capability::Segmentation | Capability::NoRateControl | Capability::UsePIX | Capability::Resumable
+        Capability::Segmentation
+            | Capability::NoRateControl
+            | Capability::UsePIX
+            | Capability::Resumable
+            | Capability::LargeSsaBatches
     );
     assert_eq!(
         alice_session.config().capabilities,

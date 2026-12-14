@@ -417,6 +417,21 @@ where
         self.transport_api.probe_control()
     }
 
+    /// Sets the SSA batch floor this node prefers for incoming PIX Sessions.
+    ///
+    /// The knob for batching SSAs while chain gas is high: a Session admitted while the floor is `n`
+    /// asks an Entry that announced `Capability::LargeSsaBatches` for `min(n, ssas_per_request)`
+    /// SSAs per request. Entries that did not announce it — everything that predates the
+    /// capability — keep the batch their own offer needs, and so does a Session whose larger
+    /// reservation the node's live-cycle budget cannot hold. A running Session keeps the batch it
+    /// was admitted with.
+    ///
+    /// Clamped to `1..=MAX_SSA_BATCH_SIZE` (9); `1` (the default) disables the floor. On a node
+    /// that is not an Exit this changes nothing: only incoming PIX Sessions read it.
+    pub fn set_ssa_batch_floor(&self, floor: usize) {
+        self.transport_api.set_ssa_batch_floor(floor);
+    }
+
     #[cfg(feature = "session-client")]
     fn error_if_not_in_state(&self, state: HoprState, error: String) -> errors::Result<()> {
         if HoprNodeOperations::status(self) == state {

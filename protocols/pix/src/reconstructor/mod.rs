@@ -164,7 +164,7 @@ fn validate_early_recovery_threshold(threshold: f64) -> Result<(), validator::Va
 pub struct SsaReconstructorConfig {
     /// Time until the complete commitment to an SSA must be received.
     ///
-    /// Default is 2 minutes.
+    /// Default is 150 seconds.
     #[default(Self::DEFAULT_INCOMPLETE_COMMITMENT_LIFETIME)]
     pub incomplete_commitment_lifetime: std::time::Duration,
     /// Maximum time an SSA cycle can go without progress before it is discarded.
@@ -425,7 +425,13 @@ impl SsaReconstructorConfig {
     /// Default [`early_recovery_threshold`](Self::early_recovery_threshold).
     pub const DEFAULT_EARLY_RECOVERY_THRESHOLD: f64 = 0.85;
     /// Default [`incomplete_commitment_lifetime`](Self::incomplete_commitment_lifetime).
-    pub const DEFAULT_INCOMPLETE_COMMITMENT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
+    ///
+    /// 150 s, not 120 s, because it is the ceiling the Exit's delivery window is validated
+    /// against: `max_ssa_delivery_time × ssas_per_request` must stay strictly below it, and the
+    /// shipped supervisor asks for 7 SSAs in 20 s each (140 s). The extra 30 s is what lets an
+    /// Exit batch at the Entry's default cap without lowering its delivery deadline; the only cost
+    /// is that an orphaned registration lingers that much longer before it is reclaimed.
+    pub const DEFAULT_INCOMPLETE_COMMITMENT_LIFETIME: std::time::Duration = std::time::Duration::from_secs(150);
     /// Default [`max_ack_await_time`](Self::max_ack_await_time).
     pub const DEFAULT_MAX_ACK_AWAIT_TIME: std::time::Duration = std::time::Duration::from_secs(30);
     /// Default [`max_ack_buffer_bytes`](Self::max_ack_buffer_bytes).
