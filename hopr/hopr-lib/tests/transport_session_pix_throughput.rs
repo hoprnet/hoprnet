@@ -357,14 +357,16 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
         tokio::spawn(async move {
             let mut buf = vec![0u8; 16 * CHUNK];
             let (mut read, mut chunk_bytes, mut longest_gap) = (0u64, 0usize, Duration::ZERO);
+            // The gap and its deadline run from the last successful read, so the total's arrival cannot restart them.
+            let mut last_read = Instant::now();
             loop {
                 let total = *total_rx.borrow();
                 if total.is_some_and(|t| read >= t) {
                     break;
                 }
-                let started = Instant::now();
+                let deadline = tokio::time::Instant::from_std(last_read + MAX_READ_GAP);
                 let n = tokio::select! {
-                    n = tokio::time::timeout(MAX_READ_GAP, rd.read(&mut buf)) => n
+                    n = tokio::time::timeout_at(deadline, rd.read(&mut buf)) => n
                         .with_context(|| {
                             format!(
                                 "no echoed data for {MAX_READ_GAP:?}: stalled after {read} bytes read ({} written)",
@@ -378,7 +380,8 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
                     }
                 };
                 anyhow::ensure!(n > 0, "the Session ended after {read} bytes");
-                longest_gap = longest_gap.max(started.elapsed());
+                longest_gap = longest_gap.max(last_read.elapsed());
+                last_read = Instant::now();
                 for (i, b) in buf[..n].iter().enumerate() {
                     anyhow::ensure!(
                         *b == pattern_byte(read + i as u64),
