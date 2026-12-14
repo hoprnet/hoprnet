@@ -280,7 +280,8 @@ pub enum PixAdmissionRejection {
     TargetPolicy,
     /// The node's `max_live_cycle_bytes` budget could not cover this Session's reconstructor state.
     LiveCycleCapacity,
-    /// The node is already managing `maximum_sessions`, or this pseudonym already holds a slot.
+    /// The node is already at its incoming Session limit (`maximum_sessions` minus the outgoing reserve), or this
+    /// pseudonym already holds a slot.
     NoSessionSlot,
     /// This pseudonym holds a PIX Session slot that a resume request may not take over: it is not
     /// established, is an older attempt, is draining or poisoned, was never paid for, or was
