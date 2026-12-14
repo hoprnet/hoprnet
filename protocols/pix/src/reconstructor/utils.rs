@@ -113,9 +113,8 @@ pub(crate) enum RecoveredTailCredit<P> {
     Credited(SsaRecoveryProgress<P>),
     /// The polynomial has already consumed every surplus slot the Entry paid for.
     OverBudget,
-    /// The peer named a polynomial outside the recovered cycle.
-    InvalidPolynomial,
-    /// A structurally invalid share, with the cycle's aggregate fault total.
+    /// A structurally invalid share, or one naming a polynomial outside the recovered cycle, with
+    /// the cycle's aggregate fault total.
     InvalidShare(u64),
 }
 
@@ -154,7 +153,7 @@ impl RecoveredSsaTail {
         share: &PartialSsaShare<S>,
     ) -> errors::Result<RecoveredTailCredit<S::Pseudonym>, S::Pseudonym> {
         if poly_index as usize >= self.num_polys {
-            return Ok(RecoveredTailCredit::InvalidPolynomial);
+            return Ok(RecoveredTailCredit::InvalidShare(self.counters.record_invalid_share()));
         }
 
         // Validate before touching the budget. A malformed share must neither become liveness nor
@@ -173,7 +172,7 @@ impl RecoveredSsaTail {
                 Ok(RecoveredTailCredit::Credited(self.counters.snapshot(ssa_id)))
             }
             Some(false) => Ok(RecoveredTailCredit::OverBudget),
-            None => Ok(RecoveredTailCredit::InvalidPolynomial),
+            None => Ok(RecoveredTailCredit::InvalidShare(self.counters.record_invalid_share())),
         }
     }
 }
@@ -667,14 +666,13 @@ fn checked_completed_share<S: PixSpec>(
     let share = into_completed_share(msg, share)?;
 
     // A zero x-coordinate evaluates the polynomial at its constant term and would divide by zero
-    // in the Lagrange basis; a zero y is degenerate in the same way. These used to be the opening
-    // lines of the per-share Feldman check, and they are the part worth keeping — unlike the check
-    // itself, they cost nothing.
+    // in the Lagrange basis. A zero y is a valid evaluation and is accepted. This used to open the
+    // per-share Feldman check and is the part worth keeping, since it costs nothing.
     //
     // This must run before either post-reconstruction path consumes a surplus slot. Otherwise a
     // completed polynomial becomes a laundering channel: malformed shares addressed to it count as
     // evidence that the Entry is alive.
-    if (share.value().is_zero() | share.identifier().is_zero()).into() {
+    if share.identifier().is_zero().into() {
         return Err(vsss_rs::Error::InvalidShare.into());
     }
 
@@ -1048,7 +1046,22 @@ impl<S: PixSpec> SsaCommitmentBuilder<S> {
 
 #[cfg(test)]
 mod tests {
-    use super::SurplusBudget;
+    use anyhow::Context;
+    use vsss_rs::Share;
+
+    use super::{SurplusBudget, checked_completed_share};
+    use crate::{PartialSsaShare, PixScalar, tests::TestSpec};
+
+    /// A share with `y = 0` is a valid evaluation of a polynomial and must not be refused.
+    #[test]
+    fn a_share_with_a_zero_value_is_accepted() -> anyhow::Result<()> {
+        let completed =
+            checked_completed_share::<TestSpec>(PixScalar::<TestSpec>::from(7u64), &PartialSsaShare::default())
+                .context("a zero evaluation must be accepted")?;
+        assert!(bool::from(completed.value().is_zero()));
+
+        Ok(())
+    }
 
     /// The live-cycle and recovered-tail views are clones of this same allocation. Even if an
     /// acknowledgement races retirement, exactly one view may spend the final paid slot.
