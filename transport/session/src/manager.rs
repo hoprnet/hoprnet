@@ -4075,9 +4075,10 @@ fn decode_pix_offer(
     // that would otherwise follow as agreement to the pool it offered.
     let pool = offered_pix_pool(req.additional_data);
     if pool != ORIGINAL_PIX_POOL {
-        debug!(
+        tracing::debug!(
             challenge = req.challenge,
-            pool, "refusing a client offering a PIX deposit pool this node does not serve"
+            pool,
+            "refusing a client offering a PIX deposit pool this node does not serve"
         );
         return Err(StartErrorReason::UnacceptablePixParams);
     }
