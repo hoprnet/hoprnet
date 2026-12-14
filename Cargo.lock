@@ -4267,7 +4267,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-lib"
-version = "5.0.0-rc.9"
+version = "5.0.0-rc.11"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -4473,7 +4473,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-start"
-version = "4.1.1"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "aquamarine",
@@ -4482,6 +4482,7 @@ dependencies = [
  "hopr-protocol-app",
  "hopr-protocol-pix",
  "hopr-types 6.0.1",
+ "rstest",
  "serde",
  "serde_cbor_2",
  "strum",
@@ -4513,7 +4514,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport"
-version = "0.58.0"
+version = "0.60.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4662,7 +4663,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-session"
-version = "0.39.0"
+version = "0.41.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4704,7 +4705,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-tag-allocator"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "hopr-protocol-app",

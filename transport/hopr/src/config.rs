@@ -1342,6 +1342,15 @@ fn validate_refusal_reply_budget(value: &RefusalReplyBudget) -> Result<(), Valid
     }
 }
 
+fn validate_reserved_outgoing_sessions(cfg: &SessionGlobalConfig) -> Result<(), ValidationError> {
+    match cfg.reserved_outgoing_sessions {
+        Some(reserve) if reserve >= cfg.maximum_managed_sessions => Err(ValidationError::new(
+            "reserved outgoing sessions must be lower than the maximum number of managed sessions",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Global configuration of Sessions and the Session manager.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Validate, smart_default::SmartDefault)]
 #[cfg_attr(
@@ -1349,6 +1358,7 @@ fn validate_refusal_reply_budget(value: &RefusalReplyBudget) -> Result<(), Valid
     derive(serde::Serialize, serde::Deserialize),
     serde(deny_unknown_fields)
 )]
+#[validate(schema(function = "validate_reserved_outgoing_sessions", skip_on_field_errors = true))]
 pub struct SessionGlobalConfig {
     /// Maximum time before an idle Session is closed.
     ///
@@ -1363,11 +1373,19 @@ pub struct SessionGlobalConfig {
 
     /// Maximum number of Sessions that can be managed by the Session manager.
     ///
+    /// An Exit accepts incoming Sessions only up to `maximum_managed_sessions` minus the outgoing reserve.
     /// Default is 100, minimum is 2, maximum is 100 000.
     #[validate(range(min = 2, max = 100_000))]
     #[default(default_max_managed_sessions())]
     #[cfg_attr(feature = "serde", serde(default = "default_max_managed_sessions"))]
     pub maximum_managed_sessions: usize,
+
+    /// How many of the `maximum_managed_sessions` slots only outgoing Sessions may use.
+    ///
+    /// Must be lower than `maximum_managed_sessions`. Default (`None`) is `max(1, maximum_managed_sessions / 10)`.
+    #[default(None)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reserved_outgoing_sessions: Option<usize>,
 
     /// Maximum retries to attempt to establish the Session
     /// Set 0 for no retries.
@@ -1443,12 +1461,12 @@ pub struct SessionGlobalConfig {
     /// [`surb_balance_notify_period`](Self::surb_balance_notify_period), 15 s by default, the verdict
     /// waits 12 to 28 s for it instead of the ~11 s an intact path gives.
     ///
-    /// While the Session has lost a frame within the last three seconds, or its frames stalled within
+    /// While the Session has lost a frame within the last three degraded periods, or its frames stalled within
     /// them (segments of two frames arriving and neither completing for a second, which shows a dark
     /// forward path seconds before its first frame times out), its Entry has shown it reads the
     /// reports, and its SURB stock is above the keep-alive reserve, the Exit reports this often
     /// instead. The extra traffic is bounded by both: at most one SURB per report, never into the
-    /// reserve, and the normal period resumes within three seconds and one poll of the last loss or stall. A
+    /// reserve, and the normal period resumes within three degraded periods and one poll of the last loss or stall. A
     /// Session that loses frames only occasionally therefore spends a few extra SURBs of its buffer
     /// around each loss and nothing otherwise.
     ///
@@ -1648,6 +1666,19 @@ mod tests {
             serde_saphyr::from_str("forward_receipts: false\n").context("config turning it off must parse")?;
         assert!(!off.forward_receipts);
         Ok(())
+    }
+
+    #[test]
+    fn reserved_outgoing_sessions_must_be_lower_than_the_maximum() {
+        let with = |maximum_managed_sessions, reserved_outgoing_sessions| SessionGlobalConfig {
+            maximum_managed_sessions,
+            reserved_outgoing_sessions,
+            ..Default::default()
+        };
+        assert!(with(100, None).validate().is_ok());
+        assert!(with(100, Some(99)).validate().is_ok());
+        assert!(with(100, Some(100)).validate().is_err());
+        assert!(with(2, Some(5)).validate().is_err());
     }
 
     #[test]

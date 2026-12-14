@@ -374,13 +374,15 @@ fn keep_alive_surb_reserve(target: u64) -> u64 {
 /// wake up to find the stream not yet listening.
 const SURB_DEGRADED_POLL: Duration = MAX_WAIT_CHUNK;
 
-/// How long a frame loss keeps the Exit's notification at its degraded period.
+/// How many degraded periods a frame loss or stall keeps the Exit's notification at its degraded period.
 ///
-/// Longer than one degraded period and shorter than the normal one: the point is to keep reporting at
-/// the fast cadence through a burst of loss (a lost frame is detected when its reassembly times out,
-/// which arrives in gaps) without staying fast once the forward path is whole again. Three seconds at
-/// one report per second is three reports, which is what a dead-relayer verdict needs.
-const SURB_DEGRADED_HOLD: Duration = Duration::from_secs(3);
+/// Three reports, which is what a dead-relayer verdict needs; the hold is not capped by the normal period.
+const SURB_DEGRADED_HOLD_PERIODS: u32 = 3;
+
+/// How long a loss or stall keeps the notification degraded when it reports every `degraded_period`.
+fn surb_degraded_hold(degraded_period: Duration) -> Duration {
+    degraded_period.saturating_mul(SURB_DEGRADED_HOLD_PERIODS)
+}
 
 /// How long the Exit's frames have to stall before the forward path counts as degraded without a loss yet.
 ///
@@ -424,8 +426,8 @@ fn has_announced_surb_target(balancer: &BalancerStateValues) -> bool {
 ///   relayer's overdue races. While frames do not reassemble, no reply goes out, and the Entry's only remaining
 ///   evidence is this report. Without loss there is nothing to report faster about. A loss is known only once a frame
 ///   times out, so frames that stalled for [`SURB_DEGRADED_STALL`] count as well (`recently_stalled`, which the driver
-///   holds for [`SURB_DEGRADED_HOLD`] like a loss): that is the same dark forward path, seconds before its first frame
-///   times out.
+///   holds for the degraded hold like a loss): that is the same dark forward path, seconds before its first frame times
+///   out.
 /// * **The Entry reads the reports.** As [`PixFillControl::admit`] decides anyway, but also here: a report to an Entry
 ///   with no balancer spends a SURB to say nothing, and reporting one per second to it would do so fifteen times as
 ///   often.
@@ -438,9 +440,10 @@ fn exit_forward_path_is_degraded(
     estimator: &AtomicSurbFlowEstimator,
     balancer: &BalancerStateValues,
     recently_stalled: bool,
+    hold: Duration,
 ) -> bool {
     has_announced_surb_target(balancer)
-        && (loss_signal.lost_within(SURB_DEGRADED_HOLD) || recently_stalled)
+        && (loss_signal.lost_within(hold) || recently_stalled)
         && balancer.counterparty_refills()
         && estimator.saturating_diff() > current_keep_alive_surb_reserve(balancer)
 }
@@ -453,22 +456,32 @@ fn exit_forward_path_is_degraded(
 ///
 /// It also holds when frames were last seen stalled. A stall ends at the first frame that completes, and
 /// a forward path that delivers a frame now and then is still a dark one, so a stall counts for
-/// [`SURB_DEGRADED_HOLD`] after it was last seen, as a loss does.
-#[derive(Debug, Default)]
+/// the hold after it was last seen, as a loss does.
+#[derive(Debug)]
 struct DegradedSwitch {
     degraded: bool,
     dark: bool,
     last_stall: Option<Instant>,
+    hold: Duration,
 }
 
 impl DegradedSwitch {
-    /// Notes whether frames are stalled now, and returns whether they were within [`SURB_DEGRADED_HOLD`].
+    fn new(hold: Duration) -> Self {
+        Self {
+            degraded: false,
+            dark: false,
+            last_stall: None,
+            hold,
+        }
+    }
+
+    /// Notes whether frames are stalled now, and returns whether they were within the hold.
     fn note_stall(&mut self, stalled: bool, now: Instant) -> bool {
         if stalled {
             self.last_stall = Some(now);
         }
         self.last_stall
-            .is_some_and(|at| now.saturating_duration_since(at) <= SURB_DEGRADED_HOLD)
+            .is_some_and(|at| now.saturating_duration_since(at) <= self.hold)
     }
 
     /// Returns `Some(next)` when `next` differs from what was last applied, and records it; `None` otherwise.
@@ -780,6 +793,31 @@ fn answer_while_draining(reason: ClosureReason) -> Option<bool> {
     matches!(reason, ClosureReason::WriteClosed | ClosureReason::EmptyRead).then_some(true)
 }
 
+/// Lossy mapping used when the Exit reports a failure on an established Session: only an unpaid deposit is named.
+impl From<SessionPixCloseReason> for StartErrorReason {
+    fn from(reason: SessionPixCloseReason) -> Self {
+        if matches!(
+            reason,
+            SessionPixCloseReason::DepositTimeout | SessionPixCloseReason::DepositObserverClosed
+        ) {
+            StartErrorReason::DepositNotReceived
+        } else {
+            StartErrorReason::Unknown
+        }
+    }
+}
+
+/// Lossy mapping used when the Exit reports a failure on an established Session: only an unpaid deposit is named.
+impl From<StartErrorReason> for ClosureReason {
+    fn from(reason: StartErrorReason) -> Self {
+        if matches!(reason, StartErrorReason::DepositNotReceived) {
+            ClosureReason::UnrealizedDeposit
+        } else {
+            ClosureReason::Eviction
+        }
+    }
+}
+
 fn initiation_timeout_max_one_way(base: Duration, hops: usize) -> Duration {
     base * (hops as u32)
 }
@@ -1043,7 +1081,7 @@ const MIN_FRAME_TIMEOUT: Duration = Duration::from_millis(10);
 ///
 /// The current maximum value of 9 is based on the current available pool limitations.
 ///
-/// Deliberately far below the wire limit (`StartProtocol::MAX_SSAS_PER_REQUEST`, 27), which only
+/// Deliberately far below the wire limit (`StartProtocol::MAX_RECEIVED_SSAS_PER_REQUEST`), which only
 /// bounds what can be *decoded*. The real cost is paid on both sides of the exchange and neither is
 /// small at the profiled dimensions:
 ///
@@ -3773,11 +3811,10 @@ pub struct IncomingSessionPixConfig {
     ///
     /// Default is 3 GiB. At the default dimensions a Session reserves ≈30.7 MiB — two overlapping
     /// batches of one cycle's peak each — so this admits 100 concurrent PIX Sessions with ≈1.7 MiB to
-    /// spare, comfortably covering the 10–30 clients per Exit the calibration profile models. That
-    /// is exactly the 100 Sessions a node manages by default (`maximum_managed_sessions`), which at
-    /// these dimensions reserve ≈2.998 GiB — so with every default in place the two limits meet and
-    /// this budget is what binds as soon as peers offer a costlier split of the same quota or that
-    /// limit is raised. The margin is pinned by
+    /// spare, comfortably covering the 10–30 clients per Exit the calibration profile models. With the
+    /// default outgoing reserve an Exit takes at most 90 incoming Sessions (≈2.70 GiB), so the Session
+    /// limit is reached about 10 Sessions before this budget, which binds first only when peers offer a
+    /// costlier split of the same quota or the limit is raised. The 100-Session capacity is pinned by
     /// `default_live_cycle_budget_admits_the_default_managed_session_count`.
     ///
     /// A ceiling on *reservations*, not an allocation: nothing is claimed up front, and because the
@@ -4303,10 +4340,10 @@ pub struct SessionManagerConfig {
     /// after the kill instead of the ~+11 s an intact forward path gives.
     ///
     /// This is that period for the duration of the degradation: while the Session has lost a frame
-    /// within the last three seconds, its Entry has shown it reads the reports, and its SURB stock is
+    /// within the last three degraded periods, its Entry has shown it reads the reports, and its SURB stock is
     /// above the keep-alive reserve, the Exit reports this often instead. The cost is bounded by
     /// both the hold and the reserve: at most one SURB per report, never into the reserve, and the
-    /// normal period resumes within three seconds and one poll of the last loss.
+    /// normal period resumes within three degraded periods and one poll of the last loss.
     ///
     /// `None` disables it. A value at or above [`surb_balance_notify_period`](Self::surb_balance_notify_period)
     /// is treated as disabled, since it would report no faster; so is a value on a Session with no
@@ -4343,6 +4380,13 @@ pub struct SessionManagerConfig {
     /// Default is 10_000.
     #[default(10_000)]
     pub maximum_sessions: usize,
+
+    /// How many of the `maximum_sessions` slots only outgoing Sessions may take.
+    ///
+    /// Incoming Sessions are accepted only while fewer than `maximum_sessions` minus this value are active.
+    /// Clamped to `maximum_sessions - 1`. Default (`None`) is `max(1, maximum_sessions / 10)`.
+    #[default(None)]
+    pub reserved_outgoing_sessions: Option<usize>,
 
     /// How many packets can be buffered if the [`HoprSession`] input socket is not fast enough.
     ///
@@ -5906,11 +5950,25 @@ where
             // saturating subtraction keeps a pathologically short lifetime from wrapping. The lower
             // bound is not clamped: raising a too-small value would be inventing a policy rather than
             // bounding one, and it is what `validate_pix_supervision` reports.
-            let idle_cap = SsaReconstructorConfig::default()
-                .unused_verifier_lifetime
-                .saturating_sub(Duration::from_secs(1))
-                .min(cap);
+            let lifetime = SsaReconstructorConfig::default().unused_verifier_lifetime;
+            let idle_cap = lifetime.saturating_sub(Duration::from_secs(1)).min(cap);
+            // The silence bound only has to stay strictly below the lifetime.
+            let silence_cap = lifetime.saturating_sub(Duration::from_nanos(1)).min(cap);
             sup.max_recovery_idle = sup.max_recovery_idle.min(idle_cap);
+            // A config that predates the silence bound keeps its idle/heartbeat, so lift silence past them only when it
+            // does not already clear them.
+            let floor = sup
+                .fill
+                .enabled
+                .then_some(sup.fill.heartbeat)
+                .into_iter()
+                .chain([sup.max_recovery_idle])
+                .max()
+                .unwrap_or_default();
+            if sup.max_recovery_silence <= floor {
+                sup.max_recovery_silence = floor.saturating_add(Duration::from_secs(1));
+            }
+            sup.max_recovery_silence = sup.max_recovery_silence.min(silence_cap);
 
             // The fill heartbeat is armed as a deadline like the rest, so it takes the same cap. The
             // rate ceiling is clamped for a different reason: `RateController::MIN_DELAY` makes
@@ -6475,15 +6533,32 @@ where
     /// making it impossible for two concurrent callers (with different session IDs) to both
     /// succeed when the cache is already at `maximum_sessions`.
     fn allocate_session_slot(&self, session_id: SessionId, slot: SessionSlot) -> Option<SessionSlotGuard<'_>> {
+        self.allocate_session_slot_within(self.cfg.maximum_sessions, session_id, slot)
+    }
+
+    /// The number of active Sessions below which an incoming Session is accepted.
+    ///
+    /// This is `maximum_sessions` less the outgoing reserve, which is at most `maximum_sessions - 1`.
+    fn incoming_session_limit(&self) -> usize {
+        let max = self.cfg.maximum_sessions;
+        let reserve = self.cfg.reserved_outgoing_sessions.unwrap_or_else(|| (max / 10).max(1));
+        max - reserve.min(max.saturating_sub(1))
+    }
+
+    /// Same as [`allocate_session_slot`](Self::allocate_session_slot), but fails once `limit` Sessions are active.
+    fn allocate_session_slot_within(
+        &self,
+        limit: usize,
+        session_id: SessionId,
+        slot: SessionSlot,
+    ) -> Option<SessionSlotGuard<'_>> {
         // Try to claim a session slot before touching the cache. `fetch_update` atomically
         // increments only if the value is strictly below the limit, preventing two concurrent
         // callers from both succeeding when already at capacity.
         let counter = &self.active_sessions;
         #[allow(clippy::incompatible_msrv)]
         let did_reserve = counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < self.cfg.maximum_sessions).then_some(n + 1)
-            })
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1))
             .is_ok();
 
         if !did_reserve {
@@ -8205,7 +8280,7 @@ where
                             session_id,
                             error_identifier_of(&slot, &session_id),
                             reply_routing,
-                            StartErrorReason::Unknown,
+                            StartErrorReason::from(reason),
                             "session error after pix failure",
                         )
                         .await;
@@ -8369,7 +8444,8 @@ where
                     }
                     hopr_utils::runtime::prelude::sleep(SURB_DEGRADED_POLL).await;
                 }
-                let mut switch = DegradedSwitch::default();
+                let hold = surb_degraded_hold(degraded_period);
+                let mut switch = DegradedSwitch::new(hold);
                 loop {
                     // A drain silences the notification outright, and the driver holds a clone of the
                     // control for as long as it runs: stop rather than outlive the stream it steers.
@@ -8378,8 +8454,13 @@ where
                     }
                     let recently_stalled =
                         switch.note_stall(loss_signal.stalled_for(SURB_DEGRADED_STALL), Instant::now());
-                    let next =
-                        exit_forward_path_is_degraded(&loss_signal, &surb_estimator, &surb_mgmt, recently_stalled);
+                    let next = exit_forward_path_is_degraded(
+                        &loss_signal,
+                        &surb_estimator,
+                        &surb_mgmt,
+                        recently_stalled,
+                        hold,
+                    );
                     // Degraded by frames that stalled is a dark forward path, which reports faster still
                     // (`SURB_DARK_NOTIFY_PERIOD`); degraded by loss alone keeps the degraded period.
                     let dark = next && recently_stalled;
@@ -11089,7 +11170,9 @@ where
         // back, otherwise it would block this pseudonym until idle eviction. The atomic
         // insert (inside the helper) also prevents a TOCTOU race, so only one concurrent
         // request can claim the slot for a given pseudonym.
-        let Some(mut slot_guard) = self.allocate_session_slot(session_id, slot.clone()) else {
+        let Some(mut slot_guard) =
+            self.allocate_session_slot_within(self.incoming_session_limit(), session_id, slot.clone())
+        else {
             // No slots available for this pseudonym
             debug!("no slots available for this pseudonym");
             return self
@@ -11428,7 +11511,7 @@ where
                         "received post-establishment session error naming the challenge of this Session — closing it"
                     );
                     instance.refuse(reason);
-                    self.close_session_scoped(&pseudonym, ClosureReason::Eviction, CloseScope::Instance(&instance));
+                    self.close_session_scoped(&pseudonym, ClosureReason::from(reason), CloseScope::Instance(&instance));
                 } else {
                     debug!(
                         %pseudonym, %challenge,
@@ -11457,7 +11540,11 @@ where
                     .map(|slot| slot.instance.clone());
                 if let Some(instance) = outgoing {
                     instance.refuse(reason);
-                    self.close_session_scoped(&session_id, ClosureReason::Eviction, CloseScope::Instance(&instance));
+                    self.close_session_scoped(
+                        &session_id,
+                        ClosureReason::from(reason),
+                        CloseScope::Instance(&instance),
+                    );
                 } else {
                     self.close_session(&session_id);
                 }
@@ -11680,7 +11767,7 @@ where
 
         // Insert the newly received coefficients into the SSA Reconstructor, off the shared CPU pool
         let pix_toolbox_clone = pix_toolbox.clone();
-        let ssa_client_commitment_state =
+        let ingested =
             crate::pix_pool::spawn_pix_blocking(crate::pix_pool::PixPoolOperation::CommitmentIngest, move || {
                 pix_toolbox_clone
                     .share_processor
@@ -11697,7 +11784,32 @@ where
                 SessionManagerError::Other(anyhow::anyhow!(
                     "failed to insert SSA coefficients into the SSA reconstructor"
                 ))
-            })??;
+            })?;
+        let ssa_client_commitment_state = match ingested {
+            Ok(state) => state,
+            // Only the Entry can send an unproven commitment, and nothing it sends later revives the SSA:
+            // constant-term messages keep failing and the rest are ignored. Close the Session instead.
+            Err(SessionManagerError::PixError(hopr_protocol_pix::errors::PixError::UnprovenSsaCommitment)) => {
+                error!(%session_id, %ssa_id, "closing the session: its SSA commitment carries no valid proof");
+                let (control_plane, routing) = (session_slot.pix_supervisor.clone(), session_slot.routing_opts.clone());
+                if let Some(gate) = session_slot.pix_egress_gate.get() {
+                    gate.poison();
+                }
+                drop(session_slot);
+                self.stop_pix_fill(&session_id, &control_plane);
+                self.close_session_scoped_and_notify(
+                    &session_id,
+                    ClosureReason::PixFailure,
+                    &control_plane,
+                    routing,
+                    StartErrorReason::Unknown,
+                    "session error after an unproven SSA commitment",
+                )
+                .await;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         // A verifiable commitment is what starts the deposit clock, so tell the supervisor before
         // the observer below can report anything against it.
@@ -12079,12 +12191,13 @@ where
 
         // Cap how many SSAs a single request may ask us to commit to.
         //
-        // The wire format alone permits `MAX_SSAS_PER_REQUEST` (27) commitments per message, and
+        // The wire format alone permits `MAX_RECEIVED_SSAS_PER_REQUEST` commitments per message, and
         // every accepted entry costs a full `new_ssa_commitment` (hundreds of thousands of EC
         // commitments) plus thousands of outbound `SsaCommit` packets, and emits its own
         // `ReadyToDeposit` — i.e. its own on-chain deposit. Without a cap, a single packet from a
-        // misbehaving Exit amplifies into minutes of Entry CPU, a large packet burst, and up to 27
-        // simultaneous deposits bounded only by the per-deposit allocation limit.
+        // misbehaving Exit amplifies into minutes of Entry CPU, a large packet burst, and up to
+        // `MAX_RECEIVED_SSAS_PER_REQUEST` simultaneous deposits bounded only by the per-deposit allocation
+        // limit.
         //
         // Rejecting the whole message rather than the surplus is deliberate: a truncated batch would
         // leave the Exit holding reconstructor cycles for indices it will never receive commitments
@@ -15035,7 +15148,8 @@ mod tests {
                 &signal,
                 &mgr.sessions.get(&pseudonym).unwrap().surb_estimator,
                 &mgr.sessions.get(&pseudonym).unwrap().surb_mgmt,
-                false
+                false,
+                surb_degraded_hold(Duration::from_secs(1))
             ),
             "the rule and the control must agree on the recovery"
         );
@@ -15433,11 +15547,14 @@ mod tests {
         // passed it is no longer dark.
         signal.frame_completed();
         let _loss = lose_frames_continuously(signal.clone(), degraded / 4);
-        timeout(SURB_DEGRADED_HOLD + Duration::from_secs(3), async {
-            while control.is_dark() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
+        timeout(
+            surb_degraded_hold(Duration::from_secs(1)) + Duration::from_secs(3),
+            async {
+                while control.is_dark() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            },
+        )
         .await
         .context("the Session stayed dark after its frames completed again")?;
         assert!(control.is_degraded(), "the loss that goes on keeps it degraded");
@@ -17516,13 +17633,14 @@ mod tests {
         });
         let estimator = AtomicSurbFlowEstimator::default();
         let reserve = current_keep_alive_surb_reserve(&state);
+        let hold = surb_degraded_hold(Duration::from_secs(1));
         assert!(reserve > 0);
 
         // No loss yet, everything else in place.
         state.note_counterparty_refills();
         estimator.produced.fetch_add(reserve + 1, Relaxed);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &state, false, hold),
             "a whole forward path has nothing to report faster about"
         );
 
@@ -17534,7 +17652,7 @@ mod tests {
             ..Default::default()
         });
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &unread, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &unread, false, hold),
             "an Entry that has not shown it refills has no reader for the report"
         );
 
@@ -17542,20 +17660,20 @@ mod tests {
         let at_reserve = AtomicSurbFlowEstimator::default();
         at_reserve.produced.fetch_add(reserve, Relaxed);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &at_reserve, &state, false),
+            !exit_forward_path_is_degraded(&signal, &at_reserve, &state, false, hold),
             "at the reserve the normal period is what the Exit can afford"
         );
 
         // All three.
         assert!(
-            exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            exit_forward_path_is_degraded(&signal, &estimator, &state, false, hold),
             "loss, a reader and a stock above the reserve is a degraded forward path"
         );
 
         // And the loss ages out of the hold, which is what returns the Session to its normal period.
-        std::thread::sleep(SURB_DEGRADED_HOLD * 2);
+        std::thread::sleep(hold * 2);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &state, false, hold),
             "a loss older than the hold is not a degraded forward path"
         );
     }
@@ -17580,10 +17698,11 @@ mod tests {
         estimator
             .produced
             .fetch_add(current_keep_alive_surb_reserve(&state) + 1, Relaxed);
-        let mut switch = DegradedSwitch::default();
+        let hold = surb_degraded_hold(Duration::from_secs(1));
+        let mut switch = DegradedSwitch::new(hold);
         let mut degraded_at = |now: Instant| {
             let recently_stalled = switch.note_stall(signal.stalled_for(SURB_DEGRADED_STALL), now);
-            exit_forward_path_is_degraded(&signal, &estimator, &state, recently_stalled)
+            exit_forward_path_is_degraded(&signal, &estimator, &state, recently_stalled, hold)
         };
 
         signal.segment_received(1);
@@ -17602,13 +17721,52 @@ mod tests {
         // with it, and the Session stays degraded for the hold, as after a loss.
         signal.frame_completed();
         assert!(
-            degraded_at(stalled_at + SURB_DEGRADED_HOLD),
+            degraded_at(stalled_at + hold),
             "a stall counts for the hold after it was last seen"
         );
         assert!(
-            !degraded_at(stalled_at + SURB_DEGRADED_HOLD + Duration::from_millis(1)),
+            !degraded_at(stalled_at + hold + Duration::from_millis(1)),
             "after the hold, with no loss and no stall, the path is whole again"
         );
+    }
+
+    /// A longer degraded period holds three of those periods, with no cap.
+    #[test]
+    fn the_stall_hold_is_three_degraded_periods() {
+        let hold = surb_degraded_hold(Duration::from_secs(5));
+        assert_eq!(Duration::from_secs(15), hold);
+        let mut switch = DegradedSwitch::new(hold);
+        let stalled_at = Instant::now();
+        assert!(switch.note_stall(true, stalled_at));
+        assert!(switch.note_stall(false, stalled_at + hold));
+        assert!(!switch.note_stall(false, stalled_at + hold + Duration::from_millis(1)));
+    }
+
+    /// The loss rule uses the hold it is given, not a fixed one.
+    #[test]
+    fn the_degraded_rule_uses_the_given_hold() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let signal = FrameLossSignal::new();
+        let state = BalancerStateValues::new(SurbBalancerConfig {
+            target_surb_buffer_size: 10_000,
+            max_surbs_per_sec: 100,
+            ..Default::default()
+        });
+        let estimator = AtomicSurbFlowEstimator::default();
+        state.note_counterparty_refills();
+        estimator
+            .produced
+            .fetch_add(current_keep_alive_surb_reserve(&state) + 1, Relaxed);
+        signal.record();
+        let short = surb_degraded_hold(Duration::from_millis(100));
+        let long = surb_degraded_hold(Duration::from_secs(5));
+        assert!(exit_forward_path_is_degraded(&signal, &estimator, &state, false, short));
+        std::thread::sleep(short + Duration::from_millis(100));
+        assert!(!exit_forward_path_is_degraded(
+            &signal, &estimator, &state, false, short
+        ));
+        assert!(exit_forward_path_is_degraded(&signal, &estimator, &state, false, long));
     }
 
     /// The level notification is not sent on a SURB the Session does not have.
@@ -17861,7 +18019,7 @@ mod tests {
     /// The driver tells the stream about a change of darkness, and only about a change, as for degradation.
     #[test]
     fn the_driver_switches_the_dark_cadence_only_on_transitions() {
-        let mut switch = DegradedSwitch::default();
+        let mut switch = DegradedSwitch::new(surb_degraded_hold(Duration::from_secs(1)));
         let polled = [false, true, true, false, false, true];
         let acted: Vec<Option<bool>> = polled.iter().map(|next| switch.change_dark_to(*next)).collect();
         assert_eq!(vec![None, Some(true), None, Some(false), None, Some(true)], acted);
@@ -17933,7 +18091,7 @@ mod tests {
     /// The driver tells the stream about a change in its answer, and only about a change.
     #[test]
     fn the_driver_acts_only_on_transitions() {
-        let mut switch = DegradedSwitch::default();
+        let mut switch = DegradedSwitch::new(surb_degraded_hold(Duration::from_secs(1)));
         let polled = [false, false, true, true, true, false, true, false, false];
         let acted: Vec<Option<bool>> = polled.iter().map(|next| switch.change_to(*next)).collect();
         assert_eq!(
@@ -22068,6 +22226,8 @@ mod tests {
 
         let cfg = SessionManagerConfig {
             maximum_sessions: 2,
+            // No reserve, so that incoming Sessions can fill the whole cache.
+            reserved_outgoing_sessions: Some(0),
             idle_timeout: Duration::from_secs(3600),
             ..Default::default()
         };
@@ -25845,6 +26005,7 @@ mod tests {
                         max_ssa_delivery_time: Duration::MAX,
                         max_deposit_wait: Duration::MAX,
                         max_recovery_idle: Duration::MAX,
+                        max_recovery_silence: Duration::MAX,
                         max_recovery_time: Duration::MAX,
                         tombstone_retention_window: Duration::MAX,
                         ..Default::default()
@@ -25917,6 +26078,7 @@ mod tests {
             pix_config: IncomingSessionPixConfig {
                 supervision: SupervisorConfig {
                     max_recovery_idle: Duration::from_secs(600),
+                    max_recovery_silence: Duration::from_secs(700),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -26079,6 +26241,7 @@ mod tests {
                 pix_config: IncomingSessionPixConfig {
                     supervision: SupervisorConfig {
                         max_recovery_idle: Duration::MAX,
+                        max_recovery_silence: Duration::MAX,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -26093,6 +26256,72 @@ mod tests {
         .expect(
             "normalizing a programmatic config must not leave recovery-idle beyond the reconstructor's state lifetime",
         );
+    }
+
+    /// A programmatic config that only raised `max_recovery_idle` (or the fill heartbeat) predates the silence
+    /// bound and keeps its default one, so normalization has to lift the silence bound past what the caller set.
+    #[test]
+    fn programmatic_configs_that_predate_the_silence_bound_stay_valid() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let with = |idle: Duration, heartbeat: Duration, silence: Option<Duration>| {
+            let mut supervision = SupervisorConfig {
+                max_recovery_idle: idle,
+                ..Default::default()
+            };
+            if let Some(silence) = silence {
+                supervision.max_recovery_silence = silence;
+            }
+            supervision.fill.heartbeat = heartbeat;
+            let mgr: SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>> =
+                SessionManager::new(SessionManagerConfig {
+                    pix_config: IncomingSessionPixConfig {
+                        supervision,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            mgr.cfg.pix_config.supervision.clone()
+        };
+
+        let secs = Duration::from_secs;
+        let lifetime = SsaReconstructorConfig::default().unused_verifier_lifetime;
+        for (idle, heartbeat, silence) in [
+            (Duration::MAX, secs(60), None),
+            (secs(600), secs(60), None),
+            (secs(60), secs(400), None),
+            (secs(60), secs(60), Some(secs(60) + Duration::from_millis(500))),
+            (secs(60), secs(1799), Some(secs(1799) + Duration::from_millis(500))),
+            (
+                secs(60),
+                lifetime - Duration::from_millis(1),
+                Some(lifetime - Duration::from_micros(500)),
+            ),
+            (
+                secs(60),
+                lifetime - Duration::from_nanos(2),
+                Some(lifetime - Duration::from_nanos(1)),
+            ),
+        ] {
+            let sup = with(idle, heartbeat, silence);
+            if let Some(silence) = silence {
+                assert_eq!(
+                    sup.max_recovery_silence, silence,
+                    "a valid silence must be kept unchanged"
+                );
+            }
+            assert!(
+                sup.max_recovery_silence > sup.max_recovery_idle,
+                "silence ({:?}) must exceed idle ({:?})",
+                sup.max_recovery_silence,
+                sup.max_recovery_idle
+            );
+            assert!(sup.max_recovery_silence > sup.fill.heartbeat);
+            crate::supervision::validate_pix_supervision(&sup, &SsaReconstructorConfig::default())
+                .with_context(|| format!("idle {idle:?} and heartbeat {heartbeat:?} must stay valid"))?;
+        }
+
+        Ok(())
     }
 
     /// Verifies that an incoming Session whose PIX quota cannot reach the acceptable range within
@@ -26919,7 +27148,8 @@ mod tests {
 
     /// The default live-cycle budget must admit at least as many PIX Sessions as a node manages by
     /// default, or the Session limit stops being the first one reached and the documented default
-    /// no longer holds.
+    /// no longer holds. An Exit takes fewer incoming Sessions than that (the outgoing reserve), so the
+    /// budget keeps about 10 Sessions of headroom at the default.
     ///
     /// The per-Session figure is what admission reserves at the default batch of one, not the bare
     /// peak of one cycle: `cycle_budget_for` multiplies by `MAX_OVERLAPPING_BATCHES`.
@@ -30035,7 +30265,7 @@ mod tests {
     /// raising the knob is what actually admits a larger batch.
     ///
     /// Each accepted entry costs a full client commitment plus its own on-chain deposit, so without
-    /// this cap one inbound packet could amplify into up to `MAX_SSAS_PER_REQUEST` (27) deposits.
+    /// this cap one inbound packet could amplify into up to `MAX_RECEIVED_SSAS_PER_REQUEST` deposits.
     #[test_log::test(tokio::test)]
     async fn entry_rejects_ssa_request_exceeding_configured_ssa_cap() -> anyhow::Result<()> {
         use std::collections::BTreeMap;
@@ -30758,6 +30988,70 @@ mod tests {
         bob_sender.close_channel();
         bob_handle.await??;
 
+        Ok(())
+    }
+
+    /// An SSA commitment without a valid proof closes the Exit's Session and tells the Entry (hoprnet#8513).
+    ///
+    /// Nothing the Entry sends later can revive the SSA, so a Session left open would only linger; a message
+    /// arriving after the close must not bring it back.
+    #[test_log::test(tokio::test)]
+    async fn an_unproven_ssa_commitment_closes_the_session() -> anyhow::Result<()> {
+        use std::collections::HashMap;
+
+        use hopr_crypto_packet::prelude::{HoprPixCommitmentProof, HoprPixGroupElement};
+        use hopr_protocol_pix::{Field, PixGroup, PixScalar, PolynomialIndex, SsaCommitmentProof};
+
+        let (mut exit, _first) = paid_exit(PaidExitOptions::default()).await?;
+        let toolbox = exit.mgr.pix_toolbox.get().cloned().context("the exit has a toolbox")?;
+        let ssa_id = SsaId::new(exit.pseudonym, SsaIndex::MIN);
+        eventually(Duration::from_secs(2), || {
+            toolbox.share_processor.contains_builder(&ssa_id)
+        })
+        .await
+        .then_some(())
+        .context("the opening SSA request never registered an exit commitment")?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+
+        let identity = {
+            let g: PixGroup<HoprPixSpec> = Default::default();
+            HoprPixGroupElement::try_from(g.to_bytes().as_ref()).context("identity element must be valid")?
+        };
+        // The constant terms sum to the identity, whose discrete logarithm is zero: a proof made with
+        // any other secret does not verify.
+        let wrong_secret = <PixScalar<HoprPixSpec> as Field>::ONE;
+        let proof = HoprPixCommitmentProof::from(
+            SsaCommitmentProof::<HoprPixSpec>::prove(&ssa_id, &wrong_secret, &PixGroup::<HoprPixSpec>::default())
+                .context("the proof must be constructible")?,
+        );
+        let (pseudonym, polys) = (exit.pseudonym, exit.params.polys_per_ssa());
+        let commit = move |coefficient_index| SsaClientCommitmentMessage {
+            session_id: pseudonym,
+            ssa_index: SsaIndex::MIN,
+            coefficient_index,
+            commitment_proof: Some(proof),
+            coefficient_commitments: (0..polys)
+                .map(|poly| (poly as PolynomialIndex, identity))
+                .collect::<HashMap<_, _>>(),
+        };
+
+        // The first pass delivers every constant term, and the Exit closes the Session on it.
+        exit.mgr.handle_ssa_commit(exit.pseudonym, commit(0)).await?;
+
+        assert!(
+            exit.mgr.sessions.get(&exit.pseudonym).is_none(),
+            "the session must be closed"
+        );
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(vec![StartErrorReason::Unknown], seen.errors, "{seen:?}");
+        assert!(
+            !toolbox.share_processor.contains_builder(&ssa_id),
+            "the commitment builder must go with the session"
+        );
+
+        // A later message finds no Session and does not resurrect one.
+        assert!(exit.mgr.handle_ssa_commit(exit.pseudonym, commit(0)).await.is_err());
+        assert!(exit.mgr.sessions.get(&exit.pseudonym).is_none());
         Ok(())
     }
 
@@ -31742,6 +32036,132 @@ mod tests {
             instance: SlotInstance::new(0),
             opening: None,
         }
+    }
+
+    #[rstest]
+    #[case(100, None, 90)]
+    #[case(5, None, 4)]
+    #[case(1, None, 1)]
+    #[case(100, Some(25), 75)]
+    #[case(2, Some(5), 1)]
+    #[case(10, Some(0), 10)]
+    fn incoming_session_limit_derives_and_clamps_the_reserve(
+        #[case] maximum_sessions: usize,
+        #[case] reserved: Option<usize>,
+        #[case] expected: usize,
+    ) {
+        let mgr = TestManager::new(SessionManagerConfig {
+            maximum_sessions,
+            reserved_outgoing_sessions: reserved,
+            ..Default::default()
+        });
+        assert_eq!(expected, mgr.incoming_session_limit());
+    }
+
+    /// Incoming slots stop at `maximum_sessions - reserve`, while outgoing ones may use the whole limit.
+    #[test_log::test(tokio::test)]
+    async fn outgoing_slots_may_use_the_reserve_that_incoming_slots_may_not() -> anyhow::Result<()> {
+        let mgr = TestManager::new(SessionManagerConfig {
+            maximum_sessions: 4,
+            reserved_outgoing_sessions: Some(2),
+            ..Default::default()
+        });
+
+        let mut guards = Vec::new();
+        for _ in 0..2 {
+            let id = HoprPseudonym::random();
+            guards.push(
+                mgr.allocate_session_slot_within(mgr.incoming_session_limit(), id, unregistered_slot(id))
+                    .context("incoming slot below the incoming limit must be allocated")?,
+            );
+        }
+
+        let id = HoprPseudonym::random();
+        assert!(
+            mgr.allocate_session_slot_within(mgr.incoming_session_limit(), id, unregistered_slot(id))
+                .is_none(),
+            "an incoming slot must not take the outgoing reserve"
+        );
+
+        for _ in 0..2 {
+            let id = HoprPseudonym::random();
+            guards.push(
+                mgr.allocate_session_slot(id, unregistered_slot(id))
+                    .context("outgoing slot must be allocated up to the full limit")?,
+            );
+        }
+        let id = HoprPseudonym::random();
+        assert!(mgr.allocate_session_slot(id, unregistered_slot(id)).is_none());
+        assert_eq!(4, mgr.num_active_sessions());
+        Ok(())
+    }
+
+    /// An Exit refuses incoming Sessions beyond `maximum_sessions - reserve`, leaving the reserve free.
+    #[test_log::test(tokio::test)]
+    async fn incoming_sessions_are_refused_once_only_the_outgoing_reserve_is_left() -> anyhow::Result<()> {
+        use hopr_utils::network_types::prelude::SealedHost;
+
+        let mgr = TestManager::new(SessionManagerConfig {
+            maximum_sessions: 3,
+            reserved_outgoing_sessions: Some(1),
+            idle_timeout: Duration::from_secs(3600),
+            ..Default::default()
+        });
+
+        // The replies are sent from a background task: count them, so the test waits for all three.
+        let (sent_tx, mut sent_rx) = futures::channel::mpsc::unbounded();
+        let mut transport = MockMsgSender::new();
+        transport.expect_send_message().times(3).returning(move |_, data| {
+            let _ = sent_tx.unbounded_send(HoprStartProtocol::decode(
+                data.data.application_tag,
+                &data.data.plain_text,
+            ));
+            futures::future::ok(()).boxed()
+        });
+
+        let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
+        let _notifications = tokio::spawn(async move {
+            pin_mut!(new_session_rx);
+            while let Some(_session) = new_session_rx.next().await {}
+        });
+        let (sender, _handle) = mock_packet_planning(transport);
+        mgr.start(sender, new_session_tx, None, None)?;
+
+        for i in 0..3 {
+            mgr.handle_incoming_session_initiation(
+                HoprPseudonym::random(),
+                StartInitiation {
+                    challenge: MIN_CHALLENGE + i as u64,
+                    target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                    capabilities: HoprSessionCapabilities::empty(),
+                    additional_data: 0,
+                },
+            )
+            .await?;
+        }
+        let mut last_reply = None;
+        for _ in 0..3 {
+            last_reply = Some(
+                tokio::time::timeout(Duration::from_secs(5), sent_rx.next())
+                    .await
+                    .context("two establishments and one refusal must be sent")?
+                    .context("the reply channel must stay open")??,
+            );
+        }
+        assert!(
+            matches!(last_reply, Some(HoprStartProtocol::SessionError(ref e)) if e.reason == StartErrorReason::NoSlotsAvailable),
+            "the third reply must refuse with NoSlotsAvailable, got {last_reply:?}"
+        );
+        assert_eq!(2, mgr.num_active_sessions());
+
+        // The reserved slot is still there for an outgoing Session. `new_session` would need a peer
+        // answering its `StartSession`, which this fixture lacks, so the slot is claimed directly.
+        let id = HoprPseudonym::random();
+        let _guard = mgr
+            .allocate_session_slot(id, unregistered_slot(id))
+            .context("the reserved slot must stay free for an outgoing Session")?;
+        assert_eq!(3, mgr.num_active_sessions());
+        Ok(())
     }
 
     /// A commit that finds its slot already gone must still commit the Session.
@@ -36064,6 +36484,36 @@ mod tests {
         Ok(())
     }
 
+    /// An unpaid-deposit error from the Exit closes the Entry's Session, and the app reads why.
+    #[test_log::test(tokio::test)]
+    async fn a_deposit_not_received_error_is_readable_from_the_session() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+        let challenge = rig.mgr.sessions.get(&pseudonym).context("slot")?.instance.challenge;
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::Challenge(challenge),
+                    reason: StartErrorReason::DepositNotReceived,
+                },
+            )
+            .await?;
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(Some(StartErrorReason::DepositNotReceived), session.refusal());
+        Ok(())
+    }
+
     /// An Exit error that names the Session by its ID, as it does for a Session that is not resumable, is
     /// readable from the app's handle too; one naming another Session changes nothing.
     #[test_log::test(tokio::test)]
@@ -36106,6 +36556,36 @@ mod tests {
         .context("the read must end once the Session is closed")??;
         assert_eq!(0, read);
         assert_eq!(Some(StartErrorReason::Busy), session.refusal());
+        Ok(())
+    }
+
+    /// A `DepositNotReceived` error that names the Session by its ID closes the Session and is readable too.
+    #[test_log::test(tokio::test)]
+    async fn a_deposit_not_received_error_naming_the_session_id_is_readable_from_the_session() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::SessionId(pseudonym),
+                    reason: StartErrorReason::DepositNotReceived,
+                },
+            )
+            .await?;
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(Some(StartErrorReason::DepositNotReceived), session.refusal());
+        assert!(rig.mgr.sessions.get(&pseudonym).is_none(), "the Session is closed");
         Ok(())
     }
 
@@ -36221,6 +36701,8 @@ mod tests {
         fund: bool,
         idle_timeout: Option<Duration>,
         max_predeposit_packets: Option<u64>,
+        /// The supervisor's `max_deposit_wait`, if the test lets it expire.
+        max_deposit_wait: Option<Duration>,
         /// Whether the Entry's requests carry `Capability::Resumable`.
         resume_capable: bool,
         /// The session server's admission channel, if the test drives it.
@@ -36244,6 +36726,7 @@ mod tests {
                 fund: true,
                 idle_timeout: None,
                 max_predeposit_packets: None,
+                max_deposit_wait: None,
                 resume_capable: true,
                 session_admission: None,
                 additional_bits: 0,
@@ -36339,6 +36822,9 @@ mod tests {
                     max_predeposit_packets: options
                         .max_predeposit_packets
                         .unwrap_or(SupervisorConfig::default().max_predeposit_packets),
+                    max_deposit_wait: options
+                        .max_deposit_wait
+                        .unwrap_or(SupervisorConfig::default().max_deposit_wait),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -38281,6 +38767,82 @@ mod tests {
         assert_eq!(vec![StartErrorReason::Unknown], seen.errors, "{seen:?}");
         assert_eq!(vec![expected], seen.error_identifiers, "{seen:?}");
         Ok(())
+    }
+
+    /// A PIX Session whose first deposit never arrives, because its deadline expires or its observer closes, ends
+    /// with `DepositNotReceived` toward the Entry.
+    #[rstest]
+    #[case::observer_closed(false)]
+    #[case::deadline_expired(true)]
+    #[test_log::test(tokio::test)]
+    async fn an_unpaid_deposit_is_reported_to_the_entry_as_not_received(
+        #[case] deadline_expires: bool,
+    ) -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions {
+            fund: false,
+            max_deposit_wait: deadline_expires.then_some(Duration::from_millis(300)),
+            fill: crate::supervision::PixFillConfig {
+                min_surb_reserve: 1,
+                drain_after_close: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await?;
+        let slot = exit.slot()?;
+        let supervisor = slot.pix_supervisor.get().context("a PIX session has a supervisor")?;
+        let ssa_id = SsaId::new(exit.pseudonym, SsaIndex::new(1).context("index one is non-zero")?);
+        for event in [
+            SessionPixEvent::SsaRequestSent(ssa_id),
+            SessionPixEvent::CommitmentVerified(ssa_id),
+        ]
+        .into_iter()
+        .chain((!deadline_expires).then_some(SessionPixEvent::DepositObserverClosed(ssa_id)))
+        {
+            supervisor
+                .send_event(event)
+                .await
+                .map_err(|()| anyhow!("the supervisor stopped accepting events"))?;
+        }
+
+        let seen = exit.originated(Duration::from_secs(2)).await;
+        assert_eq!(vec![StartErrorReason::DepositNotReceived], seen.errors, "{seen:?}");
+        assert!(wait_for_no_active_sessions(&exit.mgr).await, "the Session is closed");
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_unpaid_deposit_is_reported_as_not_received() {
+        for reason in [
+            SessionPixCloseReason::DepositTimeout,
+            SessionPixCloseReason::DepositObserverClosed,
+        ] {
+            assert_eq!(StartErrorReason::DepositNotReceived, StartErrorReason::from(reason));
+        }
+        for reason in [
+            SessionPixCloseReason::CommitmentTimeout,
+            SessionPixCloseReason::RecoveryIdle,
+            SessionPixCloseReason::RecoveryDeadline,
+            SessionPixCloseReason::UnverifiableShares,
+            SessionPixCloseReason::SupervisorUnavailable,
+        ] {
+            assert_eq!(StartErrorReason::Unknown, StartErrorReason::from(reason), "{reason}");
+        }
+    }
+
+    #[test]
+    fn the_entry_records_an_unpaid_deposit_as_unrealized() {
+        assert_eq!(
+            ClosureReason::UnrealizedDeposit,
+            ClosureReason::from(StartErrorReason::DepositNotReceived)
+        );
+        for reason in [
+            StartErrorReason::Unknown,
+            StartErrorReason::Busy,
+            StartErrorReason::NotResumable,
+        ] {
+            assert_eq!(ClosureReason::Eviction, ClosureReason::from(reason), "{reason}");
+        }
     }
 
     /// After a takeover, the error names the successor's challenge.

@@ -457,7 +457,8 @@ pub enum ClosureReason {
     /// Distinct from [`UnrealizedDeposit`](Self::UnrealizedDeposit) and
     /// [`MissingDepositData`](Self::MissingDepositData), which name the two PIX failures an operator
     /// can act on directly; the rest are collapsed here and distinguished in telemetry by the
-    /// supervisor's own close reason.
+    /// supervisor's own close reason. The exception is the Exit's close on an unproven SSA commitment,
+    /// which does not come from the supervisor, so `hopr_pix_closures_total` does not count it.
     PixFailure,
 }
 

@@ -592,6 +592,7 @@ mod tests {
             max_opening_ssa_request_resends: 2,
             max_deposit_wait: Duration::from_secs(60),
             max_recovery_idle: Duration::from_secs(10),
+            max_recovery_silence: Duration::from_secs(120),
             max_recovery_time: Duration::from_secs(3600),
             max_off_front_share_fraction: 0.25,
             min_share_order_sample: 16384,
