@@ -51,12 +51,7 @@
     },
     {
       "description": "Disable known-incompatible crate updates",
-      "matchPackageNames": [
-        "parameterized",
-        "cipher",
-        "chacha20",
-        "digest"
-      ],
+      "matchPackageNames": ["parameterized", "cipher", "chacha20", "digest"],
       "enabled": false
     }
   ]
