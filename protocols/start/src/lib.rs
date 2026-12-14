@@ -1,13 +1,14 @@
 //! This crate defines the Start sub-protocol used for HOPR Session initiation and management.
 //!
 //! The Start protocol is used to establish Session as described in HOPR
-//! [`RFC-0012`](https://github.com/hoprnet/rfc/tree/main/rfcs/RFC-0012-session-start-protocol).
+//! [`RFC-0009`](https://github.com/hoprnet/rfc/tree/main/rfcs/RFC-0009-session-start-protocol)
 //! and is implemented via the [`StartProtocol`] enum.
 //!
 //! The protocol is defined via generic arguments `I` (for Session ID), `T` (for Session Target),
-//! `C` (for Session capabilities) and `G` (for Session Stealth Address commitment representation).
+//! `C` (for Session capabilities), `G` (for Session Stealth Address commitment representation), `K` (for the
+//! commitment proof) and `D` (for the deposit payload).
 //!
-//! Per `RFC-0012`, the types `I` and `T` are serialized/deserialized to the CBOR binary format
+//! Per `RFC-0009`, the types `I` and `T` are serialized/deserialized to the CBOR binary format
 //! (see [`RFC7049`](https://datatracker.ietf.org/doc/html/rfc7049)) and therefore must implement
 //! `serde::Serialize + serde::Deserialize`.
 //! The capability type `C` must be expressible as a single unsigned byte.
