@@ -117,8 +117,14 @@ impl FlowControlConfig {
     /// probe + larger retransmission budget) for deliberately SURB-throttled / high-latency return
     /// paths. See [`Self::persist_stall_parks`] and [`Self::frame_retries`].
     ///
-    /// To cap frame staleness alongside the raised retry budget, set `max_frame_age` on the
-    /// session configuration.
+    /// # Migration
+    ///
+    /// Previously this profile also implied a 2-second `max_frame_age` bound. `max_frame_age` now
+    /// lives on the session configuration (`HoprSessionConfig`, `SessionClientConfig`,
+    /// `HoprSessionClientConfig`, `HoprSessionClientExplicitPathConfig`), so reliable callers
+    /// using `Some(FlowControlConfig::robust())` with default session settings keep the 8-retry
+    /// budget without an age cap. Set `max_frame_age: Some(Duration::from_secs(2))` on the session
+    /// configuration to retain the previous staleness bound.
     pub fn robust() -> Self {
         Self {
             persist_stall_parks: 8,

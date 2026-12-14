@@ -179,17 +179,18 @@ pub struct HoprSessionClientConfig {
     /// `Some(FlowControlConfig::default())` selects the clean profile;
     /// `Some(FlowControlConfig::robust())` selects the tail-tolerance bundle.
     ///
-    /// Requires [`SessionCapability::RetransmissionAck`] or
-    /// [`SessionCapability::RetransmissionNack`]; setting `Some(..)` on a stateless session fails
-    /// with an invalid-configuration error.
+    /// Requires [`SessionCapability::Segmentation`] and [`SessionCapability::RetransmissionAck`];
+    /// setting `Some(..)` on stateless, raw, or NACK-only sessions fails with an
+    /// invalid-configuration error.
     #[default(None)]
     pub flow_control: Option<FlowControlConfig>,
     /// Maximum age of a data-path frame before it is discarded rather than delivered or
     /// retransmitted late.
     ///
-    /// Applies to both stateless and reliable sessions (on the sequencer ordering buffer, and on
-    /// outgoing retransmissions for reliable sockets). `None` or `Some(Duration::ZERO)` leaves
-    /// frame age unbounded.
+    /// Applies to both stateless and reliable sessions (on the sequencer ordering buffer, where
+    /// positive values are clamped to at least `frame_timeout`, and on outgoing retransmissions
+    /// for reliable sockets). Requires [`SessionCapability::Segmentation`] when positive; `None`
+    /// and `Some(Duration::ZERO)` leave frame age unbounded.
     #[default(None)]
     pub max_frame_age: Option<Duration>,
     /// Abandon the frame due next once the sequence has advanced this far past it, instead of

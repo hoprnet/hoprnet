@@ -363,10 +363,20 @@ impl RetransmissionBudget {
     }
 }
 
+/// Outgoing segment paired with its original send timestamp.
+///
+/// Stored directly in the bounded lookbehind ring buffer so age metadata is automatically evicted
+/// with the segment and never reset on peer-requested or timer-driven resends.
+#[derive(Clone, Debug)]
+struct SentSegment {
+    segment: Segment,
+    sent_at: Instant,
+}
+
 #[derive(Clone)]
 struct AcknowledgementStateContext<const C: usize> {
-    rb_tx: RingBufferProducer<Segment>,
-    rb_rx: RingBufferView<Segment>,
+    rb_tx: RingBufferProducer<SentSegment>,
+    rb_rx: RingBufferView<SentSegment>,
     incoming_frame_retries_tx: SkipDelaySender<RetriedFrameId>,
     outgoing_frame_retries_tx: SkipDelaySender<RetriedFrameId>,
     ack_tx: CrossfireSink<FrameId>,
@@ -671,8 +681,9 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                     // Find out all the segments of that frame to be retransmitted
                     futures::stream::iter(
                         rb_rx_clone
-                            .find(|s: &Segment| s.id().0 == frame_id)
+                            .find(|entry: &SentSegment| entry.segment.id().0 == frame_id)
                             .into_iter()
+                            .map(|entry| entry.segment)
                             .inspect(|s| tracing::trace!(seg_id = %s.id(), "segment retransmit"))
                             .map(|s| Ok(SessionMessage::<C>::Segment(s))),
                     )
@@ -783,8 +794,20 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
             .filter(|seg_id| admitted_frame_ids.binary_search(&seg_id.0).is_ok())
             .collect();
 
-        // Perform a single find to lock the RB only once
-        let segments = ctx.rb_rx.find(|s| requested_seg_ids.remove(&s.id()));
+        // Perform a single find to lock the RB only once, skipping segments whose original
+        // send timestamp already exceeded `max_frame_age`.
+        let max_frame_age = self.cfg.max_frame_age;
+        let segments: Vec<Segment> = ctx
+            .rb_rx
+            .find(|entry| {
+                if !requested_seg_ids.remove(&entry.segment.id()) {
+                    return false;
+                }
+                max_frame_age.is_none_or(|max_age| now.saturating_duration_since(entry.sent_at) < max_age)
+            })
+            .into_iter()
+            .map(|entry| entry.segment)
+            .collect();
 
         tracing::trace!(
             found = segments.len(),
@@ -993,8 +1016,11 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
             .ok_or(SessionError::StateNotRunning)?;
 
         // Since segments are re-sent via Control stream, they are not later fed again
-        // into the ring buffer.
-        if !ctx.rb_tx.push(segment.clone()) {
+        // into the ring buffer, so `sent_at` preserves the original send time across resends.
+        if !ctx.rb_tx.push(SentSegment {
+            segment: segment.clone(),
+            sent_at: Instant::now(),
+        }) {
             tracing::trace!(
                 frame_id = segment.frame_id,
                 seq_idx = segment.seq_idx,
@@ -1195,6 +1221,103 @@ mod tests {
             bounded < unbounded,
             "an age bound must cut retransmissions short: got {bounded} bounded vs {unbounded} unbounded"
         );
+
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn ack_state_sender_should_enforce_max_frame_age_on_peer_segment_requests() -> anyhow::Result<()> {
+        let cfg = AcknowledgementStateConfig {
+            mode: AcknowledgementMode::Partial,
+            expected_packet_latency: Duration::from_millis(10),
+            min_frame_retransmission_interval: Some(Duration::ZERO),
+            max_frame_retransmission_services: 4,
+            max_frame_retransmission_burst: 8,
+            max_frame_age: Some(Duration::from_millis(60)),
+            ..Default::default()
+        };
+
+        let inspector = FrameInspector(FrameDashMap::with_capacity(10));
+        let (ctl_tx, ctl_rx) = bounded_sink_channel::<SessionMessage<MTU>>(64);
+
+        let mut state = AcknowledgementState::<MTU>::new("test", cfg);
+        state.run(SocketComponents {
+            inspector: inspector.into(),
+            ctl_tx,
+        })?;
+
+        let segments = segment(hopr_types::crypto_random::random_bytes::<FRAME_SIZE>(), MTU, 1)?;
+        for s in &segments {
+            state.segment_sent(s)?;
+        }
+
+        // Fresh request within max_frame_age succeeds.
+        let req_fresh = SegmentRequest::from_iter([(1, [0b10000000].into())]);
+        state.incoming_retransmission_request(req_fresh)?;
+
+        // Wait past max_frame_age from original send time; the earlier resend must NOT reset age.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let req_stale = SegmentRequest::from_iter([(1, [0b10000000].into())]);
+        state.incoming_retransmission_request(req_stale)?;
+
+        state.stop()?;
+        let resent: Vec<Segment> = tokio::time::timeout(Duration::from_millis(100), ctl_rx.collect::<Vec<_>>())
+            .await
+            .context("timeout receiving Control messages")?
+            .into_iter()
+            .filter_map(|m| m.try_as_segment())
+            .collect();
+
+        assert_eq!(
+            resent.len(),
+            1,
+            "only the fresh peer request should be served; the stale request must be dropped"
+        );
+        assert_eq!(resent[0], segments[0]);
+
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn ack_state_sender_should_treat_zero_max_frame_age_as_unbounded_for_peer_requests() -> anyhow::Result<()> {
+        let cfg = AcknowledgementStateConfig {
+            mode: AcknowledgementMode::Partial,
+            expected_packet_latency: Duration::from_millis(10),
+            min_frame_retransmission_interval: Some(Duration::ZERO),
+            max_frame_retransmission_services: 4,
+            max_frame_retransmission_burst: 8,
+            max_frame_age: Some(Duration::ZERO),
+            ..Default::default()
+        };
+
+        let inspector = FrameInspector(FrameDashMap::with_capacity(10));
+        let (ctl_tx, ctl_rx) = bounded_sink_channel::<SessionMessage<MTU>>(64);
+
+        let mut state = AcknowledgementState::<MTU>::new("test", cfg);
+        state.run(SocketComponents {
+            inspector: inspector.into(),
+            ctl_tx,
+        })?;
+
+        let segments = segment(hopr_types::crypto_random::random_bytes::<FRAME_SIZE>(), MTU, 1)?;
+        for s in &segments {
+            state.segment_sent(s)?;
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let req = SegmentRequest::from_iter([(1, [0b10000000].into())]);
+        state.incoming_retransmission_request(req)?;
+
+        state.stop()?;
+        let resent: Vec<Segment> = tokio::time::timeout(Duration::from_millis(100), ctl_rx.collect::<Vec<_>>())
+            .await
+            .context("timeout receiving Control messages")?
+            .into_iter()
+            .filter_map(|m| m.try_as_segment())
+            .collect();
+
+        assert_eq!(resent.len(), 1, "zero max_frame_age must normalize to unbounded");
+        assert_eq!(resent[0], segments[0]);
 
         Ok(())
     }

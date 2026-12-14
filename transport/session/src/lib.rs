@@ -200,8 +200,8 @@ pub struct SessionClientConfig {
     /// window on the entry (sending) side; use [`FlowControlConfig::default`] for the clean
     /// profile or [`FlowControlConfig::robust`] for the tail-tolerance bundle.
     ///
-    /// Requires [`Capability::RetransmissionAck`] or [`Capability::RetransmissionNack`]; setting
-    /// `Some(..)` on a stateless (unreliable) session fails with
+    /// Requires [`Capability::Segmentation`] and [`Capability::RetransmissionAck`]; setting
+    /// `Some(..)` on stateless, raw, or NACK-only sessions fails with
     /// [`TransportSessionError::InvalidConfig`](crate::errors::TransportSessionError::InvalidConfig).
     #[default(None)]
     pub flow_control: Option<FlowControlConfig>,
@@ -211,9 +211,11 @@ pub struct SessionClientConfig {
     /// Bounds staleness on both stateless and reliable sessions (on the sequencer ordering buffer,
     /// and on outgoing retransmissions for reliable sockets) so a transport stall surfaces as loss
     /// instead of a multi-second latency tail. Distinct from `frame_timeout`, which bounds how
-    /// long a missing frame is waited for.
+    /// long a missing frame is waited for; on the receive sequencer positive values are clamped to
+    /// at least `frame_timeout`.
     ///
-    /// `None` leaves frame age unbounded. A zero duration is treated as `None`.
+    /// Requires [`Capability::Segmentation`] when positive. `None` and `Some(Duration::ZERO)`
+    /// disable the bound.
     #[default(None)]
     pub max_frame_age: Option<std::time::Duration>,
     /// Abandon the frame due next once the sequence has advanced this far past it, instead of

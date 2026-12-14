@@ -6630,14 +6630,8 @@ where
         target: SessionTarget,
         mut cfg: SessionClientConfig,
     ) -> errors::Result<HoprSession> {
-        // Validate flow_control before initiating a handshake over the network.
-        let can_retransmit = cfg.capabilities.contains(Capability::RetransmissionAck)
-            || cfg.capabilities.contains(Capability::RetransmissionNack);
-        if cfg.flow_control.is_some() && (!cfg.capabilities.contains(Capability::Segmentation) || !can_retransmit) {
-            return Err(TransportSessionError::InvalidConfig(
-                "flow_control requires RetransmissionAck or RetransmissionNack capability".into(),
-            ));
-        }
+        // Validate session options before initiating a handshake over the network.
+        crate::types::validate_session_options(cfg.capabilities, cfg.max_frame_age, cfg.flow_control.as_ref())?;
 
         // Every PIX Session is resumable and no other is, whatever the caller passed.
         if cfg.capabilities.contains(Capability::UsePIX) {
@@ -13127,21 +13121,46 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn new_session_should_reject_flow_control_without_retransmission() {
+    async fn new_session_should_reject_invalid_flow_control_and_raw_max_frame_age() {
         let mgr: SessionManager<futures::channel::mpsc::UnboundedSender<(DestinationRouting, ApplicationDataOut)>> =
             SessionManager::new(SessionManagerConfig::default());
+
+        for capabilities in [
+            Capabilities::empty(),
+            Capability::Segmentation.into(),
+            Capability::Segmentation | Capability::NoDelay,
+            Capability::Segmentation | Capability::RetransmissionNack,
+        ] {
+            let err = mgr
+                .new_session(
+                    Address::default(),
+                    SessionTarget::ExitNode(0),
+                    SessionClientConfig {
+                        capabilities,
+                        flow_control: Some(crate::FlowControlConfig::default()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("flow_control without RetransmissionAck must be rejected before handshake");
+            assert!(
+                matches!(err, TransportSessionError::InvalidConfig(_)),
+                "expected InvalidConfig for capabilities {capabilities:?}, got {err:?}"
+            );
+        }
+
         let err = mgr
             .new_session(
                 Address::default(),
                 SessionTarget::ExitNode(0),
                 SessionClientConfig {
-                    capabilities: Capability::Segmentation | Capability::NoDelay,
-                    flow_control: Some(crate::FlowControlConfig::default()),
+                    capabilities: Capabilities::empty(),
+                    max_frame_age: Some(Duration::from_millis(50)),
                     ..Default::default()
                 },
             )
             .await
-            .expect_err("stateless session with flow_control must be rejected before handshake");
+            .expect_err("positive max_frame_age on raw session must be rejected before handshake");
         assert!(
             matches!(err, TransportSessionError::InvalidConfig(_)),
             "expected InvalidConfig, got {err:?}"

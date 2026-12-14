@@ -639,8 +639,10 @@ pub struct HoprSessionConfig {
     /// retransmitted late.
     ///
     /// Distinct from [`Self::frame_timeout`]: `frame_timeout` bounds how long a missing frame is
-    /// waited for, while `max_frame_age` bounds how stale a present frame can be. `None` disables
-    /// the bound, and a zero duration is treated as `None`.
+    /// waited for, while `max_frame_age` bounds how stale a present frame can be. On the receive
+    /// sequencer, positive values are clamped to at least [`Self::frame_timeout`] so buffered
+    /// frames are not dropped before their gap wait expires. Requires [`Capability::Segmentation`];
+    /// `None` and `Some(Duration::ZERO)` disable the bound.
     #[serde(default, with = "humantime_serde")]
     pub max_frame_age: Option<Duration>,
     /// Abandon the frame due next once this many later frames are waiting behind it.
@@ -657,6 +659,29 @@ pub struct HoprSessionConfig {
     /// Exit's `SessionResumed` message, not a Session property.
     #[serde(skip_serializing)]
     pub stream_base: Option<u32>,
+}
+
+/// Validates that session options are supported by the requested `capabilities`.
+///
+/// Called both in [`SessionManager::new_session`](crate::SessionManager::new_session) (before
+/// starting a network handshake) and in [`HoprSession::new_with_surb_state`] (for direct socket
+/// construction).
+pub(crate) fn validate_session_options(
+    capabilities: Capabilities,
+    max_frame_age: Option<Duration>,
+    flow_control: Option<&FlowControlConfig>,
+) -> crate::errors::Result<()> {
+    if flow_control.is_some() && !capabilities.contains(Capability::Segmentation | Capability::RetransmissionAck) {
+        return Err(TransportSessionError::InvalidConfig(
+            "flow_control requires Segmentation and RetransmissionAck capabilities".into(),
+        ));
+    }
+    if max_frame_age.is_some_and(|age| !age.is_zero()) && !capabilities.contains(Capability::Segmentation) {
+        return Err(TransportSessionError::InvalidConfig(
+            "max_frame_age requires Segmentation capability".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Converts a transport sink error into an [`std::io::Error`], keeping an `io::Error` (and its kind) as is.
@@ -862,14 +887,10 @@ impl HoprSession {
                 .into_async_read(),
         );
 
-        // Reject flow control on stateless / raw sessions rather than silently ignoring it.
+        // Reject unsupported combinations rather than silently ignoring options.
+        validate_session_options(cfg.capabilities, cfg.max_frame_age, flow_control.as_ref())?;
         let can_retransmit = cfg.capabilities.contains(Capability::RetransmissionAck)
             || cfg.capabilities.contains(Capability::RetransmissionNack);
-        if flow_control.is_some() && (!cfg.capabilities.contains(Capability::Segmentation) || !can_retransmit) {
-            return Err(TransportSessionError::InvalidConfig(
-                "flow_control requires RetransmissionAck or RetransmissionNack capability".into(),
-            ));
-        }
 
         // Based on the requested capabilities, see if we should use the Session protocol
         let mut stream_progress = None;
@@ -1821,11 +1842,13 @@ mod tests {
     }
 
     #[test_log::test(tokio::test)]
-    async fn session_flow_control_should_be_rejected_without_retransmission() {
+    async fn session_flow_control_should_be_rejected_without_retransmission_ack() {
         for capabilities in [
             Capabilities::empty(),
             Capability::Segmentation.into(),
             Capability::Segmentation | Capability::NoDelay,
+            Capability::Segmentation | Capability::RetransmissionNack,
+            Capability::RetransmissionNack | Capability::NoDelay,
         ] {
             let id = HoprPseudonym::random();
             let (_tx, rx) = futures::channel::mpsc::channel(1);
@@ -1842,12 +1865,134 @@ mod tests {
                 Some(FlowControlConfig::default()),
                 None,
             )
-            .expect_err("flow_control must be rejected on sessions without retransmission");
+            .expect_err("flow_control must be rejected on sessions without RetransmissionAck");
             assert!(
                 matches!(err, TransportSessionError::InvalidConfig(_)),
                 "expected InvalidConfig for capabilities {capabilities:?}, got {err:?}"
             );
         }
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn raw_session_should_reject_positive_max_frame_age_and_allow_none_or_zero() -> anyhow::Result<()> {
+        let id = HoprPseudonym::random();
+        let (_tx, rx) = futures::channel::mpsc::channel(1);
+        let err = HoprSession::new_with_surb_state(
+            id,
+            DestinationRouting::Return(id.into()),
+            HoprSessionConfig {
+                capabilities: Capabilities::empty(),
+                max_frame_age: Some(Duration::from_millis(50)),
+                ..Default::default()
+            },
+            (futures::sink::drain(), rx),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect_err("positive max_frame_age must be rejected on raw sessions");
+        assert!(
+            matches!(err, TransportSessionError::InvalidConfig(_)),
+            "expected InvalidConfig, got {err:?}"
+        );
+
+        for allowed in [None, Some(Duration::ZERO)] {
+            let (_tx, rx) = futures::channel::mpsc::channel(1);
+            let _session = HoprSession::new_with_surb_state(
+                id,
+                DestinationRouting::Return(id.into()),
+                HoprSessionConfig {
+                    capabilities: Capabilities::empty(),
+                    max_frame_age: allowed,
+                    ..Default::default()
+                },
+                (futures::sink::drain(), rx),
+                None,
+                None,
+                None,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn no_surb_paced_session_should_flush_first_frame_before_parking_write_all() -> anyhow::Result<()> {
+        let dst: Address = (&ChainKeypair::random()).into();
+        let id: SessionId = HoprPseudonym::random();
+        let (alice_tx, bob_rx) = futures::channel::mpsc::unbounded::<(DestinationRouting, ApplicationDataOut)>();
+        let (bob_tx, alice_rx) = futures::channel::mpsc::unbounded::<(DestinationRouting, ApplicationDataOut)>();
+
+        let cfg = HoprSessionConfig {
+            capabilities: Capability::Segmentation | Capability::RetransmissionAck,
+            frame_mtu: 4096,
+            ..Default::default()
+        };
+
+        let alice = HoprSession::new_with_surb_state(
+            id,
+            DestinationRouting::forward_only(dst, RoutingOptions::Hops(0.try_into()?)),
+            cfg,
+            (
+                alice_tx,
+                alice_rx.map(|(_, data)| ApplicationDataIn {
+                    data: data.data,
+                    packet_info: Default::default(),
+                }),
+            ),
+            None,
+            None, // SURB management disabled
+            Some(FlowControlConfig::default()),
+            None,
+        )?;
+
+        let mut bob = HoprSession::new_with_surb_state(
+            id,
+            DestinationRouting::Return(id.into()),
+            cfg,
+            (
+                bob_tx,
+                bob_rx.map(|(_, data)| ApplicationDataIn {
+                    data: data.data,
+                    packet_info: Default::default(),
+                }),
+            ),
+            None,
+            None,
+            None,
+            None,
+        )?;
+
+        let (mut alice_r, mut alice_w) = alice.split();
+        let payload = vec![0xABu8; 4097];
+        let mut received = vec![0u8; payload.len()];
+
+        // Drive Alice's read half so ACKs from Bob are processed while `write_all` waits for credit.
+        let alice_reader = tokio::spawn(async move {
+            let mut scratch = [0u8; 64];
+            let _ = alice_r.read(&mut scratch).await;
+        });
+
+        let bob_reader = tokio::spawn(async move {
+            bob.read_exact(&mut received).await?;
+            Ok::<_, anyhow::Error>(received)
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            alice_w.write_all(&payload).await?;
+            alice_w.flush().await?;
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .context("4097-byte write_all on no-SURB paced session must not deadlock")??;
+
+        let got = tokio::time::timeout(Duration::from_secs(5), bob_reader)
+            .await
+            .context("bob read timed out")???;
+        alice_reader.abort();
+        assert_eq!(got, payload);
+        Ok(())
     }
 
     #[test_log::test(tokio::test)]
@@ -1872,8 +2017,8 @@ mod tests {
             None,
         )?;
 
-        // Send frame 2 before frame 1 so frame 2 sits in the sequencer behind the gap until it
-        // exceeds max_frame_age, then send frame 3 after the gap times out.
+        // Send frame 2 before frame 1 so frame 2 sits in the sequencer behind the gap until the
+        // gap times out and frame 2 exceeds the effective max_frame_age, then send fresh frame 3.
         let send_frame = |frame_id: u32, payload: &[u8]| -> anyhow::Result<ApplicationDataIn> {
             let msg = SessionMessage::<{ ApplicationData::PAYLOAD_SIZE }>::Segment(Segment {
                 frame_id,
@@ -1899,6 +2044,217 @@ mod tests {
             .await
             .context("fresh frame 3 should be delivered after stale frame 2 is discarded")??;
         assert_eq!(&buf[..n], b"fresh");
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn stateless_session_should_preserve_buffered_frame_when_gap_closes_within_timeout() -> anyhow::Result<()> {
+        use hopr_protocol_session::types::{Segment, SessionMessage};
+
+        let id = HoprPseudonym::random();
+        let (mut incoming, rx) = futures::channel::mpsc::channel(8);
+        let mut session = HoprSession::new_with_surb_state(
+            id,
+            DestinationRouting::Return(id.into()),
+            HoprSessionConfig {
+                capabilities: Capability::Segmentation | Capability::NoDelay,
+                frame_timeout: Duration::from_secs(2),
+                max_frame_age: Some(Duration::from_millis(50)),
+                ..Default::default()
+            },
+            (futures::sink::drain(), rx),
+            None,
+            None,
+            None,
+            None,
+        )?;
+
+        let make_frame = |frame_id: u32, payload: &[u8]| -> anyhow::Result<ApplicationDataIn> {
+            let msg = SessionMessage::<{ ApplicationData::PAYLOAD_SIZE }>::Segment(Segment {
+                frame_id,
+                seq_idx: 0,
+                seq_flags: SeqIndicator::new_with_flags(1, false),
+                data: payload.to_vec().into_boxed_slice(),
+            });
+            Ok(ApplicationDataIn {
+                data: ApplicationData::new(SESSION_APPLICATION_TAG, msg.into_encoded().into_vec())?,
+                packet_info: Default::default(),
+            })
+        };
+
+        incoming.send(make_frame(2, b"two")?).await?;
+        let mut buf = [0u8; 32];
+        assert!(session.read(&mut buf).now_or_never().is_none());
+
+        tokio::time::sleep(Duration::from_millis(125)).await;
+        incoming.send(make_frame(1, b"one")?).await?;
+        incoming.send(make_frame(3, b"three")?).await?;
+
+        for expected in [b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
+            let n = tokio::time::timeout(Duration::from_millis(300), session.read(&mut buf))
+                .await
+                .context("expected frame was not delivered")??;
+            assert_eq!(&buf[..n], expected);
+        }
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn stateless_session_should_deliver_eof_when_aged_terminating_frame_sits_behind_gap() -> anyhow::Result<()> {
+        use hopr_protocol_session::types::{Segment, SessionMessage};
+
+        let id = HoprPseudonym::random();
+        let (mut incoming, rx) = futures::channel::mpsc::channel(4);
+        let mut session = HoprSession::new_with_surb_state(
+            id,
+            DestinationRouting::Return(id.into()),
+            HoprSessionConfig {
+                capabilities: Capability::Segmentation | Capability::NoDelay,
+                frame_timeout: Duration::from_millis(100),
+                max_frame_age: Some(Duration::from_millis(50)),
+                ..Default::default()
+            },
+            (futures::sink::drain(), rx),
+            None,
+            None,
+            None,
+            None,
+        )?;
+
+        let term_msg = SessionMessage::<{ ApplicationData::PAYLOAD_SIZE }>::Segment(Segment::terminating(2));
+        incoming
+            .send(ApplicationDataIn {
+                data: ApplicationData::new(SESSION_APPLICATION_TAG, term_msg.into_encoded().into_vec())?,
+                packet_info: Default::default(),
+            })
+            .await?;
+
+        // Keep `incoming` open so EOF can only arrive via terminating frame 2.
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_millis(500), session.read(&mut buf))
+            .await
+            .context("reader must receive EOF after gap times out even when terminating frame aged")??;
+        assert_eq!(n, 0, "expected EOF");
+        drop(incoming);
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn stateless_session_should_enforce_max_frame_age_on_final_drain() -> anyhow::Result<()> {
+        use hopr_protocol_session::types::{Segment, SessionMessage};
+
+        let id = HoprPseudonym::random();
+        let (mut incoming, rx) = futures::channel::mpsc::channel(8);
+        let mut session = HoprSession::new_with_surb_state(
+            id,
+            DestinationRouting::Return(id.into()),
+            HoprSessionConfig {
+                capabilities: Capability::Segmentation | Capability::NoDelay,
+                frame_timeout: Duration::from_millis(70),
+                max_frame_age: Some(Duration::from_millis(70)),
+                ..Default::default()
+            },
+            (futures::sink::drain(), rx),
+            None,
+            None,
+            None,
+            None,
+        )?;
+
+        let make_frame = |frame_id: u32, payload: &[u8]| -> anyhow::Result<ApplicationDataIn> {
+            let msg = SessionMessage::<{ ApplicationData::PAYLOAD_SIZE }>::Segment(Segment {
+                frame_id,
+                seq_idx: 0,
+                seq_flags: SeqIndicator::new_with_flags(1, false),
+                data: payload.to_vec().into_boxed_slice(),
+            });
+            Ok(ApplicationDataIn {
+                data: ApplicationData::new(SESSION_APPLICATION_TAG, msg.into_encoded().into_vec())?,
+                packet_info: Default::default(),
+            })
+        };
+
+        // Buffer frame 2 behind missing frame 1 and let it age past 70 ms.
+        incoming.send(make_frame(2, b"old")?).await?;
+        let mut buf = [0u8; 32];
+        assert!(session.read(&mut buf).now_or_never().is_none());
+
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        // Send fresh frame 3, then close the input stream before reading again.
+        incoming.send(make_frame(3, b"new")?).await?;
+        incoming.close().await?;
+
+        let n = tokio::time::timeout(Duration::from_millis(300), session.read(&mut buf))
+            .await
+            .context("fresh buffered frame must be delivered on final drain")??;
+        assert_eq!(&buf[..n], b"new", "expired frame 2 must be skipped during final drain");
+
+        let eof = tokio::time::timeout(Duration::from_millis(300), session.read(&mut buf))
+            .await
+            .context("EOF expected after final drain")??;
+        assert_eq!(eof, 0);
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn nack_only_session_should_not_resend_stale_segment_on_peer_request() -> anyhow::Result<()> {
+        use hopr_protocol_session::types::{SegmentRequest, SessionMessage};
+
+        let id = HoprPseudonym::random();
+        let (out_tx, mut out_rx) = futures::channel::mpsc::unbounded::<(DestinationRouting, ApplicationDataOut)>();
+        let (mut in_tx, in_rx) = futures::channel::mpsc::channel(8);
+
+        let session = HoprSession::new_with_surb_state(
+            id,
+            DestinationRouting::Return(id.into()),
+            HoprSessionConfig {
+                capabilities: Capability::RetransmissionNack | Capability::NoDelay,
+                max_frame_age: Some(Duration::from_millis(50)),
+                ..Default::default()
+            },
+            (out_tx, in_rx),
+            None,
+            None,
+            None,
+            None,
+        )?;
+
+        let (mut reader, mut writer) = session.split();
+        writer.write_all(b"hello-nack").await?;
+        writer.flush().await?;
+
+        // Drain the initial segment sent on the wire.
+        let (_, first_out) = tokio::time::timeout(Duration::from_millis(300), out_rx.next())
+            .await
+            .context("initial segment timed out")?
+            .context("output channel closed")?;
+        let decoded =
+            SessionMessage::<{ ApplicationData::PAYLOAD_SIZE }>::try_from(first_out.data.plain_text.as_ref())?;
+        let sent_seg = decoded.try_as_segment().context("expected initial segment")?;
+
+        // Wait past max_frame_age, then send a peer missing-segment request for that segment.
+        tokio::time::sleep(Duration::from_millis(125)).await;
+        let req = SessionMessage::<{ ApplicationData::PAYLOAD_SIZE }>::Request(SegmentRequest::from_iter([(
+            sent_seg.frame_id,
+            [0b1000_0000u8 >> sent_seg.seq_idx].into(),
+        )]));
+        in_tx
+            .send(ApplicationDataIn {
+                data: ApplicationData::new(SESSION_APPLICATION_TAG, req.into_encoded().into_vec())?,
+                packet_info: Default::default(),
+            })
+            .await?;
+
+        // Pump the reader so the incoming request is processed by AcknowledgementState.
+        let mut read_buf = [0u8; 32];
+        let _ = tokio::time::timeout(Duration::from_millis(50), reader.read(&mut read_buf)).await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), out_rx.next())
+                .await
+                .is_err(),
+            "stale segment must not be resent on a peer NACK request"
+        );
         Ok(())
     }
 
