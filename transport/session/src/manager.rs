@@ -21010,6 +21010,14 @@ mod tests {
         cfg: SessionManagerConfig,
         admission: Option<SessionAdmissionSink>,
     ) -> anyhow::Result<AdmissionFixture> {
+        Ok(started_manager_admitting_with_workers(cfg, admission)?.0)
+    }
+
+    /// As [`started_manager_admitting_with`], also returning the manager's background workers' abort handles.
+    fn started_manager_admitting_with_workers(
+        cfg: SessionManagerConfig,
+        admission: Option<SessionAdmissionSink>,
+    ) -> anyhow::Result<(AdmissionFixture, Vec<AbortHandle>)> {
         use hopr_protocol_pix::{SsaGeneratorConfig, SsaReconstructorConfig};
 
         let mgr = SessionManager::new(cfg);
@@ -21042,9 +21050,9 @@ mod tests {
 
         let (sender, handle) = mock_packet_planning(transport);
         let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
-        mgr.start(sender.clone(), new_session_tx, Some(pix_toolbox), admission)?;
+        let workers = mgr.start(sender.clone(), new_session_tx, Some(pix_toolbox), admission)?;
 
-        Ok((mgr, sender, handle, err_rx, new_session_rx))
+        Ok(((mgr, sender, handle, err_rx, new_session_rx), workers))
     }
 
     /// An Entry offering [`small_pix_params`], i.e. an offer the fixture's node accepts.
@@ -21985,7 +21993,7 @@ mod tests {
             }
         });
         let idle_timeout = Duration::from_millis(300);
-        let (mgr, sender, transport, _err_rx, mut incoming) = started_manager_admitting_with(
+        let ((mgr, sender, transport, _err_rx, mut incoming), workers) = started_manager_admitting_with_workers(
             SessionManagerConfig {
                 maximum_sessions: 2,
                 reserved_outgoing_sessions: Some(1),
@@ -22007,7 +22015,14 @@ mod tests {
             .await
             .context("the first Session was not announced")?;
 
+        // Keep the expiration worker from reclaiming the slot, so that only the early check can.
+        workers.iter().for_each(|w| w.abort());
         tokio::time::sleep(idle_timeout * 3).await;
+        assert_eq!(
+            mgr.incoming_session_limit(),
+            mgr.active_sessions.load(Ordering::Relaxed),
+            "the expired Session must still hold the last slot"
+        );
         let second = HoprPseudonym::random();
         mgr.handle_incoming_session_initiation(second, pix_offer()).await?;
         assert_eq!(2, asked.load(Ordering::Relaxed), "the session server must be asked");
