@@ -45,6 +45,12 @@ impl<T> Clone for RingBufferView<T> {
     }
 }
 
+impl<T> RingBufferView<T> {
+    pub fn for_each<F: FnMut(&T)>(&self, mut f: F) {
+        self.0.lock().iter().for_each(&mut f);
+    }
+}
+
 impl<T: Clone> RingBufferView<T> {
     pub fn find<F: FnMut(&T) -> bool>(&self, mut predicate: F) -> Vec<T> {
         self.0.lock().iter().filter(|item| predicate(item)).cloned().collect()
