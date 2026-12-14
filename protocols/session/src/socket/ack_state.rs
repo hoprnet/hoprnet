@@ -215,33 +215,11 @@ impl AcknowledgementStateConfig {
     }
 }
 
-/// Lifecycle state of a frame served via peer-driven NACK retransmission.
-///
-/// Once a NACK serves a segment in full-ACK mode, the sender cancels its own full-frame retry
-/// timer for that frame (retransmission handover). Tracking that handover state allows
-/// `max_frame_age` expiry on a later NACK to retire the frame's in-flight bytes exactly once
-/// without double-reporting loss or double-crediting a late ACK.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HandoverOutcome {
-    /// At least one NACK was served, but full-frame retry cancellation has not completed
-    /// (e.g. partial-only mode or cancellation was skipped).
-    NotHandedOver,
-    /// Full-frame retry was cancelled after NACK service; awaiting ACK or age expiry.
-    Active,
-    /// Retired once as lost after a post-handover NACK arrived past `max_frame_age`.
-    RetiredLost,
-    /// Acknowledged by the peer; later expired NACKs must not report loss.
-    Acknowledged,
-}
-
 /// How many times a single frame has been served on a peer's request, and when last.
 #[derive(Debug, Clone, Copy)]
 struct FrameServices {
     served: usize,
     last: Instant,
-    /// Latest original send timestamp observed for this frame's served segments.
-    sent_at: Instant,
-    outcome: HandoverOutcome,
 }
 
 /// Peer-driven retransmission budget.
@@ -348,8 +326,7 @@ impl RetransmissionBudget {
 
         let admitted = self.tokens > 0
             && self.services.get(&frame_id).is_none_or(|s| {
-                s.served < self.max_services
-                    && (s.served == 0 || now.saturating_duration_since(s.last) >= self.min_interval)
+                now.saturating_duration_since(s.last) >= self.min_interval && s.served < self.max_services
             });
 
         if admitted {
@@ -361,117 +338,129 @@ impl RetransmissionBudget {
         admitted
     }
 
-    /// Evicts the oldest half of [`Self::services`] by `last` timestamp when at capacity,
-    /// keeping the map bounded without discarding recent `Acknowledged` / `RetiredLost` outcomes.
-    fn prune_if_full(&mut self, incoming: FrameId) {
-        if self.services.len() < self.capacity || self.services.contains_key(&incoming) {
-            return;
-        }
-        let mut timestamps: Vec<Instant> = self.services.values().map(|s| s.last).collect();
-        let mid = timestamps.len() / 2;
-        let (_, &mut cutoff, _) = timestamps.select_nth_unstable(mid);
-        self.services.retain(|_, s| s.last > cutoff);
-        if self.services.len() >= self.capacity
-            && let Some(&oldest_id) = self.services.iter().min_by_key(|(_, s)| s.last).map(|(id, _)| id)
-        {
-            self.services.remove(&oldest_id);
-        }
-    }
-
     /// Charges the per-frame budget for a frame that has actually been served.
     ///
     /// Called only for frames found in the ring buffer, so this cannot be driven to grow
     /// [`Self::services`] with bogus frame ids.
-    fn record(&mut self, frame_id: FrameId, now: Instant, sent_at: Instant) {
-        self.prune_if_full(frame_id);
+    fn record(&mut self, frame_id: FrameId, now: Instant) {
+        // Never let the bookkeeping map grow without bound, even if a pathological ring-buffer
+        // contents somehow outruns the ring size.
+        if self.services.len() >= self.capacity && !self.services.contains_key(&frame_id) {
+            self.services.clear();
+        }
 
-        let entry = self.services.entry(frame_id).or_insert(FrameServices {
-            served: 0,
-            last: now,
-            sent_at,
-            outcome: HandoverOutcome::NotHandedOver,
-        });
+        let entry = self
+            .services
+            .entry(frame_id)
+            .or_insert(FrameServices { served: 0, last: now });
         entry.served = entry.served.saturating_add(1);
         entry.last = now;
-        entry.sent_at = entry.sent_at.max(sent_at);
-    }
-
-    /// Marks `frame_id` as handed over to NACK-driven recovery once its full-frame retry has
-    /// been cancelled. Preserves [`HandoverOutcome::Acknowledged`] / [`HandoverOutcome::RetiredLost`]
-    /// if a concurrent or earlier event already resolved the frame.
-    fn mark_handed_over(&mut self, frame_id: FrameId) {
-        if let Some(entry) = self.services.get_mut(&frame_id)
-            && entry.outcome == HandoverOutcome::NotHandedOver
-        {
-            entry.outcome = HandoverOutcome::Active;
-        }
-    }
-
-    /// Returns `true` when `frame_id` is an active handed-over frame awaiting ACK or age expiry.
-    fn is_active_handover(&self, frame_id: FrameId) -> bool {
-        self.services
-            .get(&frame_id)
-            .is_some_and(|entry| entry.outcome == HandoverOutcome::Active)
-    }
-
-    /// Returns `true` when `frame_id` already has a recorded send timestamp that exceeds
-    /// `max_age` at `now`.
-    fn is_known_expired(&self, frame_id: FrameId, now: Instant, max_age: Duration) -> bool {
-        self.services
-            .get(&frame_id)
-            .is_some_and(|entry| now.saturating_duration_since(entry.sent_at) >= max_age)
-    }
-
-    /// Retires a handed-over frame as lost on NACK age expiry, returning `true` only on the
-    /// single transition from [`HandoverOutcome::Active`] to [`HandoverOutcome::RetiredLost`].
-    fn retire_expired(&mut self, frame_id: FrameId) -> bool {
-        if let Some(entry) = self.services.get_mut(&frame_id)
-            && entry.outcome == HandoverOutcome::Active
-        {
-            entry.outcome = HandoverOutcome::RetiredLost;
-            return true;
-        }
-        false
-    }
-
-    /// Records peer acknowledgement of `frame_id` and returns whether the honest-clock tap
-    /// should credit it. Returns `false` if the frame was already retired as lost on NACK
-    /// age expiry (or already acknowledged) so its in-flight bytes are not released twice.
-    ///
-    /// When `in_ring_buffer` is `true` and `frame_id` has no entry yet, an
-    /// [`HandoverOutcome::Acknowledged`] entry is retained so a later reordered NACK cannot
-    /// reactivate the frame and subsequently retire it as lost. Bogus frame IDs outside the
-    /// lookbehind ring buffer never allocate an entry.
-    fn mark_acknowledged(&mut self, frame_id: FrameId, now: Instant, in_ring_buffer: bool) -> bool {
-        if let Some(entry) = self.services.get_mut(&frame_id) {
-            return match entry.outcome {
-                HandoverOutcome::NotHandedOver | HandoverOutcome::Active => {
-                    entry.outcome = HandoverOutcome::Acknowledged;
-                    entry.last = now;
-                    true
-                }
-                HandoverOutcome::Acknowledged | HandoverOutcome::RetiredLost => false,
-            };
-        }
-
-        if in_ring_buffer {
-            self.prune_if_full(frame_id);
-            self.services.insert(
-                frame_id,
-                FrameServices {
-                    served: 0,
-                    last: now,
-                    sent_at: now,
-                    outcome: HandoverOutcome::Acknowledged,
-                },
-            );
-        }
-        true
     }
 
     /// Takes the number of frames refused since the last call, for count-batched logging.
     fn take_throttled(&mut self) -> u64 {
         std::mem::take(&mut self.throttled)
+    }
+}
+
+/// Which path currently owns delivery-tap retirement for an un-retired outgoing frame.
+///
+/// Separate from [`RetransmissionBudget`] so disposable rate-limiting eviction can never
+/// resurrect an already-retired frame. Every outgoing frame is inserted once when sent and
+/// removed atomically by whichever path retires it first (ACK, sender retry expiry/exhaustion,
+/// or post-handover NACK expiry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameDeliveryOwner {
+    /// Early segments have been sent, but the last segment has not yet registered a full-frame
+    /// retry timer (so no retry exists for a NACK to cancel yet).
+    Sending,
+    /// The last segment registered the full-frame retry timer; the sender retry task owns loss
+    /// retirement unless a NACK cancels it.
+    SenderRetry,
+    /// A NACK served a segment and cancelled a pending [`Self::SenderRetry`] timer; NACK age
+    /// expiry now owns loss retirement.
+    PeerNack {
+        /// Latest original send timestamp observed across the frame's served segments.
+        latest_sent_at: Instant,
+    },
+}
+
+/// Tracks currently un-retired outgoing frames for at-most-once [`DeliveryTap`] accounting when
+/// `max_frame_age` is active.
+///
+/// Because ordinary ACKs and loss retirements *remove* entries rather than inserting tombstones,
+/// the table stays bounded by the live in-flight window and cannot be evicted by steady-state
+/// ACK traffic.
+#[derive(Debug, Default)]
+struct OutstandingFrames {
+    frames: HashMap<FrameId, FrameDeliveryOwner>,
+}
+
+impl OutstandingFrames {
+    /// Records that a non-final segment of `frame_id` has left the sender.
+    fn on_segment_sent(&mut self, frame_id: FrameId) {
+        self.frames.entry(frame_id).or_insert(FrameDeliveryOwner::Sending);
+    }
+
+    /// Records that the final segment of `frame_id` registered its full-frame retry timer.
+    fn on_retry_registered(&mut self, frame_id: FrameId) {
+        self.frames.insert(frame_id, FrameDeliveryOwner::SenderRetry);
+    }
+
+    /// Transfers ownership of `frame_id` from [`FrameDeliveryOwner::SenderRetry`] to
+    /// [`FrameDeliveryOwner::PeerNack`] after a NACK cancels a pending full-frame retry.
+    ///
+    /// Leaves [`FrameDeliveryOwner::Sending`] untouched (no retry existed to cancel yet) and
+    /// ignores already-retired frames.
+    fn on_nack_handover(&mut self, frame_id: FrameId, sent_at: Instant) {
+        match self.frames.get_mut(&frame_id) {
+            Some(owner @ FrameDeliveryOwner::SenderRetry) => {
+                *owner = FrameDeliveryOwner::PeerNack {
+                    latest_sent_at: sent_at,
+                };
+            }
+            Some(FrameDeliveryOwner::PeerNack { latest_sent_at }) => {
+                *latest_sent_at = (*latest_sent_at).max(sent_at);
+            }
+            Some(FrameDeliveryOwner::Sending) | None => {}
+        }
+    }
+
+    /// Returns `true` when `frame_id` is currently owned by [`FrameDeliveryOwner::PeerNack`].
+    fn is_peer_nack_owned(&self, frame_id: FrameId) -> bool {
+        matches!(self.frames.get(&frame_id), Some(FrameDeliveryOwner::PeerNack { .. }))
+    }
+
+    /// Returns `true` when `frame_id` is owned by [`FrameDeliveryOwner::PeerNack`] and its
+    /// recorded `latest_sent_at` has already exceeded `max_age` at `now`.
+    fn is_peer_nack_expired(&self, frame_id: FrameId, now: Instant, max_age: Duration) -> bool {
+        matches!(
+            self.frames.get(&frame_id),
+            Some(FrameDeliveryOwner::PeerNack { latest_sent_at })
+                if now.saturating_duration_since(*latest_sent_at) >= max_age
+        )
+    }
+
+    /// Retires `frame_id` on peer acknowledgement, returning `true` iff it was still outstanding.
+    fn retire_on_ack(&mut self, frame_id: FrameId) -> bool {
+        self.frames.remove(&frame_id).is_some()
+    }
+
+    /// Retires `frame_id` from the sender retry task (age expiry or retry exhaustion), returning
+    /// `true` iff it was still outstanding.
+    fn retire_on_sender_retry(&mut self, frame_id: FrameId) -> bool {
+        self.frames.remove(&frame_id).is_some()
+    }
+
+    /// Retires `frame_id` on NACK age expiry, returning `true` iff it was currently owned by
+    /// [`FrameDeliveryOwner::PeerNack`].
+    fn retire_on_peer_nack_expiry(&mut self, frame_id: FrameId) -> bool {
+        if self.is_peer_nack_owned(frame_id) {
+            self.frames.remove(&frame_id);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -496,6 +485,9 @@ struct AcknowledgementStateContext<const C: usize> {
     ctl_tx: CrossfireSink<SessionMessage<C>>,
     /// Peer-driven retransmission budget, shared by all clones of the state.
     retransmission_budget: Arc<parking_lot::Mutex<RetransmissionBudget>>,
+    /// Tracks un-retired outgoing frames for at-most-once delivery-tap accounting when both
+    /// `delivery_tap` and `max_frame_age` are enabled; `None` otherwise.
+    outstanding_frames: Option<Arc<parking_lot::Mutex<OutstandingFrames>>>,
 }
 
 #[cfg_attr(doc, aquamarine::aquamarine)]
@@ -618,6 +610,29 @@ impl<const C: usize> AcknowledgementState<C> {
         self.delivery_tap = Some(tap);
         self
     }
+
+    /// Shifts recorded send timestamps backwards by `delta` so tests can exercise `max_frame_age`
+    /// boundaries deterministically without relying on wall-clock sleeps.
+    #[cfg(test)]
+    fn age_sent_segments(&mut self, delta: Duration) {
+        if let Some(ctx) = self.context.as_ref() {
+            ctx.rb_tx.for_each_mut(|entry| {
+                entry.sent_at = entry.sent_at.checked_sub(delta).unwrap_or(entry.sent_at);
+            });
+            if let Some(outstanding) = &ctx.outstanding_frames {
+                let mut out = outstanding.lock();
+                for owner in out.frames.values_mut() {
+                    if let FrameDeliveryOwner::PeerNack { latest_sent_at } = owner {
+                        *latest_sent_at = latest_sent_at.checked_sub(delta).unwrap_or(*latest_sent_at);
+                    }
+                }
+            }
+            let mut budget = ctx.retransmission_budget.lock();
+            for entry in budget.services.values_mut() {
+                entry.last = entry.last.checked_sub(delta).unwrap_or(entry.last);
+            }
+        }
+    }
 }
 
 /// Whether the state is still running.
@@ -658,6 +673,9 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
             self.cfg.max_frame_retransmission_burst,
         )));
 
+        let outstanding_frames = (self.delivery_tap.is_some() && self.cfg.max_frame_age.is_some())
+            .then(|| Arc::new(parking_lot::Mutex::new(OutstandingFrames::default())));
+
         let context = self.context.insert(AcknowledgementStateContext {
             rb_tx,
             rb_rx,
@@ -669,6 +687,7 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                 .inspector
                 .ok_or(SessionError::InvalidState("inspector is not available".into()))?,
             retransmission_budget,
+            outstanding_frames,
         });
 
         if self.cfg.mode.is_partial_ack_enabled() {
@@ -746,6 +765,7 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
         let rb_rx_clone = context.rb_rx.clone();
         let cfg = self.cfg;
         let delivery_tap = self.delivery_tap.clone();
+        let outstanding_frames_clone = context.outstanding_frames.clone();
         let (started_1, started_2) = (self.started.clone(), self.started.clone());
         hopr_utils::runtime::prelude::spawn(
             outgoing_frame_retries_rx
@@ -757,7 +777,11 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                     // tells the honest clock the truth about the stall.
                     if cfg.max_frame_age.is_some_and(|max_age| rf.age() >= max_age) {
                         tracing::trace!(frame_id, age = ?rf.age(), "outgoing frame exceeded max age; retiring as lost");
-                        if let Some(tap) = &delivery_tap {
+                        if let Some(tap) = &delivery_tap
+                            && outstanding_frames_clone
+                                .as_ref()
+                                .is_none_or(|out| out.lock().retire_on_sender_retry(frame_id))
+                        {
                             tap.on_lost_frame();
                         }
                         return futures::future::ready(None);
@@ -781,8 +805,13 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                         tracing::debug!(frame_id, "last outgoing retry of frame");
                         // Honest-clock tap: retransmissions exhausted → treat the frame as lost.
                         // An earlier ack cancels this retry (Skip), so a delivered frame never
-                        // reaches here; a late ack after give-up is harmless (bounded over-credit).
-                        if let Some(tap) = &delivery_tap {
+                        // reaches here; when `max_frame_age` is set, `outstanding_frames` ensures
+                        // at-most-once retirement across retry and NACK paths.
+                        if let Some(tap) = &delivery_tap
+                            && outstanding_frames_clone
+                                .as_ref()
+                                .is_none_or(|out| out.lock().retire_on_sender_retry(frame_id))
+                        {
                             tap.on_lost_frame();
                         }
                     }
@@ -884,11 +913,7 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
         // Admission pass: decide per frame *before* the request is expanded into one SegmentId
         // per requested bit. The mutex guard is confined to this block, so it is never held
         // across the ring-buffer scan below.
-        // Active handed-over frames refused by the budget (e.g. per-frame service cap or interval)
-        // are still checked for age expiry during the ring-buffer scan without resending anything,
-        // so expired frames cannot leave in-flight bytes stranded while fresh segments of admitted
-        // frames remain governed solely by the per-segment scan.
-        let mut throttled_active: Vec<FrameId> = Vec::new();
+        let mut rejected_frame_ids: Vec<FrameId> = Vec::new();
         let admitted_frame_ids: Vec<FrameId> = {
             let mut budget = ctx.retransmission_budget.lock();
             request
@@ -897,8 +922,8 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                     if budget.admit(*frame_id, now) {
                         true
                     } else {
-                        if max_frame_age.is_some() && budget.is_active_handover(*frame_id) {
-                            throttled_active.push(*frame_id);
+                        if ctx.outstanding_frames.is_some() {
+                            rejected_frame_ids.push(*frame_id);
                         }
                         false
                     }
@@ -906,7 +931,22 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                 .collect()
         };
 
-        if admitted_frame_ids.is_empty() && throttled_active.is_empty() {
+        // Keep only rejected frames currently owned by `PeerNack` so the ring-buffer scan can
+        // still retire them once as lost if every requested segment has exceeded `max_frame_age`,
+        // without ever resending throttled frames or holding two locks at once.
+        let throttled_handed_over: Vec<FrameId> = if !rejected_frame_ids.is_empty()
+            && let Some(outstanding) = &ctx.outstanding_frames
+        {
+            let out = outstanding.lock();
+            rejected_frame_ids
+                .into_iter()
+                .filter(|frame_id| out.is_peer_nack_owned(*frame_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if admitted_frame_ids.is_empty() && throttled_handed_over.is_empty() {
             // Fully throttled: no scan, no egress, no cancellation of our own retry schedule.
             let throttled = ctx.retransmission_budget.lock().take_throttled();
             if throttled > 0 {
@@ -915,31 +955,35 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
             return Ok(());
         }
 
-        // Keep only the segments of the admitted frames (and, when present, throttled active
-        // handed-over frames for expiry checks); the ids are unique and sorted, so a set lookup
-        // replaces the previous shift-on-every-hit removal.
+        // Keep only the segments of the admitted frames (and, when present, throttled
+        // `PeerNack`-owned frames for expiry checks); the ids are unique and sorted, so a set
+        // lookup replaces the previous shift-on-every-hit removal.
         let mut requested_seg_ids: HashSet<SegmentId> = HashSet::new();
         let mut throttled_seg_ids: HashSet<SegmentId> = HashSet::new();
         for seg_id in request {
             if admitted_frame_ids.binary_search(&seg_id.0).is_ok() {
                 requested_seg_ids.insert(seg_id);
-            } else if throttled_active.binary_search(&seg_id.0).is_ok() {
+            } else if throttled_handed_over.binary_search(&seg_id.0).is_ok() {
                 throttled_seg_ids.insert(seg_id);
             }
         }
 
         // Perform a single find to lock the RB only once, skipping segments whose original
-        // send timestamp already exceeded `max_frame_age`.
-        let mut expired_frame_ids: Vec<FrameId> = Vec::new();
+        // send timestamp already exceeded `max_frame_age`. Track fresh requested segments
+        // *before* attempting `ctl_tx.try_send` so a full control queue cannot cause a frame
+        // with a fresh segment to be retired as age-expired.
+        let mut admitted_with_fresh_seg: HashSet<FrameId> = HashSet::new();
+        let mut admitted_with_expired_seg: Vec<FrameId> = Vec::new();
         let mut throttled_with_fresh_seg: HashSet<FrameId> = HashSet::new();
         let mut throttled_with_expired_seg: HashSet<FrameId> = HashSet::new();
         let entries: Vec<SentSegment> = ctx.rb_rx.find(|entry| {
             let seg_id = entry.segment.id();
             if requested_seg_ids.remove(&seg_id) {
                 if max_frame_age.is_some_and(|max_age| now.saturating_duration_since(entry.sent_at) >= max_age) {
-                    expired_frame_ids.push(entry.segment.frame_id);
+                    admitted_with_expired_seg.push(entry.segment.frame_id);
                     return false;
                 }
+                admitted_with_fresh_seg.insert(entry.segment.frame_id);
                 return true;
             }
             if throttled_seg_ids.remove(&seg_id) {
@@ -979,45 +1023,52 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
         served_frames.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
         served_frames.dedup_by_key(|(frame_id, _)| *frame_id);
 
-        expired_frame_ids.sort_unstable();
-        expired_frame_ids.dedup();
+        admitted_with_expired_seg.sort_unstable();
+        admitted_with_expired_seg.dedup();
 
         // Charge the per-frame budget only for frames that had at least one segment queued,
         // so neither bogus frame ids nor a full control stream consume a frame's allowance.
         // One service per request and frame, no matter how many of its segments were sent.
-        // Also retire any previously handed-over frame whose requested segments were all rejected
-        // by `max_frame_age` (including budget-exhausted frames whose segments have expired or
-        // aged out of the ring buffer).
         // NOTE: the budget mutex is taken only after the control-stream sends above.
-        let retired_from_scan: usize = {
+        {
             let mut budget = ctx.retransmission_budget.lock();
-            for &(frame_id, sent_at) in &served_frames {
-                budget.record(frame_id, now, sent_at);
-            }
-            let mut retired = expired_frame_ids
-                .into_iter()
-                .filter(|frame_id| served_frames.binary_search_by_key(frame_id, |(id, _)| *id).is_err())
-                .filter(|frame_id| budget.retire_expired(*frame_id))
-                .count();
-            for frame_id in throttled_active {
-                if !throttled_with_fresh_seg.contains(&frame_id)
-                    && (throttled_with_expired_seg.contains(&frame_id)
-                        || max_frame_age.is_some_and(|max_age| budget.is_known_expired(frame_id, now, max_age)))
-                    && budget.retire_expired(frame_id)
-                {
-                    retired = retired.saturating_add(1);
-                }
+            for &(frame_id, _) in &served_frames {
+                budget.record(frame_id, now);
             }
             // Count-batched: the handler is already a tracing span per packet.
             let throttled = budget.take_throttled();
             if throttled > 0 {
                 tracing::debug!(throttled, "throttled peer-driven retransmission requests");
             }
-            retired
-        };
+        }
 
-        if let Some(tap) = &tap {
-            (0..retired_from_scan).for_each(|_| tap.on_lost_frame());
+        // Retire any `PeerNack`-owned frame whose requested segments were all age-expired
+        // (never retiring a frame that still had a fresh requested segment, even if `ctl_tx`
+        // was full and failed to queue it).
+        if let Some(outstanding) = &ctx.outstanding_frames
+            && (!admitted_with_expired_seg.is_empty() || !throttled_handed_over.is_empty())
+        {
+            let retired: usize = {
+                let mut out = outstanding.lock();
+                let mut count = admitted_with_expired_seg
+                    .into_iter()
+                    .filter(|frame_id| !admitted_with_fresh_seg.contains(frame_id))
+                    .filter(|frame_id| out.retire_on_peer_nack_expiry(*frame_id))
+                    .count();
+                for frame_id in throttled_handed_over {
+                    if !throttled_with_fresh_seg.contains(&frame_id)
+                        && (throttled_with_expired_seg.contains(&frame_id)
+                            || max_frame_age.is_some_and(|max_age| out.is_peer_nack_expired(frame_id, now, max_age)))
+                        && out.retire_on_peer_nack_expiry(frame_id)
+                    {
+                        count = count.saturating_add(1);
+                    }
+                }
+                count
+            };
+            if let Some(tap) = &tap {
+                (0..retired).for_each(|_| tap.on_lost_frame());
+            }
         }
 
         queued.map_err(|e| SessionError::ProcessingError(e.to_string()))?;
@@ -1038,10 +1089,10 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                     .map(|&(frame_id, _)| (RetriedFrameId::no_retries(frame_id), Skip).into()),
             ) {
                 tracing::error!(%error, "failed to cancel frame resend of partially acknowledged frames");
-            } else {
-                let mut budget = ctx.retransmission_budget.lock();
-                for &(frame_id, _) in &served_frames {
-                    budget.mark_handed_over(frame_id);
+            } else if let Some(outstanding) = &ctx.outstanding_frames {
+                let mut out = outstanding.lock();
+                for &(frame_id, sent_at) in &served_frames {
+                    out.on_nack_handover(frame_id, sent_at);
                 }
             }
         }
@@ -1057,7 +1108,6 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
         // acknowledgement iteration without conflicting with the retry-cancel borrow.
         let tap = self.delivery_tap.clone();
         let full_ack = self.cfg.mode.is_full_ack_enabled();
-        let has_max_frame_age = self.cfg.max_frame_age.is_some();
 
         let ctx = self
             .started
@@ -1070,29 +1120,14 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
         // the flow-control window regardless of the ack mode. `full_ack` only governs whether we
         // *also* cancel the outgoing full-frame retransmission below (in `Partial` mode the receiver
         // drives retransmission, so there is nothing to cancel here — but the acks still arrive).
-        // When `max_frame_age` is active, frames already retired as lost after a NACK handover are
-        // not credited again on a late ACK, and frames still in the lookbehind ring buffer are
-        // marked as acknowledged so a reordered NACK cannot reactivate and later retire them.
+        // When `max_frame_age` is active, `outstanding_frames` ensures each sent frame is retired
+        // at most once across ACK, sender retry, and post-handover NACK expiry paths.
         if let Some(tap) = &tap {
-            if has_max_frame_age {
-                let now = Instant::now();
+            if let Some(outstanding) = &ctx.outstanding_frames {
                 let ack_ids: Vec<FrameId> = ack.into_iter().collect();
-                let mut in_ring_buffer: HashSet<FrameId> = HashSet::new();
-                ctx.rb_rx.for_each(|entry| {
-                    let frame_id = entry.segment.frame_id;
-                    if ack_ids.binary_search(&frame_id).is_ok() {
-                        in_ring_buffer.insert(frame_id);
-                    }
-                });
-
                 let credited = {
-                    let mut budget = ctx.retransmission_budget.lock();
-                    ack_ids
-                        .iter()
-                        .filter(|&&frame_id| {
-                            budget.mark_acknowledged(frame_id, now, in_ring_buffer.contains(&frame_id))
-                        })
-                        .count()
+                    let mut out = outstanding.lock();
+                    ack_ids.iter().filter(|&&frame_id| out.retire_on_ack(frame_id)).count()
                 };
                 (0..credited).for_each(|_| tap.on_acked_frame());
 
@@ -1254,7 +1289,11 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                 self.cfg.expected_packet_latency * (segment.seq_flags.seq_len() + 1) as u32,
             )) {
                 tracing::error!(%error, "failed to insert outgoing retry of a frame");
+            } else if let Some(outstanding) = &ctx.outstanding_frames {
+                outstanding.lock().on_retry_registered(segment.frame_id);
             }
+        } else if let Some(outstanding) = &ctx.outstanding_frames {
+            outstanding.lock().on_segment_sent(segment.frame_id);
         }
 
         Ok(())
@@ -1689,10 +1728,10 @@ mod tests {
         let cfg = AcknowledgementStateConfig {
             mode: AcknowledgementMode::Both,
             expected_packet_latency: Duration::from_secs(30),
-            min_frame_retransmission_interval: Some(Duration::from_millis(1)),
+            min_frame_retransmission_interval: Some(Duration::from_secs(1)),
             max_frame_retransmission_services: 4,
             max_frame_retransmission_burst: 8,
-            max_frame_age: Some(Duration::from_millis(160)),
+            max_frame_age: Some(Duration::from_secs(60)),
             ..Default::default()
         };
 
@@ -1712,19 +1751,19 @@ mod tests {
         let segments = segment(hopr_types::crypto_random::random_bytes::<FRAME_SIZE>(), MTU, 1)?;
         assert!(segments.len() >= 2, "frame must span at least two segments");
 
-        // Segment 0 enters at t=0; backpressure delays segment 1 by 100 ms.
+        // Segment 0 enters at t=0; backpressure delays segment 1 by 40 s.
         state.segment_sent(&segments[0])?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        state.age_sent_segments(Duration::from_secs(40));
         for s in &segments[1..] {
             state.segment_sent(s)?;
         }
 
-        // First NACK serves segment 0 (handover -> Active).
+        // First NACK serves segment 0 while still fresh (40 s < 60 s), establishing handover.
         state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
 
-        // After 80 ms more, segment 0 is ~180 ms old (expired), while segment 1 is ~80 ms old (fresh).
+        // Advance 30 s: segment 0 is now 70 s old (expired), while segment 1 is 30 s old (fresh).
         // Requesting segment 1 must serve it rather than prematurely retiring the frame.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        state.age_sent_segments(Duration::from_secs(30));
         state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b01000000].into())]))?;
         assert_eq!(
             clock.poll_delivered(),
@@ -1732,8 +1771,8 @@ mod tests {
             "frame with a fresh requested segment must not be retired as lost"
         );
 
-        // Once segment 1 also ages past 160 ms, a later NACK retires the frame once as lost.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Advance another 40 s so segment 1 is also past 60 s; the next NACK retires the frame once.
+        state.age_sent_segments(Duration::from_secs(40));
         state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b01000000].into())]))?;
         assert_eq!(
             clock.poll_delivered(),
@@ -1763,10 +1802,10 @@ mod tests {
         let cfg = AcknowledgementStateConfig {
             mode: AcknowledgementMode::Both,
             expected_packet_latency: Duration::from_secs(30),
-            min_frame_retransmission_interval: Some(Duration::from_millis(1)),
+            min_frame_retransmission_interval: Some(Duration::from_secs(1)),
             max_frame_retransmission_services: 4,
             max_frame_retransmission_burst: 8,
-            max_frame_age: Some(Duration::from_millis(60)),
+            max_frame_age: Some(Duration::from_secs(60)),
             ..Default::default()
         };
 
@@ -1803,7 +1842,7 @@ mod tests {
         // A reordered fresh NACK arrives after the ACK, followed by a second NACK past max_frame_age.
         // Neither may reactivate handover or retire the already-acknowledged frame as lost.
         state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        state.age_sent_segments(Duration::from_secs(70));
         state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
         assert_eq!(
             clock.poll_delivered(),
@@ -1812,10 +1851,219 @@ mod tests {
         );
 
         state.stop()?;
-        let _ = tokio::time::timeout(Duration::from_millis(100), ctl_rx.collect::<Vec<_>>())
+        let resent: Vec<Segment> = tokio::time::timeout(Duration::from_millis(100), ctl_rx.collect::<Vec<_>>())
             .await
-            .context("timeout receiving Control messages")?;
+            .context("timeout receiving Control messages")?
+            .into_iter()
+            .filter_map(|m| m.try_as_segment())
+            .collect();
+        assert_eq!(
+            resent,
+            vec![segments[0].clone()],
+            "fresh reordered NACK must be exercised before the expired NACK"
+        );
 
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn ack_state_should_not_evict_retired_loss_after_many_ordinary_acks() -> anyhow::Result<()> {
+        use crate::flow_control::{Delivered, DeliveryClock, DeliveryMeter, DeliverySignal};
+
+        let cfg = AcknowledgementStateConfig {
+            mode: AcknowledgementMode::Both,
+            expected_packet_latency: Duration::from_secs(30),
+            min_frame_retransmission_interval: Some(Duration::from_secs(1)),
+            max_frame_retransmission_services: 4,
+            max_frame_retransmission_burst: 8,
+            max_frame_age: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+
+        let meter = DeliveryMeter::default();
+        let mut clock = DeliveryClock::new(meter.clone(), None);
+
+        let inspector = FrameInspector(FrameDashMap::with_capacity(10));
+        let (ctl_tx, _ctl_rx) = bounded_sink_channel::<SessionMessage<MTU>>(64);
+
+        let mut state =
+            AcknowledgementState::<MTU>::new("test", cfg).with_delivery_tap(DeliveryTap::new(meter, FRAME_SIZE));
+        state.run(SocketComponents {
+            inspector: inspector.into(),
+            ctl_tx,
+        })?;
+
+        // Send frame 1, hand over via NACK, age past max_frame_age, and retire it as lost.
+        let frame1 = segment(hopr_types::crypto_random::random_bytes::<FRAME_SIZE>(), MTU, 1)?;
+        for s in &frame1 {
+            state.segment_sent(s)?;
+        }
+        state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
+        state.age_sent_segments(Duration::from_secs(70));
+        state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered {
+                acked_bytes: 0,
+                lost_bytes: FRAME_SIZE,
+            }
+        );
+
+        // Send and ACK 1,500 subsequent frames (exceeding the 1,024 budget capacity).
+        let payload = hopr_types::crypto_random::random_bytes::<16>();
+        for frame_id in 2u32..=1501 {
+            let segs = segment(payload, MTU, frame_id)?;
+            for s in &segs {
+                state.segment_sent(s)?;
+            }
+            let mut ack = FrameAcknowledgements::<MTU>::default();
+            ack.push(frame_id);
+            state.incoming_acknowledged_frames(ack)?;
+        }
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered {
+                acked_bytes: 1500 * FRAME_SIZE,
+                lost_bytes: 0,
+            }
+        );
+
+        // A delayed ACK for retired frame 1 must still be ignored.
+        let mut late_ack = FrameAcknowledgements::<MTU>::default();
+        late_ack.push(1);
+        state.incoming_acknowledged_frames(late_ack)?;
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered::default(),
+            "ordinary ACK traffic must never resurrect a retired frame"
+        );
+
+        state.stop()?;
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn ack_state_should_not_retire_frame_when_fresh_segment_fails_to_queue() -> anyhow::Result<()> {
+        use crate::flow_control::{Delivered, DeliveryClock, DeliveryMeter, DeliverySignal};
+
+        let cfg = AcknowledgementStateConfig {
+            mode: AcknowledgementMode::Both,
+            expected_packet_latency: Duration::from_secs(30),
+            min_frame_retransmission_interval: Some(Duration::from_secs(1)),
+            max_frame_retransmission_services: 4,
+            max_frame_retransmission_burst: 8,
+            max_frame_age: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+
+        let meter = DeliveryMeter::default();
+        let mut clock = DeliveryClock::new(meter.clone(), None);
+
+        let inspector = FrameInspector(FrameDashMap::with_capacity(10));
+        // Capacity-1 control channel so the first NACK fills it and the next resend fails to queue.
+        let (ctl_tx, _ctl_rx) = bounded_sink_channel::<SessionMessage<MTU>>(1);
+
+        let mut state =
+            AcknowledgementState::<MTU>::new("test", cfg).with_delivery_tap(DeliveryTap::new(meter, FRAME_SIZE));
+        state.run(SocketComponents {
+            inspector: inspector.into(),
+            ctl_tx,
+        })?;
+
+        let segments = segment(hopr_types::crypto_random::random_bytes::<FRAME_SIZE>(), MTU, 1)?;
+        assert!(segments.len() >= 2, "frame must span at least two segments");
+
+        // Segment 0 enters 40 s before segment 1.
+        state.segment_sent(&segments[0])?;
+        state.age_sent_segments(Duration::from_secs(40));
+        for s in &segments[1..] {
+            state.segment_sent(s)?;
+        }
+
+        // First NACK serves segment 0 (handover -> PeerNack) and occupies the single ctl_tx slot.
+        state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
+
+        // Advance 30 s: segment 0 is expired (70 s), segment 1 is fresh (30 s).
+        // Requesting both fails on the full ctl_tx queue and must NOT retire the frame as lost.
+        state.age_sent_segments(Duration::from_secs(30));
+        let err = state
+            .incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b11000000].into())]))
+            .expect_err("full control queue must return ProcessingError");
+        assert!(matches!(err, SessionError::ProcessingError(_)));
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered::default(),
+            "queue failure must not retire a frame that still has a fresh requested segment"
+        );
+
+        // A subsequent ACK must still credit the frame normally.
+        let mut ack = FrameAcknowledgements::<MTU>::default();
+        ack.push(1);
+        state.incoming_acknowledged_frames(ack)?;
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered {
+                acked_bytes: FRAME_SIZE,
+                lost_bytes: 0,
+            }
+        );
+
+        state.stop()?;
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn ack_state_should_not_hand_over_when_early_nack_precedes_last_segment() -> anyhow::Result<()> {
+        use crate::flow_control::{Delivered, DeliveryClock, DeliveryMeter, DeliverySignal};
+
+        let cfg = AcknowledgementStateConfig {
+            mode: AcknowledgementMode::Both,
+            expected_packet_latency: Duration::from_secs(30),
+            min_frame_retransmission_interval: Some(Duration::from_secs(1)),
+            max_frame_retransmission_services: 4,
+            max_frame_retransmission_burst: 8,
+            max_frame_age: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+
+        let meter = DeliveryMeter::default();
+        let mut clock = DeliveryClock::new(meter.clone(), None);
+
+        let inspector = FrameInspector(FrameDashMap::with_capacity(10));
+        let (ctl_tx, _ctl_rx) = bounded_sink_channel::<SessionMessage<MTU>>(64);
+
+        let mut state =
+            AcknowledgementState::<MTU>::new("test", cfg).with_delivery_tap(DeliveryTap::new(meter, FRAME_SIZE));
+        state.run(SocketComponents {
+            inspector: inspector.into(),
+            ctl_tx,
+        })?;
+
+        let segments = segment(hopr_types::crypto_random::random_bytes::<FRAME_SIZE>(), MTU, 1)?;
+        assert!(segments.len() >= 2, "frame must span at least two segments");
+
+        // Send only segment 0 (non-last), then handle an early NACK before the last segment
+        // registers the full-frame retry timer.
+        state.segment_sent(&segments[0])?;
+        state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
+
+        // Now send the remaining segments so the last segment registers SenderRetry ownership.
+        for s in &segments[1..] {
+            state.segment_sent(s)?;
+        }
+
+        // Age segments past max_frame_age and send an expired NACK. Because no SenderRetry was
+        // ever cancelled by a NACK, SenderRetry still owns loss retirement and the NACK path must
+        // not report loss independently.
+        state.age_sent_segments(Duration::from_secs(70));
+        state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered::default(),
+            "early NACK before last segment must not transfer loss ownership from SenderRetry"
+        );
+
+        state.stop()?;
         Ok(())
     }
 

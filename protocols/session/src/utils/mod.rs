@@ -34,6 +34,11 @@ impl<T> RingBufferProducer<T> {
         rb.enqueue(item);
         had_capacity
     }
+
+    #[cfg(test)]
+    pub fn for_each_mut<F: FnMut(&mut T)>(&self, mut f: F) {
+        self.0.lock().iter_mut().for_each(&mut f);
+    }
 }
 
 #[derive(Debug)]
@@ -42,12 +47,6 @@ pub(crate) struct RingBufferView<T>(Arc<parking_lot::FairMutex<AllocRingBuffer<T
 impl<T> Clone for RingBufferView<T> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
-    }
-}
-
-impl<T> RingBufferView<T> {
-    pub fn for_each<F: FnMut(&T)>(&self, mut f: F) {
-        self.0.lock().iter().for_each(&mut f);
     }
 }
 
