@@ -1785,10 +1785,12 @@ fn pseudonym_in_use(
     pending_outgoing: &moka::sync::Cache<HoprPseudonym, PendingOutgoingToken>,
     pseudonym: &HoprPseudonym,
 ) -> bool {
-    sessions
-        .upgrade()
-        .is_some_and(|sessions| sessions.contains_key(pseudonym))
-        || pending_outgoing.contains_key(pseudonym)
+    // Pending first: an initiation inserts its slot before it drops the pending entry, so a pseudonym that
+    // just left `pending_outgoing` is already visible in `sessions`.
+    pending_outgoing.contains_key(pseudonym)
+        || sessions
+            .upgrade()
+            .is_some_and(|sessions| sessions.contains_key(pseudonym))
 }
 
 /// Builds the retention cache. A ledger that expires or is size-evicted releases the generator's state
