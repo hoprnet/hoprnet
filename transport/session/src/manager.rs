@@ -1081,7 +1081,7 @@ const MIN_FRAME_TIMEOUT: Duration = Duration::from_millis(10);
 ///
 /// The current maximum value of 9 is based on the current available pool limitations.
 ///
-/// Deliberately far below the wire limit (`StartProtocol::MAX_SSAS_PER_REQUEST`, 27), which only
+/// Deliberately far below the wire limit (`StartProtocol::MAX_RECEIVED_SSAS_PER_REQUEST`), which only
 /// bounds what can be *decoded*. The real cost is paid on both sides of the exchange and neither is
 /// small at the profiled dimensions:
 ///
@@ -3811,11 +3811,10 @@ pub struct IncomingSessionPixConfig {
     ///
     /// Default is 3 GiB. At the default dimensions a Session reserves ≈30.7 MiB — two overlapping
     /// batches of one cycle's peak each — so this admits 100 concurrent PIX Sessions with ≈1.7 MiB to
-    /// spare, comfortably covering the 10–30 clients per Exit the calibration profile models. That
-    /// is exactly the 100 Sessions a node manages by default (`maximum_managed_sessions`), which at
-    /// these dimensions reserve ≈2.998 GiB — so with every default in place the two limits meet and
-    /// this budget is what binds as soon as peers offer a costlier split of the same quota or that
-    /// limit is raised. The margin is pinned by
+    /// spare, comfortably covering the 10–30 clients per Exit the calibration profile models. With the
+    /// default outgoing reserve an Exit takes at most 90 incoming Sessions (≈2.70 GiB), so the Session
+    /// limit is reached about 10 Sessions before this budget, which binds first only when peers offer a
+    /// costlier split of the same quota or the limit is raised. The 100-Session capacity is pinned by
     /// `default_live_cycle_budget_admits_the_default_managed_session_count`.
     ///
     /// A ceiling on *reservations*, not an allocation: nothing is claimed up front, and because the
@@ -4381,6 +4380,13 @@ pub struct SessionManagerConfig {
     /// Default is 10_000.
     #[default(10_000)]
     pub maximum_sessions: usize,
+
+    /// How many of the `maximum_sessions` slots only outgoing Sessions may take.
+    ///
+    /// Incoming Sessions are accepted only while fewer than `maximum_sessions` minus this value are active.
+    /// Clamped to `maximum_sessions - 1`. Default (`None`) is `max(1, maximum_sessions / 10)`.
+    #[default(None)]
+    pub reserved_outgoing_sessions: Option<usize>,
 
     /// How many packets can be buffered if the [`HoprSession`] input socket is not fast enough.
     ///
@@ -6523,15 +6529,32 @@ where
     /// making it impossible for two concurrent callers (with different session IDs) to both
     /// succeed when the cache is already at `maximum_sessions`.
     fn allocate_session_slot(&self, session_id: SessionId, slot: SessionSlot) -> Option<SessionSlotGuard<'_>> {
+        self.allocate_session_slot_within(self.cfg.maximum_sessions, session_id, slot)
+    }
+
+    /// The number of active Sessions below which an incoming Session is accepted.
+    ///
+    /// This is `maximum_sessions` less the outgoing reserve, which is at most `maximum_sessions - 1`.
+    fn incoming_session_limit(&self) -> usize {
+        let max = self.cfg.maximum_sessions;
+        let reserve = self.cfg.reserved_outgoing_sessions.unwrap_or_else(|| (max / 10).max(1));
+        max - reserve.min(max.saturating_sub(1))
+    }
+
+    /// Same as [`allocate_session_slot`](Self::allocate_session_slot), but fails once `limit` Sessions are active.
+    fn allocate_session_slot_within(
+        &self,
+        limit: usize,
+        session_id: SessionId,
+        slot: SessionSlot,
+    ) -> Option<SessionSlotGuard<'_>> {
         // Try to claim a session slot before touching the cache. `fetch_update` atomically
         // increments only if the value is strictly below the limit, preventing two concurrent
         // callers from both succeeding when already at capacity.
         let counter = &self.active_sessions;
         #[allow(clippy::incompatible_msrv)]
         let did_reserve = counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < self.cfg.maximum_sessions).then_some(n + 1)
-            })
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1))
             .is_ok();
 
         if !did_reserve {
@@ -11127,7 +11150,9 @@ where
         // back, otherwise it would block this pseudonym until idle eviction. The atomic
         // insert (inside the helper) also prevents a TOCTOU race, so only one concurrent
         // request can claim the slot for a given pseudonym.
-        let Some(mut slot_guard) = self.allocate_session_slot(session_id, slot.clone()) else {
+        let Some(mut slot_guard) =
+            self.allocate_session_slot_within(self.incoming_session_limit(), session_id, slot.clone())
+        else {
             // No slots available for this pseudonym
             debug!("no slots available for this pseudonym");
             return self
@@ -11722,7 +11747,7 @@ where
 
         // Insert the newly received coefficients into the SSA Reconstructor, off the shared CPU pool
         let pix_toolbox_clone = pix_toolbox.clone();
-        let ssa_client_commitment_state =
+        let ingested =
             crate::pix_pool::spawn_pix_blocking(crate::pix_pool::PixPoolOperation::CommitmentIngest, move || {
                 pix_toolbox_clone
                     .share_processor
@@ -11739,7 +11764,32 @@ where
                 SessionManagerError::Other(anyhow::anyhow!(
                     "failed to insert SSA coefficients into the SSA reconstructor"
                 ))
-            })??;
+            })?;
+        let ssa_client_commitment_state = match ingested {
+            Ok(state) => state,
+            // Only the Entry can send an unproven commitment, and nothing it sends later revives the SSA:
+            // constant-term messages keep failing and the rest are ignored. Close the Session instead.
+            Err(SessionManagerError::PixError(hopr_protocol_pix::errors::PixError::UnprovenSsaCommitment)) => {
+                error!(%session_id, %ssa_id, "closing the session: its SSA commitment carries no valid proof");
+                let (control_plane, routing) = (session_slot.pix_supervisor.clone(), session_slot.routing_opts.clone());
+                if let Some(gate) = session_slot.pix_egress_gate.get() {
+                    gate.poison();
+                }
+                drop(session_slot);
+                self.stop_pix_fill(&session_id, &control_plane);
+                self.close_session_scoped_and_notify(
+                    &session_id,
+                    ClosureReason::PixFailure,
+                    &control_plane,
+                    routing,
+                    StartErrorReason::Unknown,
+                    "session error after an unproven SSA commitment",
+                )
+                .await;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         // A verifiable commitment is what starts the deposit clock, so tell the supervisor before
         // the observer below can report anything against it.
@@ -12121,12 +12171,13 @@ where
 
         // Cap how many SSAs a single request may ask us to commit to.
         //
-        // The wire format alone permits `MAX_SSAS_PER_REQUEST` (27) commitments per message, and
+        // The wire format alone permits `MAX_RECEIVED_SSAS_PER_REQUEST` commitments per message, and
         // every accepted entry costs a full `new_ssa_commitment` (hundreds of thousands of EC
         // commitments) plus thousands of outbound `SsaCommit` packets, and emits its own
         // `ReadyToDeposit` — i.e. its own on-chain deposit. Without a cap, a single packet from a
-        // misbehaving Exit amplifies into minutes of Entry CPU, a large packet burst, and up to 27
-        // simultaneous deposits bounded only by the per-deposit allocation limit.
+        // misbehaving Exit amplifies into minutes of Entry CPU, a large packet burst, and up to
+        // `MAX_RECEIVED_SSAS_PER_REQUEST` simultaneous deposits bounded only by the per-deposit allocation
+        // limit.
         //
         // Rejecting the whole message rather than the surplus is deliberate: a truncated batch would
         // leave the Exit holding reconstructor cycles for indices it will never receive commitments
@@ -22078,6 +22129,8 @@ mod tests {
 
         let cfg = SessionManagerConfig {
             maximum_sessions: 2,
+            // No reserve, so that incoming Sessions can fill the whole cache.
+            reserved_outgoing_sessions: Some(0),
             idle_timeout: Duration::from_secs(3600),
             ..Default::default()
         };
@@ -26998,7 +27051,8 @@ mod tests {
 
     /// The default live-cycle budget must admit at least as many PIX Sessions as a node manages by
     /// default, or the Session limit stops being the first one reached and the documented default
-    /// no longer holds.
+    /// no longer holds. An Exit takes fewer incoming Sessions than that (the outgoing reserve), so the
+    /// budget keeps about 10 Sessions of headroom at the default.
     ///
     /// The per-Session figure is what admission reserves at the default batch of one, not the bare
     /// peak of one cycle: `cycle_budget_for` multiplies by `MAX_OVERLAPPING_BATCHES`.
@@ -30114,7 +30168,7 @@ mod tests {
     /// raising the knob is what actually admits a larger batch.
     ///
     /// Each accepted entry costs a full client commitment plus its own on-chain deposit, so without
-    /// this cap one inbound packet could amplify into up to `MAX_SSAS_PER_REQUEST` (27) deposits.
+    /// this cap one inbound packet could amplify into up to `MAX_RECEIVED_SSAS_PER_REQUEST` deposits.
     #[test_log::test(tokio::test)]
     async fn entry_rejects_ssa_request_exceeding_configured_ssa_cap() -> anyhow::Result<()> {
         use std::collections::BTreeMap;
@@ -30837,6 +30891,70 @@ mod tests {
         bob_sender.close_channel();
         bob_handle.await??;
 
+        Ok(())
+    }
+
+    /// An SSA commitment without a valid proof closes the Exit's Session and tells the Entry (hoprnet#8513).
+    ///
+    /// Nothing the Entry sends later can revive the SSA, so a Session left open would only linger; a message
+    /// arriving after the close must not bring it back.
+    #[test_log::test(tokio::test)]
+    async fn an_unproven_ssa_commitment_closes_the_session() -> anyhow::Result<()> {
+        use std::collections::HashMap;
+
+        use hopr_crypto_packet::prelude::{HoprPixCommitmentProof, HoprPixGroupElement};
+        use hopr_protocol_pix::{Field, PixGroup, PixScalar, PolynomialIndex, SsaCommitmentProof};
+
+        let (mut exit, _first) = paid_exit(PaidExitOptions::default()).await?;
+        let toolbox = exit.mgr.pix_toolbox.get().cloned().context("the exit has a toolbox")?;
+        let ssa_id = SsaId::new(exit.pseudonym, SsaIndex::MIN);
+        eventually(Duration::from_secs(2), || {
+            toolbox.share_processor.contains_builder(&ssa_id)
+        })
+        .await
+        .then_some(())
+        .context("the opening SSA request never registered an exit commitment")?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+
+        let identity = {
+            let g: PixGroup<HoprPixSpec> = Default::default();
+            HoprPixGroupElement::try_from(g.to_bytes().as_ref()).context("identity element must be valid")?
+        };
+        // The constant terms sum to the identity, whose discrete logarithm is zero: a proof made with
+        // any other secret does not verify.
+        let wrong_secret = <PixScalar<HoprPixSpec> as Field>::ONE;
+        let proof = HoprPixCommitmentProof::from(
+            SsaCommitmentProof::<HoprPixSpec>::prove(&ssa_id, &wrong_secret, &PixGroup::<HoprPixSpec>::default())
+                .context("the proof must be constructible")?,
+        );
+        let (pseudonym, polys) = (exit.pseudonym, exit.params.polys_per_ssa());
+        let commit = move |coefficient_index| SsaClientCommitmentMessage {
+            session_id: pseudonym,
+            ssa_index: SsaIndex::MIN,
+            coefficient_index,
+            commitment_proof: Some(proof),
+            coefficient_commitments: (0..polys)
+                .map(|poly| (poly as PolynomialIndex, identity))
+                .collect::<HashMap<_, _>>(),
+        };
+
+        // The first pass delivers every constant term, and the Exit closes the Session on it.
+        exit.mgr.handle_ssa_commit(exit.pseudonym, commit(0)).await?;
+
+        assert!(
+            exit.mgr.sessions.get(&exit.pseudonym).is_none(),
+            "the session must be closed"
+        );
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(vec![StartErrorReason::Unknown], seen.errors, "{seen:?}");
+        assert!(
+            !toolbox.share_processor.contains_builder(&ssa_id),
+            "the commitment builder must go with the session"
+        );
+
+        // A later message finds no Session and does not resurrect one.
+        assert!(exit.mgr.handle_ssa_commit(exit.pseudonym, commit(0)).await.is_err());
+        assert!(exit.mgr.sessions.get(&exit.pseudonym).is_none());
         Ok(())
     }
 
@@ -31821,6 +31939,132 @@ mod tests {
             instance: SlotInstance::new(0),
             opening: None,
         }
+    }
+
+    #[rstest]
+    #[case(100, None, 90)]
+    #[case(5, None, 4)]
+    #[case(1, None, 1)]
+    #[case(100, Some(25), 75)]
+    #[case(2, Some(5), 1)]
+    #[case(10, Some(0), 10)]
+    fn incoming_session_limit_derives_and_clamps_the_reserve(
+        #[case] maximum_sessions: usize,
+        #[case] reserved: Option<usize>,
+        #[case] expected: usize,
+    ) {
+        let mgr = TestManager::new(SessionManagerConfig {
+            maximum_sessions,
+            reserved_outgoing_sessions: reserved,
+            ..Default::default()
+        });
+        assert_eq!(expected, mgr.incoming_session_limit());
+    }
+
+    /// Incoming slots stop at `maximum_sessions - reserve`, while outgoing ones may use the whole limit.
+    #[test_log::test(tokio::test)]
+    async fn outgoing_slots_may_use_the_reserve_that_incoming_slots_may_not() -> anyhow::Result<()> {
+        let mgr = TestManager::new(SessionManagerConfig {
+            maximum_sessions: 4,
+            reserved_outgoing_sessions: Some(2),
+            ..Default::default()
+        });
+
+        let mut guards = Vec::new();
+        for _ in 0..2 {
+            let id = HoprPseudonym::random();
+            guards.push(
+                mgr.allocate_session_slot_within(mgr.incoming_session_limit(), id, unregistered_slot(id))
+                    .context("incoming slot below the incoming limit must be allocated")?,
+            );
+        }
+
+        let id = HoprPseudonym::random();
+        assert!(
+            mgr.allocate_session_slot_within(mgr.incoming_session_limit(), id, unregistered_slot(id))
+                .is_none(),
+            "an incoming slot must not take the outgoing reserve"
+        );
+
+        for _ in 0..2 {
+            let id = HoprPseudonym::random();
+            guards.push(
+                mgr.allocate_session_slot(id, unregistered_slot(id))
+                    .context("outgoing slot must be allocated up to the full limit")?,
+            );
+        }
+        let id = HoprPseudonym::random();
+        assert!(mgr.allocate_session_slot(id, unregistered_slot(id)).is_none());
+        assert_eq!(4, mgr.num_active_sessions());
+        Ok(())
+    }
+
+    /// An Exit refuses incoming Sessions beyond `maximum_sessions - reserve`, leaving the reserve free.
+    #[test_log::test(tokio::test)]
+    async fn incoming_sessions_are_refused_once_only_the_outgoing_reserve_is_left() -> anyhow::Result<()> {
+        use hopr_utils::network_types::prelude::SealedHost;
+
+        let mgr = TestManager::new(SessionManagerConfig {
+            maximum_sessions: 3,
+            reserved_outgoing_sessions: Some(1),
+            idle_timeout: Duration::from_secs(3600),
+            ..Default::default()
+        });
+
+        // The replies are sent from a background task: count them, so the test waits for all three.
+        let (sent_tx, mut sent_rx) = futures::channel::mpsc::unbounded();
+        let mut transport = MockMsgSender::new();
+        transport.expect_send_message().times(3).returning(move |_, data| {
+            let _ = sent_tx.unbounded_send(HoprStartProtocol::decode(
+                data.data.application_tag,
+                &data.data.plain_text,
+            ));
+            futures::future::ok(()).boxed()
+        });
+
+        let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
+        let _notifications = tokio::spawn(async move {
+            pin_mut!(new_session_rx);
+            while let Some(_session) = new_session_rx.next().await {}
+        });
+        let (sender, _handle) = mock_packet_planning(transport);
+        mgr.start(sender, new_session_tx, None, None)?;
+
+        for i in 0..3 {
+            mgr.handle_incoming_session_initiation(
+                HoprPseudonym::random(),
+                StartInitiation {
+                    challenge: MIN_CHALLENGE + i as u64,
+                    target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                    capabilities: HoprSessionCapabilities::empty(),
+                    additional_data: 0,
+                },
+            )
+            .await?;
+        }
+        let mut last_reply = None;
+        for _ in 0..3 {
+            last_reply = Some(
+                tokio::time::timeout(Duration::from_secs(5), sent_rx.next())
+                    .await
+                    .context("two establishments and one refusal must be sent")?
+                    .context("the reply channel must stay open")??,
+            );
+        }
+        assert!(
+            matches!(last_reply, Some(HoprStartProtocol::SessionError(ref e)) if e.reason == StartErrorReason::NoSlotsAvailable),
+            "the third reply must refuse with NoSlotsAvailable, got {last_reply:?}"
+        );
+        assert_eq!(2, mgr.num_active_sessions());
+
+        // The reserved slot is still there for an outgoing Session. `new_session` would need a peer
+        // answering its `StartSession`, which this fixture lacks, so the slot is claimed directly.
+        let id = HoprPseudonym::random();
+        let _guard = mgr
+            .allocate_session_slot(id, unregistered_slot(id))
+            .context("the reserved slot must stay free for an outgoing Session")?;
+        assert_eq!(3, mgr.num_active_sessions());
+        Ok(())
     }
 
     /// A commit that finds its slot already gone must still commit the Session.
