@@ -462,7 +462,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paced_writer_flushes_inner_before_parking_on_full_window() {
+    async fn paced_writer_flushes_inner_before_parking_on_full_window() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         /// Simulates a buffering inner writer (such as `Segmenter`) that holds a full frame until
         /// flushed, and only triggers peer acknowledgement once `poll_flush` emits it.
         struct BufferingAckSink {
@@ -511,9 +513,10 @@ mod tests {
         // byte must flush the inner writer before parking so the peer can ACK and reopen credit.
         tokio::time::timeout(Duration::from_secs(1), w.write_all(&[1u8; 4097]))
             .await
-            .expect("write_all must not stall waiting on an unflushed frame")
-            .unwrap();
+            .context("write_all timed out waiting on an unflushed frame")?
+            .context("write_all failed")?;
         assert_eq!(w.inner.flushed, 4096);
         assert_eq!(w.inner.buffered, 1);
+        Ok(())
     }
 }

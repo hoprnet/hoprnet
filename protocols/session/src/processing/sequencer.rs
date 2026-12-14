@@ -761,12 +761,12 @@ mod tests {
     async fn sequencer_should_enforce_max_age_when_draining_on_close() -> anyhow::Result<()> {
         let (seq_sink, seq_stream) = futures::channel::mpsc::unbounded();
         let seq_stream =
-            seq_stream.sequencer_with_max_age(Duration::from_millis(70), 4096, Some(Duration::from_millis(70)));
+            seq_stream.sequencer_with_max_age(Duration::from_millis(400), 4096, Some(Duration::from_millis(400)));
 
         pin_mut!(seq_sink);
         pin_mut!(seq_stream);
 
-        // Buffer frame 2 behind missing frame 1 and let it age past 70 ms.
+        // Buffer frame 2 behind missing frame 1.
         seq_sink.send(2u32).await?;
         assert!(
             seq_stream
@@ -775,13 +775,24 @@ mod tests {
                 .await
                 .is_err()
         );
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
-        // Buffer fresh frame 3 right before closing the input stream.
+        // Wait half the max age, then drive frame 3 into the buffer while frame 2 is still
+        // within `max_wait` so the gap has not timed out yet.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         seq_sink.send(3u32).await?;
+        assert!(
+            seq_stream
+                .try_next()
+                .timeout(futures_time::time::Duration::from_millis(20))
+                .await
+                .is_err()
+        );
+
+        // Wait until frame 2 has exceeded 400 ms while frame 3 is still fresh (~200 ms), then
+        // close the empty channel so the very next poll enters `State::Done` directly.
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
         seq_sink.close().await?;
 
-        // Drive frame 3 into the buffer and transition to `State::Done`.
         assert!(matches!(
             seq_stream.try_next().await,
             Err(DiscardedFrames { first: 1, last: 1 })
