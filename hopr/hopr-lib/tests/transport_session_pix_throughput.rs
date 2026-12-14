@@ -5,8 +5,8 @@
 //! the stock 2048-packet window is outstanding. The transfer ends once the successor batch is funded. Asserts,
 //! from protocol events and counters only (no host-speed-dependent condition):
 //!
-//!  1. no false gate pressure: the gate never parks on `share_lag` while the front cycle is funded and recovering
-//!     (blocks at a handoff with no funded successor are legitimate and only reported);
+//!  1. no false gate pressure: the gate never parks on `share_lag` once the funded front cycle has shown progress
+//!     (blocks at a handoff, before that cycle's first useful share, are legitimate and only reported);
 //!  2. every cycle sees a contiguous surplus-only run of at least 2048 shares;
 //!  3. rollover: cycles recover in order and the successor batch is requested before the batch's last SSA recovers;
 //!  4. integrity: every byte written is read back intact.
@@ -61,9 +61,6 @@ const MIN_SURPLUS_RUN: f64 = 2048.0;
 
 /// How often the PIX counters are sampled.
 const SAMPLE_EVERY: Duration = Duration::from_millis(100);
-
-/// Grace after a cycle is funded or its predecessor recovers before a `share_lag` block counts as a false stall.
-const HANDOFF_SETTLE: Duration = Duration::from_secs(2);
 
 /// Deterministic, position-dependent content.
 fn pattern_byte(offset: u64) -> u8 {
@@ -145,20 +142,29 @@ fn front_cycle(seen: &Milestones, t: Instant) -> u32 {
 }
 
 /// The `share_lag` blocks seen between samples, as (time of the previous sample, count, front cycle, false stall).
-/// A block is a false stall only when the same front cycle was funded, unrecovered and past the grace period
-/// at both ends of the sample interval; an interval that spans a recovery is ambiguous and accepted.
+/// A block is a false stall only when the same front cycle was funded, unrecovered and had gained useful shares since
+/// its funding and its predecessor's recovery, at both ends of the sample interval. Under load the first share round
+/// trip after funding can outlast the 2048-packet window, so a block before that progress is legitimate gating.
 fn share_lag_blocks(samples: &[Sample], seen: &Milestones) -> Vec<(Instant, f64, u32, bool)> {
-    let settled = |t: Instant, since: Option<Instant>| since.is_some_and(|s| t >= s + HANDOFF_SETTLE);
+    // Whether the useful-share counter advanced between `since` and `t`.
+    let progressed = |t: Instant, since: Option<Instant>| {
+        since.is_some_and(|since| {
+            let mut span = samples.iter().filter(|s| s.at >= since && s.at <= t);
+            span.next().is_some_and(|first| span.any(|s| s.useful > first.useful))
+        })
+    };
     samples
         .windows(2)
         .filter(|w| w[1].share_lag > w[0].share_lag)
         .map(|w| {
             let front = front_cycle(seen, w[0].at);
-            let in_cycle = front_cycle(seen, w[1].at) == front
-                && w.iter().all(|s| {
-                    settled(s.at, funded_at(seen, front))
-                        && (front == 1 || settled(s.at, recovered_at(seen, front - 1)))
-                });
+            let since = match front {
+                1 => funded_at(seen, front),
+                _ => funded_at(seen, front)
+                    .zip(recovered_at(seen, front - 1))
+                    .map(|(funded, recovered)| funded.max(recovered)),
+            };
+            let in_cycle = front_cycle(seen, w[1].at) == front && w.iter().all(|s| progressed(s.at, since));
             (w[0].at, w[1].share_lag - w[0].share_lag, front, in_cycle)
         })
         .collect()
