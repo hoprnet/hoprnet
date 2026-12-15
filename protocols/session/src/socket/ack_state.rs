@@ -402,9 +402,17 @@ impl OutstandingFrames {
         self.frames.entry(frame_id).or_insert(FrameDeliveryOwner::Sending);
     }
 
-    /// Records that the final segment of `frame_id` registered its full-frame retry timer.
+    /// Records that the final segment of `frame_id` is arming its full-frame retry timer.
     fn on_retry_registered(&mut self, frame_id: FrameId) {
         self.frames.insert(frame_id, FrameDeliveryOwner::SenderRetry);
+    }
+
+    /// Demotes `frame_id` back to [`FrameDeliveryOwner::Sending`] if arming the full-frame
+    /// retry timer failed, preserving ACK credit without claiming an armed sender retry.
+    fn on_retry_registration_failed(&mut self, frame_id: FrameId) {
+        if let Some(owner @ FrameDeliveryOwner::SenderRetry) = self.frames.get_mut(&frame_id) {
+            *owner = FrameDeliveryOwner::Sending;
+        }
     }
 
     /// Transfers ownership of `frame_id` from [`FrameDeliveryOwner::SenderRetry`] to
@@ -673,8 +681,12 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
             self.cfg.max_frame_retransmission_burst,
         )));
 
-        let outstanding_frames = (self.delivery_tap.is_some() && self.cfg.max_frame_age.is_some())
-            .then(|| Arc::new(parking_lot::Mutex::new(OutstandingFrames::default())));
+        // Only full-ACK modes (`Full` / `Both`) schedule sender retries and NACK handover; in
+        // `Partial` mode no loss-retirement path runs, so leaving `outstanding_frames` as `None`
+        // avoids unbounded map growth while preserving direct ACK credit on `delivery_tap`.
+        let outstanding_frames =
+            (self.delivery_tap.is_some() && self.cfg.max_frame_age.is_some() && self.cfg.mode.is_full_ack_enabled())
+                .then(|| Arc::new(parking_lot::Mutex::new(OutstandingFrames::default())));
 
         let context = self.context.insert(AcknowledgementStateContext {
             rb_tx,
@@ -1280,6 +1292,12 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
         if segment.is_last() && self.cfg.mode.is_full_ack_enabled() {
             tracing::trace!("last segment of frame sent");
 
+            // Register ownership *before* publishing to the retry queue so the retry worker
+            // cannot consume and retire an already-expired retry before the entry exists.
+            if let Some(outstanding) = &ctx.outstanding_frames {
+                outstanding.lock().on_retry_registered(segment.frame_id);
+            }
+
             if let Err(error) = ctx.outgoing_frame_retries_tx.send_one((
                 RetriedFrameId::with_retries(segment.frame_id, self.cfg.max_outgoing_frame_retries),
                 // The whole frame should be delivered and acknowledged
@@ -1289,8 +1307,9 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                 self.cfg.expected_packet_latency * (segment.seq_flags.seq_len() + 1) as u32,
             )) {
                 tracing::error!(%error, "failed to insert outgoing retry of a frame");
-            } else if let Some(outstanding) = &ctx.outstanding_frames {
-                outstanding.lock().on_retry_registered(segment.frame_id);
+                if let Some(outstanding) = &ctx.outstanding_frames {
+                    outstanding.lock().on_retry_registration_failed(segment.frame_id);
+                }
             }
         } else if let Some(outstanding) = &ctx.outstanding_frames {
             outstanding.lock().on_segment_sent(segment.frame_id);
@@ -2030,7 +2049,7 @@ mod tests {
         let mut clock = DeliveryClock::new(meter.clone(), None);
 
         let inspector = FrameInspector(FrameDashMap::with_capacity(10));
-        let (ctl_tx, _ctl_rx) = bounded_sink_channel::<SessionMessage<MTU>>(64);
+        let (ctl_tx, mut ctl_rx) = bounded_sink_channel::<SessionMessage<MTU>>(64);
 
         let mut state =
             AcknowledgementState::<MTU>::new("test", cfg).with_delivery_tap(DeliveryTap::new(meter, FRAME_SIZE));
@@ -2046,6 +2065,15 @@ mod tests {
         // registers the full-frame retry timer.
         state.segment_sent(&segments[0])?;
         state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
+        let first_resent = tokio::time::timeout(Duration::from_millis(100), ctl_rx.next())
+            .await
+            .context("timeout waiting for early NACK segment")?
+            .and_then(|m| m.try_as_segment());
+        assert_eq!(
+            first_resent.as_ref(),
+            Some(&segments[0]),
+            "early NACK must actually serve segment 0"
+        );
 
         // Now send the remaining segments so the last segment registers SenderRetry ownership.
         for s in &segments[1..] {
@@ -2061,6 +2089,12 @@ mod tests {
             clock.poll_delivered(),
             Delivered::default(),
             "early NACK before last segment must not transfer loss ownership from SenderRetry"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), ctl_rx.next())
+                .await
+                .is_err(),
+            "expired NACK must not retransmit stale segment"
         );
 
         state.stop()?;
