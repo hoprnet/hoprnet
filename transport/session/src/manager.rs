@@ -2098,26 +2098,22 @@ pub(crate) struct PixPlane {
     /// Set when the slot is removed or evicted, never by a mere change of instance. Lets a lingering
     /// driver check ownership without a cache lookup, which would refresh a successor's idle timer.
     torn_down: std::sync::atomic::AtomicBool,
-    /// Running total of share-less SURBs the Entry has supplied, counted in `dispatch_message` before any drop.
-    /// The supervisor reads it, so a lost notice costs nothing.
-    shareless_surbs: Arc<std::sync::atomic::AtomicU64>,
+    /// Running total of share-less SURBs the Entry has supplied, counted in `dispatch_message` before any drop,
+    /// and the total above which the supervisor closes the Session.
+    shareless_surbs: Arc<crate::supervision::SharelessTally>,
 }
 
-/// The counter advances by this many before the supervisor is told, which bounds both the notices a flood sends
-/// and how far past its allowance an Entry gets before the Session closes.
-const SHARELESS_NOTICE_STEP: u64 = 1024;
-
 impl PixPlane {
-    /// Adds `count` share-less SURBs to the total and, each time it crosses a multiple of
-    /// [`SHARELESS_NOTICE_STEP`], notifies the supervisor.
+    /// Adds `count` share-less SURBs to the total and notifies the supervisor if it is now above the close threshold.
     fn note_shareless_surbs(&self, count: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+
         if count == 0 {
             return;
         }
-        let before = self
-            .shareless_surbs
-            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
-        if before / SHARELESS_NOTICE_STEP != before.saturating_add(count) / SHARELESS_NOTICE_STEP
+        let tally = &self.shareless_surbs;
+        let total = tally.total.fetch_add(count, Relaxed).saturating_add(count);
+        if total > tally.threshold.load(Relaxed)
             && let Some(supervisor) = self.supervisor.get()
         {
             supervisor.try_send_shareless();
@@ -10360,6 +10356,14 @@ where
         }
     }
 
+    /// The SURB target the Entry announced, clamped to the node's maximum, with `0` kept for "none announced".
+    ///
+    /// Unlike [`resolved_surb_target`](Self::resolved_surb_target) there is no balancer-rate fallback: the share-less
+    /// allowance must not grow with the Exit's own egress rate.
+    fn announced_surb_target(&self, announced: u32) -> u64 {
+        (announced as u64).min(self.cfg.maximum_surb_buffer_size as u64)
+    }
+
     /// A fresh ingress channel for the data plane of an Exit Session: the sender dispatch feeds, the
     /// stream the `HoprSession` reads, and the handle that ends it (which drops the receiver, see
     /// [`DropAbortable`](hopr_utils::runtime::DropAbortable)).
@@ -11261,7 +11265,7 @@ where
             };
             // The Entry's announced SURB target is read once here; the allowance does not follow a later raise.
             let announced_surb_target =
-                self.resolved_surb_target(initiation_options(session_req.additional_data) as u32);
+                self.announced_surb_target(initiation_options(session_req.additional_data) as u32);
             let (handle, action_rx) = spawn_supervisor_worker(
                 supervisor_config,
                 client_params,
@@ -24167,7 +24171,7 @@ mod tests {
         )
         .await?;
         let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
-        let total = || slot.pix_supervisor.shareless_surbs.load(Ordering::Relaxed);
+        let total = || slot.pix_supervisor.shareless_surbs.total.load(Ordering::Relaxed);
         let keep_alive = |shareless: usize| -> anyhow::Result<()> {
             mgr.dispatch_message(
                 pseudonym,
@@ -24194,6 +24198,27 @@ mod tests {
         keep_alive(5)?;
         assert_eq!(12, total());
         Ok(())
+    }
+
+    /// An Entry that announced no SURB target is held to the configured allowance, whatever the Exit's own
+    /// balancer-rate fallback is.
+    #[test]
+    fn an_unannounced_surb_target_does_not_raise_the_share_less_allowance() {
+        let mgr =
+            SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(SessionManagerConfig {
+                initial_return_session_egress_rate: 100_000,
+                maximum_surb_buffer_size: 5_000,
+                ..Default::default()
+            });
+
+        assert!(mgr.resolved_surb_target(0) > 5_000, "the fallback is large");
+        assert_eq!(0, mgr.announced_surb_target(0));
+        assert_eq!(1_000, mgr.announced_surb_target(1_000));
+        assert_eq!(
+            5_000,
+            mgr.announced_surb_target(u32::MAX),
+            "clamped to the node's maximum"
+        );
     }
 
     /// An Entry feeding a funded Session share-less SURBs on data packets gets it closed, however fast it sends
@@ -24227,12 +24252,25 @@ mod tests {
         .await
         .context("the front cycle was never funded")?;
 
-        // Past the default allowance of 20 000, in a burst the Session's reader cannot keep up with.
-        for _ in 0..22 {
+        // Exactly the default allowance of 20 000: tolerated. The supervisor gets time to handle every notice sent
+        // on the way, so it cannot find the later total already over the allowance when it does.
+        let send = |shareless: usize| -> anyhow::Result<()> {
             let mut packet = session_data_packet(b"x")?;
-            packet.packet_info.num_shareless_surbs = 1_000;
+            packet.packet_info.num_shareless_surbs = shareless;
             mgr.dispatch_message(pseudonym, packet)?;
+            Ok(())
+        };
+        for _ in 0..20 {
+            send(1_000)?;
         }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            mgr.active_sessions().contains(&pseudonym),
+            "the allowance itself is tolerated"
+        );
+
+        // One more, ending short of the next multiple of 1 024, and the Entry stops there.
+        send(1)?;
 
         assert!(
             wait_for_no_active_sessions(&mgr).await,

@@ -1790,6 +1790,7 @@ pub use gate::{GateBlockReason, GateClosed, GateVerdict, ServiceGate};
 /// Same gate as [`SessionManager::pre_populate_session`](crate::SessionManager::pre_populate_session).
 #[cfg(any(feature = "benchmark", test))]
 pub use supervisor::SessionPixSupervisor;
+pub use supervisor::SharelessTally;
 pub use worker::{ActionRx, SessionPixSupervisorHandle, spawn_supervisor_worker};
 
 // ---------------------------------------------------------------------------
