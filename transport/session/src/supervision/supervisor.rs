@@ -4256,16 +4256,26 @@ mod tests {
             &gate,
             &sup.handle_event(&SessionPixEvent::Recovered(ssa_id(p, 1)), now, 0),
         );
-        let tail_progress = make_recovered_tail_progress(&sup, ssa_id(p, 1), 100);
+        // The tail drains its own credit before its terminal snapshot arrives.
+        let partial = make_recovered_tail_progress(&sup, ssa_id(p, 1), 10);
         apply_to_gate(
             &gate,
-            &sup.handle_event(&SessionPixEvent::RecoveryProgress(tail_progress), now, 0),
+            &sup.handle_event(&SessionPixEvent::RecoveryProgress(partial), now, 0),
         );
+        assert!(sup.paid_recovery_tail.is_some(), "the tail is still live");
         assert_eq!(
             quota + 10,
             admitted_until_blocked(&gate)?,
-            "the tail credits its own retained shares, capped by the quota, plus the slack"
+            "the tail credits its useful shares, capped by the quota, plus the slack"
         );
+
+        // The tail's terminal snapshot hands over to the successor.
+        let terminal = make_recovered_tail_progress(&sup, ssa_id(p, 1), quota);
+        apply_to_gate(
+            &gate,
+            &sup.handle_event(&SessionPixEvent::RecoveryProgress(terminal), now, quota + 10),
+        );
+        assert!(sup.paid_recovery_tail.is_none(), "the tail is exhausted");
 
         // The successor reaches the front: its window starts from its own slack plus its one share.
         let progress = make_progress(ssa_id(p, 2), 1, target, 0);

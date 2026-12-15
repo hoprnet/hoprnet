@@ -354,15 +354,17 @@ impl ServiceGate {
 
     /// Return to predeposit mode for the next unfunded front cycle, `front`.
     ///
-    /// The allowance is restored and a fresh credit window started before the mode is published, so
+    /// The allowance is restored and the mode published before the fresh credit window starts, so
     /// a permit that observes the new epoch also observes the complete budget. Parked credit waiters
     /// are woken to re-evaluate the predeposit branch; with a zero allowance they correctly park
     /// again.
     pub fn withhold_service(self: &Arc<Self>, front: Option<SsaIndex>) {
-        self.start_window(front.map_or(0, SsaIndex::get));
         self.remaining.store(self.predeposit_budget, Ordering::Release);
         self.funded.store(false, Ordering::Release);
         self.mode_epoch.fetch_add(1, Ordering::Release);
+        // After the epoch: an acquirer that sees the new window also sees the new epoch, so its
+        // `mode_is_current` fails and it retries into the predeposit path.
+        self.start_window(front.map_or(0, SsaIndex::get));
         self.notify.notify_waiters();
     }
 
@@ -891,17 +893,40 @@ mod tests {
 
     /// Funding the front the gate already accounts for keeps its base: nothing served is forgotten.
     #[tokio::test]
-    async fn funding_the_same_front_keeps_its_base_and_credit() {
+    async fn funding_the_same_front_keeps_its_base_and_credit() -> anyhow::Result<()> {
         let gate = ServiceGate::new(50, 5);
         gate.withhold_service(Some(idx(1)));
         for _ in 0..10 {
-            gate.acquire().await.expect("predeposit allowance");
+            gate.acquire().await.context("predeposit allowance")?;
         }
         let base = gate.base.load(Ordering::Acquire);
 
         gate.release_service(Some(idx(1)));
         assert_eq!(gate.base.load(Ordering::Acquire), base);
         assert_eq!(gate.credit.load(Ordering::Acquire), 5);
+        Ok(())
+    }
+
+    /// Withholding under strict prepay refuses service even when the old window was exhausted and
+    /// the new window's slack would admit. A true interleaving is not deterministic, so this checks
+    /// the end state.
+    #[tokio::test]
+    async fn withhold_with_exhausted_window_refuses_under_strict_prepay() -> anyhow::Result<()> {
+        let gate = ServiceGate::new(0, 2);
+        gate.release_service(Some(idx(1)));
+        assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        assert_eq!(
+            GateVerdict::Blocked(GateBlockReason::ShareLag),
+            gate.try_acquire_sync()?
+        );
+
+        gate.withhold_service(Some(idx(2)));
+        assert_eq!(
+            GateVerdict::Blocked(GateBlockReason::PredepositExhausted),
+            gate.try_acquire_sync()?
+        );
+        Ok(())
     }
 
     #[tokio::test]
