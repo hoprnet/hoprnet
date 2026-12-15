@@ -4257,12 +4257,13 @@ mod tests {
             &sup.handle_event(&SessionPixEvent::Recovered(ssa_id(p, 1)), now, 0),
         );
         // The tail drains its own credit before its terminal snapshot arrives.
-        let partial = make_recovered_tail_progress(&sup, ssa_id(p, 1), 10);
-        apply_to_gate(
-            &gate,
-            &sup.handle_event(&SessionPixEvent::RecoveryProgress(partial), now, 0),
+        let partial = make_recovered_tail_progress(&sup, ssa_id(p, 1), target);
+        let partial_actions = sup.handle_event(&SessionPixEvent::RecoveryProgress(partial), now, 0);
+        apply_to_gate(&gate, &partial_actions);
+        assert!(
+            sup.paid_recovery_tail.is_some(),
+            "the snapshot is accepted and the tail is still live: {partial_actions:?}"
         );
-        assert!(sup.paid_recovery_tail.is_some(), "the tail is still live");
         assert_eq!(
             quota + 10,
             admitted_until_blocked(&gate)?,
@@ -4294,7 +4295,7 @@ mod tests {
     #[test]
     fn share_less_service_does_not_starve_the_paid_tail_of_a_funded_batch() -> anyhow::Result<()> {
         let mut cfg = default_cfg();
-        cfg.max_served_without_progress = 32;
+        cfg.max_served_without_progress = 16;
         cfg.ssas_per_request = 3;
         cfg.max_off_front_share_fraction = 1.0;
         let p = pseudonym();
@@ -4303,7 +4304,7 @@ mod tests {
         let (mut sup, _) = SessionPixSupervisor::new(cfg, params, p, now);
         let quota = emitted_shares_per_ssa(&sup.dims);
         assert_eq!(32, quota);
-        let gate = ServiceGate::with_quota(0, 32, quota);
+        let gate = ServiceGate::with_quota(0, 16, quota);
         for id in [ssa_id(p, 1), ssa_id(p, 2), ssa_id(p, 3)] {
             for event in [
                 SessionPixEvent::SsaRequestSent(id),
@@ -4318,18 +4319,24 @@ mod tests {
         }
 
         // Pre-commitment and share-less packets exhaust the front's slack before any share returns.
-        assert_eq!(32, admitted_until_blocked(&gate)?);
+        assert_eq!(16, admitted_until_blocked(&gate)?);
         apply_to_gate(
             &gate,
-            &sup.handle_event(&SessionPixEvent::Recovered(ssa_id(p, 1)), now, 32),
+            &sup.handle_event(&SessionPixEvent::Recovered(ssa_id(p, 1)), now, 16),
         );
         assert!(sup.paid_recovery_tail.is_some(), "the fixture needs a paid tail");
 
-        // The tail's whole emission returns: the quota on top of the slack must admit it, then arm the successor.
-        let tail_progress = make_recovered_tail_progress(&sup, ssa_id(p, 1), quota);
-        let actions = sup.handle_event(&SessionPixEvent::RecoveryProgress(tail_progress), now, 32);
-        apply_to_gate(&gate, &actions);
+        // While the tail is live, its quota (outside the slack) must admit it in full.
+        let live = make_recovered_tail_progress(&sup, ssa_id(p, 1), sup.dims.target_useful_shares());
+        let live_actions = sup.handle_event(&SessionPixEvent::RecoveryProgress(live), now, 16);
+        apply_to_gate(&gate, &live_actions);
+        assert!(sup.paid_recovery_tail.is_some(), "the tail is live: {live_actions:?}");
         assert_eq!(quota, admitted_until_blocked(&gate)?, "the tail must be able to drain");
+
+        // Its terminal snapshot arms the successor, which starts from its own slack.
+        let terminal = make_recovered_tail_progress(&sup, ssa_id(p, 1), quota);
+        let actions = sup.handle_event(&SessionPixEvent::RecoveryProgress(terminal), now, 16 + quota);
+        apply_to_gate(&gate, &actions);
         assert!(
             actions.iter().any(|a| matches!(
                 a,
@@ -4337,6 +4344,7 @@ mod tests {
             )),
             "the drained tail must arm the successor, got {actions:?}"
         );
+        assert_eq!(16, admitted_until_blocked(&gate)?, "the successor gets its own slack");
         Ok(())
     }
 

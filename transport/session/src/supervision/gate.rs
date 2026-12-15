@@ -145,13 +145,13 @@ impl ServiceGate {
         served.saturating_sub(self.base.load(Ordering::Acquire)) < self.credit.load(Ordering::Acquire)
     }
 
-    /// Start a new accounting window for `front` at the current `served`.
+    /// Start a new accounting window for `front` counting from the `served` snapshot `base`.
     ///
     /// The credit is lowered before the base moves, so a reader that sees only one of the two stores
     /// refuses rather than over-admits; the caller publishes the epoch after.
-    fn start_window(&self, front: u32) {
+    fn start_window(&self, front: u32, base: u64) {
         self.credit.store(self.slack, Ordering::Release);
-        self.base.store(self.served.load(Ordering::Acquire), Ordering::Release);
+        self.base.store(base, Ordering::Release);
         self.front.store(front, Ordering::Release);
     }
 
@@ -339,7 +339,7 @@ impl ServiceGate {
     pub fn release_service(self: &Arc<Self>, front: Option<SsaIndex>) {
         let front = front.map_or(0, SsaIndex::get);
         if self.funded.load(Ordering::Acquire) && self.front.load(Ordering::Acquire) != front {
-            self.start_window(front);
+            self.start_window(front, self.served.load(Ordering::Acquire));
         } else {
             self.front.store(front, Ordering::Release);
         }
@@ -354,17 +354,18 @@ impl ServiceGate {
 
     /// Return to predeposit mode for the next unfunded front cycle, `front`.
     ///
-    /// The allowance is restored and the mode published before the fresh credit window starts, so
-    /// a permit that observes the new epoch also observes the complete budget. Parked credit waiters
-    /// are woken to re-evaluate the predeposit branch; with a zero allowance they correctly park
-    /// again.
+    /// The window base is snapshotted before predeposit mode opens, so every successor packet counts,
+    /// and the window is published after the epoch, so an acquirer that sees it also sees the new
+    /// epoch. An old-window permit landing after the snapshot is charged to the successor (strict).
+    /// Parked credit waiters are woken to re-evaluate the predeposit branch.
     pub fn withhold_service(self: &Arc<Self>, front: Option<SsaIndex>) {
+        let base = self.served.load(Ordering::Acquire);
         self.remaining.store(self.predeposit_budget, Ordering::Release);
         self.funded.store(false, Ordering::Release);
         self.mode_epoch.fetch_add(1, Ordering::Release);
         // After the epoch: an acquirer that sees the new window also sees the new epoch, so its
         // `mode_is_current` fails and it retries into the predeposit path.
-        self.start_window(front.map_or(0, SsaIndex::get));
+        self.start_window(front.map_or(0, SsaIndex::get), base);
         self.notify.notify_waiters();
     }
 
