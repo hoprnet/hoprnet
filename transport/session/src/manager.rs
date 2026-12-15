@@ -3996,8 +3996,8 @@ impl EffectivePixAdmission {
 ///
 /// The layout is: the low 32 bits carry the Entry's idle timeout (see [`into_initiation_additional_data`]),
 /// bit 32 asks for forward receipts ([`FORWARD_RECEIPTS_REQUESTED`]), bit 33 marks a resume attempt
-/// ([`INITIATION_RESUME_ATTEMPT`]), bits 34 to 63 are reserved for the resume secret (hoprnet#8723), and the
-/// high 64 bits are the options word.
+/// ([`INITIATION_RESUME_ATTEMPT`]), bits 34 to 41 carry the PIX deposit pool id ([`offered_pix_pool`]), bits 42 to
+/// 63 are reserved, and the high 64 bits are the options word.
 const INITIATION_OPTIONS_SHIFT: u32 = u64::BITS;
 
 /// Set in `StartInitiation::additional_data` by an Entry that wants forward receipts.
@@ -4017,6 +4017,18 @@ const INITIATION_BEHAVIOUR_BITS: u128 = FORWARD_RECEIPTS_REQUESTED;
 #[inline]
 pub(crate) const fn announced_resume_attempt(additional_data: u128) -> bool {
     additional_data & INITIATION_RESUME_ATTEMPT != 0
+}
+
+/// Bit position of the PIX deposit pool id in `StartInitiation::additional_data`, which is 8 bits wide.
+const INITIATION_PIX_POOL_SHIFT: u32 = 34;
+
+/// Id of the network's original PIX deposit pool, which an Entry that names no pool offers.
+const ORIGINAL_PIX_POOL: u8 = 0;
+
+/// The PIX deposit pool id the Entry offered in `additional_data` (hoprnet#8872).
+#[inline]
+const fn offered_pix_pool(additional_data: u128) -> u8 {
+    (additional_data >> INITIATION_PIX_POOL_SHIFT) as u8
 }
 
 /// Packs the 64-bit options word into the most significant half of `StartInitiation::additional_data`, and
@@ -4066,9 +4078,10 @@ fn session_idle_notify_cap(configured: Option<Duration>, entry_idle_timeout: Opt
 
 /// Decodes the incentivization the Entry offered, before anyone is asked what to do about it.
 ///
-/// `Ok(None)` is a peer that offered none. `Err` is one whose offer this node cannot read or
-/// cannot share a curve with, which is refused on its own — no policy could rescue it, and both
-/// questions are cheaper than the round trip to the session server that follows.
+/// `Ok(None)` is a peer that offered none. `Err` is one whose offer this node cannot read, cannot
+/// share a curve with or cannot settle in the offered deposit pool, which is refused on its own — no
+/// policy could rescue it, and these questions are cheaper than the round trip to the session server
+/// that follows.
 ///
 /// Split out from `SessionManager::check_pix_params` so the session server can be
 /// told what was offered: it decides the terms, and terms relative to an offer need the offer.
@@ -4103,6 +4116,18 @@ fn decode_pix_offer(
             offered = %params.suite(),
             ours = %LOCAL_PIX_SUITE,
             "refusing a client offering a PIX curve suite this node was not built for"
+        );
+        return Err(StartErrorReason::UnacceptablePixParams);
+    }
+
+    // This node settles in the original pool only. Refused, because the Entry reads the `SsaRequest`
+    // that would otherwise follow as agreement to the pool it offered.
+    let pool = offered_pix_pool(req.additional_data);
+    if pool != ORIGINAL_PIX_POOL {
+        tracing::debug!(
+            challenge = req.challenge,
+            pool,
+            "refusing a client offering a PIX deposit pool this node does not serve"
         );
         return Err(StartErrorReason::UnacceptablePixParams);
     }
@@ -31779,6 +31804,48 @@ mod tests {
         assert!(
             decode_and_check(&mgr, &unknown).is_none(),
             "an unknown suite identifier must be refused"
+        );
+
+        Ok(())
+    }
+
+    /// The Exit refuses a PIX offer for any deposit pool but the original one (hoprnet#8872).
+    #[test]
+    fn decode_pix_offer_must_refuse_a_foreign_deposit_pool() -> anyhow::Result<()> {
+        let target = SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?));
+        let offer = |capabilities: Capabilities, low_bits: u128| StartInitiation {
+            challenge: 0,
+            target: target.clone(),
+            capabilities: HoprSessionCapabilities(capabilities),
+            additional_data: into_initiation_additional_data(
+                DEFAULT_PIX_PARAMS.into_additional_data(0),
+                Duration::ZERO,
+            ) | low_bits,
+        };
+        let pool = |id: u8| u128::from(id) << INITIATION_PIX_POOL_SHIFT;
+
+        assert_eq!(
+            Ok(Some(DEFAULT_PIX_PARAMS)),
+            decode_pix_offer(&offer(Capability::UsePIX.into(), pool(ORIGINAL_PIX_POOL)))
+        );
+        for id in [1, 0x80, u8::MAX] {
+            assert_eq!(
+                Err(StartErrorReason::UnacceptablePixParams),
+                decode_pix_offer(&offer(Capability::UsePIX.into(), pool(id))),
+                "pool {id} must be refused"
+            );
+        }
+
+        // The pool id is bits 34 to 41 only: the resume bit below it and the reserved bit above it are no pool.
+        assert_eq!(
+            Ok(Some(DEFAULT_PIX_PARAMS)),
+            decode_pix_offer(&offer(Capability::UsePIX.into(), INITIATION_RESUME_ATTEMPT | 1 << 42))
+        );
+
+        // Without PIX there is no deposit, so the bits name nothing.
+        assert_eq!(
+            Ok(None),
+            decode_pix_offer(&offer(Capability::Segmentation.into(), pool(1)))
         );
 
         Ok(())
