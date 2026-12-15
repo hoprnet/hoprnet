@@ -1045,10 +1045,6 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                         tracing::debug!(%spi, "buffered share is past the recovered polynomial's negotiated surplus");
                         Ok(ProcessedAckResult::NoProgress)
                     }
-                    Ok(RecoveredTailCredit::InvalidPolynomial) => {
-                        tracing::error!(%spi, "buffered share names a polynomial outside its recovered cycle");
-                        Err(PixError::InvalidInput)
-                    }
                     Ok(RecoveredTailCredit::InvalidShare(observed_total)) => {
                         tracing::error!(%spi, observed_total, "invalid buffered share addressed to a recovered polynomial");
                         Ok(ProcessedAckResult::InvalidShare(ssa_id, observed_total))
@@ -1072,8 +1068,10 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
         // is known its dimensions are too, which makes an out-of-range index definitively invalid
         // rather than merely early — there is no later state in which it becomes meaningful.
         let Some(part) = cycle.part(spi.poly_index()) else {
-            tracing::error!(%spi, num_polys = cycle.num_polys(), "share names a polynomial outside the cycle");
-            return Err(PixError::InvalidInput);
+            awaiting_ack_from_peer.remove(&ack_challenge);
+            let observed_total = cycle.record_invalid_share();
+            tracing::error!(%spi, num_polys = cycle.num_polys(), observed_total, "share names a polynomial outside the cycle");
+            return Ok(ProcessedAckResult::InvalidShare(*spi.as_ref(), observed_total));
         };
 
         // Cycle confirmed — safe to consume the share.
@@ -3648,7 +3646,7 @@ mod tests {
     /// Once a polynomial is reconstructed, the surplus path must not let malformed shares become
     /// liveness signals. Otherwise an Entry can keep the funded-service gate open indefinitely by
     /// naming a completed polynomial: `SsaPartBuilder::add_share` returns `Surplus` before even the
-    /// inexpensive zero-share validation that applies while the polynomial is incomplete.
+    /// inexpensive share validation that applies while the polynomial is incomplete.
     #[test]
     fn an_invalid_share_for_a_completed_polynomial_is_not_liveness() -> anyhow::Result<()> {
         let peer = OffchainKeypair::random();
@@ -3670,7 +3668,7 @@ mod tests {
         let spi = SsaPolynomialId::new(ssa_id, 0);
         let ack = HalfKey::random();
         let challenge = ack.to_challenge()?;
-        let encrypted = PartialSsaShare::<TestSpec>::default().encrypt(&spi, &ack)?;
+        let encrypted = non_canonical_share().encrypt(&spi, &ack)?;
         let msg: [u8; 20] = hopr_types::crypto_random::random_bytes();
         reconstructor.insert_encrypted_share(
             peer.public(),
@@ -3682,7 +3680,7 @@ mod tests {
             reconstructor.acknowledge_shares(*peer.public(), vec![VerifiedAcknowledgement::new(ack, &peer).leak()])?;
         assert!(
             resolutions.iter().all(|r| !matches!(r, ShareResolution::Progress(_))),
-            "a provably invalid zero share must not reset the service gate; got {resolutions:?}"
+            "a provably invalid share must not reset the service gate; got {resolutions:?}"
         );
         // Stated positively as well, so the test cannot pass by the share being dropped somewhere
         // upstream of the validation it exists to pin.
@@ -5062,7 +5060,7 @@ mod tests {
         let spi = SsaPolynomialId::new(ssa_id, 0);
         let ack = HalfKey::random();
         let challenge = ack.to_challenge()?;
-        let encrypted = PartialSsaShare::<TestSpec>::default().encrypt(&spi, &ack)?;
+        let encrypted = non_canonical_share().encrypt(&spi, &ack)?;
         let msg: [u8; 20] = hopr_types::crypto_random::random_bytes();
         reconstructor.insert_encrypted_share(
             peer.public(),
@@ -5076,7 +5074,7 @@ mod tests {
             invalid
                 .iter()
                 .all(|resolution| !matches!(resolution, ShareResolution::Progress(_))),
-            "a zero share addressed to the recovered tail must not reopen service: {invalid:?}"
+            "a malformed share addressed to the recovered tail must not reopen service: {invalid:?}"
         );
         assert!(
             invalid.iter().any(
@@ -5632,9 +5630,62 @@ mod tests {
         Ok(())
     }
 
+    /// A share whose value is not a canonical scalar, so it is structurally invalid.
+    fn non_canonical_share() -> PartialSsaShare<TestSpec> {
+        let mut share = PartialSsaShare::<TestSpec>::default();
+        share.0.iter_mut().for_each(|b| *b = 0xFF);
+        share
+    }
+
+    /// A share naming a polynomial outside a recovered cycle is reported as invalid, and is neither
+    /// liveness nor a spend of the tail's budget.
+    #[test]
+    fn an_out_of_range_recovered_tail_share_is_neither_liveness_nor_budget_spend() -> anyhow::Result<()> {
+        let peer = OffchainKeypair::random();
+        let (reconstructor, ssa_id, mut acks) = cycle_with_pending_acks(1, 2, 1, &peer)?;
+        let legitimate_tail = acks.pop().context("one negotiated surplus acknowledgement")?;
+        reconstructor.acknowledge_shares(*peer.public(), acks)?;
+
+        let spi = SsaPolynomialId::new(ssa_id, 5);
+        let ack = HalfKey::random();
+        let encrypted = PartialSsaShare::<TestSpec>::default().encrypt(&spi, &ack)?;
+        let msg: [u8; 20] = hopr_types::crypto_random::random_bytes();
+        reconstructor.insert_encrypted_share(
+            peer.public(),
+            ack.to_challenge()?,
+            TaggedEncryptedPartialSsaShare::new(*spi.pseudonym(), &msg, encrypted)?,
+        )?;
+
+        let invalid =
+            reconstructor.acknowledge_shares(*peer.public(), vec![VerifiedAcknowledgement::new(ack, &peer).leak()])?;
+        assert!(
+            invalid
+                .iter()
+                .all(|resolution| !matches!(resolution, ShareResolution::Progress(_))),
+            "an out-of-range share must not count as liveness: {invalid:?}"
+        );
+        assert!(
+            invalid.iter().any(
+                |resolution| matches!(resolution, ShareResolution::InvalidShares { ssa_id: id, .. } if *id == ssa_id)
+            ),
+            "an out-of-range share must be reported as invalid: {invalid:?}"
+        );
+
+        let legitimate = reconstructor.acknowledge_shares(*peer.public(), vec![legitimate_tail])?;
+        assert!(
+            legitimate.iter().any(
+                |resolution| matches!(resolution, ShareResolution::Progress(progress) if progress.shares_seen == 3)
+            ),
+            "the paid slot of a legitimate buffered SURB must be intact: {legitimate:?}"
+        );
+
+        Ok(())
+    }
+
     /// The polynomial index travels inside a peer-supplied share, so it reaches the slot lookup as
     /// untrusted input. Once the cycle is known its dimensions are too, which makes an out-of-range
-    /// index definitively invalid rather than merely early — and it must not index the slot array.
+    /// index definitively invalid rather than merely early — it must not index the slot array, and
+    /// it is reported like any other invalid share.
     #[test]
     fn a_share_naming_a_polynomial_outside_the_cycle_is_rejected() -> anyhow::Result<()> {
         const POLYS: u16 = 2;
@@ -5663,22 +5714,33 @@ mod tests {
         share.id = SsaPolynomialId::new(ssa_id, POLYS as PolynomialIndex + 5);
 
         let ack = HalfKey::random();
+        let ack_challenge = ack.to_challenge()?;
         let enc = share.share.encrypt(&share.id, &ack)?;
         reconstructor.insert_encrypted_share(
             peer.public(),
-            ack.to_challenge()?,
+            ack_challenge,
             TaggedEncryptedPartialSsaShare::new(pseudonym, &msg, enc)?,
         )?;
 
-        // `acknowledge_shares` logs and swallows the error, so the observable contract is that
-        // nothing resolves, nothing is deferred, and the process is still standing.
         let resolutions =
             reconstructor.acknowledge_shares(*peer.public(), vec![VerifiedAcknowledgement::new(ack, &peer).leak()])?;
-        assert!(resolutions.is_empty(), "an out-of-range share must resolve to nothing");
+        assert!(
+            resolutions.iter().any(
+                |resolution| matches!(resolution, ShareResolution::InvalidShares { ssa_id: id, .. } if *id == ssa_id)
+            ),
+            "an out-of-range share must be reported as invalid: {resolutions:?}"
+        );
         assert_eq!(
             0,
             reconstructor.deferred_ack_count(&ssa_id),
             "an out-of-range share must be rejected outright, not deferred forever"
+        );
+        assert!(
+            reconstructor
+                .awaiting_acks
+                .get(peer.public())
+                .is_none_or(|shares| shares.get(&ack_challenge).is_none()),
+            "the rejected share must leave the ack buffer"
         );
         assert!(
             reconstructor.cycle(&ssa_id).is_some(),
