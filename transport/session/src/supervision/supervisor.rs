@@ -16,7 +16,7 @@ use super::{
     telemetry::{PixCycleOutcome, PixCyclePhase, PixCycleSummary, PixGateMode, PixSessionSnapshot, PixTurnEvents},
 };
 
-/// Shares the Entry may emit for one SSA, which is the hard cap on its egress credit.
+/// Shares the Entry may emit for one SSA, which caps the share-earned part of its egress credit.
 pub(super) fn emitted_shares_per_ssa(dims: &PixParams) -> u64 {
     dims.polys_per_ssa() as u64 * dims.emitted_shares_per_poly() as u64
 }
@@ -360,8 +360,8 @@ pub struct SessionPixSupervisor {
     service_open: bool,
     /// Front cycle for which the current gate mode was emitted.
     ///
-    /// Tracking the identity as well as the mode lets a funded-to-funded handoff rebaseline the
-    /// served-without-progress ceiling for the newly promoted cycle.
+    /// Tracking the identity as well as the mode lets a funded-to-funded handoff start a
+    /// fresh credit window for the newly promoted cycle.
     service_front: Option<SsaIndex>,
     /// A front cycle became paid and terminal in one event, so an unfunded successor still earns a
     /// freshly restored predeposit allowance even though the gate never entered funded mode.
@@ -2041,7 +2041,7 @@ impl SessionPixSupervisor {
         };
 
         // Absorb late progress on tombstones — the SSA is already fully
-        // recovered and should not reset the session-wide gate watermark.
+        // recovered and should not raise the gate's credit.
         if self.ssas[idx].is_terminal() {
             return Vec::new();
         }
@@ -2476,11 +2476,11 @@ impl SessionPixSupervisor {
         if was_front {
             // `Recovered` is stronger evidence than an ordinary progress snapshot. Emit this even
             // though the reconstructor normally sends the final snapshot first: progress delivery
-            // is deliberately lossy under command-channel pressure, and without this reset a gate
-            // already at its served-without-progress ceiling cannot spend the first buffered SURB
+            // is deliberately lossy under command-channel pressure, and without this credit a gate
+            // already at its credit cannot spend the first buffered SURB
             // needed to produce tail liveness. If the successor is unfunded, `sync_service_gate`
             // prepends `WithholdService`; notifying afterwards changes only the dormant funded
-            // watermark and cannot restore service.
+            // credit and cannot restore service.
             actions.push(SessionPixAction::ProgressNotification {
                 front: self.ssas[idx].ssa_id.ssa_index(),
                 credit: self.egress_credit(self.ssas[idx].largest_shares_seen),
@@ -5098,7 +5098,7 @@ mod tests {
                 actions
                     .iter()
                     .any(|a| matches!(a, SessionPixAction::ProgressNotification { .. })),
-                "a surplus share must reset the gate's served-without-progress ceiling"
+                "a surplus share must raise the gate's egress credit"
             );
             assert!(
                 !actions.iter().any(|a| matches!(a, SessionPixAction::Close(_))),

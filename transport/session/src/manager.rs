@@ -214,9 +214,9 @@ fn acquire_egress_permit(
 /// One cost is left, and accepted as bounded: a writer parked on the gate that the gate then admits
 /// has been counted as served by the gate (its served counter, and its predeposit allowance while
 /// unfunded), though its packet is cut and no progress follows. Across a takeover the gate is kept,
-/// so the old plane's parked writer costs the new one a single unit of its served-without-progress
-/// ceiling. A sink drives one send at a time, so a plane has at most one such writer, once per
-/// takeover, against a ceiling of thousands of packets (`max_served_without_progress`). A gate
+/// so the old plane's parked writer costs the new one a single unit of its egress credit. A sink drives
+/// one send at a time, so a plane has at most one such writer, once per takeover, against a slack
+/// of thousands of packets (`max_served_without_progress`). A gate
 /// operation that undid the count would have to do so across a mode change and a progress snapshot
 /// without ever being able to over-credit, which is a worse trade than one packet.
 fn acquire_egress_permit_for(
@@ -4904,7 +4904,7 @@ impl PixToolbox {
 /// reaches the front, and its deposit releases the egress gate only while it is there. When a paid
 /// front leaves—whether recovered or retired after a tolerated failure—an unfunded successor
 /// restores its own bounded predeposit allowance; an already funded successor stays open but starts
-/// a fresh served-without-progress ceiling.
+/// a fresh credit window.
 ///
 /// ### 5. SSA Collection, Recovery and Pipelining
 ///

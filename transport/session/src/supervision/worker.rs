@@ -146,7 +146,7 @@ impl SessionPixSupervisorHandle {
     /// indistinguishable from one that arrived out of order, and the next batch supersedes it.
     ///
     /// The one thing a drop delays is the [`ProgressNotification`](SessionPixAction::ProgressNotification)
-    /// that resets the gate's served-without-progress ceiling, so `max_served_without_progress` has
+    /// that raises the gate's egress credit, so `max_served_without_progress` has
     /// to leave room for a few missed snapshots. Since the command channel is drained by a state
     /// machine that performs no I/O, drops require a genuinely wedged worker.
     pub fn try_send_progress(&self, progress: SsaRecoveryProgress<HoprPseudonym>) -> bool {

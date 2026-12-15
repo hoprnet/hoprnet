@@ -245,7 +245,7 @@
 //!
 //! When the budget is exhausted, `acquire` parks the caller on a
 //! `SlotNotify` future. A concurrent `release_service`, `withhold_service`,
-//! `notify_progress`, or `poison`
+//! `credit_progress`, or `poison`
 //! wakes all parkers.
 //!
 //! ### Strict prepay (`max_predeposit_packets = 0`)
@@ -272,17 +272,17 @@
 //! deadline closes the Session and `poison` fails the parked writer rather
 //! than leaving it pending.
 //!
-//! ### Post-funding (ceiling)
+//! ### Post-funding (credit)
 //!
 //! Once the current front's deposit is confirmed and the supervisor emits `ReleaseService`, the
-//! gate flips to funded mode. It then enforces `max_served_without_progress`: a
-//! ceiling on how many packets may be served between SSA recovery progress
-//! events, as a defense-in-depth backstop even when the supervisor's
-//! service-gated idle timer is alive. Only progress from that funded front—or from its sole bounded
-//! recovered predecessor while the FIFO drains—emits `ProgressNotification` and resets the
-//! watermark; unfunded, off-front, older, or over-budget progress cannot buy service. A rotation to
+//! gate flips to funded mode. It then admits a packet only while the packets served for the front
+//! stay below its credit: the shares the Entry has returned, scaled to the cycle's emission quota,
+//! plus `max_served_without_progress` as slack, as a defense-in-depth backstop even when the
+//! supervisor's service-gated idle timer is alive. Only progress from that funded front—or from its
+//! sole bounded recovered predecessor while the FIFO drains—emits `ProgressNotification` and raises
+//! the credit; unfunded, off-front, older, or over-budget progress cannot buy service. A rotation to
 //! an unfunded successor emits `WithholdService` and restores the bounded allowance. A funded
-//! successor stays open, but another `ReleaseService` rebaselines its ceiling.
+//! successor stays open, but another `ReleaseService` starts its credit afresh at the slack.
 //!
 //! The gate is implemented with lock-free atomics and CAS loops.  It uses
 //! the generation-counter `SlotNotify` to avoid the two classic
@@ -501,7 +501,7 @@
 //!    | `ResendSsaRequest` | Sends the stored `SsaRequest` of the last `RequestSsa` again, byte for byte, via the Session's reply routing. Never goes through `send_ssa_request`, which would register a second Exit commitment and, on failure, close the Session. Reads the reconstructor's registration of every member first — which also keeps each from idling out — and reports a failed result, without sending, if the ids are not the last request's, a registration is gone, or every member's commitment is already complete (a member that is complete while another is not is no reason to stop: the batch is re-sent whole). A send error is logged and dropped; `SsaRequestSent` is never reported. |
 //!    | `ReleaseService` | Worker calls `gate.release_service()`; driver records funded telemetry. |
 //!    | `WithholdService` | Worker calls `gate.withhold_service()`; driver records unfunded telemetry. |
-//!    | `ProgressNotification` | Worker calls `gate.notify_progress()`; the driver refreshes the `hopr_pix_held_shares` gauge from the reconstructor, and does no other I/O. |
+//!    | `ProgressNotification` | Worker calls `gate.credit_progress()`; the driver refreshes the `hopr_pix_held_shares` gauge from the reconstructor, and does no other I/O. |
 //!    | `RefreshHeldShares` | Telemetry only: the driver refreshes the `hopr_pix_held_shares` gauge as for `ProgressNotification`; the worker leaves the gate alone. |
 //!    | `RetireSsa` | Calls `share_processor.retire_ssa`, aborts the deposit observer task. |
 //!    | `SetFillRate` | Applies the rate to the Session's shared keep-alive controller and records the gauge. |
@@ -552,7 +552,7 @@
 //! │  Packets → share_processor   → RecoveryProgress    │
 //! │  Action: ReleaseService       → gate.release_service│
 //! │  Action: WithholdService      → gate.withhold_service│
-//! │  Action: ProgressNotification → gate.notify_progress│
+//! │  Action: ProgressNotification → gate.credit_progress│
 //! │  Action: RequestSsa (next)   → send on wire        │
 //! │  Action: RetireSsa           → reconstructor.retire│
 //! │  Action: Close               → poison + teardown   │
@@ -584,7 +584,7 @@
 //! | `max_off_front_share_fraction` | 0.25 | An Entry spreading a batch's shares across all of its cycles, taking `ssas_per_request` quotas of service while completing none of them — and a cycle short of completion pays nothing at all. |
 //! | `min_share_order_sample` | 16384 | Convicting on a thin sample: the shares that legitimately cross a cycle boundary out of order while in flight. |
 //! | `max_predeposit_packets` | 10000 | Bounds what an Entry can extract from an unfunded front. Restored only after a paid front handoff; `0` means strict prepay on every rotation. |
-//! | `max_served_without_progress` | 2048 | Packets served with no share of *any* kind coming back — in *packets*, so unlike the idle timer the bound does not move with the Session's rate. Counts `shares_seen`, so a conforming Entry's surplus resets it; see below. |
+//! | `max_served_without_progress` | 2048 | Packets served with no share of *any* kind coming back — in *packets*, so unlike the idle timer the bound does not move with the Session's rate. The slack on top of the share-earned credit, which counts `shares_seen`, so a conforming Entry's surplus earns credit; see below. |
 //! | `tombstone_retention_window` | 30 s | Bounds how long recovered-cycle diagnostics and observer ownership remain; the separately bounded FIFO-tail receipt may outlive it. |
 //! | `fill` | on | The one rule here that *sends* rather than stops: a funded cycle only recovers once its whole emission has ridden back to the Entry, so an idle Session strands the deposit it has already been paid. See [`PixFillConfig`]. |
 //! | `fill.drain_after_close` | on | A Session closed at the Exit mid-cycle stranding a deposit both sides have already paid for, while the Exit still holds the SURBs that would have completed it. Entered only when the estimated buffer covers the whole remainder, and bounded by everything `fill` is bounded by. |
@@ -668,7 +668,7 @@
 //! polynomial. Full cryptographic recovery no longer cuts that signal off: the reconstructor drops
 //! its heavy state but retains one shared per-polynomial remainder, and the supervisor keeps that
 //! recovered predecessor as the paid front until the tail is exhausted or successor progress proves
-//! the FIFO boundary. The run therefore resets the ceiling and refreshes the idle deadline exactly
+//! the FIFO boundary. The run therefore earns credit and refreshes the idle deadline exactly
 //! like the useful shares around it, even across recovery, so **neither parameter has to be sized
 //! against the dimensions any more.** What `max_served_without_progress` still bounds is genuine
 //! silence: packets served with no share of any kind coming back.
@@ -708,7 +708,7 @@
 //! | `ssa_request_resend_interval` | 3 s | Shipped value. Each re-send costs one SURB (and is skipped while the Session holds none) and a few hundred bytes, and the Entry answers a repeat of a request it has published in full with a no-op unless the batch went out more than 3 s before, when the bursts must have been lost and it sends them again (one whose publication was cut short it finishes instead), so the cadence only sets how soon after the Entry's bar is met the request is admitted, or a lost burst is sent again; 3 s of the 14 s runway above still leaves room for the 6 s of settlement and a commitment round trip |
 //! | `max_deposit_wait` | 30 s | 5× the 6 s settlement, leaving room for the Entry to notice `ReadyToDeposit`, submit, and the observer to see it |
 //! | `max_predeposit_packets` | 4096 | ~6.8 s of service, matching expected settlement rather than the deadline. This is the most exposed against an unfunded front after the initial grant or a paid handoff — 5.9 MB. Use `0` for strict prepay at every rotation; normal overlap usually funds the successor before it reaches the front |
-//! | `max_served_without_progress` | 2048 | Shipped value, and no longer dimension-dependent: the surplus run resets it like any other share, so this bounds genuine silence only |
+//! | `max_served_without_progress` | 2048 | Shipped value, and no longer dimension-dependent: the surplus run earns credit like any other share, so this bounds genuine silence only |
 //! | `max_recovery_idle` | 60 s | Shipped value. Satisfies `>= max_ack_await_time` and `< unused_verifier_lifetime`. It no longer has to cover the surplus run — that resets it — so what it now implies is only that a Session returning *nothing at all* for a minute is closed |
 //! | `max_recovery_time` | 2 h | Resource backstop only. A cycle needs 272 s at full rate, so 2 h implies a floor of ~23 packets/s (~0.27 Mbps) — deliberately far below the idle rule, which is the instrument that should bind |
 //! | `max_off_front_share_fraction` | 0.25 | Shipped value. A conforming Entry sits near 0; two-way spreading is 0.5 |
