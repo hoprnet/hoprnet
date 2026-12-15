@@ -318,8 +318,9 @@
 //!
 //! Each of those leaves the Exit holding a cycle it was paid for and cannot complete.
 //! [`max_recovery_silence`](SupervisorConfig::max_recovery_silence) (share silence, with fill on) or
-//! [`max_recovery_time`](SupervisorConfig::max_recovery_time) then closes the Session, and because
-//! the deposit address derives from the client's and the server's commitments *together*, the money
+//! [`max_recovery_time`](SupervisorConfig::max_recovery_time) then retires the cycle, which closes the Session
+//! once [`max_failed_cycles`](SupervisorConfig::max_failed_cycles) is exceeded or no live cycle is left, and
+//! because the deposit address derives from the client's and the server's commitments *together*, the money
 //! is stranded rather than refunded. At production geometry the boundary is about 32 return packets
 //! per second averaged over a whole cycle — which is not a light client, it is a saturated one.
 //!
@@ -1292,7 +1293,8 @@ pub struct SupervisorConfig {
 /// dimensions. Nothing in the protocol makes the *application* send them: an idle VPN client, a
 /// tunnel between keystrokes, or a client that simply reads more than it writes all leave the Exit
 /// holding a funded cycle that will never complete. `max_recovery_silence` (share silence, with fill on) or
-/// `max_recovery_time` (the absolute cycle bound), whichever expires first, then closes it, and because
+/// `max_recovery_time` (the absolute cycle bound), whichever expires first, then retires it, which closes the
+/// Session once `max_failed_cycles` is exceeded or no live cycle is left, and because
 /// the deposit address derives from client and server commitments together, the money is stranded
 /// rather than refunded.
 ///
