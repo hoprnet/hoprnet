@@ -427,8 +427,9 @@ pub struct HoprProtocolConfig {
     pub pix: PixGlobalConfig,
     /// Per-node PIX session configuration for incoming sessions.
     ///
-    /// Production Exits should set `enforce_pix`, which defaults to `false`, and may shorten the unpaid window
-    /// (`max_ssa_delivery_time`, `max_deposit_wait`, `max_predeposit_packets`) under `supervision`.
+    /// Production Exits should set `enforce_pix`, which defaults to `false`. Under `supervision`,
+    /// `max_ssa_delivery_time` and `max_deposit_wait` bound an unpaid Session's lifetime; `max_predeposit_packets`
+    /// only budgets the service it gets.
     #[validate(custom(function = "validate_incoming_session_pix_config"))]
     #[cfg_attr(feature = "serde", serde(default))]
     pub incoming_session_pix_config: IncomingSessionPixConfig,
