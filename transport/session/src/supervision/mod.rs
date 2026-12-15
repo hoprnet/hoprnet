@@ -104,9 +104,9 @@
 //! * **Recovery silence** — time without *any share arriving* at a funded front cycle, whether or not service is
 //!   consumed. Armed with the other recovery clocks and only while fill is enabled, refreshed only when `shares_seen`
 //!   advances, never re-armed.
-//! * **Share-less SURBs** — not a deadline but a count: once the Entry has supplied more than `max_shareless_surbs`
-//!   SURBs without a share since the funded front cycle's clocks armed, the Session closes. Applies with or without
-//!   fill.
+//! * **Share-less SURBs** — not a deadline but a count: once the Entry has supplied more than its share-less allowance
+//!   (`max_shareless_surbs`, or twice its announced SURB target if larger) without a share since the funded front
+//!   cycle's clocks armed, the Session closes. Applies with or without fill.
 //! * **Recovery hard deadline** — absolute per-SSA backstop, never extended. This is a resource guard (session slot +
 //!   reconstructor memory), not a liveliness mechanism.
 //!
@@ -358,7 +358,7 @@
 //! | The existing deadlines and the service gate | Unchanged. Fill is not a way around the backstop: an Exit with nothing to send strands exactly as it did before. |
 //!
 //! The stall rule cannot be delegated to `max_recovery_idle` itself, and that is worth being explicit
-//! about (the share-less count closes a funded front cycle's Session at `max_shareless_surbs`). The idle rule
+//! about (the share-less count closes a funded front cycle's Session at its allowance). The idle rule
 //! re-arms whenever no *gated* service was consumed since the last progress, and fill bypasses the gate exactly as the
 //! keep-alive stream it reuses does — so a Session whose only traffic is fill looks perfectly quiet to it and it never
 //! fires. The stall rule is the bound the gate-based one cannot supply.
@@ -1733,7 +1733,8 @@ pub enum SessionPixCloseReason {
     RecoveryIdle,
     /// No share reached a funded front cycle for `max_recovery_silence`, regardless of service.
     RecoverySilence,
-    /// The Entry supplied more than `max_shareless_surbs` SURBs without a share to a funded front cycle.
+    /// The Entry supplied more than its share-less allowance (`max_shareless_surbs`, or twice the SURB target it
+    /// announced if that is larger) without a share to a funded front cycle.
     SharelessSurbs,
     /// The per-SSA hard recovery deadline expired.
     RecoveryDeadline,
