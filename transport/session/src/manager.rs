@@ -2106,17 +2106,18 @@ pub(crate) struct PixPlane {
 impl PixPlane {
     /// Adds `count` share-less SURBs to the total and notifies the supervisor if it is now above the close threshold.
     fn note_shareless_surbs(&self, count: u64) {
-        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::Ordering::SeqCst;
 
         if count == 0 {
             return;
         }
         let tally = &self.shareless_surbs;
-        let total = tally.total.fetch_add(count, Relaxed).saturating_add(count);
-        if total > tally.threshold.load(Relaxed)
+        // SeqCst: this add-then-load pairs with the supervisor's store-then-load, so one side sees the other's write.
+        let total = tally.total.fetch_add(count, SeqCst).saturating_add(count);
+        if total > tally.threshold.load(SeqCst)
             && let Some(supervisor) = self.supervisor.get()
         {
-            supervisor.try_send_shareless();
+            supervisor.notify_shareless();
         }
     }
 

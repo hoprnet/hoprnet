@@ -28,6 +28,11 @@ type CmdChannel = Array<WorkerCommand>;
 type CmdTx = MAsyncTx<CmdChannel>;
 type CmdRx = AsyncRx<CmdChannel>;
 
+/// A one-slot wake-up channel: a full slot is a stored permit, so any number of notices coalesce into one.
+type WakeChannel = Array<()>;
+type WakeTx = MAsyncTx<WakeChannel>;
+type WakeRx = AsyncRx<WakeChannel>;
+
 type ActionChannel = Array<SessionPixAction>;
 pub type ActionTx = MAsyncTx<ActionChannel>;
 pub type ActionRx = AsyncRx<ActionChannel>;
@@ -47,9 +52,8 @@ pub struct SessionPixSupervisorHandle {
     /// both parties that need it can reach it: the worker publishes through its own clone, and
     /// `close_session` releases through the slot's.
     pub(crate) telemetry: Arc<PixSessionTelemetry>,
-    /// Set when a share-less notice found the command channel full, so the worker runs the check after its next
-    /// command.
-    shareless_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// Wakes the worker for a share-less check, whatever the state of the command channel.
+    wake_tx: WakeTx,
 }
 
 impl SessionPixSupervisorHandle {
@@ -59,12 +63,13 @@ impl SessionPixSupervisorHandle {
         let (cmd_tx, cmd_rx) = crossfire::mpsc::bounded_async::<WorkerCommand>(64);
         let gate = ServiceGate::new(1, 256);
         let telemetry = Arc::new(PixSessionTelemetry::new(gate.clone()));
+        let (wake_tx, _wake_rx) = crossfire::mpsc::bounded_async::<()>(1);
         (
             Self {
                 cmd_tx,
                 gate,
                 telemetry,
-                shareless_pending: Default::default(),
+                wake_tx,
             },
             cmd_rx,
         )
@@ -155,21 +160,13 @@ impl SessionPixSupervisorHandle {
             .is_ok()
     }
 
-    /// Tell the supervisor, without blocking, that the Session's share-less SURB total passed its threshold.
+    /// Tells the supervisor, without blocking, that the Session's share-less SURB total passed its threshold.
     ///
-    /// Returns `true` if the notice was queued. On a full channel the notice is not lost: the pending flag makes the
-    /// worker run the check after the next command it processes, and a full channel guarantees there is one.
-    pub fn try_send_shareless(&self) -> bool {
-        self.cmd_tx
-            .try_send(WorkerCommand::Event(SessionPixEvent::SharelessSurbs))
-            .inspect_err(|e| match e {
-                TrySendError::Full(_) => {
-                    self.shareless_pending.store(true, std::sync::atomic::Ordering::Release);
-                    tracing::debug!("supervisor command channel full — share-less check deferred to the next command")
-                }
-                TrySendError::Disconnected(_) => tracing::warn!("PIX supervisor command channel closed"),
-            })
-            .is_ok()
+    /// Never lost: a notice sent while the worker is busy or the command channel is full leaves one permit that the
+    /// worker takes on its next wait.
+    pub fn notify_shareless(&self) {
+        // A full slot already holds a permit, and a disconnected one means the worker is gone.
+        let _ = self.wake_tx.try_send(());
     }
 }
 
@@ -214,6 +211,7 @@ pub fn spawn_supervisor_worker(
 ) -> (SessionPixSupervisorHandle, ActionRx) {
     let (cmd_tx, cmd_rx) = crossfire::mpsc::bounded_async::<WorkerCommand>(64);
     let (action_tx, action_rx) = crossfire::mpsc::bounded_async::<SessionPixAction>(64);
+    let (wake_tx, wake_rx) = crossfire::mpsc::bounded_async::<()>(1);
 
     let predeposit_budget = std::cmp::min(
         dims.target_useful_shares().saturating_sub(1),
@@ -226,7 +224,7 @@ pub fn spawn_supervisor_worker(
         cmd_tx,
         gate: gate.clone(),
         telemetry: telemetry.clone(),
-        shareless_pending: Default::default(),
+        wake_tx,
     };
 
     let (mut supervisor, initial_actions) = SessionPixSupervisor::new(cfg, dims, pseudonym, now);
@@ -251,7 +249,7 @@ pub fn spawn_supervisor_worker(
         gate,
         telemetry,
         initial_actions,
-        handle.shareless_pending.clone(),
+        wake_rx,
     ));
 
     (handle, action_rx)
@@ -263,12 +261,12 @@ pub fn spawn_supervisor_worker(
 
 async fn worker_loop(
     mut supervisor: SessionPixSupervisor,
-    cmd_rx: CmdRx,
+    mut cmd_rx: CmdRx,
     action_tx: ActionTx,
     gate: Arc<ServiceGate>,
     telemetry: Arc<PixSessionTelemetry>,
     initial_actions: Vec<SessionPixAction>,
-    shareless_pending: Arc<std::sync::atomic::AtomicBool>,
+    mut wake_rx: WakeRx,
 ) {
     // Emit initial actions. `false` says only that a freshly built supervisor has not flagged
     // itself, which it cannot have: `new` does not close. It is not a claim that these actions are
@@ -316,22 +314,12 @@ async fn worker_loop(
 
             let duration = dl.saturating_duration_since(Instant::now());
 
-            match cmd_rx
-                .recv()
+            match next_wake(&mut cmd_rx, &mut wake_rx)
                 .timeout(futures_time::time::Duration::from(duration))
                 .await
             {
-                Ok(result) => {
-                    if !process_cmd(
-                        result.ok(),
-                        &mut supervisor,
-                        &action_tx,
-                        &gate,
-                        &telemetry,
-                        &shareless_pending,
-                    )
-                    .await
-                    {
+                Ok(cmd) => {
+                    if !process_cmd(cmd, &mut supervisor, &action_tx, &gate, &telemetry).await {
                         return;
                     }
                 }
@@ -350,12 +338,29 @@ async fn worker_loop(
                 }
             }
         } else {
-            let cmd = cmd_rx.recv().await.ok();
-            if !process_cmd(cmd, &mut supervisor, &action_tx, &gate, &telemetry, &shareless_pending).await {
+            let cmd = next_wake(&mut cmd_rx, &mut wake_rx).await;
+            if !process_cmd(cmd, &mut supervisor, &action_tx, &gate, &telemetry).await {
                 return;
             }
         }
     }
+}
+
+/// Waits for the next command, or for a share-less wake-up, which is returned as the event it stands for.
+///
+/// `None` means every sender is gone. The wake-up is polled first so that a busy command channel cannot starve it.
+fn next_wake(cmd_rx: &mut CmdRx, wake_rx: &mut WakeRx) -> impl Future<Output = Option<WorkerCommand>> {
+    use futures::future::{Either, FutureExt, select};
+
+    select(wake_rx.recv(), cmd_rx.recv()).then(|either| async move {
+        match either {
+            Either::Left((Ok(()), _)) => Some(WorkerCommand::Event(SessionPixEvent::SharelessSurbs)),
+            // The wake channel closes with the handles, but commands queued before that still have to be drained:
+            // the command channel decides when the worker is done.
+            Either::Left((Err(_), cmd)) => cmd.await.ok(),
+            Either::Right((cmd, _)) => cmd.ok(),
+        }
+    })
 }
 
 /// Counts a fill stall, if one just began.
@@ -426,7 +431,6 @@ async fn process_cmd(
     action_tx: &ActionTx,
     gate: &Arc<ServiceGate>,
     telemetry: &Arc<PixSessionTelemetry>,
-    shareless_pending: &std::sync::atomic::AtomicBool,
 ) -> bool {
     let cmd = match cmd {
         Some(c) => c,
@@ -448,7 +452,7 @@ async fn process_cmd(
         return false;
     }
 
-    let mut keep_running = match cmd {
+    let keep_running = match cmd {
         WorkerCommand::Event(ev) => {
             let now = Instant::now();
             let actions = supervisor.handle_event(&ev, now, gate.served_total());
@@ -460,12 +464,6 @@ async fn process_cmd(
             dispatch(&actions, supervisor.closed, action_tx, gate)
         }
     };
-
-    // A share-less notice that found the channel full is answered here, after the command that made room.
-    if keep_running && shareless_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        let actions = supervisor.handle_event(&SessionPixEvent::SharelessSurbs, Instant::now(), gate.served_total());
-        keep_running = dispatch(&actions, supervisor.closed, action_tx, gate);
-    }
 
     publish_telemetry(supervisor, gate, telemetry);
     keep_running
@@ -957,14 +955,18 @@ mod tests {
     // H-04 / M-06: Worker termination and channel saturation
     // -----------------------------------------------------------------------
 
-    /// A share-less notice dropped on a full command channel still closes the Session, once the worker has
-    /// processed the next command.
-    #[tokio::test]
-    async fn a_share_less_notice_dropped_on_a_full_channel_still_closes() -> anyhow::Result<()> {
+    /// Spawns a worker whose first cycle is funded, its share-less allowance 10, and waits for its close threshold.
+    async fn funded_shareless_worker() -> anyhow::Result<(
+        SessionPixSupervisorHandle,
+        ActionRx,
+        Arc<crate::supervision::SharelessTally>,
+    )> {
         use anyhow::Context;
 
         let mut cfg = default_cfg();
         cfg.max_shareless_surbs = 10;
+        // No fill tick, so only a wake-up or a command makes the supervisor look at the tally.
+        cfg.fill.enabled = false;
         let p = HoprPseudonym::random();
         let tally = Arc::new(crate::supervision::SharelessTally::default());
         let (handle, action_rx) = spawn_supervisor_worker(cfg, dims(), p, Instant::now(), tally.clone(), 0);
@@ -984,17 +986,14 @@ mod tests {
                 .map_err(|()| anyhow::anyhow!("worker gone"))?;
         }
         poll_until("the funded front publishes its close threshold", || {
-            tally.threshold.load(std::sync::atomic::Ordering::Relaxed) != u64::MAX
+            tally.threshold.load(std::sync::atomic::Ordering::SeqCst) != u64::MAX
         })
         .await;
+        Ok((handle, action_rx, tally))
+    }
 
-        // The single-threaded runtime does not run the worker until the next await, so the channel can be filled.
-        tally.total.store(11, std::sync::atomic::Ordering::Relaxed);
-        while handle.try_send_event(SessionPixEvent::DataPlaneChanged) {}
-        assert!(
-            !handle.try_send_shareless(),
-            "the notice is dropped on the full channel"
-        );
+    async fn expect_shareless_close(action_rx: &ActionRx) -> anyhow::Result<()> {
+        use anyhow::Context;
 
         let close = loop {
             let action = tokio::time::timeout(Duration::from_secs(2), action_rx.recv())
@@ -1006,6 +1005,67 @@ mod tests {
             }
         };
         assert_eq!(SessionPixCloseReason::SharelessSurbs, close);
+        Ok(())
+    }
+
+    /// A share-less notice sent while the command channel is full, with nothing more for the worker to process once
+    /// it drains, still closes the Session.
+    #[tokio::test]
+    async fn a_share_less_notice_on_a_full_channel_still_closes() -> anyhow::Result<()> {
+        let (handle, action_rx, tally) = funded_shareless_worker().await?;
+
+        // The single-threaded runtime does not run the worker until the next await, so the channel can be filled.
+        tally.total.store(11, std::sync::atomic::Ordering::SeqCst);
+        // Results that do not make the supervisor look at the tally, so only the wake-up can close.
+        let filler = || WorkerCommand::ActionResult {
+            action: SessionPixAction::ResendSsaRequest { ssa_ids: Vec::new() },
+            ok: true,
+        };
+        while handle.cmd_tx.try_send(filler()).is_ok() {}
+        handle.notify_shareless();
+
+        expect_shareless_close(&action_rx).await
+    }
+
+    /// A share-less notice sent to an idle worker with an empty channel closes the Session.
+    #[tokio::test]
+    async fn a_share_less_notice_wakes_an_idle_worker() -> anyhow::Result<()> {
+        let (handle, action_rx, tally) = funded_shareless_worker().await?;
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tally.total.store(11, std::sync::atomic::Ordering::SeqCst);
+        handle.notify_shareless();
+
+        expect_shareless_close(&action_rx).await
+    }
+
+    /// A command queued just before the last handle drops is still processed.
+    #[tokio::test]
+    async fn a_command_queued_before_the_last_handle_drops_is_still_processed() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let (handle, action_rx) = spawn_supervisor_worker(
+            default_cfg(),
+            dims(),
+            HoprPseudonym::random(),
+            Instant::now(),
+            Default::default(),
+            0,
+        );
+        // The single-threaded runtime does not run the worker until the next await.
+        assert!(handle.try_send_event(SessionPixEvent::SessionClosed { drainable_surbs: 0 }));
+        drop(handle);
+
+        let close = loop {
+            let action = tokio::time::timeout(Duration::from_secs(2), action_rx.recv())
+                .await
+                .context("no action")?
+                .context("the worker dropped the queued command")?;
+            if let SessionPixAction::Close(reason) = action {
+                break reason;
+            }
+        };
+        assert_ne!(SessionPixCloseReason::SupervisorUnavailable, close);
         Ok(())
     }
 
@@ -1142,7 +1202,7 @@ mod tests {
             cmd_tx,
             gate: gate.clone(),
             telemetry: Arc::new(PixSessionTelemetry::new(gate.clone())),
-            shareless_pending: Default::default(),
+            wake_tx: crossfire::mpsc::bounded_async::<()>(1).0,
         };
 
         // Drop the receiver so the channel is disconnected.
@@ -1177,7 +1237,7 @@ mod tests {
             cmd_tx,
             gate: gate.clone(),
             telemetry: Arc::new(PixSessionTelemetry::new(gate.clone())),
-            shareless_pending: Default::default(),
+            wake_tx: crossfire::mpsc::bounded_async::<()>(1).0,
         };
 
         let id = SsaId::new(HoprPseudonym::random(), SsaIndex::new(1).unwrap());
@@ -1205,7 +1265,7 @@ mod tests {
             cmd_tx,
             gate: gate.clone(),
             telemetry: Arc::new(PixSessionTelemetry::new(gate.clone())),
-            shareless_pending: Default::default(),
+            wake_tx: crossfire::mpsc::bounded_async::<()>(1).0,
         };
 
         let id = SsaId::new(HoprPseudonym::random(), SsaIndex::new(1).unwrap());

@@ -324,6 +324,8 @@ pub struct SessionPixSupervisor {
     /// Share-less SURBs tolerated after the front's clocks arm: the configured cap, or twice the Entry's announced
     /// SURB target if that is more.
     shareless_allowance: u64,
+    /// The threshold last published to the tally.
+    shareless_published: u64,
     next_ssa_index: u32,
     /// The cycle the two share-order counters below are measured against — the earliest unrecovered
     /// cycle, i.e. the one the Entry should currently be serving. `None` before the first batch exists.
@@ -543,6 +545,7 @@ impl SessionPixSupervisor {
             draining: false,
             shareless: None,
             shareless_allowance: 0,
+            shareless_published: u64::MAX,
             service_open: false,
             service_front: None,
             paid_front_handoff: false,
@@ -597,8 +600,10 @@ impl SessionPixSupervisor {
         let mut lifecycle_actions = actions;
         lifecycle_actions.extend(self.retry_deferred_successor_request(now));
         self.consume_paid_tail_at_observed_boundary(now);
-        self.arm_recovery_clocks_for_earliest(now, served_total);
-        self.sync_shareless_threshold();
+        let front = self.arm_recovery_clocks_for_earliest(now, served_total);
+        if self.sync_shareless_threshold(front) {
+            lifecycle_actions.extend(self.on_shareless_surbs());
+        }
         let mut actions = if lifecycle_actions
             .iter()
             .any(|action| matches!(action, SessionPixAction::Close(_)))
@@ -806,7 +811,7 @@ impl SessionPixSupervisor {
     fn shareless_total(&self) -> u64 {
         self.shareless
             .as_ref()
-            .map_or(0, |tally| tally.total.load(std::sync::atomic::Ordering::Relaxed))
+            .map_or(0, |tally| tally.total.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// The earliest live cycle and its share-less baseline, if it is a funded front that the allowance applies to.
@@ -823,13 +828,26 @@ impl SessionPixSupervisor {
     }
 
     /// Publishes the total at which the allowance is exceeded, or `u64::MAX` while no funded front is armed.
-    fn sync_shareless_threshold(&self) {
-        if let Some(tally) = &self.shareless {
-            let threshold = self.shareless_front().map_or(u64::MAX, |(_, baseline)| {
-                baseline.saturating_add(self.shareless_allowance)
-            });
-            tally.threshold.store(threshold, std::sync::atomic::Ordering::Relaxed);
+    ///
+    /// `front` is the armed front [`arm_recovery_clocks_for_earliest`](Self::arm_recovery_clocks_for_earliest)
+    /// returned. Returns `true` if a finite threshold was newly published, in which case the caller must check the
+    /// total with [`on_shareless_surbs`](Self::on_shareless_surbs): SeqCst on both sides makes the manager's
+    /// add-then-check and this store-then-load a Dekker pair, so SURBs counted before the threshold was visible are
+    /// caught there. Only a change of threshold opens that window, so an unchanged one touches no atomic.
+    fn sync_shareless_threshold(&mut self, front: Option<usize>) -> bool {
+        let Some(tally) = &self.shareless else {
+            return false;
+        };
+        let threshold = match front.and_then(|idx| self.ssas[idx].shareless_at_front) {
+            Some(baseline) if !self.draining && !self.closed => baseline.saturating_add(self.shareless_allowance),
+            _ => u64::MAX,
+        };
+        if threshold == self.shareless_published {
+            return false;
         }
+        self.shareless_published = threshold;
+        tally.threshold.store(threshold, std::sync::atomic::Ordering::SeqCst);
+        threshold != u64::MAX
     }
 
     /// Gives the supervisor the gate whose detached flag the successor-request decision consults live.
@@ -910,24 +928,27 @@ impl SessionPixSupervisor {
     ///
     /// Called after every event and every deadline sweep, so it covers each way a cycle can reach the
     /// front: its predecessor recovering, or its predecessor being retired.
-    fn arm_recovery_clocks_for_earliest(&mut self, now: Instant, served_total: u64) {
+    ///
+    /// Returns the front's index if it is armed (`Recovering` with its hard deadline set, now or earlier).
+    fn arm_recovery_clocks_for_earliest(&mut self, now: Instant, served_total: u64) -> Option<usize> {
         if self.closed {
-            return;
+            return None;
         }
         // The packets being served still carry the recovered predecessor's shares. Starting the
         // successor now would charge that pipeline delay against both its idle and hard recovery
         // budgets even though no successor share can possibly arrive yet.
         if self.paid_recovery_tail.is_some() {
-            return;
+            return None;
         }
-        let Some(idx) = self.earliest_live_idx() else {
-            return;
-        };
+        let idx = self.earliest_live_idx()?;
 
         let shareless_total = self.shareless_total();
         let ssa = &mut self.ssas[idx];
-        if ssa.phase != SsaPhase::Recovering || ssa.recovery_hard_deadline.is_some() {
-            return;
+        if ssa.phase != SsaPhase::Recovering {
+            return None;
+        }
+        if ssa.recovery_hard_deadline.is_some() {
+            return Some(idx);
         }
 
         ssa.recovery_idle_deadline = now.checked_add(self.cfg.max_recovery_idle);
@@ -949,6 +970,7 @@ impl SessionPixSupervisor {
         // its recorded egress smaller than what it actually consumed.
         ssa.served_total_at_front.get_or_insert(served_total);
         tracing::debug!(ssa_id = %ssa.ssa_id, "recovery clocks started — cycle is at the front of the batch");
+        Some(idx)
     }
 
     /// Check all deadlines and emit actions for any that have expired.
@@ -1119,8 +1141,10 @@ impl SessionPixSupervisor {
         // Retiring or tombstoning a cycle can promote the next one to the front of the batch — and if
         // that one is already funded, promotion is the only moment left at which service can be
         // released, since its deposit event is long past.
-        self.arm_recovery_clocks_for_earliest(now, served_total);
-        self.sync_shareless_threshold();
+        let front = self.arm_recovery_clocks_for_earliest(now, served_total);
+        if self.sync_shareless_threshold(front) {
+            actions.extend(self.on_shareless_surbs());
+        }
         let mut gate_actions = self.sync_service_gate();
         gate_actions.extend(actions);
         self.refresh_share_order_front();
@@ -3395,6 +3419,29 @@ mod tests {
 
         sup.handle_event(&SessionPixEvent::SessionClosed { drainable_surbs: 0 }, start, 0);
         assert_eq!(u64::MAX, threshold(&counter), "a draining Session is not judged");
+    }
+
+    #[test]
+    fn a_total_already_over_the_allowance_when_the_threshold_is_published_closes_in_the_same_step() {
+        let start = Instant::now();
+        let (mut sup, counter, p) = shareless_sup(shareless_cfg(true), 0, start);
+        fund_batch(&mut sup, p, 1, start);
+        // The baseline was read at arming; SURBs counted after it but before the threshold was published saw u64::MAX.
+        let (idx, _) = sup.shareless_front().expect("armed front");
+        sup.ssas[idx].shareless_at_front = Some(0);
+        // Back to the state before the threshold was published.
+        sup.shareless_published = u64::MAX;
+        counter
+            .total
+            .store(SHARELESS_ALLOWANCE + 1, std::sync::atomic::Ordering::SeqCst);
+
+        let actions = sup.handle_event(&SessionPixEvent::DataPlaneChanged, start, 0);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::SharelessSurbs))),
+            "the publishing step itself closes: {actions:?}"
+        );
     }
 
     #[test]
