@@ -3458,12 +3458,13 @@ mod tests {
     }
 
     #[test]
-    fn a_total_already_over_the_allowance_when_the_threshold_is_published_closes_in_the_same_step() {
+    fn a_total_already_over_the_allowance_when_the_threshold_is_published_closes_in_the_same_step() -> anyhow::Result<()>
+    {
         let start = Instant::now();
         let (mut sup, counter, p) = shareless_sup(shareless_cfg(true), 0, start);
         fund_batch(&mut sup, p, 1, start);
         // The baseline was read at arming; SURBs counted after it but before the threshold was published saw u64::MAX.
-        let (idx, _) = sup.shareless_front().expect("armed front");
+        let (idx, _) = sup.shareless_front().context("armed front")?;
         sup.ssas[idx].shareless_at_front = Some(0);
         // Back to the state before the threshold was published.
         sup.shareless_published = u64::MAX;
@@ -3478,6 +3479,7 @@ mod tests {
                 .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::SharelessSurbs))),
             "the publishing step itself closes: {actions:?}"
         );
+        Ok(())
     }
 
     #[test]
