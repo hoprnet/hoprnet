@@ -120,9 +120,10 @@ pub struct StartInitiation<T, C> {
     /// The least significant 64 bits are reserved: the lowest 32 carry the sender's session idle timeout in
     /// whole seconds (`0` if not announced), bit 32 asks the Exit for forward receipts (see
     /// [`StartProtocol::ForwardReceipts`]), and bit 33 marks an attempt to resume a Session (answered by
-    /// [`StartProtocol::SessionResumed`]). Bits 34 to 63 stay reserved (for a resume secret, see hoprnet#8723).
-    /// Senders set unused bits to `0` and receivers ignore them, so that they can be allocated later without
-    /// breaking older decoders.
+    /// [`StartProtocol::SessionResumed`]). Bits 34 to 41 carry the id of the PIX deposit pool the Entry offers,
+    /// `0` being the network's original pool; an Exit refuses a PIX Session for a pool it does not serve (see
+    /// hoprnet#8872). Bits 42 to 63 stay reserved. Senders set unused bits to `0` and receivers ignore them, so
+    /// that they can be allocated later without breaking older decoders.
     pub additional_data: u128,
 }
 
