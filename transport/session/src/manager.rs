@@ -3786,10 +3786,11 @@ pub struct IncomingSessionPixConfig {
     ///
     /// Off by default, so a production Exit should enable it, globally or per target through the session
     /// server's admission decision. Without it an unpaid Session is served for as long as it likes.
-    /// Once enforced, an unpaid Session still lives up to [`SupervisorConfig::max_ssa_delivery_time`] before
-    /// committing plus [`SupervisorConfig::max_deposit_wait`] before depositing, and receives up to
-    /// [`SupervisorConfig::max_predeposit_packets`]; lower these where the extra latency is acceptable, down
-    /// to strict prepay with a zero predeposit budget.
+    /// Once enforced, an unpaid Session still lives up to [`SupervisorConfig::max_ssa_delivery_time`] plus
+    /// [`SupervisorConfig::max_deposit_wait`], each multiplied by the batch size and counted from the request
+    /// being sent (batch 2, 20 s and 60 s: about 160 s). It is served at most
+    /// [`SupervisorConfig::max_predeposit_packets`] meanwhile, a service budget that does not shorten that
+    /// lifetime; lower these where the latency is acceptable, down to strict prepay with a zero budget.
     ///
     /// Default `false`.
     #[default(false)]
