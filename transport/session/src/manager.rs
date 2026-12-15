@@ -3784,8 +3784,9 @@ pub enum DispatchResult {
 pub struct IncomingSessionPixConfig {
     /// If set to true, incoming Session without the [`Capability::UsePIX`] will be rejected.
     ///
-    /// Off by default, so a production Exit should enable it, globally or per target through the session
-    /// server's admission decision. Without it an unpaid Session is served for as long as it likes.
+    /// Off by default, so a production Exit should enable it. The session server's admission decision overrides
+    /// it per target in either direction, so `false` there admits Sessions without PIX despite this setting.
+    /// Without enforcement an unpaid Session is served for as long as it likes.
     /// Once enforced, every Session is PIX-supervised (with it off, a Session opened without PIX is not), and an
     /// unpaid one still lives up to [`SupervisorConfig::max_ssa_delivery_time`] plus
     /// [`SupervisorConfig::max_deposit_wait`], each multiplied by the batch size and counted from the request
