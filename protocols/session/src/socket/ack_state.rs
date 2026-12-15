@@ -1602,7 +1602,7 @@ mod tests {
             min_frame_retransmission_interval: Some(Duration::ZERO),
             max_frame_retransmission_services: 1,
             max_frame_retransmission_burst: 8,
-            max_frame_age: Some(Duration::from_millis(60)),
+            max_frame_age: Some(Duration::from_secs(60)),
             ..Default::default()
         };
 
@@ -1631,7 +1631,7 @@ mod tests {
 
         // Wait past max_frame_age; the next NACK must retire the handed-over frame once as lost
         // without resending stale data, even though `max_frame_retransmission_services == 1`.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        state.age_sent_segments(Duration::from_secs(70));
         state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
         assert_eq!(
             clock.poll_delivered(),
@@ -1684,7 +1684,7 @@ mod tests {
             min_frame_retransmission_interval: Some(Duration::ZERO),
             max_frame_retransmission_services: 4,
             max_frame_retransmission_burst: 8,
-            max_frame_age: Some(Duration::from_millis(60)),
+            max_frame_age: Some(Duration::from_secs(60)),
             ..Default::default()
         };
 
@@ -1720,7 +1720,7 @@ mod tests {
         );
 
         // A delayed NACK arriving after max_frame_age must neither resend nor report loss.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        state.age_sent_segments(Duration::from_secs(70));
         state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
         assert_eq!(
             clock.poll_delivered(),
