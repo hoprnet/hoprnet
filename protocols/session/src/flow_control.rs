@@ -387,15 +387,36 @@ impl DeliveryTap {
     }
 
     /// The receiver acknowledged a frame — proof of delivery (impl A).
+    ///
+    /// Uses the configured frame size as a fallback when the caller does not know the actual
+    /// payload length.
     #[inline]
     pub fn on_acked_frame(&self) {
-        self.meter.record_acked(self.bytes_per_frame);
+        self.on_acked_bytes(self.bytes_per_frame);
+    }
+
+    /// The receiver acknowledged `bytes` of application payload (impl A).
+    ///
+    /// Reliable senders pass the frame's actual payload length so a partially filled frame
+    /// credits only the bytes that were written, while a full frame credits its full size.
+    #[inline]
+    pub fn on_acked_bytes(&self, bytes: usize) {
+        self.meter.record_acked(bytes);
     }
 
     /// A frame's sender-side retransmissions were exhausted — given up as lost (impl A).
+    ///
+    /// Uses the configured frame size as a fallback when the caller does not know the actual
+    /// payload length.
     #[inline]
     pub fn on_lost_frame(&self) {
-        self.meter.record_lost(self.bytes_per_frame);
+        self.on_lost_bytes(self.bytes_per_frame);
+    }
+
+    /// `bytes` of application payload were given up as lost (impl A).
+    #[inline]
+    pub fn on_lost_bytes(&self, bytes: usize) {
+        self.meter.record_lost(bytes);
     }
 }
 

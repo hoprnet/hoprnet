@@ -385,33 +385,51 @@ enum FrameDeliveryOwner {
     },
 }
 
-/// Tracks currently un-retired outgoing frames for at-most-once [`DeliveryTap`] accounting when
-/// `max_frame_age` is active.
+/// Tracks currently un-retired outgoing frames for at-most-once [`DeliveryTap`] accounting.
 ///
-/// Because ordinary ACKs and loss retirements *remove* entries rather than inserting tombstones,
-/// the table stays bounded by the live in-flight window and cannot be evicted by steady-state
-/// ACK traffic.
+/// Each entry carries the ownership state plus the actual application payload bytes sent for
+/// that frame, so a partially filled frame credits only what it carried. Because ordinary ACKs
+/// and loss retirements *remove* entries rather than inserting tombstones, the table stays
+/// bounded by the live in-flight window and cannot be evicted by steady-state ACK traffic.
 #[derive(Debug, Default)]
 struct OutstandingFrames {
-    frames: HashMap<FrameId, FrameDeliveryOwner>,
+    frames: HashMap<FrameId, OutstandingFrame>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OutstandingFrame {
+    owner: FrameDeliveryOwner,
+    bytes: usize,
 }
 
 impl OutstandingFrames {
-    /// Records that a non-final segment of `frame_id` has left the sender.
-    fn on_segment_sent(&mut self, frame_id: FrameId) {
-        self.frames.entry(frame_id).or_insert(FrameDeliveryOwner::Sending);
+    /// Records that a non-final segment of `frame_id` carrying `bytes` payload has left the sender.
+    fn on_segment_sent(&mut self, frame_id: FrameId, bytes: usize) {
+        let entry = self.frames.entry(frame_id).or_insert(OutstandingFrame {
+            owner: FrameDeliveryOwner::Sending,
+            bytes: 0,
+        });
+        entry.bytes = entry.bytes.saturating_add(bytes);
     }
 
-    /// Records that the final segment of `frame_id` is arming its full-frame retry timer.
-    fn on_retry_registered(&mut self, frame_id: FrameId) {
-        self.frames.insert(frame_id, FrameDeliveryOwner::SenderRetry);
+    /// Records that the final segment of `frame_id`, carrying `bytes` payload, is arming its
+    /// full-frame retry timer.
+    fn on_retry_registered(&mut self, frame_id: FrameId, bytes: usize) {
+        let entry = self.frames.entry(frame_id).or_insert(OutstandingFrame {
+            owner: FrameDeliveryOwner::SenderRetry,
+            bytes: 0,
+        });
+        entry.owner = FrameDeliveryOwner::SenderRetry;
+        entry.bytes = entry.bytes.saturating_add(bytes);
     }
 
     /// Demotes `frame_id` back to [`FrameDeliveryOwner::Sending`] if arming the full-frame
     /// retry timer failed, preserving ACK credit without claiming an armed sender retry.
     fn on_retry_registration_failed(&mut self, frame_id: FrameId) {
-        if let Some(owner @ FrameDeliveryOwner::SenderRetry) = self.frames.get_mut(&frame_id) {
-            *owner = FrameDeliveryOwner::Sending;
+        if let Some(entry) = self.frames.get_mut(&frame_id)
+            && entry.owner == FrameDeliveryOwner::SenderRetry
+        {
+            entry.owner = FrameDeliveryOwner::Sending;
         }
     }
 
@@ -422,21 +440,37 @@ impl OutstandingFrames {
     /// ignores already-retired frames.
     fn on_nack_handover(&mut self, frame_id: FrameId, sent_at: Instant) {
         match self.frames.get_mut(&frame_id) {
-            Some(owner @ FrameDeliveryOwner::SenderRetry) => {
+            Some(OutstandingFrame {
+                owner: owner @ FrameDeliveryOwner::SenderRetry,
+                ..
+            }) => {
                 *owner = FrameDeliveryOwner::PeerNack {
                     latest_sent_at: sent_at,
                 };
             }
-            Some(FrameDeliveryOwner::PeerNack { latest_sent_at }) => {
+            Some(OutstandingFrame {
+                owner: FrameDeliveryOwner::PeerNack { latest_sent_at },
+                ..
+            }) => {
                 *latest_sent_at = (*latest_sent_at).max(sent_at);
             }
-            Some(FrameDeliveryOwner::Sending) | None => {}
+            Some(OutstandingFrame {
+                owner: FrameDeliveryOwner::Sending,
+                ..
+            })
+            | None => {}
         }
     }
 
     /// Returns `true` when `frame_id` is currently owned by [`FrameDeliveryOwner::PeerNack`].
     fn is_peer_nack_owned(&self, frame_id: FrameId) -> bool {
-        matches!(self.frames.get(&frame_id), Some(FrameDeliveryOwner::PeerNack { .. }))
+        matches!(
+            self.frames.get(&frame_id),
+            Some(OutstandingFrame {
+                owner: FrameDeliveryOwner::PeerNack { .. },
+                ..
+            })
+        )
     }
 
     /// Returns `true` when `frame_id` is owned by [`FrameDeliveryOwner::PeerNack`] and its
@@ -444,30 +478,32 @@ impl OutstandingFrames {
     fn is_peer_nack_expired(&self, frame_id: FrameId, now: Instant, max_age: Duration) -> bool {
         matches!(
             self.frames.get(&frame_id),
-            Some(FrameDeliveryOwner::PeerNack { latest_sent_at })
-                if now.saturating_duration_since(*latest_sent_at) >= max_age
+            Some(OutstandingFrame {
+                owner: FrameDeliveryOwner::PeerNack { latest_sent_at },
+                ..
+            }) if now.saturating_duration_since(*latest_sent_at) >= max_age
         )
     }
 
-    /// Retires `frame_id` on peer acknowledgement, returning `true` iff it was still outstanding.
-    fn retire_on_ack(&mut self, frame_id: FrameId) -> bool {
-        self.frames.remove(&frame_id).is_some()
+    /// Retires `frame_id` on peer acknowledgement, returning its payload byte count iff it was
+    /// still outstanding.
+    fn retire_on_ack(&mut self, frame_id: FrameId) -> Option<usize> {
+        self.frames.remove(&frame_id).map(|entry| entry.bytes)
     }
 
     /// Retires `frame_id` from the sender retry task (age expiry or retry exhaustion), returning
-    /// `true` iff it was still outstanding.
-    fn retire_on_sender_retry(&mut self, frame_id: FrameId) -> bool {
-        self.frames.remove(&frame_id).is_some()
+    /// its payload byte count iff it was still outstanding.
+    fn retire_on_sender_retry(&mut self, frame_id: FrameId) -> Option<usize> {
+        self.frames.remove(&frame_id).map(|entry| entry.bytes)
     }
 
-    /// Retires `frame_id` on NACK age expiry, returning `true` iff it was currently owned by
-    /// [`FrameDeliveryOwner::PeerNack`].
-    fn retire_on_peer_nack_expiry(&mut self, frame_id: FrameId) -> bool {
+    /// Retires `frame_id` on NACK age expiry, returning its payload byte count iff it was
+    /// currently owned by [`FrameDeliveryOwner::PeerNack`].
+    fn retire_on_peer_nack_expiry(&mut self, frame_id: FrameId) -> Option<usize> {
         if self.is_peer_nack_owned(frame_id) {
-            self.frames.remove(&frame_id);
-            true
+            self.frames.remove(&frame_id).map(|entry| entry.bytes)
         } else {
-            false
+            None
         }
     }
 }
@@ -493,8 +529,8 @@ struct AcknowledgementStateContext<const C: usize> {
     ctl_tx: CrossfireSink<SessionMessage<C>>,
     /// Peer-driven retransmission budget, shared by all clones of the state.
     retransmission_budget: Arc<parking_lot::Mutex<RetransmissionBudget>>,
-    /// Tracks un-retired outgoing frames for at-most-once delivery-tap accounting when both
-    /// `delivery_tap` and `max_frame_age` are enabled; `None` otherwise.
+    /// Tracks un-retired outgoing frames for at-most-once delivery-tap accounting with their
+    /// actual payload lengths in full-ACK mode; `None` otherwise.
     outstanding_frames: Option<Arc<parking_lot::Mutex<OutstandingFrames>>>,
 }
 
@@ -629,8 +665,8 @@ impl<const C: usize> AcknowledgementState<C> {
             });
             if let Some(outstanding) = &ctx.outstanding_frames {
                 let mut out = outstanding.lock();
-                for owner in out.frames.values_mut() {
-                    if let FrameDeliveryOwner::PeerNack { latest_sent_at } = owner {
+                for frame in out.frames.values_mut() {
+                    if let FrameDeliveryOwner::PeerNack { latest_sent_at } = &mut frame.owner {
                         *latest_sent_at = latest_sent_at.checked_sub(delta).unwrap_or(*latest_sent_at);
                     }
                 }
@@ -684,9 +720,10 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
         // Only full-ACK modes (`Full` / `Both`) schedule sender retries and NACK handover; in
         // `Partial` mode no loss-retirement path runs, so leaving `outstanding_frames` as `None`
         // avoids unbounded map growth while preserving direct ACK credit on `delivery_tap`.
-        let outstanding_frames =
-            (self.delivery_tap.is_some() && self.cfg.max_frame_age.is_some() && self.cfg.mode.is_full_ack_enabled())
-                .then(|| Arc::new(parking_lot::Mutex::new(OutstandingFrames::default())));
+        // Full-ACK modes keep one entry per un-retired outgoing frame so the tap credits the
+        // frame's actual payload length rather than the configured maximum frame size.
+        let outstanding_frames = (self.delivery_tap.is_some() && self.cfg.mode.is_full_ack_enabled())
+            .then(|| Arc::new(parking_lot::Mutex::new(OutstandingFrames::default())));
 
         let context = self.context.insert(AcknowledgementStateContext {
             rb_tx,
@@ -789,12 +826,15 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                     // tells the honest clock the truth about the stall.
                     if cfg.max_frame_age.is_some_and(|max_age| rf.age() >= max_age) {
                         tracing::trace!(frame_id, age = ?rf.age(), "outgoing frame exceeded max age; retiring as lost");
-                        if let Some(tap) = &delivery_tap
-                            && outstanding_frames_clone
-                                .as_ref()
-                                .is_none_or(|out| out.lock().retire_on_sender_retry(frame_id))
-                        {
-                            tap.on_lost_frame();
+                        if let Some(tap) = &delivery_tap {
+                            match &outstanding_frames_clone {
+                                Some(out) => {
+                                    if let Some(bytes) = out.lock().retire_on_sender_retry(frame_id) {
+                                        tap.on_lost_bytes(bytes);
+                                    }
+                                }
+                                None => tap.on_lost_frame(),
+                            }
                         }
                         return futures::future::ready(None);
                     }
@@ -817,14 +857,17 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                         tracing::debug!(frame_id, "last outgoing retry of frame");
                         // Honest-clock tap: retransmissions exhausted → treat the frame as lost.
                         // An earlier ack cancels this retry (Skip), so a delivered frame never
-                        // reaches here; when `max_frame_age` is set, `outstanding_frames` ensures
-                        // at-most-once retirement across retry and NACK paths.
-                        if let Some(tap) = &delivery_tap
-                            && outstanding_frames_clone
-                                .as_ref()
-                                .is_none_or(|out| out.lock().retire_on_sender_retry(frame_id))
-                        {
-                            tap.on_lost_frame();
+                        // reaches here; `outstanding_frames` ensures at-most-once retirement
+                        // across retry and NACK paths and reports the frame's actual byte count.
+                        if let Some(tap) = &delivery_tap {
+                            match &outstanding_frames_clone {
+                                Some(out) => {
+                                    if let Some(bytes) = out.lock().retire_on_sender_retry(frame_id) {
+                                        tap.on_lost_bytes(bytes);
+                                    }
+                                }
+                                None => tap.on_lost_frame(),
+                            }
                         }
                     }
                     tracing::trace!(frame_id, "going to re-send entire frame");
@@ -1054,32 +1097,41 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
             }
         }
 
-        // Retire any `PeerNack`-owned frame whose requested segments were all age-expired
-        // (never retiring a frame that still had a fresh requested segment, even if `ctl_tx`
-        // was full and failed to queue it).
+        // Retire any `PeerNack`-owned frame that can no longer be served because it has aged out:
+        // either every requested segment found in the ring buffer was age-expired, or no fresh
+        // requested segment was found and the frame itself is past `max_frame_age` (the requested
+        // segment may already have left the lookbehind). Never retire a frame that still had a
+        // fresh requested segment, even if `ctl_tx` was full and failed to queue it.
         if let Some(outstanding) = &ctx.outstanding_frames
-            && (!admitted_with_expired_seg.is_empty() || !throttled_handed_over.is_empty())
+            && (!admitted_frame_ids.is_empty() || !throttled_handed_over.is_empty())
         {
-            let retired: usize = {
+            let retired_bytes: usize = {
                 let mut out = outstanding.lock();
-                let mut count = admitted_with_expired_seg
-                    .into_iter()
-                    .filter(|frame_id| !admitted_with_fresh_seg.contains(frame_id))
-                    .filter(|frame_id| out.retire_on_peer_nack_expiry(*frame_id))
-                    .count();
-                for frame_id in throttled_handed_over {
-                    if !throttled_with_fresh_seg.contains(&frame_id)
-                        && (throttled_with_expired_seg.contains(&frame_id)
-                            || max_frame_age.is_some_and(|max_age| out.is_peer_nack_expired(frame_id, now, max_age)))
-                        && out.retire_on_peer_nack_expiry(frame_id)
-                    {
-                        count = count.saturating_add(1);
+                let mut bytes = 0usize;
+                let mut retire = |frame_id: FrameId, expired_requested: bool| {
+                    let expired = expired_requested
+                        || max_frame_age.is_some_and(|max_age| out.is_peer_nack_expired(frame_id, now, max_age));
+                    if expired && let Some(frame_bytes) = out.retire_on_peer_nack_expiry(frame_id) {
+                        bytes = bytes.saturating_add(frame_bytes);
+                    }
+                };
+                for &frame_id in &admitted_frame_ids {
+                    if !admitted_with_fresh_seg.contains(&frame_id) {
+                        let expired_requested = admitted_with_expired_seg.binary_search(&frame_id).is_ok();
+                        retire(frame_id, expired_requested);
                     }
                 }
-                count
+                for frame_id in throttled_handed_over {
+                    if !throttled_with_fresh_seg.contains(&frame_id) {
+                        retire(frame_id, throttled_with_expired_seg.contains(&frame_id));
+                    }
+                }
+                bytes
             };
-            if let Some(tap) = &tap {
-                (0..retired).for_each(|_| tap.on_lost_frame());
+            if let Some(tap) = &tap
+                && retired_bytes > 0
+            {
+                tap.on_lost_bytes(retired_bytes);
             }
         }
 
@@ -1137,11 +1189,29 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
         if let Some(tap) = &tap {
             if let Some(outstanding) = &ctx.outstanding_frames {
                 let ack_ids: Vec<FrameId> = ack.into_iter().collect();
-                let credited = {
+                let (acked_bytes, matched) = {
                     let mut out = outstanding.lock();
-                    ack_ids.iter().filter(|&&frame_id| out.retire_on_ack(frame_id)).count()
+                    let mut bytes = 0usize;
+                    let mut matched = 0usize;
+                    for &frame_id in &ack_ids {
+                        if let Some(frame_bytes) = out.retire_on_ack(frame_id) {
+                            bytes = bytes.saturating_add(frame_bytes);
+                            matched = matched.saturating_add(1);
+                        }
+                    }
+                    (bytes, matched)
                 };
-                (0..credited).for_each(|_| tap.on_acked_frame());
+                if acked_bytes > 0 {
+                    tap.on_acked_bytes(acked_bytes);
+                }
+                if self.cfg.max_frame_age.is_none() {
+                    // Without the age bound there is no loss-resurrection concern, so preserve the
+                    // configured-size fallback for ACKs whose frame was not recorded (for example
+                    // a synthetic ACK processed before the egress stage records the send).
+                    for _ in matched..ack_ids.len() {
+                        tap.on_acked_frame();
+                    }
+                }
 
                 if full_ack
                     && let Err(error) = ctx.outgoing_frame_retries_tx.send_many(
@@ -1295,7 +1365,9 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
             // Register ownership *before* publishing to the retry queue so the retry worker
             // cannot consume and retire an already-expired retry before the entry exists.
             if let Some(outstanding) = &ctx.outstanding_frames {
-                outstanding.lock().on_retry_registered(segment.frame_id);
+                outstanding
+                    .lock()
+                    .on_retry_registered(segment.frame_id, segment.data.len());
             }
 
             if let Err(error) = ctx.outgoing_frame_retries_tx.send_one((
@@ -1312,7 +1384,7 @@ impl<const C: usize> SocketState<C> for AcknowledgementState<C> {
                 }
             }
         } else if let Some(outstanding) = &ctx.outstanding_frames {
-            outstanding.lock().on_segment_sent(segment.frame_id);
+            outstanding.lock().on_segment_sent(segment.frame_id, segment.data.len());
         }
 
         Ok(())
@@ -1503,7 +1575,7 @@ mod tests {
             min_frame_retransmission_interval: Some(Duration::ZERO),
             max_frame_retransmission_services: 4,
             max_frame_retransmission_burst: 8,
-            max_frame_age: Some(Duration::from_millis(60)),
+            max_frame_age: Some(Duration::from_secs(60)),
             ..Default::default()
         };
 
@@ -1525,8 +1597,8 @@ mod tests {
         let req_fresh = SegmentRequest::from_iter([(1, [0b10000000].into())]);
         state.incoming_retransmission_request(req_fresh)?;
 
-        // Wait past max_frame_age from original send time; the earlier resend must NOT reset age.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Age past max_frame_age from original send time; the earlier resend must NOT reset age.
+        state.age_sent_segments(Duration::from_secs(70));
         let req_stale = SegmentRequest::from_iter([(1, [0b10000000].into())]);
         state.incoming_retransmission_request(req_stale)?;
 
@@ -1574,7 +1646,7 @@ mod tests {
             state.segment_sent(s)?;
         }
 
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        state.age_sent_segments(Duration::from_secs(70));
         let req = SegmentRequest::from_iter([(1, [0b10000000].into())]);
         state.incoming_retransmission_request(req)?;
 
@@ -1590,6 +1662,217 @@ mod tests {
         assert_eq!(resent[0], segments[0]);
 
         Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn ack_state_should_credit_actual_payload_bytes_on_ack_and_loss() -> anyhow::Result<()> {
+        use crate::flow_control::{Delivered, DeliveryClock, DeliveryMeter, DeliverySignal};
+
+        let cfg = AcknowledgementStateConfig {
+            mode: AcknowledgementMode::Both,
+            expected_packet_latency: Duration::from_secs(30),
+            min_frame_retransmission_interval: Some(Duration::ZERO),
+            max_frame_retransmission_services: 4,
+            max_frame_retransmission_burst: 8,
+            max_frame_age: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+
+        let meter = DeliveryMeter::default();
+        let mut clock = DeliveryClock::new(meter.clone(), None);
+
+        let inspector = FrameInspector(FrameDashMap::with_capacity(10));
+        let (ctl_tx, _ctl_rx) = bounded_sink_channel::<SessionMessage<MTU>>(64);
+
+        let mut state =
+            AcknowledgementState::<MTU>::new("test", cfg).with_delivery_tap(DeliveryTap::new(meter, FRAME_SIZE));
+        state.run(SocketComponents {
+            inspector: inspector.into(),
+            ctl_tx,
+        })?;
+
+        // A 16-byte frame must credit only the bytes actually written, not the configured maximum.
+        let short = segment(hopr_types::crypto_random::random_bytes::<16>(), MTU, 1)?;
+        for s in &short {
+            state.segment_sent(s)?;
+        }
+        let mut ack = FrameAcknowledgements::<MTU>::default();
+        ack.push(1);
+        state.incoming_acknowledged_frames(ack)?;
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered {
+                acked_bytes: 16,
+                lost_bytes: 0,
+            }
+        );
+
+        // A full frame keeps crediting its full payload length.
+        let full = segment(hopr_types::crypto_random::random_bytes::<FRAME_SIZE>(), MTU, 2)?;
+        for s in &full {
+            state.segment_sent(s)?;
+        }
+        let mut ack = FrameAcknowledgements::<MTU>::default();
+        ack.push(2);
+        state.incoming_acknowledged_frames(ack)?;
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered {
+                acked_bytes: FRAME_SIZE,
+                lost_bytes: 0,
+            }
+        );
+
+        // Loss after NACK handover expiry also releases the actual payload length.
+        let short_lost = segment(hopr_types::crypto_random::random_bytes::<17>(), MTU, 3)?;
+        for s in &short_lost {
+            state.segment_sent(s)?;
+        }
+        state.incoming_retransmission_request(SegmentRequest::from_iter([(3, [0b10000000].into())]))?;
+        state.age_sent_segments(Duration::from_secs(70));
+        state.incoming_retransmission_request(SegmentRequest::from_iter([(3, [0b10000000].into())]))?;
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered {
+                acked_bytes: 0,
+                lost_bytes: 17,
+            }
+        );
+
+        state.stop()?;
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn ack_state_should_retire_expired_handed_over_frame_when_requested_segment_left_ring() -> anyhow::Result<()>
+    {
+        use crate::flow_control::{Delivered, DeliveryClock, DeliveryMeter, DeliverySignal};
+
+        let cfg = AcknowledgementStateConfig {
+            mode: AcknowledgementMode::Both,
+            expected_packet_latency: Duration::from_secs(30),
+            min_frame_retransmission_interval: Some(Duration::ZERO),
+            max_frame_retransmission_services: 4,
+            max_frame_retransmission_burst: 8,
+            max_frame_age: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+
+        let meter = DeliveryMeter::default();
+        let mut clock = DeliveryClock::new(meter.clone(), None);
+
+        let inspector = FrameInspector(FrameDashMap::with_capacity(10));
+        let (ctl_tx, ctl_rx) = bounded_sink_channel::<SessionMessage<MTU>>(64);
+
+        let mut state =
+            AcknowledgementState::<MTU>::new("test", cfg).with_delivery_tap(DeliveryTap::new(meter, FRAME_SIZE));
+        state.run(SocketComponents {
+            inspector: inspector.into(),
+            ctl_tx,
+        })?;
+
+        let segments = segment(hopr_types::crypto_random::random_bytes::<FRAME_SIZE>(), MTU, 1)?;
+        assert!(segments.len() < 8, "frame must not use every segment index");
+        for s in &segments {
+            state.segment_sent(s)?;
+        }
+
+        // Fresh NACK establishes the handover.
+        state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b10000000].into())]))?;
+        assert_eq!(clock.poll_delivered(), Delivered::default());
+
+        // Age past max_frame_age and request a segment index that never existed in the ring buffer.
+        state.age_sent_segments(Duration::from_secs(70));
+        state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b00000001].into())]))?;
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered {
+                acked_bytes: 0,
+                lost_bytes: FRAME_SIZE,
+            },
+            "expired handed-over frame must be retired even when the requested segment left the ring"
+        );
+
+        // Repeating the expired request must not report loss a second time.
+        state.incoming_retransmission_request(SegmentRequest::from_iter([(1, [0b00000001].into())]))?;
+        assert_eq!(clock.poll_delivered(), Delivered::default());
+
+        state.stop()?;
+        let resent: Vec<Segment> = tokio::time::timeout(Duration::from_millis(100), ctl_rx.collect::<Vec<_>>())
+            .await
+            .context("timeout receiving Control messages")?
+            .into_iter()
+            .filter_map(|m| m.try_as_segment())
+            .collect();
+        assert_eq!(resent, vec![segments[0].clone()]);
+
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn ack_state_partial_mode_should_credit_post_expiry_acks_without_unbounded_tracking() -> anyhow::Result<()> {
+        use crate::flow_control::{Delivered, DeliveryClock, DeliveryMeter, DeliverySignal};
+
+        let cfg = AcknowledgementStateConfig {
+            mode: AcknowledgementMode::Partial,
+            expected_packet_latency: Duration::from_secs(30),
+            max_frame_age: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+
+        let meter = DeliveryMeter::default();
+        let mut clock = DeliveryClock::new(meter.clone(), None);
+
+        let inspector = FrameInspector(FrameDashMap::with_capacity(10));
+        let (ctl_tx, _ctl_rx) = bounded_sink_channel::<SessionMessage<MTU>>(64);
+
+        let mut state =
+            AcknowledgementState::<MTU>::new("test", cfg).with_delivery_tap(DeliveryTap::new(meter, FRAME_SIZE));
+        state.run(SocketComponents {
+            inspector: inspector.into(),
+            ctl_tx,
+        })?;
+
+        assert!(
+            state
+                .context
+                .as_ref()
+                .context("state must be running")?
+                .outstanding_frames
+                .is_none(),
+            "partial mode must not allocate per-frame tracking state"
+        );
+
+        let segments = segment(hopr_types::crypto_random::random_bytes::<FRAME_SIZE>(), MTU, 1)?;
+        for s in &segments {
+            state.segment_sent(s)?;
+        }
+        state.age_sent_segments(Duration::from_secs(70));
+
+        let mut ack = FrameAcknowledgements::<MTU>::default();
+        ack.push(1);
+        state.incoming_acknowledged_frames(ack)?;
+        assert_eq!(
+            clock.poll_delivered(),
+            Delivered {
+                acked_bytes: FRAME_SIZE,
+                lost_bytes: 0,
+            },
+            "partial mode must still credit an ACK that arrives after max_frame_age"
+        );
+
+        state.stop()?;
+        Ok(())
+    }
+
+    #[test]
+    fn outstanding_frame_should_keep_actual_bytes_after_failed_retry_registration() {
+        let mut outstanding = OutstandingFrames::default();
+        outstanding.on_segment_sent(1, 20);
+        outstanding.on_retry_registered(1, 30);
+        outstanding.on_retry_registration_failed(1);
+        assert_eq!(outstanding.retire_on_ack(1), Some(50));
+        assert_eq!(outstanding.retire_on_ack(1), None);
     }
 
     #[test_log::test(tokio::test)]
@@ -1942,7 +2225,7 @@ mod tests {
         assert_eq!(
             clock.poll_delivered(),
             Delivered {
-                acked_bytes: 1500 * FRAME_SIZE,
+                acked_bytes: 1500 * 16,
                 lost_bytes: 0,
             }
         );
