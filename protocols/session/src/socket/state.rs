@@ -252,6 +252,7 @@ mod tests {
             .return_once(|_| Ok::<_, SessionError>(()));
         alice_state
             .expect_segment_sent()
+            .withf(|segment| !segment.seq_flags.is_terminating())
             .times(NUM_SEGMENTS)
             .in_sequence(&mut alice_seq)
             .returning(|_| Ok::<_, SessionError>(()));
@@ -260,11 +261,12 @@ mod tests {
             .once()
             .in_sequence(&mut alice_seq)
             .return_once(|| Ok::<_, SessionError>(()));
+        // The egress task takes the terminating segment after `close`, possibly after the socket is dropped.
         alice_state
-            .expect_segment_sent() // terminating segment
-            .once()
-            .in_sequence(&mut alice_seq)
-            .return_once(|_| Ok::<_, SessionError>(()));
+            .expect_segment_sent()
+            .withf(|segment| segment.seq_flags.is_terminating())
+            .times(0..=1)
+            .returning(|_| Ok::<_, SessionError>(()));
         // PinnedDrop on SessionSocket calls state.stop() again on drop.
         alice_state
             .expect_stop()
@@ -310,10 +312,10 @@ mod tests {
             .in_sequence(&mut bob_seq)
             .return_once(|| Ok::<_, SessionError>(()));
         bob_state
-            .expect_segment_sent() // terminating segment
-            .once()
-            .in_sequence(&mut bob_seq)
-            .return_once(|_| Ok::<_, SessionError>(()));
+            .expect_segment_sent()
+            .withf(|segment| segment.seq_flags.is_terminating())
+            .times(0..=1)
+            .returning(|_| Ok::<_, SessionError>(()));
         // PinnedDrop on SessionSocket calls state.stop() again on drop.
         bob_state
             .expect_stop()
