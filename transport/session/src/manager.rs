@@ -33427,7 +33427,7 @@ mod tests {
         );
 
         // Funding wakes the parked writer, which ends the episode.
-        gate.release_service(None);
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         timeout(Duration::from_secs(5), permit)
             .await
             .context("funding must wake the parked packet")?
@@ -33630,7 +33630,7 @@ mod tests {
             futures::poll!(&mut parked).is_pending(),
             "the packet must park rather than resolve"
         );
-        gate.release_service(None);
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let (_, data) = timeout(Duration::from_secs(5), parked)
             .await
             .context("funding must wake the parked packet")?
@@ -34626,7 +34626,7 @@ mod tests {
         let gate = ServiceGate::new(0, 10);
         let (routing, data) = data_packet()?;
         let permit = acquire_egress_permit(Some(gate.clone()), routing, data);
-        gate.release_service(None);
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         timeout(Duration::from_secs(5), permit)
             .await
             .context("funding must wake the parked packet")?
@@ -35334,7 +35334,7 @@ mod tests {
 
         // Superseded while it waits; then funded.
         instance.supersede();
-        gate.release_service(None);
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let outcome = timeout(Duration::from_secs(5), parked)
             .await
             .context("the parked write must resolve")?;
@@ -38682,7 +38682,7 @@ mod tests {
         let _ = exit.originated(Duration::from_millis(100)).await;
 
         // The gate is funded: the parked writer is admitted, and must be refused all the same.
-        gate.release_service(None);
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let outcome = timeout(Duration::from_secs(3), parked)
             .await
             .context("the writer must end")??;
