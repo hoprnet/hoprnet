@@ -219,6 +219,17 @@ impl<S: futures::AsyncWrite + Unpin> futures::AsyncWrite for PacedWriter<S> {
             this.refresh_window();
             let admissible = this.admissible();
             if admissible == 0 {
+                // Before arming the park timer, flush the inner writer so any buffered frame
+                // (for example, a full `Segmenter` frame waiting on the next write or flush)
+                // actually hits the wire and can be acknowledged by the peer.
+                if this.park.is_none() {
+                    futures::ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+                    this.refresh_window();
+                    if this.admissible() > 0 {
+                        continue;
+                    }
+                }
+
                 // Window full and not yet stalled long enough to persist: park on the keep-progress
                 // timer, count the stall, then re-check.
                 let deadline = this.deadline;
@@ -448,5 +459,64 @@ mod tests {
         let mut w = PacedWriter::new(Sink::default(), small_cfg(), clock, supply);
         let n = w.write(&[]).await.unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn paced_writer_flushes_inner_before_parking_on_full_window() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        /// Simulates a buffering inner writer (such as `Segmenter`) that holds a full frame until
+        /// flushed, and only triggers peer acknowledgement once `poll_flush` emits it.
+        struct BufferingAckSink {
+            buffered: usize,
+            flushed: usize,
+            meter: DeliveryMeter,
+        }
+
+        impl futures::AsyncWrite for BufferingAckSink {
+            fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+                self.get_mut().buffered += buf.len();
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                let this = self.get_mut();
+                if this.buffered > 0 {
+                    let n = std::mem::take(&mut this.buffered);
+                    this.flushed += n;
+                    this.meter.record_acked(n);
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let meter = DeliveryMeter::default();
+        let clock = DeliveryClock::new(meter.clone(), None);
+        let supply = SurbSupply::new(balancer(0, 0), 4096);
+        let cfg = FlowControlConfig {
+            min_window_size: 4096,
+            no_honest_deadline: Duration::from_millis(20),
+            ..Default::default()
+        };
+        let sink = BufferingAckSink {
+            buffered: 0,
+            flushed: 0,
+            meter,
+        };
+        let mut w = PacedWriter::new(sink, cfg, clock, supply);
+
+        // First 4096 bytes fill both the inner buffer and the send window; writing the 4097th
+        // byte must flush the inner writer before parking so the peer can ACK and reopen credit.
+        tokio::time::timeout(Duration::from_secs(1), w.write_all(&[1u8; 4097]))
+            .await
+            .context("write_all timed out waiting on an unflushed frame")?
+            .context("write_all failed")?;
+        assert_eq!(w.inner.flushed, 4096);
+        assert_eq!(w.inner.buffered, 1);
+        Ok(())
     }
 }
