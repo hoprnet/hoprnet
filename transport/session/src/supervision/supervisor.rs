@@ -697,7 +697,12 @@ impl SessionPixSupervisor {
         let Some(tail) = self.paid_recovery_tail.as_ref() else {
             return;
         };
-        if self.draining || !self.gate.as_ref().is_some_and(|gate| gate.quota_spent()) {
+        if self.draining
+            || !self
+                .gate
+                .as_ref()
+                .is_some_and(|gate| gate.quota_spent(tail.ssa_id.ssa_index()))
+        {
             return;
         }
         self.carried_tail = emitted_shares_per_ssa(&self.dims).saturating_sub(tail.largest_shares_seen);
@@ -745,28 +750,42 @@ impl SessionPixSupervisor {
             return Vec::new();
         }
 
-        // The charged cycle, the shares it has returned, and whether it is funded.
-        let front = match &self.paid_recovery_tail {
-            Some(tail) => Some((tail.ssa_id.ssa_index(), tail.largest_shares_seen, true)),
-            None => self.earliest_live_idx().map(|idx| {
-                let ssa = &self.ssas[idx];
-                (
-                    ssa.ssa_id.ssa_index(),
-                    ssa.largest_shares_seen,
-                    ssa.phase == SsaPhase::Recovering,
-                )
-            }),
+        let (front, funded) = match &self.paid_recovery_tail {
+            Some(tail) => (Some(tail.ssa_id.ssa_index()), true),
+            None => match self.earliest_live_idx() {
+                Some(idx) => {
+                    let ssa = &self.ssas[idx];
+                    (Some(ssa.ssa_id.ssa_index()), ssa.phase == SsaPhase::Recovering)
+                }
+                None => (None, false),
+            },
         };
-        let front_id = front.map(|(id, ..)| id);
-        let front_changed = front_id != self.service_front;
-        let funded_front = front.filter(|(.., funded)| *funded);
+        // The common turn: nothing about the front moved.
+        if front == self.service_front && funded == self.service_open && !self.paid_front_handoff {
+            return Vec::new();
+        }
+        self.move_service_gate(front, funded)
+    }
+
+    /// Re-points the gate to `front`, which is new or has changed its funding state.
+    #[cold]
+    fn move_service_gate(&mut self, front: Option<SsaIndex>, funded: bool) -> Vec<SessionPixAction> {
         let paid_front_handoff = std::mem::take(&mut self.paid_front_handoff);
         let carried = std::mem::take(&mut self.carried_tail);
-        self.service_front = front_id;
+        let previous = std::mem::replace(&mut self.service_front, front);
+        let was_open = std::mem::replace(&mut self.service_open, funded);
 
-        match (funded_front, self.service_open, front_changed) {
-            (Some((front, shares_seen, _)), false, _) | (Some((front, shares_seen, _)), true, true) => {
-                self.service_open = true;
+        match front {
+            Some(front) if funded => {
+                if was_open && previous == Some(front) {
+                    return Vec::new();
+                }
+                let shares_seen = match &self.paid_recovery_tail {
+                    Some(tail) => tail.largest_shares_seen,
+                    None => self
+                        .earliest_live_idx()
+                        .map_or(0, |idx| self.ssas[idx].largest_shares_seen),
+                };
                 tracing::debug!(%front, "aligning service gate with funded front cycle");
                 vec![SessionPixAction::ReleaseService {
                     front,
@@ -774,14 +793,15 @@ impl SessionPixSupervisor {
                     carried,
                 }]
             }
-            (None, true, _) => {
-                self.service_open = false;
-                tracing::debug!(?front_id, "withholding service for unfunded front cycle");
-                vec![SessionPixAction::WithholdService { front: front_id }]
-            }
-            (None, false, _) if paid_front_handoff => {
-                tracing::debug!(?front_id, "restoring predeposit service after paid front handoff");
-                vec![SessionPixAction::WithholdService { front: front_id }]
+            // A paid handoff restores the predeposit allowance. An unfunded cycle that takes over from another gets
+            // what is left of it.
+            _ if was_open || paid_front_handoff || (previous.is_some() && front.is_some()) => {
+                tracing::debug!(?front, "withholding service for unfunded front cycle");
+                vec![SessionPixAction::WithholdService {
+                    front,
+                    carried,
+                    restore_allowance: was_open || paid_front_handoff,
+                }]
             }
             _ => Vec::new(),
         }
@@ -4264,7 +4284,11 @@ mod tests {
                 SessionPixAction::ReleaseService { front, earned, carried } => {
                     gate.release_service(*front, *earned, *carried)
                 }
-                SessionPixAction::WithholdService { front } => gate.withhold_service(*front),
+                SessionPixAction::WithholdService {
+                    front,
+                    carried,
+                    restore_allowance,
+                } => gate.withhold_service(*front, *carried, *restore_allowance),
                 SessionPixAction::ProgressNotification { front, earned } => gate.credit_progress(*front, *earned),
                 _ => {}
             }
@@ -4414,24 +4438,96 @@ mod tests {
         Ok(())
     }
 
+    /// When the cycles after the first are funded in [`service_never_stalls_across_paid_handoffs`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Deposits {
+        UpFront,
+        /// While the cycle before is a paid tail.
+        OnRecovery,
+        /// Only once the cycle before has handed over.
+        OnHandover,
+    }
+
+    /// A cycle that recovers while its predecessor's spent tail still holds the gate keeps its own tail: the spent
+    /// quota is not its own.
+    #[test]
+    fn a_spent_tail_does_not_end_the_tail_of_the_next_cycle() -> anyhow::Result<()> {
+        let mut cfg = default_cfg();
+        cfg.max_served_without_progress = 10;
+        cfg.ssas_per_request = 3;
+        let p = pseudonym();
+        let now = Instant::now();
+        let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(10, 5), p, now);
+        let quota = emitted_shares_per_ssa(&sup.dims);
+        let gate = ServiceGate::with_quota(0, 10, quota);
+        sup.attach_gate(gate.clone());
+        fund_batch(&mut sup, p, 3, now);
+        gate.release_service(ssa_id(p, 1).ssa_index(), quota, 0);
+        sup.handle_event(&SessionPixEvent::Recovered(ssa_id(p, 1)), now, 0);
+        assert_eq!(quota + 10, admitted_until_blocked(&gate)?, "the first tail is spent");
+
+        let actions = sup.handle_event(&SessionPixEvent::Recovered(ssa_id(p, 2)), now, gate.served_total());
+        assert_eq!(
+            Some(ssa_id(p, 2)),
+            sup.paid_recovery_tail.as_ref().map(|tail| tail.ssa_id),
+            "{actions:?}"
+        );
+        apply_to_gate(&gate, &actions);
+        assert_eq!(quota + 10, admitted_until_blocked(&gate)?, "its window is its own");
+        Ok(())
+    }
+
+    /// An unfunded cycle that takes over from a failed unfunded one gets what is left of the allowance, and what it
+    /// is served then counts towards its own quota.
+    #[test]
+    fn predeposit_packets_of_an_unfunded_successor_are_charged_to_it() -> anyhow::Result<()> {
+        let mut cfg = default_cfg();
+        cfg.ssas_per_request = 2;
+        cfg.max_failed_cycles = 2;
+        cfg.max_served_without_progress = 10;
+        let p = pseudonym();
+        let now = Instant::now();
+        let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(10, 5), p, now);
+        let quota = emitted_shares_per_ssa(&sup.dims);
+        let gate = ServiceGate::with_quota(49, 10, quota);
+        sup.attach_gate(gate.clone());
+        commit_unfunded(&mut sup, p, 1..=2, now);
+        for _ in 0..20 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        }
+
+        let failed = SessionPixEvent::DepositObserverClosed(ssa_id(p, 1));
+        apply_to_gate(&gate, &sup.handle_event(&failed, now, gate.served_total()));
+        assert_eq!(29, admitted_until_blocked(&gate)?, "no new allowance");
+
+        let deposit = SessionPixEvent::DepositConfirmed {
+            ssa_id: ssa_id(p, 2),
+            amount: sufficient_balance(),
+        };
+        apply_to_gate(&gate, &sup.handle_event(&deposit, now, gate.served_total()));
+        gate.credit_progress(ssa_id(p, 2).ssa_index(), quota);
+        assert_eq!(quota + 10 - 29, admitted_until_blocked(&gate)?);
+        Ok(())
+    }
+
     /// Serves a Session as the Exit's SURB store would, shares in emission order and only once the share-less
     /// SURBs of the opening are gone, and checks that service never stalls.
     ///
     /// `early` share-less packets are served before the first deposit, and the last `lost` shares of every cycle
-    /// never come back. Fill is off, so nothing but the supervisor can get a parked gate going again. Cycles after
-    /// the first are funded up front, or with `late_deposits` only once they have used up their allowance.
+    /// never come back. Fill is off, so nothing but the supervisor can get a parked gate going again.
     #[rstest::rstest]
-    #[case::nothing_lost(0, 0, false)]
-    #[case::tail_shares_lost(0, 3, false)]
-    #[case::shareless_opening(15, 0, false)]
-    #[case::shareless_opening_and_tail_shares_lost(15, 3, false)]
+    #[case::nothing_lost(0, 0, Deposits::UpFront)]
+    #[case::tail_shares_lost(0, 3, Deposits::UpFront)]
+    #[case::shareless_opening(15, 0, Deposits::UpFront)]
+    #[case::shareless_opening_and_tail_shares_lost(15, 3, Deposits::UpFront)]
     // The share whose packet spends the quota is lost, so no event reports it: only the timer does.
-    #[case::quota_spent_on_a_lost_share(6, 3, false)]
-    #[case::late_deposits(15, 3, true)]
+    #[case::quota_spent_on_a_lost_share(6, 3, Deposits::UpFront)]
+    #[case::deposits_before_the_handover(15, 3, Deposits::OnRecovery)]
+    #[case::deposits_right_after_the_handover(15, 3, Deposits::OnHandover)]
     fn service_never_stalls_across_paid_handoffs(
         #[case] early: u64,
         #[case] lost: u64,
-        #[case] late_deposits: bool,
+        #[case] deposits: Deposits,
     ) -> anyhow::Result<()> {
         const SLACK: u64 = 4;
         const CYCLES: u32 = 3;
@@ -4464,11 +4560,14 @@ mod tests {
                 apply_to_gate(&gate, &sup.handle_event(&deposit, now, gate.served_total()));
             }
         };
-        for _ in 0..if late_deposits { 1 } else { CYCLES } {
+        for _ in 0..if deposits == Deposits::UpFront { CYCLES } else { 1 } {
             fund(&mut sup, now);
         }
 
         for (cycle, share) in (1..=CYCLES).flat_map(|cycle| (1..=quota).map(move |share| (cycle, share))) {
+            if deposits == Deposits::OnHandover && !gate.funded() {
+                fund(&mut sup, now);
+            }
             if gate.try_acquire_sync()? != GateVerdict::Admitted {
                 // What the worker does when nothing arrives: it sleeps until the next deadline.
                 let deadline = sup.next_deadline().context("a parked Session must have a deadline")?;
@@ -4476,15 +4575,11 @@ mod tests {
                 now = deadline;
                 apply_to_gate(&gate, &sup.handle_timers(now, gate.served_total()));
                 assert!(!sup.closed, "parked at cycle {cycle}, share {share}");
-                if gate.try_acquire_sync()? != GateVerdict::Admitted {
-                    assert!(late_deposits, "still parked at cycle {cycle}, share {share}");
-                    fund(&mut sup, now);
-                    assert_eq!(
-                        GateVerdict::Admitted,
-                        gate.try_acquire_sync()?,
-                        "parked at cycle {cycle}, share {share}"
-                    );
-                }
+                assert_eq!(
+                    GateVerdict::Admitted,
+                    gate.try_acquire_sync()?,
+                    "still parked at cycle {cycle}, share {share}"
+                );
             }
             if share > quota - lost {
                 continue;
@@ -4503,8 +4598,7 @@ mod tests {
             if share == target {
                 apply_to_gate(&gate, &sup.handle_event(&SessionPixEvent::Recovered(id), now, served));
             }
-            // A deposit arrives at the latest when the cycle before it has recovered for good.
-            if late_deposits && share == target + 2 {
+            if deposits == Deposits::OnRecovery && share == target + 2 {
                 fund(&mut sup, now);
             }
         }
