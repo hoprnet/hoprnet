@@ -53,6 +53,16 @@ impl DiscardedFrames {
 pub trait Sequenced {
     /// The id of the frame this item holds.
     fn frame_id(&self) -> FrameId;
+
+    /// If this item carries a termination signal (EOF), strips any stale payload and returns the
+    /// stripped terminating item so the reader still receives EOF even when buffered data exceeded
+    /// `max_item_age`. Returns `None` for ordinary non-terminating items.
+    fn into_terminating_marker(self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 impl Sequenced for FrameId {
@@ -64,6 +74,15 @@ impl Sequenced for FrameId {
 impl Sequenced for OrderedFrame {
     fn frame_id(&self) -> FrameId {
         self.0.frame_id
+    }
+
+    fn into_terminating_marker(mut self) -> Option<Self> {
+        if self.0.is_terminating {
+            self.0.data = Box::new([]);
+            Some(self)
+        } else {
+            None
+        }
     }
 }
 
@@ -179,7 +198,9 @@ where
             timer: futures_time::task::sleep(max_wait.max(MIN_GAP_WAIT).into()),
             next_id: first_frame_id,
             max_wait,
-            max_item_age: max_item_age.filter(|age| !age.is_zero()),
+            // A buffered frame must never be discarded for age before the gap wait that held it
+            // has expired (#8832): clamp positive `max_item_age` to at least `max_wait`.
+            max_item_age: max_item_age.filter(|age| !age.is_zero()).map(|age| age.max(max_wait)),
             // Zero would abandon the frame due next before anything had arrived to justify it,
             // turning every momentary gap into loss. One later frame is the strictest evidence
             // that still *is* evidence.
@@ -255,7 +276,11 @@ where
                                             );
                                             reorder.record(now, late);
                                         }
-                                        None => tracing::error!("old item"),
+                                        None => tracing::debug!(
+                                            frame_id = item.frame_id(),
+                                            next_id = *this.next_id,
+                                            "dropping old item"
+                                        ),
                                     }
                                     *this.state = State::Polling;
                                 } else {
@@ -309,12 +334,20 @@ where
                             *this.state = State::BufferUpdated;
 
                             // Anti-bufferbloat: the frame is the one due next, but it has been held
-                            // so long that delivering it would only add latency. Report it as
-                            // discarded — the same signal the consumer already handles for a lost
-                            // frame — instead of emitting it late.
+                            // so long that delivering it would only add latency. Preserve any
+                            // termination signal (EOF) stripped of stale payload; otherwise report
+                            // the frame as discarded — the same signal the consumer already handles
+                            // for a lost frame.
                             if stale {
                                 let discarded = this.next_id.wrapping_sub(1);
-                                this.buffer.pop();
+                                let entry = this.buffer.pop().expect("peeked element must exist").0;
+                                if let Some(marker) = entry.item.into_terminating_marker() {
+                                    tracing::trace!(discarded, "preserving terminating marker on stale frame");
+                                    return Poll::Ready(Some(Ok(marker)));
+                                }
+                                if let Some(reorder) = this.reorder.as_ref() {
+                                    reorder.note_abandoned(discarded, entry.buffered_at);
+                                }
                                 tracing::trace!(discarded, "discard frame that exceeded max age");
                                 return Poll::Ready(Some(Err(DiscardedFrames::single(discarded))));
                             }
@@ -381,11 +414,34 @@ where
                     // The underlying stream is done, drain what we have in the internal buffer
                     return if let Some(next) = this.buffer.peek().map(|item| &item.0) {
                         if next.lt(this.next_id) {
-                            tracing::error!("old item");
+                            tracing::debug!(
+                                frame_id = next.item.frame_id(),
+                                next_id = *this.next_id,
+                                "dropping old item when done"
+                            );
                             this.buffer.pop();
                             continue;
                         } else if next.eq(this.next_id) {
+                            let stale = this
+                                .max_item_age
+                                .is_some_and(|max_age| next.buffered_at.elapsed() >= max_age);
+
                             *this.next_id = this.next_id.wrapping_add(1);
+
+                            if stale {
+                                let discarded = this.next_id.wrapping_sub(1);
+                                let entry = this.buffer.pop().expect("peeked element must exist").0;
+                                if let Some(marker) = entry.item.into_terminating_marker() {
+                                    tracing::trace!(
+                                        discarded,
+                                        "preserving terminating marker on stale frame when done"
+                                    );
+                                    return Poll::Ready(Some(Ok(marker)));
+                                }
+                                tracing::trace!(discarded, "discard frame that exceeded max age when done");
+                                return Poll::Ready(Some(Err(DiscardedFrames::single(discarded))));
+                            }
+
                             tracing::trace!("emit next frame when done");
 
                             Poll::Ready(this.buffer.pop().map(|item| Ok(item.0.item)))
@@ -461,6 +517,9 @@ pub struct SequencerConfig {
     /// Maximum number of buffered items.
     pub capacity: usize,
     /// Discards items buffered longer than this instead of emitting them late; `None` disables.
+    ///
+    /// Positive values are clamped to at least [`Self::max_wait`] so a buffered item is never
+    /// discarded for age before the gap wait holding it has expired.
     pub max_item_age: Option<Duration>,
     /// Abandons the frame due next once this many later frames are already waiting behind it.
     ///
@@ -577,38 +636,177 @@ mod tests {
     async fn sequencer_should_discard_entries_that_exceeded_the_max_age() -> anyhow::Result<()> {
         let (seq_sink, seq_stream) = futures::channel::mpsc::unbounded();
 
-        // `max_wait` is long, so nothing here is discarded for being *missing* — only for being stale.
+        // `max_item_age` is at least `max_wait`, so frame 2 expires once its gap times out and
+        // its own age crosses `max_item_age`.
         let seq_stream =
-            seq_stream.sequencer_with_max_age(Duration::from_secs(30), 4096, Some(Duration::from_millis(100)));
+            seq_stream.sequencer_with_max_age(Duration::from_millis(80), 4096, Some(Duration::from_millis(80)));
 
         pin_mut!(seq_sink);
         pin_mut!(seq_stream);
 
-        // Frame 2 arrives first and waits in the buffer for the missing frame 1 — a transport stall.
+        // Frame 2 arrives first and waits in the buffer for the missing frame 1.
         seq_sink.send(2u32).await?;
 
-        // Drive the sequencer so frame 2 actually lands in its buffer; until it is polled the item
-        // only sits in the channel and its buffered-at clock has not started.
+        // Drive the sequencer so frame 2 lands in its buffer before sleeping past `max_item_age`.
         assert!(
             seq_stream
                 .try_next()
-                .timeout(futures_time::time::Duration::from_millis(50))
+                .timeout(futures_time::time::Duration::from_millis(20))
                 .await
                 .is_err(),
             "nothing is emitted while frame 1 is missing"
         );
 
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
-        // Frame 1 arrives fresh and is delivered; frame 2 is now 250 ms stale and must be
-        // reported as discarded rather than handed over a quarter of a second late.
-        seq_sink.send(1u32).await?;
-
-        assert_eq!(Some(1), seq_stream.try_next().await?, "the fresh frame is delivered");
+        assert!(
+            matches!(seq_stream.try_next().await, Err(DiscardedFrames { first: 1, last: 1 })),
+            "missing frame 1 times out first"
+        );
         assert!(
             matches!(seq_stream.try_next().await, Err(DiscardedFrames { first: 2, last: 2 })),
-            "the stale frame must be discarded, not delivered late"
+            "the stale buffered frame must be discarded, not delivered late"
         );
+
+        seq_sink.send(3u32).await?;
+        assert_eq!(Some(3), seq_stream.try_next().await?, "a fresh frame is delivered");
+
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn sequencer_should_preserve_buffered_entries_when_gap_closes_within_max_wait() -> anyhow::Result<()> {
+        let (seq_sink, seq_stream) = futures::channel::mpsc::unbounded();
+
+        // `max_item_age` (50 ms) is shorter than `max_wait` (2 s); clamping keeps frame 2 alive
+        // when frame 1 arrives within `max_wait` (#8832).
+        let seq_stream =
+            seq_stream.sequencer_with_max_age(Duration::from_secs(2), 4096, Some(Duration::from_millis(50)));
+
+        pin_mut!(seq_sink);
+        pin_mut!(seq_stream);
+
+        seq_sink.send(2u32).await?;
+        assert!(
+            seq_stream
+                .try_next()
+                .timeout(futures_time::time::Duration::from_millis(20))
+                .await
+                .is_err(),
+            "nothing is emitted while frame 1 is missing"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(125)).await;
+        seq_sink.send(1u32).await?;
+        seq_sink.send(3u32).await?;
+
+        assert_eq!(Some(1), seq_stream.try_next().await?);
+        assert_eq!(
+            Some(2),
+            seq_stream.try_next().await?,
+            "frame 2 must be preserved when the gap closes before max_wait"
+        );
+        assert_eq!(Some(3), seq_stream.try_next().await?);
+
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn sequencer_should_preserve_terminating_frame_and_strip_stale_payload() -> anyhow::Result<()> {
+        use crate::protocol::Frame;
+
+        let (seq_sink, seq_stream) = futures::channel::mpsc::unbounded();
+        let seq_stream =
+            seq_stream.sequencer_with_max_age(Duration::from_millis(80), 4096, Some(Duration::from_millis(50)));
+
+        pin_mut!(seq_sink);
+        pin_mut!(seq_stream);
+
+        seq_sink
+            .send(OrderedFrame(Frame {
+                frame_id: 2,
+                data: b"stale".to_vec().into_boxed_slice(),
+                is_terminating: true,
+            }))
+            .await?;
+        assert!(
+            seq_stream
+                .try_next()
+                .timeout(futures_time::time::Duration::from_millis(20))
+                .await
+                .is_err()
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        assert!(matches!(
+            seq_stream.try_next().await,
+            Err(DiscardedFrames { first: 1, last: 1 })
+        ));
+        let term = seq_stream
+            .try_next()
+            .await?
+            .expect("terminating marker must be emitted");
+        assert_eq!(term.0.frame_id, 2);
+        assert!(term.0.is_terminating);
+        assert!(
+            term.0.data.is_empty(),
+            "stale payload on terminating frame must be stripped"
+        );
+
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn sequencer_should_enforce_max_age_when_draining_on_close() -> anyhow::Result<()> {
+        let (seq_sink, seq_stream) = futures::channel::mpsc::unbounded();
+        let seq_stream =
+            seq_stream.sequencer_with_max_age(Duration::from_millis(400), 4096, Some(Duration::from_millis(400)));
+
+        pin_mut!(seq_sink);
+        pin_mut!(seq_stream);
+
+        // Buffer frame 2 behind missing frame 1.
+        seq_sink.send(2u32).await?;
+        assert!(
+            seq_stream
+                .try_next()
+                .timeout(futures_time::time::Duration::from_millis(20))
+                .await
+                .is_err()
+        );
+
+        // Wait half the max age, then drive frame 3 into the buffer while frame 2 is still
+        // within `max_wait` so the gap has not timed out yet.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        seq_sink.send(3u32).await?;
+        assert!(
+            seq_stream
+                .try_next()
+                .timeout(futures_time::time::Duration::from_millis(20))
+                .await
+                .is_err()
+        );
+
+        // Wait until frame 2 has exceeded 400 ms while frame 3 is still fresh (~200 ms), then
+        // close the empty channel so the very next poll enters `State::Done` directly.
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+        seq_sink.close().await?;
+
+        assert!(matches!(
+            seq_stream.try_next().await,
+            Err(DiscardedFrames { first: 1, last: 1 })
+        ));
+        assert!(
+            matches!(seq_stream.try_next().await, Err(DiscardedFrames { first: 2, last: 2 })),
+            "expired buffered frame must be discarded during State::Done drain"
+        );
+        assert_eq!(
+            Some(3),
+            seq_stream.try_next().await?,
+            "fresh buffered frame must still be delivered during State::Done drain"
+        );
+        assert_eq!(None, seq_stream.try_next().await?);
 
         Ok(())
     }
