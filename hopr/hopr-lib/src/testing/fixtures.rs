@@ -208,6 +208,7 @@ impl ClusterGuard {
                     surb_management,
                     max_surbs_per_data_packet: 1,
                     flow_control: None,
+                    max_frame_age: None,
                     max_frames_behind_gap: None,
                 },
             )
@@ -257,6 +258,7 @@ impl ClusterGuard {
                     surb_management: Some(SurbBalancerConfig::default()),
                     max_surbs_per_data_packet: 1,
                     flow_control: None,
+                    max_frame_age: None,
                     max_frames_behind_gap: None,
                 },
             )
@@ -1475,6 +1477,7 @@ pub async fn establish_pix_session_with_capabilities(
                 surb_management,
                 max_surbs_per_data_packet,
                 flow_control,
+                max_frame_age: None,
                 max_frames_behind_gap: None,
             },
         ),
