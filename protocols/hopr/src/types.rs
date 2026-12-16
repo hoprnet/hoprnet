@@ -74,9 +74,6 @@ pub struct AuxiliaryPacketInfo {
     /// the pre-wipe level back and never refill. See `counterparty_buffer_capacity` in
     /// `hopr-transport-session`.
     pub num_evicted_surbs: usize,
-    /// How many of the SURBs the packet carried had no PIX share (counted before the store sees them, so refused
-    /// and evicted ones are included).
-    pub num_shareless_surbs: usize,
     /// Fewest intermediate hops on the return path of any SURB the packet carried, or `None` if it
     /// carried none.
     ///

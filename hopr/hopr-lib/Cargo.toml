@@ -1,7 +1,7 @@
 [package]
 name = "hopr-lib"
 description = "HOPR library implementing the HOPR protocol"
-version = "5.0.0-rc.11"
+version = "5.0.0-rc.12"
 edition.workspace = true
 license.workspace = true
 readme = "README.md"
@@ -64,6 +64,10 @@ required-features = ["testing"]
 [[test]]
 name = "transport_session_pix"
 required-features = ["testing"]
+
+[[test]]
+name = "transport_session_pix_throughput"
+required-features = ["testing", "telemetry"]
 
 [[test]]
 name = "transport_tickets"

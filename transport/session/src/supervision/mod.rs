@@ -586,7 +586,7 @@
 //! | `max_deposit_wait` | 60 s | An Entry that commits but never deposits — typically after it has already drawn the predeposit budget. |
 //! | `max_recovery_idle` | 60 s | An Entry, or a colluding first return relayer, consuming service while returning no shares. Service-gated, so a Session that is merely quiet is never punished. |
 //! | `max_recovery_silence` | 360 s | A funded Entry supplying share-less SURBs, or none, while keeping the slot alive. Not service-gated and never re-armed; armed only with fill on, and must stay above the fill heartbeat. |
-//! | `max_shareless_surbs` | 20 000 | A funded Entry supplying SURBs that carry no share, which the Exit burns for nothing. Counts what arrived since the front cycle's clocks armed, so the stock sent before the commitment is excluded. The effective allowance is the larger of this value and twice the Entry's announced SURB target. That covers a pre-funding straggler burst and the exhaustion transient before a successor is committed. Applies with or without fill. |
+//! | `max_shareless_surbs` | 20 000 | A funded Entry supplying SURBs that carry no share. The gate already caps the served packets that bring none at `max_served_without_progress`, so this mainly frees the slot of a stalled Session and ends ungated fill early. Counts what arrived since the front cycle's clocks armed, so the stock sent before the commitment is excluded. The effective allowance is the larger of this value and twice the Entry's announced SURB target. That covers a pre-funding straggler burst and the exhaustion transient before a successor is committed. Applies with or without fill. |
 //! | `max_recovery_time` | 4 h | A cycle that dribbles just enough progress to refresh the idle timer forever. A resource backstop for the slot and the reconstructor state, *not* the anti-drip rule. It must leave a whole cycle at the widest dimensions the node accepts — 454 656 packets of *full emission* at the defaults, the quantity `quota_range` prices — time to complete, or it closes honest Sessions instead. `validate_incoming_session_pix_config` judges that at `fill.max_rate` when fill is enabled (~42 min at the defaults) and at `MAX_ASSUMED_SESSION_PACKET_RATE` when it is not (~1.5 min). With fill it also sets the idle tariff; see "why four hours" on [`SupervisorConfig::max_recovery_time`]. |
 //! | `max_off_front_share_fraction` | 0.25 | An Entry spreading a batch's shares across all of its cycles, taking `ssas_per_request` quotas of service while completing none of them — and a cycle short of completion pays nothing at all. |
 //! | `min_share_order_sample` | 16384 | Convicting on a thin sample: the shares that legitimately cross a cycle boundary out of order while in flight. |
@@ -1087,8 +1087,9 @@ pub struct SupervisorConfig {
     /// A conforming Entry mints share-less SURBs only before its first commitment and after it has exhausted every
     /// committed cycle, so none are expected while the front cycle is funded. The effective allowance is the larger
     /// of this value and twice the SURB target the Entry announced, which covers stock that straggles in after the
-    /// baseline and the exhaustion transient before a successor is committed. Applies whether or not fill is
-    /// enabled.
+    /// baseline and the exhaustion transient before a successor is committed. The announced target is capped at the
+    /// node's `maximum_surb_buffer_size` (66,666 under `HoprTransport`, so an allowance of up to 133,332) and is read
+    /// only when the Session is established. Applies whether or not fill is enabled.
     ///
     /// Must be non-zero.
     ///
