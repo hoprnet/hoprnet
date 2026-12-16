@@ -66,6 +66,10 @@ name = "transport_session_pix"
 required-features = ["testing"]
 
 [[test]]
+name = "transport_session_pix_throughput"
+required-features = ["testing", "telemetry"]
+
+[[test]]
 name = "transport_tickets"
 required-features = ["testing"]
 
