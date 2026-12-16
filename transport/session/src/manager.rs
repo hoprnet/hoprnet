@@ -3802,11 +3802,11 @@ pub struct IncomingSessionPixConfig {
     /// PIX over a direct return path is refused. The session server can override it per target in either
     /// direction, so [`SessionAdmissionDecision::with_enforce_pix`]`(false)` exempts one.
     ///
-    /// A Session for which it is enforced is PIX-supervised, but can still go unpaid for up to
+    /// A Session for which it is enforced is PIX-supervised, but its first payment can still take up to
     /// [`SupervisorConfig::max_ssa_delivery_time`] plus [`SupervisorConfig::max_deposit_wait`], each multiplied
-    /// by the batch size and counted from the request being sent. At the defaults that is about 80 s. Meanwhile
-    /// the Entry is sent at most [`SupervisorConfig::max_predeposit_packets`] Session packets, control packets
-    /// included. Entry-to-Exit data is not gated.
+    /// by the batch size and counted from the opening request being sent. At the defaults that is about 80 s.
+    /// Until then the Entry is sent at most [`SupervisorConfig::max_predeposit_packets`] packets of the Session
+    /// protocol. The Exit's SSA requests and keep-alives are not gated, and neither is Entry-to-Exit data.
     ///
     /// All three can be lowered, at a price:
     /// - A smaller `max_predeposit_packets` makes the application wait for the deposit, down to strict prepay of the

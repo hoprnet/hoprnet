@@ -428,10 +428,10 @@ pub struct HoprProtocolConfig {
     /// Per-node PIX session configuration for incoming sessions.
     ///
     /// Production Exits must set `enforce_pix`, which defaults to `false`. It refuses clients without PIX,
-    /// including every client with a 0-hop return path.
+    /// including every client with a 0-hop return path, unless the session server exempts their target.
     ///
     /// The `supervision` limits apply to PIX Sessions only. `max_ssa_delivery_time` and `max_deposit_wait` bound
-    /// how long one can go unpaid. `max_predeposit_packets` bounds what it is sent meanwhile.
+    /// how long the first payment can take. `max_predeposit_packets` bounds the Session packets sent until then.
     #[validate(custom(function = "validate_incoming_session_pix_config"))]
     #[cfg_attr(feature = "serde", serde(default))]
     pub incoming_session_pix_config: IncomingSessionPixConfig,
