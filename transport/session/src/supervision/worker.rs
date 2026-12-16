@@ -1011,7 +1011,7 @@ mod tests {
     /// A share-less notice sent while the command channel is full, with nothing more for the worker to process once
     /// it drains, still closes the Session.
     #[tokio::test]
-    async fn a_share_less_notice_on_a_full_channel_still_closes() -> anyhow::Result<()> {
+    async fn a_shareless_notice_on_a_full_channel_still_closes() -> anyhow::Result<()> {
         let (handle, action_rx, tally) = funded_shareless_worker().await?;
 
         // The single-threaded runtime does not run the worker until the next await, so the channel can be filled.
@@ -1029,7 +1029,7 @@ mod tests {
 
     /// A share-less notice sent to an idle worker with an empty channel closes the Session.
     #[tokio::test]
-    async fn a_share_less_notice_wakes_an_idle_worker() -> anyhow::Result<()> {
+    async fn a_shareless_notice_wakes_an_idle_worker() -> anyhow::Result<()> {
         let (handle, action_rx, tally) = funded_shareless_worker().await?;
 
         tokio::time::sleep(Duration::from_millis(50)).await;

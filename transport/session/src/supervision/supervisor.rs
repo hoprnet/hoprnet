@@ -2526,6 +2526,7 @@ impl SessionPixSupervisor {
             "closing PIX session: the funded front cycle is being supplied share-less SURBs"
         );
 
+        self.closed = true;
         self.with_fill_stopped(vec![SessionPixAction::Close(SessionPixCloseReason::SharelessSurbs)])
     }
 
@@ -3290,7 +3291,7 @@ mod tests {
     }
 
     #[test]
-    fn share_less_surbs_over_the_allowance_close_a_funded_front_cycle() {
+    fn shareless_surbs_over_the_allowance_close_a_funded_front_cycle() {
         let start = Instant::now();
         let (mut sup, counter) = shareless_front(shareless_cfg(true), 0, start);
 
@@ -3305,7 +3306,7 @@ mod tests {
     }
 
     #[test]
-    fn share_less_surbs_close_a_funded_front_cycle_with_fill_disabled() {
+    fn shareless_surbs_close_a_funded_front_cycle_with_fill_disabled() {
         let start = Instant::now();
         let (mut sup, counter) = shareless_front(shareless_cfg(false), 0, start);
 
@@ -3313,7 +3314,7 @@ mod tests {
     }
 
     #[test]
-    fn share_less_surbs_sent_before_the_clocks_armed_are_not_counted() {
+    fn shareless_surbs_sent_before_the_clocks_armed_are_not_counted() {
         let start = Instant::now();
         let (mut sup, counter, p) = shareless_sup(shareless_cfg(true), 0, start);
 
@@ -3370,7 +3371,7 @@ mod tests {
     }
 
     #[test]
-    fn share_less_surbs_are_ignored_while_the_front_is_not_funded() {
+    fn shareless_surbs_are_ignored_while_the_front_is_not_funded() {
         let start = Instant::now();
         let (mut sup, counter, p) = shareless_sup(shareless_cfg(true), 0, start);
         commit_unfunded(&mut sup, p, 1..=1, start);
@@ -3380,7 +3381,7 @@ mod tests {
     }
 
     #[test]
-    fn share_less_surbs_are_ignored_for_a_queued_successor_behind_a_paid_tail() -> anyhow::Result<()> {
+    fn shareless_surbs_are_ignored_for_a_queued_successor_behind_a_paid_tail() -> anyhow::Result<()> {
         let start = Instant::now();
         let mut cfg = shareless_cfg(true);
         cfg.ssas_per_request = 2;
@@ -3446,6 +3447,42 @@ mod tests {
         Ok(())
     }
 
+    /// A close that the deadline sweep itself finds must end the Session there: nothing may release service or
+    /// plan fill after it.
+    #[test]
+    fn a_shareless_close_found_by_the_deadline_sweep_ends_the_session() -> anyhow::Result<()> {
+        let start = Instant::now();
+        let (mut sup, counter, p) = shareless_sup(shareless_cfg(true), 0, start);
+        fund_batch(&mut sup, p, 1, start);
+        let (idx, _) = sup.shareless_front().context("armed front")?;
+        sup.ssas[idx].shareless_at_front = Some(0);
+        sup.shareless_published = u64::MAX;
+        // The gate has to be re-opened by the sweep, which a Session that goes on would do.
+        sup.service_open = false;
+        counter
+            .total
+            .store(SHARELESS_ALLOWANCE + 1, std::sync::atomic::Ordering::SeqCst);
+
+        let actions = sup.handle_deadline(start, 0);
+
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, SessionPixAction::Close(SessionPixCloseReason::SharelessSurbs))),
+            "the sweep closes: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(a, SessionPixAction::ReleaseService)),
+            "a closed Session releases no service: {actions:?}"
+        );
+        assert!(sup.closed);
+        assert!(
+            sup.handle_timers(start + Duration::from_secs(60), 0).is_empty(),
+            "a closed Session plans no fill"
+        );
+        Ok(())
+    }
+
     #[test]
     fn the_close_threshold_is_unset_for_an_unfunded_front() {
         let start = Instant::now();
@@ -3470,7 +3507,7 @@ mod tests {
     }
 
     #[test]
-    fn share_less_surbs_are_ignored_while_draining() {
+    fn shareless_surbs_are_ignored_while_draining() {
         let start = Instant::now();
         let (mut sup, counter) = shareless_front(shareless_cfg(true), 0, start);
         sup.draining = true;
