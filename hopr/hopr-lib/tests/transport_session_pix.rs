@@ -9,22 +9,20 @@
 //!   3. [Test]  Signal deposit via notifier
 //!   4. [Exit]  `PrivateKeyRecovered` — quota exhausted, key recovered → SessionManager requests next SSA → goto 1
 
+use hopr_lib::testing::fixtures::{MINIMUM_INCOMING_WIN_PROB, TEST_GLOBAL_TIMEOUT, TestNodeConfig, build_role_cluster};
+#[cfg(feature = "session-client")]
 use hopr_lib::testing::fixtures::{
-    MINIMUM_INCOMING_WIN_PROB, TEST_GLOBAL_TIMEOUT, TestNodeConfig, build_role_cluster,
-    build_role_cluster_with_exit_server, chain_propagation_delay,
+    PixClusterChain, PixMilestone, build_pix_cluster_with_global_config, establish_pix_session_with_surbs,
+    open_path_channels, spawn_exit_pix_driver,
 };
 #[cfg(feature = "session-client")]
 use {
     anyhow::Context,
     futures::{AsyncReadExt, AsyncWriteExt, SinkExt, StreamExt},
     hopr_api::types::primitive::prelude::HoprBalance,
-    hopr_chain_connector::blokli_client::BlokliQueryClient,
     hopr_lib::{
         HoprSessionClientConfig,
-        api::node::{
-            HasChainApi, HasExitIncentivization, HasTransportApi, HoprSessionClientOperations,
-            IncentiveChannelOperations, PixDepositData, PixEvent,
-        },
+        api::node::{HasExitIncentivization, HasTransportApi, HoprSessionClientOperations, PixDepositData, PixEvent},
         exports::{
             network::types::prelude::{IpOrHost, SealedHost},
             transport::session::{IncomingSessionPixConfig, SupervisorConfig},
@@ -35,8 +33,6 @@ use {
     serial_test::serial,
     std::{str::FromStr, time::Duration},
 };
-
-const FUNDING_AMOUNT: &str = "15000 wxHOPR";
 
 // PIX params: 8 polys × (2 + 2) shares × one packet payload per share, per SSA cycle.
 const PIX_POLYS: u16 = 8;
@@ -186,79 +182,22 @@ where
         + Sync
         + 'static,
 {
-    let cluster = build_role_cluster_with_exit_server(
-        TestNodeConfig {
-            win_prob: 1.0,
-            pix_global_config: Some(hopr_lib::exports::transport::config::PixGlobalConfig {
-                num_ssa_parts: PIX_POLYS as usize,
-                ssa_part_size: PIX_SHARES as usize,
-                additional_shares: Some(PIX_SURPLUS as usize),
-                max_ssas_per_request: entry_max_ssas_per_request,
-                ..Default::default()
-            }),
-            idle_timeout_ms: idle_timeout.as_millis() as u64,
-            establish_retry_timeout: entry_establish_retry_timeout,
-            ..Default::default()
-        },
-        vec![TestNodeConfig::with_probability(MINIMUM_INCOMING_WIN_PROB); hops],
-        TestNodeConfig {
-            win_prob: 1.0,
-            incoming_pix_config: Some(exit_pix),
-            idle_timeout_ms: idle_timeout.as_millis() as u64,
+    build_pix_cluster_with_global_config(
+        hops,
+        exit_pix,
+        idle_timeout,
+        hopr_lib::exports::transport::config::PixGlobalConfig {
+            num_ssa_parts: PIX_POLYS as usize,
+            ssa_part_size: PIX_SHARES as usize,
+            additional_shares: Some(PIX_SURPLUS as usize),
+            max_ssas_per_request: entry_max_ssas_per_request,
             ..Default::default()
         },
         exit_server,
+        entry_establish_retry_timeout,
+        PixClusterChain::Default,
     )
-    .await?;
-
-    open_path_channels(&cluster, hops).await?;
-    Ok(cluster)
-}
-
-/// Opens bidirectional channels along Entry → relays → Exit and waits for the graph.
-#[cfg(feature = "session-client")]
-async fn open_path_channels(
-    cluster: &hopr_lib::testing::fixtures::RoleClusterGuard,
-    hops: usize,
-) -> anyhow::Result<()> {
-    // `hops.saturating_sub(1)` below shows the zero case was considered, but the two `relays`
-    // indices around it are unguarded and `hops - 1` underflows before either can fail. No caller
-    // passes zero today; this is a shared helper taking `hops` as a parameter, so say so rather
-    // than leaving the next one an arithmetic panic.
-    if hops == 0 {
-        anyhow::bail!("open_path_channels needs at least one relay; a zero-hop path has no channels to open");
-    }
-
-    tracing::info!("opening channels");
-    let funding = FUNDING_AMOUNT.parse::<HoprBalance>()?;
-
-    macro_rules! open_chan {
-        ($from:expr, $to:expr) => {{
-            IncentiveChannelOperations::open_channel(&*$from.instance, $to.instance.identity().node_address, funding)
-                .await
-                .context("opening channel must succeed")?;
-        }};
-    }
-
-    // Forward: Entry → Relay[0] → ... → Exit
-    open_chan!(cluster.entry, cluster.relays[0]);
-    for i in 0..hops.saturating_sub(1) {
-        open_chan!(cluster.relays[i], cluster.relays[i + 1]);
-    }
-    open_chan!(cluster.relays[hops - 1], cluster.exit);
-
-    // Backward: Exit → Relay[N-1] → ... → Entry
-    open_chan!(cluster.exit, cluster.relays[hops - 1]);
-    for i in (1..hops).rev() {
-        open_chan!(cluster.relays[i], cluster.relays[i - 1]);
-    }
-    open_chan!(cluster.relays[0], cluster.entry);
-
-    let chain_info = cluster.chain_client.query_chain_info().await?;
-    tracing::info!("waiting for channel graph");
-    tokio::time::sleep(chain_propagation_delay(&chain_info) * 6).await;
-    tracing::info!("channel graph ready");
-    Ok(())
+    .await
 }
 
 /// Connects Entry → Exit with PIX enabled.
@@ -290,52 +229,6 @@ async fn establish_pix_session_with(
     rate_control: bool,
 ) -> anyhow::Result<hopr_lib::HoprSession> {
     establish_pix_session_with_surbs(cluster, hops, surb_management, rate_control, 1).await
-}
-
-/// As [`establish_pix_session_with`], but with the number of SURBs each organic data packet may carry
-/// under the caller's control (`HoprSessionClientConfig::max_surbs_per_data_packet`).
-///
-/// Everything else here pins it to `1`, which follows the Entry's SURB balancer: a packet carries a
-/// SURB only while the Exit is estimated to be below the balancer's target. `usize::MAX` lifts the cap,
-/// so every packet carries as many SURBs as fit beside its payload, whatever the balancer says. That is
-/// the production shape [`capture_n_hop_pix_session`] needs to reproduce an Entry that out-produces its
-/// Exit.
-#[cfg(feature = "session-client")]
-async fn establish_pix_session_with_surbs(
-    cluster: &hopr_lib::testing::fixtures::RoleClusterGuard,
-    hops: usize,
-    surb_management: Option<hopr_lib::SurbBalancerConfig>,
-    rate_control: bool,
-    max_surbs_per_data_packet: usize,
-) -> anyhow::Result<hopr_lib::HoprSession> {
-    let routing = hops.try_into()?;
-    let ip = IpOrHost::from_str(":0")?;
-    let capabilities = if rate_control {
-        SessionCapability::Segmentation | SessionCapability::UsePIX
-    } else {
-        SessionCapability::Segmentation | SessionCapability::NoRateControl | SessionCapability::UsePIX
-    };
-    let (session, _) = tokio::time::timeout(
-        Duration::from_secs(120),
-        cluster.entry.inner().connect_to(
-            cluster.exit.address(),
-            SessionTarget::UdpStream(SealedHost::Plain(ip)),
-            HoprSessionClientConfig {
-                forward_path: routing,
-                return_path: routing,
-                capabilities,
-                pseudonym: None,
-                surb_management,
-                max_surbs_per_data_packet,
-                flow_control: None,
-                max_frame_age: None,
-                max_frames_behind_gap: None,
-            },
-        ),
-    )
-    .await
-    .context("session connection timed out after 120s")??;
-    Ok(session)
 }
 
 /// As [`establish_pix_session`], but under a pseudonym the caller names, the way a client reconnects.
@@ -437,87 +330,6 @@ fn fill_pix_config(fill: hopr_lib::exports::transport::session::PixFillConfig) -
             ..Default::default()
         },
     }
-}
-
-/// A PIX lifecycle milestone the fill tests wait on, with when it happened.
-#[cfg(feature = "session-client")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PixMilestone {
-    /// A deposit was asked for and signalled.
-    Funded(hopr_api::node::PixAddressId),
-    /// A cycle recovered its private key — the thing fill exists to make happen.
-    Recovered(hopr_api::node::PixAddressId),
-}
-
-/// Drives the Exit's PIX event stream in the background, reporting milestones as they land.
-///
-/// Started *before* the Session is established, and that ordering is load-bearing rather than tidy:
-/// the Exit blocks its first `SsaRequest` on the deposit pool with a three-second budget, while
-/// `connect_to` on a Session with a SURB balancer does not return until the balancer has filled —
-/// comfortably longer than that. A test that only begins answering once it holds the Session has
-/// already lost the first cycle to a deposit-data timeout, which the Entry is told as `Busy`, and would report that as
-/// a fill failure.
-///
-/// Every deposit is signalled and every deposit-data request is answered with empty data, which is
-/// what the deposit pool this cluster does not have would do. The tests then only have to say which
-/// milestones they are waiting for.
-#[cfg(feature = "session-client")]
-fn spawn_exit_pix_driver(
-    cluster: &hopr_lib::testing::fixtures::RoleClusterGuard,
-) -> (
-    tokio::task::JoinHandle<()>,
-    futures::channel::mpsc::UnboundedReceiver<(PixMilestone, std::time::Instant)>,
-) {
-    let mut events = Box::pin(cluster.exit.inner().subscribe_pix_events());
-    let (tx, rx) = futures::channel::mpsc::unbounded();
-    let handle = tokio::spawn(async move {
-        while let Some(event) = events.next().await {
-            match event {
-                PixEvent::DepositAddressReceived(data) => {
-                    tracing::info!(id = ?data.id, "Exit: DepositAddressReceived");
-                    let mut notifier = data.deposit_updated;
-                    if notifier.send((data.id, HoprBalance::new_base(1))).await.is_err() {
-                        tracing::warn!(id = ?data.id, "the deposit notifier is gone");
-                        break;
-                    }
-                    if tx
-                        .unbounded_send((PixMilestone::Funded(data.id), std::time::Instant::now()))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                PixEvent::PrivateKeyRecovered(data) => {
-                    tracing::info!(id = ?data.id, "Exit: PrivateKeyRecovered");
-                    if tx
-                        .unbounded_send((PixMilestone::Recovered(data.id), std::time::Instant::now()))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                PixEvent::DepositDataRequest(request) => {
-                    let mut created = request.deposit_data_created;
-                    for id in request.deposit_ids {
-                        if created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            tracing::warn!("the deposit-data channel is gone");
-                            break;
-                        }
-                    }
-                }
-                other => tracing::debug!("Exit PixEvent: {other:?}"),
-            }
-        }
-        tracing::info!("exit PIX driver exited");
-    });
-    (handle, rx)
 }
 
 /// Runs exactly `count` 32-byte echo round-trips on `session`, one every `pace`.
