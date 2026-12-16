@@ -506,7 +506,11 @@ fn dispatch(actions: &[SessionPixAction], closed: bool, action_tx: &ActionTx, ga
             SessionPixAction::ReleaseService { front, earned, carried } => {
                 gate.release_service(*front, *earned, *carried)
             }
-            SessionPixAction::WithholdService { front } => gate.withhold_service(*front),
+            SessionPixAction::WithholdService {
+                front,
+                carried,
+                restore_allowance,
+            } => gate.withhold_service(*front, *carried, *restore_allowance),
             SessionPixAction::ProgressNotification { front, earned } => gate.credit_progress(*front, *earned),
             _ => {}
         }
@@ -1358,7 +1362,11 @@ mod tests {
         ));
 
         assert!(!send_actions(
-            &[SessionPixAction::WithholdService { front: None }],
+            &[SessionPixAction::WithholdService {
+                front: None,
+                carried: 0,
+                restore_allowance: true,
+            }],
             &action_tx
         ));
 
