@@ -3795,16 +3795,25 @@ pub enum DispatchResult {
 pub struct IncomingSessionPixConfig {
     /// If set to true, incoming Session without the [`Capability::UsePIX`] will be rejected.
     ///
-    /// Off by default, so a production Exit should enable it. The session server's admission decision overrides
-    /// it per target in either direction, so `false` there admits Sessions without PIX despite this setting.
-    /// Without enforcement an unpaid Session is served for as long as it likes.
-    /// Once enforced, every Session is PIX-supervised (with it off, a Session opened without PIX is not), and an
-    /// unpaid one still lives up to [`SupervisorConfig::max_ssa_delivery_time`] plus
-    /// [`SupervisorConfig::max_deposit_wait`], each multiplied by the batch size and counted from the request
-    /// being sent (batch 2, 20 s and 60 s: about 160 s). It is sent at most
-    /// [`SupervisorConfig::max_predeposit_packets`] return packets meanwhile, a budget on Exit-to-Entry payload
-    /// only (Entry-to-Exit data is not gated) that does not shorten that lifetime; lower these where the latency
-    /// is acceptable, down to strict prepay of the return path with a zero budget.
+    /// Off by default, so a production Exit must enable it: without it, a Session opened without PIX is served
+    /// unpaid for as long as it likes.
+    ///
+    /// Enabling it refuses every client without PIX. That includes every client with a 0-hop return path, since
+    /// PIX over a direct return path is refused. The session server can override it per target in either
+    /// direction, so [`SessionAdmissionDecision::with_enforce_pix`]`(false)` exempts one.
+    ///
+    /// A Session for which it is enforced is PIX-supervised, but can still go unpaid for up to
+    /// [`SupervisorConfig::max_ssa_delivery_time`] plus [`SupervisorConfig::max_deposit_wait`], each multiplied
+    /// by the batch size and counted from the request being sent. At the defaults that is about 80 s. Meanwhile
+    /// the Entry is sent at most [`SupervisorConfig::max_predeposit_packets`] Session packets, control packets
+    /// included. Entry-to-Exit data is not gated.
+    ///
+    /// All three can be lowered, at a price:
+    /// - A smaller `max_predeposit_packets` makes the application wait for the deposit, down to strict prepay of the
+    ///   return path at zero.
+    /// - A shorter `max_ssa_delivery_time` or `max_deposit_wait` adds no latency, but closes honest Sessions whose
+    ///   commitment or deposit arrives late. `max_ssa_delivery_time` must stay above `commitment_recommit_interval`
+    ///   and `ssa_request_resend_interval` (3 s each by default).
     ///
     /// Default `false`.
     #[default(false)]
