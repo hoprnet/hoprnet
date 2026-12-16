@@ -503,9 +503,11 @@ fn dispatch(actions: &[SessionPixAction], closed: bool, action_tx: &ActionTx, ga
         .take_while(|action| !matches!(action, SessionPixAction::Close(_)))
     {
         match action {
-            SessionPixAction::ReleaseService { front } => gate.release_service(*front),
+            SessionPixAction::ReleaseService { front, earned, carried } => {
+                gate.release_service(*front, *earned, *carried)
+            }
             SessionPixAction::WithholdService { front } => gate.withhold_service(*front),
-            SessionPixAction::ProgressNotification { front, credit } => gate.credit_progress(*front, *credit),
+            SessionPixAction::ProgressNotification { front, earned } => gate.credit_progress(*front, *earned),
             _ => {}
         }
     }
@@ -734,7 +736,7 @@ mod tests {
         assert_eq!(handle.gate.served_total(), 0);
 
         // What the action driver does when it carries out `ReleaseService`.
-        handle.gate.release_service(None);
+        handle.gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         assert_eq!(
             GateVerdict::Admitted,
             handle.gate.try_acquire_sync().expect("a funded gate is not poisoned"),
@@ -1017,7 +1019,7 @@ mod tests {
     /// A share-less notice sent while the command channel is full, with nothing more for the worker to process once
     /// it drains, still closes the Session.
     #[tokio::test]
-    async fn a_share_less_notice_on_a_full_channel_still_closes() -> anyhow::Result<()> {
+    async fn a_shareless_notice_on_a_full_channel_still_closes() -> anyhow::Result<()> {
         let (handle, action_rx, tally) = funded_shareless_worker().await?;
 
         // The single-threaded runtime does not run the worker until the next await, so the channel can be filled.
@@ -1035,7 +1037,7 @@ mod tests {
 
     /// A share-less notice sent to an idle worker with an empty channel closes the Session.
     #[tokio::test]
-    async fn a_share_less_notice_wakes_an_idle_worker() -> anyhow::Result<()> {
+    async fn a_shareless_notice_wakes_an_idle_worker() -> anyhow::Result<()> {
         let (handle, action_rx, tally) = funded_shareless_worker().await?;
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1310,7 +1312,11 @@ mod tests {
 
         // Fill the channel so the next send hits TrySendError::Full.
         action_tx
-            .try_send(SessionPixAction::ReleaseService { front: None })
+            .try_send(SessionPixAction::ReleaseService {
+                front: SsaIndex::MIN,
+                earned: 0,
+                carried: 0,
+            })
             .context("filling the action channel before testing saturation")?;
 
         // Flood with coalescible actions — silently dropped, send_actions
@@ -1318,7 +1324,7 @@ mod tests {
         let progress: Vec<_> = (0..100)
             .map(|n| SessionPixAction::ProgressNotification {
                 front: SsaIndex::MIN,
-                credit: n,
+                earned: n,
             })
             .collect();
         assert!(send_actions(&progress, &action_tx));

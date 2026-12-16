@@ -803,17 +803,29 @@ mod tests {
         Ok(())
     }
 
-    /// The decoder reports how many of a packet's SURBs carry no PIX share: all of them before the sender has
-    /// committed, none once it has.
+    /// The SURB store behind the decoder reports how many of a packet's SURBs carry no PIX share: all of them before
+    /// the sender has committed, none once it has.
     #[test_log::test(tokio::test)]
-    async fn decode_should_count_the_surbs_that_carry_no_share() -> anyhow::Result<()> {
+    async fn decode_should_report_the_surbs_that_carry_no_share() -> anyhow::Result<()> {
         let f = PixTestFixture::new().await?;
         let pseudonym = HoprPseudonym::random();
         let ssa_id = SsaId::new(pseudonym, 1.try_into()?);
 
-        let receive_with = |paths: usize| -> anyhow::Result<AuxiliaryPacketInfo> {
+        let reported = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = reported.clone();
+        assert!(
+            f.receiver
+                .surb_store
+                .set_shareless_observer(Arc::new(move |observed, count| {
+                    assert_eq!(pseudonym, *observed);
+                    counter.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                }))
+        );
+
+        // Returns the number of SURBs the packet carried and how many of them were reported as share-less.
+        let receive_with = |paths: usize, message: &'static [u8]| -> anyhow::Result<(usize, u64)> {
             let out_packet = f.sender_encoder.encode_packet(
-                b"some random message to encode and decode",
+                message,
                 ResolvedTransportRouting::Forward {
                     pseudonym,
                     forward_path: f.forward_path.clone(),
@@ -828,19 +840,28 @@ mod tests {
             let fwd_packet = fwd_packet
                 .try_as_forwarded()
                 .ok_or(anyhow::anyhow!("packet is not forwarded"))?;
+            let before = reported.load(std::sync::atomic::Ordering::Relaxed);
             let in_packet = f
                 .receiver_decoder
                 .decode(f.relay.offchain_key.public().into(), fwd_packet.data)?;
-            Ok(in_packet
+            let num_surbs = in_packet
                 .try_as_final()
                 .ok_or(anyhow::anyhow!("packet is not final"))?
-                .info)
+                .info
+                .num_surbs;
+            Ok((num_surbs, reported.load(std::sync::atomic::Ordering::Relaxed) - before))
         };
+        let message = b"some random message to encode and decode";
+        let receive = || receive_with(1, message);
 
-        let receive = || receive_with(1);
-        let before = receive()?;
-        assert!(before.num_surbs > 0, "the packet must carry a return path");
-        assert_eq!(before.num_surbs, before.num_shareless_surbs, "no commitment yet");
+        let (num_surbs, shareless) = receive()?;
+        assert!(num_surbs > 0, "the packet must carry a return path");
+        assert_eq!(num_surbs as u64, shareless, "no commitment yet");
+
+        // A payload too short to be an application message still reports its SURBs.
+        let (num_surbs, shareless) = receive_with(1, b"abc")?;
+        assert!(num_surbs > 0, "the packet must carry a return path");
+        assert_eq!(num_surbs as u64, shareless, "the payload is not looked at");
 
         let _ = f.receiver.ssa_rcn.new_exit_commitment(
             ssa_id,
@@ -851,26 +872,20 @@ mod tests {
             .new_ssa_commitment(&pseudonym, ssa_id.ssa_index())?
             .process_into_reconstructor(&f.receiver.ssa_rcn)?;
 
-        let after = receive()?;
-        assert!(after.num_surbs > 0, "the packet must carry a return path");
-        assert_eq!(
-            0, after.num_shareless_surbs,
-            "every SURB carries a share once committed"
-        );
+        let (num_surbs, shareless) = receive()?;
+        assert!(num_surbs > 0, "the packet must carry a return path");
+        assert_eq!(0, shareless, "every SURB carries a share once committed");
 
         // Spend all but one of the committed shares, so the next packet's two SURBs split.
         let config = f.sender.ssa_gen.config();
         let total_shares =
             config.polynomials_per_ssa as usize * (config.threshold as usize + config.surplus_shares as usize);
         for _ in 0..total_shares - 2 {
-            assert_eq!(0, receive()?.num_shareless_surbs);
+            assert_eq!(0, receive()?.1);
         }
-        let mixed = receive_with(2)?;
-        assert_eq!(2, mixed.num_surbs);
-        assert_eq!(
-            1, mixed.num_shareless_surbs,
-            "one SURB carries the last share, the other none"
-        );
+        let (num_surbs, shareless) = receive_with(2, message)?;
+        assert_eq!(2, num_surbs);
+        assert_eq!(1, shareless, "one SURB carries the last share, the other none");
         Ok(())
     }
 

@@ -2098,7 +2098,7 @@ pub(crate) struct PixPlane {
     /// Set when the slot is removed or evicted, never by a mere change of instance. Lets a lingering
     /// driver check ownership without a cache lookup, which would refresh a successor's idle timer.
     torn_down: std::sync::atomic::AtomicBool,
-    /// Running total of share-less SURBs the Entry has supplied, counted in `dispatch_message` before any drop,
+    /// Running total of share-less SURBs the Entry has supplied, counted as the SURB store takes them in,
     /// and the total above which the supervisor closes the Session.
     shareless_surbs: Arc<crate::supervision::SharelessTally>,
 }
@@ -9683,14 +9683,14 @@ where
             .is_some()
     }
 
-    /// Counts the share-less SURBs of a packet that is not Session data, if an Exit-side Session holds the pseudonym.
-    fn note_shareless_surbs_of(&self, pseudonym: &HoprPseudonym, in_data: &ApplicationDataIn) {
-        if in_data.packet_info.num_shareless_surbs > 0
-            && let Some(slot) = self.sessions.get(pseudonym)
+    /// Counts `count` share-less SURBs that arrived for `pseudonym`, if an Exit-side Session holds it.
+    ///
+    /// The SURB store reports them on insertion, so each one is counted once, whatever happens to its packet.
+    pub fn note_shareless_surbs(&self, pseudonym: &HoprPseudonym, count: u64) {
+        if let Some(slot) = self.sessions.get(pseudonym)
             && matches!(slot.routing_opts, DestinationRouting::Return(_))
         {
-            slot.pix_supervisor
-                .note_shareless_surbs(in_data.packet_info.num_shareless_surbs as u64);
+            slot.pix_supervisor.note_shareless_surbs(count);
         }
     }
 
@@ -9705,14 +9705,6 @@ where
         pseudonym: HoprPseudonym,
         in_data: ApplicationDataIn,
     ) -> errors::Result<DispatchResult> {
-        // The pipeline stored a packet's SURBs under the pseudonym whatever its tag, and whether or not the Session
-        // reads it, so each packet is counted once, before anything below can drop it. The Session-data branch does
-        // it with its own lookup; the opening `StartSession` finds no slot, which is fine, as it precedes every
-        // commitment.
-        if in_data.data.application_tag != SESSION_APPLICATION_TAG {
-            self.note_shareless_surbs_of(&pseudonym, &in_data);
-        }
-
         if in_data.data.application_tag == HoprStartProtocol::START_PROTOCOL_MESSAGE_TAG {
             // Start-protocol traffic bypasses `session_rx`, but an Exit → Entry message still
             // consumed one return SURB and unlocked one PIX share. Count it on outgoing Sessions
@@ -9881,12 +9873,6 @@ where
 
             return if let Some(session_slot) = self.sessions.get(&session_id) {
                 trace!(%session_id, "received data for a registered session");
-
-                if matches!(session_slot.routing_opts, DestinationRouting::Return(_)) {
-                    session_slot
-                        .pix_supervisor
-                        .note_shareless_surbs(in_data.packet_info.num_shareless_surbs as u64);
-                }
 
                 // Recorded here rather than once the Session reads the packet, because the send
                 // below can drop it for local backpressure and the reader would never see it. What
@@ -24275,53 +24261,48 @@ mod tests {
         Ok(())
     }
 
-    /// The SURBs a keep-alive delivers without a share count towards the Session's share-less total, as
-    /// they do when a data packet delivers them.
+    /// The share-less SURBs the store reports for an Exit-side Session add up in its total.
     #[test_log::test(tokio::test)]
-    async fn shareless_surbs_on_a_keep_alive_count_towards_the_session_total() -> anyhow::Result<()> {
-        let (mgr, _msg_rx, _new_session_rx, pseudonym) = exit_session_reporting_levels_with(
-            Capabilities::empty(),
-            64,
-            SessionManagerConfig {
-                surb_balance_notify_period: Some(KEEP_ALIVE_PERIOD),
-                ..Default::default()
-            },
-        )
-        .await?;
+    async fn noted_shareless_surbs_add_up_in_the_session_total() -> anyhow::Result<()> {
+        let (mgr, _msg_rx, _new_session_rx, pseudonym) =
+            exit_session_reporting_levels_with(Capabilities::empty(), 64, SessionManagerConfig::default()).await?;
         let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
         let total = || slot.pix_supervisor.shareless_surbs.total.load(Ordering::Relaxed);
-        let keep_alive = |shareless: usize| -> anyhow::Result<()> {
-            mgr.dispatch_message(
-                pseudonym,
-                ApplicationDataIn {
-                    data: HoprStartProtocol::KeepAlive(KeepAliveMessage::<SessionId> {
-                        session_id: pseudonym,
-                        flags: None.into(),
-                        additional_data: 0,
-                    })
-                    .try_into()?,
-                    packet_info: IncomingPacketInfo {
-                        num_saved_surbs: shareless + 1,
-                        num_shareless_surbs: shareless,
-                        ..Default::default()
-                    },
-                },
-            )?;
-            Ok(())
+
+        mgr.note_shareless_surbs(&pseudonym, 0);
+        assert_eq!(0, total());
+        mgr.note_shareless_surbs(&pseudonym, 7);
+        mgr.note_shareless_surbs(&pseudonym, 5);
+        assert_eq!(12, total());
+        Ok(())
+    }
+
+    /// A pseudonym no Session holds is ignored, and so is an Entry-side Session, whose own SURBs the Exit supplies.
+    #[test_log::test(tokio::test)]
+    async fn noted_shareless_surbs_are_ignored_for_an_unknown_pseudonym_and_an_entry_side_session() -> anyhow::Result<()>
+    {
+        let (mgr, _msg_rx, _new_session_rx, pseudonym) =
+            exit_session_reporting_levels_with(Capabilities::empty(), 64, SessionManagerConfig::default()).await?;
+        let total = || {
+            mgr.sessions
+                .get(&pseudonym)
+                .map(|slot| slot.pix_supervisor.shareless_surbs.total.load(Ordering::Relaxed))
+                .context("the session slot must exist")
         };
 
-        keep_alive(0)?;
-        assert_eq!(0, total(), "a keep-alive with share-bearing SURBs adds nothing");
-        keep_alive(7)?;
-        keep_alive(5)?;
-        assert_eq!(12, total());
+        mgr.note_shareless_surbs(&HoprPseudonym::random(), 9);
+        assert_eq!(0, total()?, "an unknown pseudonym");
+
+        make_session_outgoing(&mgr, &pseudonym, Address::from(&ChainKeypair::random()));
+        mgr.note_shareless_surbs(&pseudonym, 9);
+        assert_eq!(0, total()?, "an Entry-side Session");
         Ok(())
     }
 
     /// An Entry that announced no SURB target is held to the configured allowance, whatever the Exit's own
     /// balancer-rate fallback is.
     #[test]
-    fn an_unannounced_surb_target_does_not_raise_the_share_less_allowance() {
+    fn an_unannounced_surb_target_does_not_raise_the_shareless_allowance() {
         let mgr =
             SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(SessionManagerConfig {
                 initial_return_session_egress_rate: 100_000,
@@ -24339,10 +24320,9 @@ mod tests {
         );
     }
 
-    /// An Entry feeding a funded Session share-less SURBs on data packets gets it closed, however fast it sends
-    /// them: they are counted in `dispatch_message`, ahead of the inbox that can drop a packet.
+    /// An Entry feeding a funded Session share-less SURBs gets it closed, however fast it sends them.
     #[test_log::test(tokio::test)]
-    async fn shareless_surbs_on_data_packets_close_a_funded_session() -> anyhow::Result<()> {
+    async fn noted_shareless_surbs_close_a_funded_session() -> anyhow::Result<()> {
         crate::supervision::telemetry::probe::reset();
         let (mgr, _msg_rx, pseudonym) = recovering_exit_pix_session(
             Capabilities::empty(),
@@ -24372,14 +24352,9 @@ mod tests {
 
         // Exactly the default allowance of 20 000: tolerated. The supervisor gets time to handle every notice sent
         // on the way, so it cannot find the later total already over the allowance when it does.
-        let send = |shareless: usize| -> anyhow::Result<()> {
-            let mut packet = session_data_packet(b"x")?;
-            packet.packet_info.num_shareless_surbs = shareless;
-            mgr.dispatch_message(pseudonym, packet)?;
-            Ok(())
-        };
+        let send = |shareless: u64| mgr.note_shareless_surbs(&pseudonym, shareless);
         for _ in 0..20 {
-            send(1_000)?;
+            send(1_000);
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(
@@ -24388,7 +24363,7 @@ mod tests {
         );
 
         // One more, ending short of the next multiple of 1 024, and the Entry stops there.
-        send(1)?;
+        send(1);
 
         assert!(
             wait_for_no_active_sessions(&mgr).await,
@@ -33124,7 +33099,7 @@ mod tests {
         );
 
         // Funding wakes the parked writer, which ends the episode.
-        gate.release_service(None);
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         timeout(Duration::from_secs(5), permit)
             .await
             .context("funding must wake the parked packet")?
@@ -33327,7 +33302,7 @@ mod tests {
             futures::poll!(&mut parked).is_pending(),
             "the packet must park rather than resolve"
         );
-        gate.release_service(None);
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let (_, data) = timeout(Duration::from_secs(5), parked)
             .await
             .context("funding must wake the parked packet")?
@@ -34323,7 +34298,7 @@ mod tests {
         let gate = ServiceGate::new(0, 10);
         let (routing, data) = data_packet()?;
         let permit = acquire_egress_permit(Some(gate.clone()), routing, data);
-        gate.release_service(None);
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         timeout(Duration::from_secs(5), permit)
             .await
             .context("funding must wake the parked packet")?
@@ -35031,7 +35006,7 @@ mod tests {
 
         // Superseded while it waits; then funded.
         instance.supersede();
-        gate.release_service(None);
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let outcome = timeout(Duration::from_secs(5), parked)
             .await
             .context("the parked write must resolve")?;
@@ -38373,7 +38348,7 @@ mod tests {
         let _ = exit.originated(Duration::from_millis(100)).await;
 
         // The gate is funded: the parked writer is admitted, and must be refused all the same.
-        gate.release_service(None);
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let outcome = timeout(Duration::from_secs(3), parked)
             .await
             .context("the writer must end")??;

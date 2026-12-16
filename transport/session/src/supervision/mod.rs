@@ -6,8 +6,8 @@
 //! (SSA) through a well-defined lifecycle, enforcing timeouts, deposit
 //! sufficiency, recovery progress, and fault tolerances.  Egress data
 //! packets are gated behind a concurrent `ServiceGate` that follows the
-//! front cycle: bounded predeposit service while it is unfunded and a
-//! ceiling-limited path after it funds.
+//! front cycle: bounded predeposit service while it is unfunded and, after
+//! it funds, service on the credit its returned shares earn.
 //!
 //! # Why supervision is needed
 //!
@@ -31,7 +31,7 @@
 //! | Component | File | Role |
 //! |---|---|---|
 //! | `SessionPixSupervisor` | `supervisor` | Pure state machine — no I/O, no async, no spawning.  Driven by explicit `Instant` timestamps and service-gate snapshots. |
-//! | `ServiceGate` | `gate` | Concurrent, lock-free egress gate.  Before the front funds: bounded predeposit budget.  After it funds: ceiling on packets served without that cycle's recovery progress.  Callers park on a generation-counter waker. |
+//! | `ServiceGate` | `gate` | Concurrent, lock-free egress gate.  Before the front funds: bounded predeposit budget.  After it funds: credit earned by that cycle's returned shares, plus a fixed slack, up to its quota.  Callers park on a generation-counter waker. |
 //! | `FillPlanner` | `fill` | Pure rate law for the Exit's own keep-alives.  Answers, once a second, how fast this node must send in order for the funded cycle to complete inside its deadline — and emits nothing when the answer has not meaningfully changed. |
 //! | Worker loop | `worker` | Per-session actor that bridges the pure supervisor to async reality.  Receives commands via a backpressured channel, manages the deadline and fill timers, applies gate actions synchronously, and forwards actions to the caller. |
 //!
@@ -283,6 +283,13 @@
 //! the credit; unfunded, off-front, older, or over-budget progress cannot buy service. A rotation to
 //! an unfunded successor emits `WithholdService` and restores the bounded allowance. A funded
 //! successor stays open, but another `ReleaseService` starts its credit afresh at the slack.
+//!
+//! Packets that cannot bring back a share of the cycle count towards its quota but not towards the
+//! slack, or an honest Session could park with no share left to come. There are two kinds: those
+//! served in predeposit, which often spend SURBs from before the commitment, and those a successor
+//! spends on what its predecessor left queued. The second arises when a recovered predecessor has used
+//! up `quota + slack`: it then hands over at once, and `ReleaseService` reports how many of its shares
+//! never came back, honoured up to the predeposit budget.
 //!
 //! The gate is implemented with lock-free atomics and CAS loops.  It uses
 //! the generation-counter `SlotNotify` to avoid the two classic
@@ -580,12 +587,12 @@
 //! | `max_deposit_wait` | 60 s | An Entry that commits but never deposits — typically after it has already drawn the predeposit budget. |
 //! | `max_recovery_idle` | 60 s | An Entry, or a colluding first return relayer, consuming service while returning no shares. Service-gated, so a Session that is merely quiet is never punished. |
 //! | `max_recovery_silence` | 360 s | A funded Entry supplying share-less SURBs, or none, while keeping the slot alive. Not service-gated and never re-armed; armed only with fill on, and must stay above the fill heartbeat. |
-//! | `max_shareless_surbs` | 20 000 | A funded Entry supplying SURBs that carry no share, which the Exit burns for nothing. Counts what arrived since the front cycle's clocks armed, so the stock sent before the commitment is excluded. The effective allowance is the larger of this value and twice the Entry's announced SURB target. That covers a pre-funding straggler burst and the exhaustion transient before a successor is committed. Applies with or without fill. |
+//! | `max_shareless_surbs` | 20 000 | A funded Entry supplying SURBs that carry no share. The gate already caps the served packets that bring none at `max_served_without_progress`, so this mainly frees the slot of a stalled Session and ends ungated fill early. Counts what arrived since the front cycle's clocks armed, so the stock sent before the commitment is excluded. The effective allowance is the larger of this value and twice the Entry's announced SURB target. That covers a pre-funding straggler burst and the exhaustion transient before a successor is committed. Applies with or without fill. |
 //! | `max_recovery_time` | 4 h | A cycle that dribbles just enough progress to refresh the idle timer forever. A resource backstop for the slot and the reconstructor state, *not* the anti-drip rule. It must leave a whole cycle at the widest dimensions the node accepts — 454 656 packets of *full emission* at the defaults, the quantity `quota_range` prices — time to complete, or it closes honest Sessions instead. `validate_incoming_session_pix_config` judges that at `fill.max_rate` when fill is enabled (~42 min at the defaults) and at `MAX_ASSUMED_SESSION_PACKET_RATE` when it is not (~1.5 min). With fill it also sets the idle tariff; see "why four hours" on [`SupervisorConfig::max_recovery_time`]. |
 //! | `max_off_front_share_fraction` | 0.25 | An Entry spreading a batch's shares across all of its cycles, taking `ssas_per_request` quotas of service while completing none of them — and a cycle short of completion pays nothing at all. |
 //! | `min_share_order_sample` | 16384 | Convicting on a thin sample: the shares that legitimately cross a cycle boundary out of order while in flight. |
 //! | `max_predeposit_packets` | 10000 | Bounds what an Entry can extract from an unfunded front. Restored only after a paid front handoff; `0` means strict prepay on every rotation. |
-//! | `max_served_without_progress` | 2048 | Packets served with no share of *any* kind coming back — in *packets*, so unlike the idle timer the bound does not move with the Session's rate. The slack on top of the share-earned credit, which counts `shares_seen`, so a conforming Entry's surplus earns credit; see below. |
+//! | `max_served_without_progress` | 2048 | Packets served with no share of *any* kind coming back — in *packets*, so unlike the idle timer the bound does not move with the Session's rate. The slack on top of the share-earned credit, which counts `shares_seen`, so a conforming Entry's surplus earns credit; predeposit packets do not use it up. See below. |
 //! | `tombstone_retention_window` | 30 s | Bounds how long recovered-cycle diagnostics and observer ownership remain; the separately bounded FIFO-tail receipt may outlive it. |
 //! | `fill` | on | The one rule here that *sends* rather than stops: a funded cycle only recovers once its whole emission has ridden back to the Entry, so an idle Session strands the deposit it has already been paid. See [`PixFillConfig`]. |
 //! | `fill.drain_after_close` | on | A Session closed at the Exit mid-cycle stranding a deposit both sides have already paid for, while the Exit still holds the SURBs that would have completed it. Entered only when the estimated buffer covers the whole remainder, and bounded by everything `fill` is bounded by. |
@@ -1081,8 +1088,9 @@ pub struct SupervisorConfig {
     /// A conforming Entry mints share-less SURBs only before its first commitment and after it has exhausted every
     /// committed cycle, so none are expected while the front cycle is funded. The effective allowance is the larger
     /// of this value and twice the SURB target the Entry announced, which covers stock that straggles in after the
-    /// baseline and the exhaustion transient before a successor is committed. Applies whether or not fill is
-    /// enabled.
+    /// baseline and the exhaustion transient before a successor is committed. The announced target is capped at the
+    /// node's `maximum_surb_buffer_size` (66,666 under `HoprTransport`, so an allowance of up to 133,332) and is read
+    /// only when the Session is established. Applies whether or not fill is enabled.
     ///
     /// Must be non-zero.
     ///
@@ -1234,9 +1242,9 @@ pub struct SupervisorConfig {
     /// returned shares have earned.
     ///
     /// The funded gate admits packets for the front cycle while the number served stays below
-    /// `min(quota, shares_seen x emitted / threshold) + slack`, so the slack covers packets that carry
-    /// none of the cycle's shares (SURBs and shares in flight), and it is also the credit a front starts with. The key
-    /// keeps its old name for configuration compatibility.
+    /// `min(quota, shares_seen x emitted / threshold + unproven) + slack`. `unproven` is the packets served
+    /// before funding, or spent on what a predecessor left queued; the slack covers shares in flight or lost
+    /// and share-less SURBs spent after funding. The key keeps its old name for configuration compatibility.
     ///
     /// Default: 2048 packets.
     #[default(2048)]
@@ -1672,15 +1680,24 @@ pub enum SessionPixAction {
     },
     /// Put the service gate in funded mode for the `front` cycle, or give a funded successor its own
     /// credit window.
-    ReleaseService { front: Option<SsaIndex> },
+    ReleaseService {
+        front: SsaIndex,
+        /// Packets the shares already accepted for `front` allow, as in
+        /// [`ProgressNotification`](Self::ProgressNotification).
+        earned: u64,
+        /// Shares of a predecessor that handed over with its quota spent that never came back: at most
+        /// this many of its SURBs are still ahead of the successor's.
+        carried: u64,
+    },
     /// Return the service gate to the predeposit allowance of the unfunded `front` cycle after a paid
     /// handoff.
     WithholdService { front: Option<SsaIndex> },
-    /// Raises the gate's egress credit for the funded `front` cycle to the absolute `credit`.
+    /// Raises the gate's egress credit for the funded `front` cycle: its returned shares now allow
+    /// `earned` packets in total.
     ///
-    /// Coalescible: the credit is a high-water mark, so a later notification for the same cycle
-    /// subsumes an earlier one, and one for another cycle is ignored by the gate.
-    ProgressNotification { front: SsaIndex, credit: u64 },
+    /// Coalescible: `earned` is a high-water mark, so a later notification for the same cycle subsumes
+    /// an earlier one, and one for another cycle is ignored by the gate.
+    ProgressNotification { front: SsaIndex, earned: u64 },
     /// Shares were taken on a cycle whose progress tells the gate nothing: one behind the front, or one
     /// not recovering. Telemetry only: the driver refreshes the `hopr_pix_held_shares` gauge as it does
     /// on a [`ProgressNotification`](Self::ProgressNotification), and the gate is not touched.
