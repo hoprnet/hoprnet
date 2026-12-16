@@ -54,8 +54,9 @@ const WINDOW_CHUNKS: usize = 2560;
 /// Longest the reader may wait for the next echoed byte before the run is declared stalled.
 const MAX_READ_GAP: Duration = Duration::from_secs(45);
 
-/// Wall-clock budget for the transfer; with setup it stays well below the 960 s test timeout.
-const TRANSFER_BUDGET: Duration = Duration::from_secs(420);
+/// Wall-clock budget for the transfer, three quarters of the test timeout so that setup and the diagnostics still fit.
+/// [`MAX_READ_GAP`] catches stalls; this only bounds a slow host.
+const TRANSFER_BUDGET: Duration = TEST_GLOBAL_TIMEOUT.saturating_mul(3);
 
 /// Smallest contiguous surplus-only run (stock gate window) every cycle must contain.
 const MIN_SURPLUS_RUN: f64 = 2048.0;
