@@ -310,7 +310,6 @@
 //! * any client that reads more than it writes returns fewer packets than it receives, by definition.
 //!
 //! Each of those leaves the Exit holding a cycle it was paid for and cannot complete.
-//! [`max_recovery_silence`](SupervisorConfig::max_recovery_silence) (share silence, with fill on) or
 //! [`max_recovery_time`](SupervisorConfig::max_recovery_time) then retires the cycle, which closes the Session
 //! once [`max_failed_cycles`](SupervisorConfig::max_failed_cycles) is exceeded or no live cycle is left, and
 //! because the deposit address derives from the client's and the server's commitments *together*, the money
@@ -1094,9 +1093,9 @@ pub struct SupervisorConfig {
     /// Absolute per-SSA recovery deadline (immutable once set).
     ///
     /// This is a **resource backstop** (session slot + reconstructor memory),
-    /// not the anti-drip mechanism. The service-gated idle rule is. It is the absolute bound on a cycle;
-    /// with fill on, [`max_recovery_silence`](Self::max_recovery_silence) additionally bounds silence between
-    /// advancing shares, each of which refreshes it.
+    /// not the anti-drip mechanism. The service-gated idle rule is. `max_recovery_time` is the absolute bound
+    /// on a cycle. With fill on, [`max_recovery_silence`](Self::max_recovery_silence) also bounds the time
+    /// between two advancing shares.
     ///
     /// ## Why four hours
     ///
@@ -1276,8 +1275,7 @@ pub struct SupervisorConfig {
 /// `polys × (threshold + surplus)` of them have gone out. That figure is 454 656 at the shipped
 /// dimensions. Nothing in the protocol makes the *application* send them: an idle VPN client, a
 /// tunnel between keystrokes, or a client that simply reads more than it writes all leave the Exit
-/// holding a funded cycle that will never complete. `max_recovery_silence` (share silence, with fill on) or
-/// `max_recovery_time` (the absolute cycle bound), whichever expires first, then retires it, which closes the
+/// holding a funded cycle that will never complete. `max_recovery_time` then retires it, which closes the
 /// Session once `max_failed_cycles` is exceeded or no live cycle is left, and because
 /// the deposit address derives from client and server commitments together, the money is stranded
 /// rather than refunded.
