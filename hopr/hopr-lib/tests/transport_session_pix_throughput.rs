@@ -5,8 +5,9 @@
 //! the stock 2048-packet window is outstanding. The transfer ends once the successor batch is funded. Asserts,
 //! from protocol events and counters only (no host-speed-dependent condition):
 //!
-//!  1. no false gate pressure: the gate never parks on `share_lag` once the funded front cycle has shown progress
-//!     (blocks at a handoff, before that cycle's first useful share, are legitimate and only reported);
+//!  1. no false gate pressure: the gate never parks on `share_lag` once the funded front cycle has shown progress, nor
+//!     twice with nothing to reopen it in between (other blocks at a handoff, before that cycle's first useful share,
+//!     are legitimate and only reported);
 //!  2. every cycle sees a contiguous surplus-only run of at least 2048 shares;
 //!  3. rollover: cycles recover in order and the successor batch is requested before the batch's last SSA recovers;
 //!  4. integrity: every byte written is read back intact.
@@ -109,7 +110,7 @@ fn sample(text: &str, before: &str) -> Sample {
 
 type Milestones = Vec<(PixMilestone, Instant)>;
 
-/// Useful shares counted by the driver as it emitted each milestone, or why it could not count them.
+/// Useful shares counted by the driver as each milestone's event arrived, or why it could not count them.
 type Baselines = Vec<(PixMilestone, Result<f64, String>)>;
 
 /// The baseline taken at the milestone `wanted`, `None` if it never happened, and an error if it could not be read.
@@ -198,6 +199,28 @@ fn share_lag_blocks(
         .collect()
 }
 
+/// The `share_lag` blocks with nothing to reopen the gate since the block before, as (time of the previous sample,
+/// count). Only an accepted share, a recovered predecessor's tail included, or a funding reopens it, so a handoff may
+/// park more than once, but never twice without one of these. An interval holding one is skipped.
+fn repeated_blocks(samples: &[Sample], seen: &Milestones) -> Vec<(Instant, f64)> {
+    let mut since_reopened = 0.0;
+    samples
+        .windows(2)
+        .filter_map(|w| {
+            let funded = seen
+                .iter()
+                .any(|(m, at)| matches!(m, PixMilestone::Funded(_)) && (w[0].at..=w[1].at).contains(at));
+            if funded || w[1].useful > w[0].useful || w[1].surplus > w[0].surplus {
+                since_reopened = 0.0;
+                return None;
+            }
+            let blocks = w[1].share_lag - w[0].share_lag;
+            since_reopened += blocks;
+            (blocks > 0.0 && since_reopened > 1.0).then_some((w[0].at, blocks))
+        })
+        .collect()
+}
+
 /// Longest contiguous surplus-only run (surplus advancing, useful not) inside each cycle's own span.
 /// The harness sees only aggregate counters, not per-SSA progress, so a run counts for a cycle only after that
 /// cycle's own useful shares started advancing: the predecessor's recovered tail (which precedes them) is
@@ -268,7 +291,7 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
 
     let before = metrics_text()?;
     // Before the Session exists: the first SsaRequest waits on the deposit pool for only seconds. Each milestone
-    // carries the useful-share count read as it is emitted, before it waits in the channel.
+    // carries the useful-share count read as its event arrives, before a deposit is signalled.
     let (driver, mut milestone_rx) = {
         let before = before.clone();
         spawn_exit_pix_driver_with_probe(&cluster, move |_| {
@@ -483,6 +506,14 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     assert!(
         false_stalls.is_empty(),
         "the gate parked on share_lag inside a funded cycle: {false_stalls:?}; {diagnostics}"
+    );
+    let repeated: Vec<_> = repeated_blocks(&samples, &seen)
+        .into_iter()
+        .map(|(t, n)| (at(Some(t)), n))
+        .collect();
+    assert!(
+        repeated.is_empty(),
+        "the gate parked on share_lag again with nothing to reopen it since (at, n): {repeated:?}; {diagnostics}"
     );
     let failed = metric(&metrics_text()?, "hopr_pix_cycles_total", "event", "failed")
         - metric(&before, "hopr_pix_cycles_total", "event", "failed");

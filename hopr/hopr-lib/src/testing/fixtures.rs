@@ -1515,34 +1515,33 @@ pub fn spawn_exit_pix_driver(
 ) {
     let (tx, rx) = futures::channel::mpsc::unbounded();
     (
-        drive_exit_pix(cluster, move |m, at| tx.unbounded_send((m, at)).is_ok()),
+        drive_exit_pix(cluster, |_| (), move |m, at, ()| tx.unbounded_send((m, at)).is_ok()),
         rx,
     )
 }
 
 /// As [`spawn_exit_pix_driver`], carrying `probe`'s reading with each milestone.
 ///
-/// `probe` runs as the milestone is emitted, before it waits in the channel, so the reading is taken at the event
-/// itself.
+/// `probe` runs as the event arrives, before it waits in the channel. For `Funded` that is before the deposit is
+/// signalled, so the reading holds nothing the deposit set off.
 pub fn spawn_exit_pix_driver_with_probe<T: Send + 'static>(
     cluster: &RoleClusterGuard,
-    mut probe: impl FnMut(&PixMilestone) -> T + Send + 'static,
+    probe: impl FnMut(&PixMilestone) -> T + Send + 'static,
 ) -> (
     tokio::task::JoinHandle<()>,
     futures::channel::mpsc::UnboundedReceiver<(PixMilestone, std::time::Instant, T)>,
 ) {
     let (tx, rx) = futures::channel::mpsc::unbounded();
-    let emit = move |m, at| {
-        let reading = probe(&m);
-        tx.unbounded_send((m, at, reading)).is_ok()
-    };
-    (drive_exit_pix(cluster, emit), rx)
+    let emit = move |m, at, reading| tx.unbounded_send((m, at, reading)).is_ok();
+    (drive_exit_pix(cluster, probe, emit), rx)
 }
 
-/// The driver loop shared by both spawners; `emit` reports a milestone and returns whether anyone still listens.
-fn drive_exit_pix(
+/// The driver loop shared by both spawners; `emit` reports a milestone with `probe`'s reading and returns whether
+/// anyone still listens.
+fn drive_exit_pix<T: Send + 'static>(
     cluster: &RoleClusterGuard,
-    mut emit: impl FnMut(PixMilestone, std::time::Instant) -> bool + Send + 'static,
+    mut probe: impl FnMut(&PixMilestone) -> T + Send + 'static,
+    mut emit: impl FnMut(PixMilestone, std::time::Instant, T) -> bool + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
     let mut events = Box::pin(cluster.exit.inner().subscribe_pix_events());
     tokio::spawn(async move {
@@ -1550,25 +1549,31 @@ fn drive_exit_pix(
             match event {
                 PixEvent::DepositAddressReceived(data) => {
                     tracing::info!(id = ?data.id, "Exit: DepositAddressReceived");
+                    let funded = PixMilestone::Funded(data.id);
+                    let reading = probe(&funded);
                     let mut notifier = data.deposit_updated;
                     if notifier.send((data.id, HoprBalance::new_base(1))).await.is_err() {
                         tracing::warn!(id = ?data.id, "the deposit notifier is gone");
                         break;
                     }
-                    if !emit(PixMilestone::Funded(data.id), std::time::Instant::now()) {
+                    if !emit(funded, std::time::Instant::now(), reading) {
                         break;
                     }
                 }
                 PixEvent::PrivateKeyRecovered(data) => {
                     tracing::info!(id = ?data.id, "Exit: PrivateKeyRecovered");
-                    if !emit(PixMilestone::Recovered(data.id), std::time::Instant::now()) {
+                    let recovered = PixMilestone::Recovered(data.id);
+                    let reading = probe(&recovered);
+                    if !emit(recovered, std::time::Instant::now(), reading) {
                         break;
                     }
                 }
                 PixEvent::DepositDataRequest(request) => {
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
-                        let _ = emit(PixMilestone::Requested(id), std::time::Instant::now());
+                        let requested = PixMilestone::Requested(id);
+                        let reading = probe(&requested);
+                        let _ = emit(requested, std::time::Instant::now(), reading);
                         if created
                             .send(PixDepositData {
                                 id,
