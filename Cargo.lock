@@ -4165,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-lib"
-version = "5.0.0-rc.10"
+version = "5.0.0-rc.11"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -4326,7 +4326,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-session"
-version = "2.1.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "aquamarine",
@@ -4338,7 +4338,6 @@ dependencies = [
  "criterion",
  "dashmap",
  "futures",
- "futures-concurrency",
  "futures-time",
  "hashbrown 0.17.2",
  "hex-literal",
@@ -4412,7 +4411,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport"
-version = "0.59.0"
+version = "0.60.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4562,7 +4561,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-session"
-version = "0.40.0"
+version = "0.41.0"
 dependencies = [
  "anyhow",
  "async-trait",

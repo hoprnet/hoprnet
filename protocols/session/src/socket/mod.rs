@@ -17,7 +17,6 @@ use std::{
 };
 
 use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt, future, future::AbortHandle};
-use futures_concurrency::stream::Merge;
 use loss_report::{FRAME_LOSS_REPORT_INTERVAL, FrameLossReport};
 use loss_signal::FrameLossSignal;
 use state::{SocketComponents, SocketState, Stateless};
@@ -196,6 +195,53 @@ impl StreamProgress {
 /// A poll then drains at most this many times the 128-unit budget (2048 messages) before yielding,
 /// well under a millisecond, while consuming budget on every packet measurably slowed the read path.
 const READ_BUDGET_EVERY: u32 = 16;
+
+/// Control messages the egress sends in a row before it serves a ready fresh segment.
+///
+/// Enough for a retransmission to overtake the fresh backlog, small enough that acknowledgement traffic cannot starve
+/// it.
+const MAX_CONSECUTIVE_CONTROL: usize = 16;
+
+/// Marks each segment as sent on `state` when the egress takes it, and drops `state` when `segments` ends.
+///
+/// The state holds a control sender, so keeping it past the end of `segments` would keep the egress task alive.
+fn segments_sent_on_dequeue<const C: usize, S: SocketState<C> + 'static>(
+    mut segments: impl futures::Stream<Item = Segment> + Unpin,
+    state: S,
+) -> impl futures::Stream<Item = SessionMessage<C>> {
+    let mut state = Some(state);
+    futures::stream::poll_fn(move |cx| {
+        let polled = segments.poll_next_unpin(cx);
+        match &polled {
+            Poll::Ready(Some(segment)) => {
+                let _span = tracing::debug_span!("SessionSocket::packets_out::segmenter").entered();
+                if let Some(Err(error)) = state.as_mut().map(|st| st.segment_sent(segment)) {
+                    tracing::debug!(%error, "outgoing segment state update failed");
+                }
+            }
+            Poll::Ready(None) => drop(state.take()),
+            Poll::Pending => {}
+        }
+        polled.map(|segment| segment.map(SessionMessage::<C>::Segment))
+    })
+}
+
+/// Merges `control` and `fresh`, serving `control` first but `fresh` at least once per `MAX_CONSECUTIVE_CONTROL + 1`
+/// items.
+fn control_first<T>(
+    control: impl futures::Stream<Item = T> + Unpin,
+    fresh: impl futures::Stream<Item = T> + Unpin,
+) -> impl futures::Stream<Item = T> {
+    futures::stream::select_with_strategy(control, fresh, |served: &mut usize| {
+        if *served < MAX_CONSECUTIVE_CONTROL {
+            *served += 1;
+            futures::stream::PollNext::Left
+        } else {
+            *served = 0;
+            futures::stream::PollNext::Right
+        }
+    })
+}
 
 /// The highest allowed [`SessionSocketConfig::stream_base`], 2^31.
 ///
@@ -597,29 +643,27 @@ impl<const C: usize, S: SocketState<C> + Clone + 'static> SessionSocket<C, S> {
         })?;
 
         // Pipeline IN: Data incoming from Upstream
-        let (segments_tx, segments_rx) = futures::channel::mpsc::channel(cfg.capacity);
-        let mut st_1 = state.clone();
+        let (segments_tx, segments_rx) = futures::channel::mpsc::channel::<Segment>(cfg.capacity);
         let upstream_frames_in = segments_tx
-            .with(move |segment| {
-                let _span = tracing::debug_span!("SessionSocket::packets_out::segmenter").entered();
-                // The segment_sent event is raised only for segments coming from Upstream,
-                // not for the segments from the Control stream (= segment resends).
-                if let Err(error) = st_1.segment_sent(&segment) {
-                    tracing::debug!(%error, "outgoing segment state update failed");
-                }
-                future::ok::<_, futures::channel::mpsc::SendError>(SessionMessage::<C>::Segment(segment))
-            })
             // Datagram mode is stateless-only (see `SessionSocketConfig::datagram`): a stateful
             // socket's NACK missing-segment bitmap addresses only the first 8 segments of a frame,
             // so an oversized datagram frame (9-63 segments) could not be recovered. Force it off
             // here regardless of `cfg`, so the invariant holds even if a caller mis-sets the flag.
             .segmenter_with_terminating_segment::<C>(frame_size, false);
 
+        // A segment counts as sent when it is taken for the transport, not when it is queued, so a frame
+        // waiting behind a backlog is not retransmitted before it has even gone out. Raised only for
+        // segments from Upstream, not for those from the Control stream (= segment resends).
+        let segments_rx = segments_sent_on_dequeue::<C, _>(segments_rx, state.clone());
+
         // We have to merge the streams here and spawn a special task for it
         // Since the control messages from the State can come independent of Upstream writes.
+        // Control messages go first: behind a backlog of fresh data, a retransmission would reach the
+        // peer after its sequencer has given up the gap. Each sent frame is retransmitted a bounded
+        // number of times, and after `MAX_CONSECUTIVE_CONTROL` control messages a ready fresh segment is
+        // served, so neither a retransmission storm nor acknowledgement traffic can starve fresh data.
         hopr_utils::runtime::prelude::spawn(
-            (ctl_rx, segments_rx)
-                .merge()
+            control_first(ctl_rx, segments_rx)
                 .map(move |msg| {
                     #[cfg(feature = "telemetry")]
                     s0.outgoing_message(msg.discriminant());
@@ -2269,6 +2313,160 @@ mod tests {
             "the late segment must lengthen the wait: {held:?}"
         );
         assert!(held < Duration::from_millis(2500), "{held:?}");
+        Ok(())
+    }
+
+    /// Writes into a channel that holds one packet, so the socket queues whatever the link has not taken.
+    struct BlockingLinkWriter(futures::channel::mpsc::Sender<Box<[u8]>>);
+
+    impl futures::io::AsyncWrite for BlockingLinkWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            futures::ready!(self.0.poll_ready(cx)).map_err(std::io::Error::other)?;
+            self.0.start_send(buf.into()).map_err(std::io::Error::other)?;
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(mut self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.0.close_channel();
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A reliable socket must recover a lost frame while its own egress is backlogged (hoprnet#8861).
+    ///
+    /// The link takes one packet per `PACKET_TIME`, loses the first copy of one frame in a burst and of the
+    /// first frame after it, and no acknowledgement returns, so every frame is retransmitted. A retransmission
+    /// that waits behind the backlog arrives after the receiver has given up the gap.
+    #[test_log::test(tokio::test)]
+    async fn stateful_socket_should_recover_a_lost_frame_while_its_egress_is_backlogged() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use hopr_utils::network_types::utils::DuplexIO;
+
+        const PACKET_TIME: Duration = Duration::from_millis(2);
+        const BURST: usize = 300;
+        const AFTER: usize = 20;
+        // Frames whose first copy is lost: one in the burst, and the first one written after it.
+        const LOST: [FrameId; 2] = [BURST as FrameId / 2, BURST as FrameId + 1];
+
+        let (alice_tx, mut alice_out) = futures::channel::mpsc::channel::<Box<[u8]>>(0);
+        let (bob_in, bob_rx) = futures::channel::mpsc::unbounded::<std::io::Result<Box<[u8]>>>();
+        let link = tokio::spawn(async move {
+            let mut lost = HashSet::from(LOST);
+            while let Some(packet) = alice_out.next().await {
+                tokio::time::sleep(PACKET_TIME).await;
+                if let Ok(SessionMessage::<MTU>::Segment(segment)) = SessionMessage::try_from(packet.as_ref())
+                    && lost.remove(&segment.frame_id)
+                {
+                    continue;
+                }
+                if bob_in.unbounded_send(Ok(packet)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let ack_cfg = AcknowledgementStateConfig {
+            expected_packet_latency: Duration::from_millis(20),
+            max_outgoing_frame_retries: 2,
+            ..Default::default()
+        };
+        let mut alice = SessionSocket::<MTU, _>::new(
+            DuplexIO(
+                BlockingLinkWriter(alice_tx),
+                futures::stream::pending::<std::io::Result<Vec<u8>>>().into_async_read(),
+            ),
+            AcknowledgementState::new("alice", ack_cfg),
+            SessionSocketConfig {
+                frame_size: FRAME_SIZE,
+                ..Default::default()
+            },
+            None,
+            #[cfg(feature = "telemetry")]
+            NoopTracker,
+        )?;
+        // Bob's acknowledgements are lost, and he gives up a gap well before the backlog drains.
+        let mut bob = SessionSocket::<MTU, _>::new(
+            DuplexIO(futures::io::sink(), bob_rx.into_async_read()),
+            AcknowledgementState::new("bob", ack_cfg),
+            SessionSocketConfig {
+                frame_size: FRAME_SIZE,
+                frame_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            None,
+            #[cfg(feature = "telemetry")]
+            NoopTracker,
+        )?;
+
+        for (batch, frames) in [("burst", BURST), ("frames after the burst", AFTER)] {
+            let data = (0..frames * FRAME_SIZE).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+            alice.write_all(&data).await.context("write")?;
+            alice.flush().await.context("flush")?;
+
+            let mut received = vec![0u8; data.len()];
+            bob.read_exact(&mut received)
+                .timeout(futures_time::time::Duration::from_secs(10))
+                .await
+                .with_context(|| format!("bob did not receive every frame of the {batch}"))?
+                .context("read")?;
+            anyhow::ensure!(received == data, "the {batch} arrived corrupted");
+        }
+
+        link.abort();
+        Ok(())
+    }
+
+    /// With control always ready, fresh items are still served once per `MAX_CONSECUTIVE_CONTROL + 1`.
+    #[tokio::test]
+    async fn control_first_should_not_starve_fresh_items() {
+        let control = futures::stream::repeat("control");
+        let fresh = futures::stream::repeat("fresh");
+        let merged = control_first(control, fresh)
+            .take(10 * (MAX_CONSECUTIVE_CONTROL + 1))
+            .collect::<Vec<_>>()
+            .await;
+
+        assert!(merged.chunks(MAX_CONSECUTIVE_CONTROL + 1).all(|w| w.contains(&"fresh")));
+        assert_eq!("control", merged[0], "control goes first");
+    }
+
+    /// Dropping a stateful socket releases its state and ends the egress task, which closes the transport.
+    #[test_log::test(tokio::test)]
+    async fn stateful_socket_drop_should_end_its_egress_task() -> anyhow::Result<()> {
+        use hopr_utils::network_types::utils::DuplexIO;
+
+        let (link_tx, mut link_rx) = futures::channel::mpsc::channel::<Box<[u8]>>(8);
+        let alice = SessionSocket::<MTU, _>::new(
+            DuplexIO(
+                BlockingLinkWriter(link_tx),
+                futures::stream::pending::<std::io::Result<Vec<u8>>>().into_async_read(),
+            ),
+            AcknowledgementState::new("alice", AcknowledgementStateConfig::default()),
+            SessionSocketConfig {
+                frame_size: FRAME_SIZE,
+                ..Default::default()
+            },
+            None,
+            #[cfg(feature = "telemetry")]
+            NoopTracker,
+        )?;
+
+        drop(alice);
+
+        // The egress task closes the transport (and so the link) once it ends.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while link_rx.next().await.is_some() {}
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the egress task outlived the socket"))?;
         Ok(())
     }
 
