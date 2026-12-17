@@ -1231,6 +1231,11 @@ pub struct SupervisorConfig {
     /// The effective budget is `min(target_useful_shares - 1, max_predeposit_packets)`, so this value
     /// is the binding one at any realistic set of PIX dimensions.
     ///
+    /// These packets count towards the cycle's quota, yet those sent before its commitment arrived bring back no
+    /// shares. A first cycle with fewer spare shares (`polys x surplus`) than this budget less
+    /// [`max_served_without_progress`](Self::max_served_without_progress) may therefore not complete. Zero rules
+    /// that out.
+    ///
     /// Default: 10000 packets.
     #[default(10000)]
     pub max_predeposit_packets: u64,
@@ -1242,6 +1247,9 @@ pub struct SupervisorConfig {
     /// `min(quota, shares_seen x emitted / threshold + unproven) + slack`. `unproven` is the packets served
     /// before funding, or spent on what a predecessor left queued; the slack covers shares in flight or lost
     /// and share-less SURBs spent after funding. The key keeps its old name for configuration compatibility.
+    ///
+    /// What a predecessor left queued counts as `unproven` only up to the predeposit budget, so under strict
+    /// prepay it uses the slack too.
     ///
     /// Default: 2048 packets.
     #[default(2048)]
