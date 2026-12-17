@@ -162,6 +162,8 @@ pub struct HoprUnacknowledgedTicketProcessor<Chain> {
     /// is reached, the least-recently-used ones are evicted (see the LRU note in
     /// `insert_unacknowledged_ticket`). The tracker is in-memory only and does not survive a restart.
     seen_ticket_indices: moka::sync::Cache<(Address, u32, u64), ()>,
+    /// Expected value of accepted tickets awaiting acknowledgement; shared with the decoder's funds check.
+    unacked_value_ledger: std::sync::Arc<crate::UnackedValueLedger>,
     chain_api: Chain,
     chain_key: ChainKeypair,
     channels_dst: Hash,
@@ -228,11 +230,27 @@ impl<Chain> HoprUnacknowledgedTicketProcessor<Chain> {
                 .max_capacity(cfg.max_tracked_ticket_indices as u64)
                 .eviction_policy(moka::policy::EvictionPolicy::lru())
                 .build(),
+            unacked_value_ledger: std::sync::Arc::new(crate::UnackedValueLedger::new(cfg.unack_ticket_timeout)),
             chain_api,
             chain_key,
             channels_dst,
             cfg,
         }
+    }
+
+    /// Replaces the ledger, so that the owner of the ticket manager queue can
+    /// [release](crate::UnackedValueLedger::release) the winning tickets it has queued; the decoder must be given
+    /// the same instance.
+    ///
+    /// Without such an owner a win stays reserved until the ledger TTL, which fails closed.
+    pub fn with_unacked_value_ledger(mut self, ledger: std::sync::Arc<crate::UnackedValueLedger>) -> Self {
+        self.unacked_value_ledger = ledger;
+        self
+    }
+
+    /// The ledger of unacknowledged ticket values, to be shared with the [`HoprDecoder`](crate::HoprDecoder).
+    pub fn unacked_value_ledger(&self) -> std::sync::Arc<crate::UnackedValueLedger> {
+        self.unacked_value_ledger.clone()
     }
 }
 
@@ -284,6 +302,8 @@ where
         {
             let channel_id = generate_channel_id(&issuer, self.chain_key.as_ref());
             tracing::debug!(%channel_id, channel_epoch, index, "duplicate ticket index rejected");
+            // The decoder reserved this very key for the packet being rejected.
+            self.unacked_value_ledger.release(&issuer, channel_epoch, index);
             return Err(HoprProtocolError::DuplicateTicketIndex(
                 channel_id,
                 channel_epoch,
@@ -359,6 +379,16 @@ where
             return Err(TicketAcknowledgementError::UnexpectedAcknowledgement);
         };
 
+        // Losses and errors free the reserved value. A win keeps it until the ledger TTL: the winning ticket
+        // reaches the ticket manager queue (which the stake lookup subtracts) only later, via an event channel.
+        let release = |ticket: &UnacknowledgedTicket| {
+            self.unacked_value_ledger.release(
+                ticket.ticket.verified_issuer(),
+                ticket.verified_ticket().channel_epoch,
+                ticket.verified_ticket().index,
+            )
+        };
+
         // Find all the tickets that we're awaiting acknowledgement for
         let mut unack_tickets = Vec::with_capacity(half_keys_challenges.len());
         for (half_key, challenge) in half_keys_challenges {
@@ -379,16 +409,19 @@ where
                 Ok(Some(channel)) => {
                     if channel.channel_epoch != unack_ticket.verified_ticket().channel_epoch {
                         tracing::error!(%unack_ticket, "received acknowledgement for ticket issued in a different epoch");
+                        release(&unack_ticket);
                         continue;
                     }
                     channel
                 }
                 Ok(None) => {
                     tracing::error!(%unack_ticket, "received acknowledgement for ticket issued for unknown channel");
+                    release(&unack_ticket);
                     continue;
                 }
                 Err(error) => {
                     tracing::error!(%error, %unack_ticket, "failed to resolve channel for unacknowledged ticket");
+                    release(&unack_ticket);
                     continue;
                 }
             };
@@ -411,6 +444,7 @@ where
                 // bogus unacknowledged tickets
                 let Ok(ack_ticket) = unack_ticket.acknowledge(&half_key) else {
                     tracing::error!(%unack_ticket, "failed to acknowledge ticket");
+                    release(&unack_ticket);
                     return None;
                 };
 
@@ -423,10 +457,12 @@ where
                     }
                     Err(CoreTypesError::TicketNotWinning) => {
                         tracing::trace!(%channel, "found losing ticket");
+                        release(&unack_ticket);
                         Some(ResolvedAcknowledgement::RelayingLoss(*channel.get_id()))
                     }
                     Err(error) => {
                         tracing::error!(%error, %channel, "error when acknowledging ticket");
+                        release(&unack_ticket);
                         Some(ResolvedAcknowledgement::RelayingLoss(*channel.get_id()))
                     }
                 }
@@ -438,7 +474,7 @@ where
 #[cfg(test)]
 mod tests {
     use anyhow::Context;
-    use hopr_api::types::crypto_random::Randomizable;
+    use hopr_api::types::{crypto_random::Randomizable, primitive::prelude::HoprBalance};
 
     use super::*;
     use crate::utils::*;
@@ -543,6 +579,96 @@ mod tests {
                 .iter()
                 .all(|res| matches!(res, ResolvedAcknowledgement::RelayingWin(_)))
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_loss_releases_its_reservation_but_a_win_keeps_it_until_the_ttl() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let node = create_node(1, &blokli_client).await?;
+        let ticket_processor = HoprUnacknowledgedTicketProcessor::new(
+            node.chain_api.clone(),
+            node.chain_key.clone(),
+            Hash::default(),
+            HoprUnacknowledgedTicketProcessorConfig::default(),
+        );
+        let ledger = ticket_processor.unacked_value_ledger();
+        let issuer = PEERS[0].0.public().to_address();
+
+        let mut acks = Vec::new();
+        for (index, win_prob) in [(0u64, WinningProbability::NEVER), (1, WinningProbability::ALWAYS)] {
+            let own_share = HalfKey::random();
+            let ack_share = HalfKey::random();
+            let challenge = Challenge::from_own_share_and_half_key(&own_share.to_challenge()?, &ack_share)?;
+            let ticket = TicketBuilder::default()
+                .counterparty(&PEERS[1].0)
+                .index(index)
+                .win_prob(win_prob)
+                .channel_epoch(1)
+                .amount(10_u32)
+                .challenge(challenge)
+                .build_signed(&PEERS[0].0, &Hash::default())?
+                .into_unacknowledged(own_share);
+            let amount = ticket.verified_ticket().amount;
+            ledger
+                .try_reserve(
+                    &issuer,
+                    1,
+                    index,
+                    amount,
+                    amount,
+                    HoprBalance::new_base(100),
+                    HoprBalance::zero(),
+                )
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            ticket_processor.insert_unacknowledged_ticket(PEERS[2].1.public(), ack_share.to_challenge()?, ticket)?;
+            acks.push(VerifiedAcknowledgement::new(ack_share, &PEERS[2].1).leak());
+        }
+        assert_eq!(HoprBalance::from(20_u32), ledger.reserved(&issuer));
+
+        assert_eq!(
+            2,
+            ticket_processor.acknowledge_tickets(*PEERS[2].1.public(), acks)?.len()
+        );
+        // Only the win's reservation remains
+        assert_eq!(HoprBalance::from(10_u32), ledger.reserved(&issuer));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rejected_duplicate_insert_releases_its_reservation() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let node = create_node(1, &blokli_client).await?;
+        let ticket_processor = HoprUnacknowledgedTicketProcessor::new(
+            node.chain_api.clone(),
+            node.chain_key.clone(),
+            Hash::default(),
+            HoprUnacknowledgedTicketProcessorConfig::default(),
+        );
+        let ledger = ticket_processor.unacked_value_ledger();
+        let issuer = PEERS[0].0.public().to_address();
+        let amount = HoprBalance::from(10_u32);
+
+        // The tracker has already accepted index 7; its reservation is gone (e.g. released after a loss).
+        insert_index(&ticket_processor, 7)??;
+        assert!(
+            ledger
+                .try_reserve(
+                    &issuer,
+                    1,
+                    7,
+                    amount,
+                    amount,
+                    HoprBalance::new_base(100),
+                    HoprBalance::zero()
+                )
+                .is_ok()
+        );
+
+        assert!(insert_index(&ticket_processor, 7)?.is_err());
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
 
         Ok(())
     }
