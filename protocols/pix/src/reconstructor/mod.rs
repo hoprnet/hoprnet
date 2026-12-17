@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use hopr_types::{
     crypto::{
         crypto_traits::elliptic_curve::Field,
-        prelude::{HalfKey, HalfKeyChallenge, OffchainPublicKey},
+        prelude::{HalfKey, HalfKeyChallenge, OffchainPublicKey, PixPoolId},
     },
     internal::prelude::Acknowledgement,
 };
@@ -102,6 +102,8 @@ type RegisteredExitCommitment<S> = (PixGroup<S>, std::sync::Arc<RegisteredCommit
 struct RegisteredCommitment<S: PixSpec> {
     builder: parking_lot::Mutex<SsaCommitmentBuilder<S>>,
     retirement: SharedRetirementFrontier,
+    /// The deposit pool of the Session the commitment was registered for.
+    pool: PixPoolId,
 }
 
 impl<S: PixSpec> std::ops::Deref for RegisteredCommitment<S> {
@@ -1197,7 +1199,11 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                 let tail = cycle.recovered_tail();
                 self.retire_recovered_cycle(ssa_id, &cycle.registration.retirement, tail);
                 tracing::info!(%ssa_id, "ssa recovered");
-                Ok(ProcessedAckResult::FullRecovery(RecoveredSsa { ssa_id, ssa }, progress))
+                let pool = cycle.registration.pool;
+                Ok(ProcessedAckResult::FullRecovery(
+                    RecoveredSsa { ssa_id, ssa, pool },
+                    progress,
+                ))
             }
             None => {
                 tracing::trace!(%spi, "ssa not yet complete, waiting for more ssa parts");
@@ -1622,6 +1628,7 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
         &self,
         id: SsaId<S::Pseudonym>,
         params: PixParams,
+        pool: PixPoolId,
     ) -> Result<RegisteredExitCommitment<S>, PixError<S::Pseudonym>> {
         let exit_commitment_secret = PixScalar::<S>::random(&mut hopr_types::crypto_random::rng());
         let exit_commitment_public = PixGroup::<S>::mul_by_generator(&exit_commitment_secret);
@@ -1634,6 +1641,7 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                 exit_commitment_public,
             )),
             retirement: retirement.clone(),
+            pool,
         });
 
         // Registration and retirement serialize on this Session-local lock. The cache insertion is
@@ -1710,13 +1718,14 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
     /// registration owned by an [`SsaCommitmentGuard`].
     ///
     /// No guard is produced on failure, so a rejected duplicate never retires the registration that
-    /// caused the rejection.
+    /// caused the rejection. The recovered SSA reports `pool`, the deposit pool of the Session.
     pub fn new_guarded_exit_commitment(
         self: &std::sync::Arc<Self>,
         id: SsaId<S::Pseudonym>,
         params: PixParams,
+        pool: PixPoolId,
     ) -> Result<GuardedExitCommitment<S>, PixError<S::Pseudonym>> {
-        let (exit_commitment, registration) = self.register_exit_commitment(id, params)?;
+        let (exit_commitment, registration) = self.register_exit_commitment(id, params, pool)?;
         Ok((
             exit_commitment,
             SsaCommitmentGuard {
@@ -1797,7 +1806,7 @@ impl<S: PixSpec + Clone> ExitAcknowledgementShareProcessor<S> for SsaReconstruct
     /// asking to be charged 128× and is refused unless the operator configured a range that admits
     /// it, in which case the traffic it credits is traffic it paid for.
     fn new_exit_commitment(&self, id: SsaId<S::Pseudonym>, params: PixParams) -> Result<PixGroup<S>, Self::Error> {
-        self.register_exit_commitment(id, params)
+        self.register_exit_commitment(id, params, PixPoolId::ORIGINAL)
             .map(|(commitment, _)| commitment)
     }
 
@@ -3859,7 +3868,8 @@ mod tests {
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
         let ssa_id = SsaId::new(SimplePseudonym::random(), SsaIndex::MIN);
 
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2))?;
+        let (_commitment, guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL)?;
         assert_eq!(Some(&ssa_id), guard.ssa_id());
         assert!(
             reconstructor.contains_builder(&ssa_id),
@@ -3894,7 +3904,8 @@ mod tests {
         });
 
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(POLYS, THRESHOLD))?;
+        let (_commitment, guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(POLYS, THRESHOLD), PixPoolId::ORIGINAL)?;
 
         // Take the cycle live under the guard, which is the state a correct caller would have
         // disarmed out of.
@@ -3925,7 +3936,8 @@ mod tests {
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
         let ssa_id = SsaId::new(SimplePseudonym::random(), SsaIndex::MIN);
 
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2))?;
+        let (_commitment, guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL)?;
         assert_eq!(Some(ssa_id), guard.disarm());
         assert!(
             reconstructor.contains_builder(&ssa_id),
@@ -3950,7 +3962,8 @@ mod tests {
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
 
         // First attempt is abandoned before the peer is ever asked for commitments.
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(POLYS, THRESHOLD))?;
+        let (_commitment, guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(POLYS, THRESHOLD), PixPoolId::ORIGINAL)?;
         drop(guard);
 
         // Retry at the same index, which is what a failed request leaves behind.
@@ -3990,11 +4003,12 @@ mod tests {
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
         let ssa_id = SsaId::new(SimplePseudonym::random(), SsaIndex::MIN);
 
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2))?;
+        let (_commitment, guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL)?;
 
         assert!(
             matches!(
-                reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2)),
+                reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL),
                 Err(PixError::DuplicateCommitment)
             ),
             "a second registration at the same index must be rejected"
@@ -4013,11 +4027,13 @@ mod tests {
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
         let ssa_id = SsaId::new(SimplePseudonym::random(), SsaIndex::MIN);
 
-        let (_commitment, stale_guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2))?;
+        let (_commitment, stale_guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL)?;
         // Model the commitment cache's independent TTL expiry while its owner is still alive.
         reconstructor.commitment_builder.invalidate(&ssa_id);
 
-        let (_commitment, retry_guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2))?;
+        let (_commitment, retry_guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL)?;
         drop(stale_guard);
 
         assert!(
@@ -4035,7 +4051,7 @@ mod tests {
         let ssa_id = SsaId::new(pseudonym, SsaIndex::MIN);
         let params = test_params(2, 2);
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, params)?;
+        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, params, PixPoolId::ORIGINAL)?;
 
         SsaShareGenerator::<TestSpec>::new(SsaGeneratorConfig {
             polynomials_per_ssa: 2,
@@ -4048,7 +4064,7 @@ mod tests {
 
         assert!(
             matches!(
-                reconstructor.new_guarded_exit_commitment(ssa_id, params),
+                reconstructor.new_guarded_exit_commitment(ssa_id, params, PixPoolId::ORIGINAL),
                 Err(PixError::DuplicateCommitment)
             ),
             "a live cycle must continue occupying its index after the commitment cache entry expires"
@@ -4370,6 +4386,57 @@ mod tests {
             "a failed part must absorb later shares silently"
         );
         assert_eq!(0, part.verification_state_len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovered_ssa_reports_the_pool_it_was_registered_for() -> anyhow::Result<()> {
+        let generator = SsaShareGenerator::<TestSpec>::new(SsaGeneratorConfig {
+            polynomials_per_ssa: 2,
+            threshold: 2,
+            surplus_shares: 0,
+        });
+        let pseudonym = SimplePseudonym::random();
+        let peer = OffchainKeypair::random();
+        let ssa_id = SsaId::new(pseudonym, SsaIndex::MIN);
+        let pool = PixPoolId::new(7);
+
+        let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
+        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), pool)?;
+        generator
+            .new_ssa_commitment(&pseudonym, SsaIndex::MIN)?
+            .process_into_reconstructor(reconstructor.as_ref())?;
+        guard.disarm();
+
+        let mut acks = Vec::new();
+        while let Some((msg, share)) = {
+            let msg: [u8; 20] = hopr_types::crypto_random::random_bytes();
+            generator.next_share(&pseudonym, &msg).map(|v| v.map(|u| (msg, u)))
+        }? {
+            let ack = HalfKey::random();
+            let ack_challenge = ack.to_challenge()?;
+            let enc_share = share.share.encrypt(&share.id, &ack)?;
+            reconstructor.insert_encrypted_share(
+                peer.public(),
+                ack_challenge,
+                TaggedEncryptedPartialSsaShare::new(pseudonym, &msg, enc_share)?,
+            )?;
+            acks.push(VerifiedAcknowledgement::new(ack, &peer).leak());
+        }
+        let recovered = reconstructor
+            .acknowledge_shares(*peer.public(), acks)?
+            .into_iter()
+            .find_map(|resolution| match resolution {
+                ShareResolution::RecoveredSsa(recovered) => Some(recovered),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("the cycle must fully recover"))?;
+        assert_eq!(ssa_id, recovered.ssa_id);
+        assert_eq!(
+            pool, recovered.pool,
+            "the pool of the registration must come back with the key"
+        );
 
         Ok(())
     }

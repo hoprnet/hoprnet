@@ -157,6 +157,8 @@ pub struct HoprSessionClientConfig {
     /// Optional pseudonym used for the session. Mostly useful for testing only.
     #[default(None)]
     pub pseudonym: Option<hopr_api::types::internal::protocol::HoprPseudonym>,
+    /// The deposit pool a PIX Session settles in. Default is the original pool.
+    pub pix_pool: hopr_api::node::PixPoolId,
     /// Enable automatic SURB management for the session.
     #[default(Some(SurbBalancerConfig::default()))]
     pub surb_management: Option<SurbBalancerConfig>,
@@ -224,6 +226,8 @@ pub struct HoprSessionClientExplicitPathConfig {
     pub capabilities: SessionCapabilities,
     /// Optional pseudonym used for the session. Mostly useful for testing only.
     pub pseudonym: Option<hopr_api::types::internal::protocol::HoprPseudonym>,
+    /// The deposit pool a PIX Session settles in.
+    pub pix_pool: hopr_api::node::PixPoolId,
     /// Enable automatic SURB management for the session.
     pub surb_management: Option<SurbBalancerConfig>,
     /// Sets the maximum number of possible SURBs which will always be sent with Session data packets (if they fit).
@@ -245,6 +249,7 @@ impl Default for HoprSessionClientExplicitPathConfig {
             return_path: Vec::default(),
             capabilities: SessionCapability::Segmentation.into(),
             pseudonym: None,
+            pix_pool: hopr_api::node::PixPoolId::ORIGINAL,
             surb_management: Some(SurbBalancerConfig::default()),
             max_surbs_per_data_packet: 1,
             flow_control: None,
@@ -262,6 +267,7 @@ impl From<HoprSessionClientConfig> for hopr_transport::SessionClientConfig {
             return_path_options: value.return_path.into(),
             capabilities: value.capabilities,
             pseudonym: value.pseudonym,
+            pix_pool: value.pix_pool,
             surb_management: value.surb_management,
             max_surbs_per_data_packet: value.max_surbs_per_data_packet,
             flow_control: value.flow_control,
@@ -286,6 +292,7 @@ impl TryFrom<HoprSessionClientExplicitPathConfig> for hopr_transport::SessionCli
             return_path_options: ret,
             capabilities: value.capabilities,
             pseudonym: value.pseudonym,
+            pix_pool: value.pix_pool,
             surb_management: value.surb_management,
             max_surbs_per_data_packet: value.max_surbs_per_data_packet,
             flow_control: value.flow_control,

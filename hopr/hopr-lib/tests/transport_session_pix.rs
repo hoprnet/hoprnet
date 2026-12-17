@@ -22,10 +22,12 @@ use {
     hopr_api::types::primitive::prelude::HoprBalance,
     hopr_lib::{
         HoprSessionClientConfig,
-        api::node::{HasExitIncentivization, HasTransportApi, HoprSessionClientOperations, PixDepositData, PixEvent},
+        api::node::{
+            HasExitIncentivization, HasTransportApi, HoprSessionClientOperations, PixDepositData, PixEvent, PixPoolId,
+        },
         exports::{
             network::types::prelude::{IpOrHost, SealedHost},
-            transport::session::{IncomingSessionPixConfig, SupervisorConfig},
+            transport::session::{IncomingPixPoolConfig, IncomingSessionPixConfig, SupervisorConfig},
             transport::{SessionCapability, SessionTarget},
         },
     },
@@ -281,6 +283,7 @@ async fn try_establish_pix_session_under_with(
                 return_path: routing,
                 capabilities,
                 pseudonym,
+                pix_pool: Default::default(),
                 surb_management,
                 max_surbs_per_data_packet: 1,
                 flow_control: None,
@@ -314,6 +317,7 @@ async fn try_establish_pix_session_under_with(
 fn fill_pix_config(fill: hopr_lib::exports::transport::session::PixFillConfig) -> IncomingSessionPixConfig {
     IncomingSessionPixConfig {
         resume_window: IncomingSessionPixConfig::default().resume_window,
+        pools: IncomingSessionPixConfig::default().pools,
         quota_range: 0..=PIX_QUOTA_PER_SSA,
         enforce_pix: false,
         max_live_cycle_bytes: IncomingSessionPixConfig::default().max_live_cycle_bytes,
@@ -499,12 +503,45 @@ impl EchoStopCell {
     }
 }
 
+/// Tries to open a PIX Session that settles in the deposit pool `pool`.
+#[cfg(feature = "session-client")]
+async fn try_establish_pix_session_in_pool(
+    cluster: &hopr_lib::testing::fixtures::RoleClusterGuard,
+    hops: usize,
+    pool: PixPoolId,
+    max_surbs_per_data_packet: usize,
+) -> anyhow::Result<Result<hopr_lib::HoprSession, hopr_lib::errors::HoprLibError>> {
+    let routing = hops.try_into()?;
+    let connected = tokio::time::timeout(
+        Duration::from_secs(120),
+        cluster.entry.inner().connect_to(
+            cluster.exit.address(),
+            SessionTarget::UdpStream(SealedHost::Plain(IpOrHost::from_str(":0")?)),
+            HoprSessionClientConfig {
+                forward_path: routing,
+                return_path: routing,
+                capabilities: SessionCapability::Segmentation
+                    | SessionCapability::NoRateControl
+                    | SessionCapability::UsePIX,
+                pix_pool: pool,
+                surb_management: None,
+                max_surbs_per_data_packet,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .context("session connection timed out after 120s")?;
+    Ok(connected.map(|(session, _)| session))
+}
+
 #[cfg(feature = "session-client")]
 #[rstest]
-#[case(1, 1)]
-#[case(1, usize::MAX)]
-#[case(2, 1)]
-#[case(3, 1)]
+#[case(1, 1, 0)]
+#[case(1, usize::MAX, 0)]
+#[case(2, 1, 0)]
+#[case(3, 1, 0)]
+#[case(1, 1, 7)]
 #[serial]
 #[test_log::test(tokio::test)]
 #[timeout(TEST_GLOBAL_TIMEOUT)]
@@ -525,10 +562,21 @@ impl EchoStopCell {
 /// ever-growing share-less backlog. Without an Exit SURB store that hands out share-bearing SURBs first,
 /// a later SSA is never recovered and the supervisor closes the Session as idle. That case observes one
 /// cycle more than the others, because the early cycles still slip through; see `target_cycles` below.
+///
+/// The third case parameter is the deposit pool the Entry names (hoprnet#8872). The Exit serves the
+/// original pool and pool 7, and every PIX event on both ends must name the Session's pool. The case
+/// with another pool than the original first checks that a pool the Exit does not serve is refused.
 async fn capture_n_hop_pix_session(
     #[case] hops: usize,
     #[case] max_surbs_per_data_packet: usize,
+    #[case] pool: u8,
 ) -> anyhow::Result<()> {
+    use hopr_lib::{
+        errors::{HoprLibError, HoprTransportError},
+        exports::transport::{StartErrorReason, TransportSessionError},
+    };
+
+    let pool = PixPoolId::new(pool);
     // 2-hop and 3-hop tests are too slow under coverage instrumentation
     #[allow(unexpected_cfgs)]
     if cfg!(coverage) && hops > 1 {
@@ -540,6 +588,10 @@ async fn capture_n_hop_pix_session(
         hops,
         IncomingSessionPixConfig {
             resume_window: IncomingSessionPixConfig::default().resume_window,
+            pools: vec![
+                IncomingPixPoolConfig::new(PixPoolId::ORIGINAL),
+                IncomingPixPoolConfig::new(PixPoolId::new(7)),
+            ],
             quota_range: 0..=PIX_QUOTA_PER_SSA,
             enforce_pix: false,
             // Not what any of these tests is about; the shipped ceiling is far above one cluster
@@ -561,8 +613,21 @@ async fn capture_n_hop_pix_session(
     let mut exit_events = Box::pin(cluster.exit.inner().subscribe_pix_events());
 
     // ── Establish PIX-enabled session: Entry → Exit, n-hop ────────────────
-    tracing::info!("establishing PIX session");
-    let session = establish_pix_session_with_surbs(&cluster, hops, None, false, max_surbs_per_data_packet).await?;
+    // A pool the Exit does not serve is refused, and costs the Entry nothing but the round trip.
+    if pool != PixPoolId::ORIGINAL {
+        match try_establish_pix_session_in_pool(&cluster, hops, PixPoolId::new(9), max_surbs_per_data_packet).await? {
+            Err(HoprLibError::TransportError(HoprTransportError::Session(TransportSessionError::Rejected(
+                StartErrorReason::UnacceptablePixParams,
+            )))) => {}
+            Err(other) => anyhow::bail!("expected Rejected(UnacceptablePixParams), got {other:?}"),
+            Ok(_session) => anyhow::bail!("a Session in a pool the Exit does not serve must be refused"),
+        }
+    }
+
+    tracing::info!(%pool, "establishing PIX session");
+    let session = try_establish_pix_session_in_pool(&cluster, hops, pool, max_surbs_per_data_packet)
+        .await?
+        .context("session connection failed")?;
     tracing::info!("session established");
 
     // ── Background data task: keep traffic flowing symmetrically ──────────
@@ -615,6 +680,7 @@ async fn capture_n_hop_pix_session(
     loop {
         tokio::select! {
             Some(event) = entry_events.next() => {
+                assert_eq!(pool, event.pool(), "an Entry PIX event names another pool: {event:?}");
                 match event {
                     PixEvent::NewDepositAddress(data) => {
                         assert!(
@@ -631,6 +697,7 @@ async fn capture_n_hop_pix_session(
                 }
             }
             Some(event) = exit_events.next() => {
+                assert_eq!(pool, event.pool(), "an Exit PIX event names another pool: {event:?}");
                 match event {
                     PixEvent::DepositAddressReceived(data) => {
                         tracing::info!(id = ?data.id, quota = data.quota, "Exit: DepositAddressReceived");
@@ -661,10 +728,7 @@ async fn capture_n_hop_pix_session(
                         let mut created = request.deposit_data_created;
                         for id in request.deposit_ids {
                             created
-                                .send(PixDepositData {
-                                    id,
-                                    data: Box::default(),
-                                })
+                                .send(PixDepositData::new(request.pool, id, Box::<[u8]>::default()))
                                 .await
                                 .context("failed to answer the deposit data request")?;
                         }
@@ -751,6 +815,7 @@ async fn deposit_timeout_closes_session(#[case] hops: usize) -> anyhow::Result<(
         hops,
         IncomingSessionPixConfig {
             resume_window: IncomingSessionPixConfig::default().resume_window,
+            pools: IncomingSessionPixConfig::default().pools,
             quota_range: 0..=PIX_QUOTA_PER_SSA,
             enforce_pix: false,
             // Not what any of these tests is about; the shipped ceiling is far above one cluster
@@ -827,10 +892,7 @@ async fn deposit_timeout_closes_session(#[case] hops: usize) -> anyhow::Result<(
                             let mut created = request.deposit_data_created;
                             for id in request.deposit_ids {
                                 created
-                                    .send(PixDepositData {
-                                        id,
-                                        data: Box::default(),
-                                    })
+                                    .send(PixDepositData::new(request.pool, id, Box::<[u8]>::default()))
                                     .await
                                     .context("failed to answer the deposit data request")?;
                             }
@@ -924,6 +986,7 @@ async fn strict_prepay_serves_nothing_before_the_deposit(#[case] hops: usize) ->
         hops,
         IncomingSessionPixConfig {
             resume_window: IncomingSessionPixConfig::default().resume_window,
+            pools: IncomingSessionPixConfig::default().pools,
             quota_range: 0..=PIX_QUOTA_PER_SSA,
             enforce_pix: false,
             // Not what any of these tests is about; the shipped ceiling is far above one cluster
@@ -989,10 +1052,7 @@ async fn strict_prepay_serves_nothing_before_the_deposit(#[case] hops: usize) ->
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         if created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(request.pool, id, Box::<[u8]>::default()))
                             .await
                             .is_err()
                         {
@@ -1065,6 +1125,7 @@ async fn recovery_hard_deadline_closes_session(#[case] hops: usize) -> anyhow::R
         hops,
         IncomingSessionPixConfig {
             resume_window: IncomingSessionPixConfig::default().resume_window,
+            pools: IncomingSessionPixConfig::default().pools,
             quota_range: 0..=PIX_QUOTA_PER_SSA,
             enforce_pix: false,
             // Not what any of these tests is about; the shipped ceiling is far above one cluster
@@ -1130,10 +1191,7 @@ async fn recovery_hard_deadline_closes_session(#[case] hops: usize) -> anyhow::R
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(request.pool, id, Box::<[u8]>::default()))
                             .await
                             .context("failed to answer the deposit data request")?;
                     }
@@ -1589,6 +1647,7 @@ async fn recovery_hard_deadline_closes_a_session_fill_cannot_supply(#[case] hops
         hops,
         IncomingSessionPixConfig {
             resume_window: IncomingSessionPixConfig::default().resume_window,
+            pools: IncomingSessionPixConfig::default().pools,
             quota_range: 0..=PIX_QUOTA_PER_SSA,
             enforce_pix: false,
             max_live_cycle_bytes: IncomingSessionPixConfig::default().max_live_cycle_bytes,
@@ -1626,10 +1685,7 @@ async fn recovery_hard_deadline_closes_a_session_fill_cannot_supply(#[case] hops
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(request.pool, id, Box::<[u8]>::default()))
                             .await
                             .context("failed to answer the deposit data request")?;
                     }
@@ -1712,6 +1768,7 @@ async fn enforce_pix_rejects_non_pix_session(#[case] hops: usize) -> anyhow::Res
                 return_path: routing,
                 capabilities: SessionCapability::Segmentation | SessionCapability::NoRateControl,
                 pseudonym: None,
+                pix_pool: Default::default(),
                 surb_management: None,
                 max_surbs_per_data_packet: 1,
                 flow_control: None,
@@ -1786,6 +1843,7 @@ async fn batched_ssa_request_drives_pix_cycles(#[case] hops: usize) -> anyhow::R
         hops,
         IncomingSessionPixConfig {
             resume_window: IncomingSessionPixConfig::default().resume_window,
+            pools: IncomingSessionPixConfig::default().pools,
             quota_range: accepted_batch_quota..=accepted_batch_quota,
             enforce_pix: false,
             // Not what any of these tests is about; the shipped ceiling is far above one cluster
@@ -1884,10 +1942,7 @@ async fn batched_ssa_request_drives_pix_cycles(#[case] hops: usize) -> anyhow::R
                             let mut created = request.deposit_data_created;
                             for id in request.deposit_ids {
                                 created
-                                    .send(PixDepositData {
-                                        id,
-                                        data: Box::default(),
-                                    })
+                                    .send(PixDepositData::new(request.pool, id, Box::<[u8]>::default()))
                                     .await
                                     .context("failed to answer the deposit data request")?;
                             }
@@ -2018,6 +2073,7 @@ async fn a_raised_surb_target_widens_the_exits_ring(#[case] hops: usize) -> anyh
                 // all — and the branch every gnosis client opens.
                 capabilities: SessionCapability::Segmentation | SessionCapability::UsePIX,
                 pseudonym: None,
+                pix_pool: Default::default(),
                 surb_management: Some(ping),
                 max_surbs_per_data_packet: 1,
                 flow_control: None,
@@ -2296,7 +2352,7 @@ fn spawn_pix_tally(
                             if id.session_id() == pseudonym {
                                 shared.lock().unwrap().deposit_data_requests.push(id.ssa_index().get());
                             }
-                            if created.send(PixDepositData { id, data: Box::default() }).await.is_err() {
+                            if created.send(PixDepositData::new(request.pool, id, Box::<[u8]>::default())).await.is_err() {
                                 break;
                             }
                         }

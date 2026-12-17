@@ -1230,13 +1230,14 @@ mod tests {
     }
 
     fn deposit_entry(session_id: &SessionId, ssa_index: u32, data: &[u8]) -> PixDepositData {
-        PixDepositData {
-            id: hopr_api::node::PixAddressId::new(
+        PixDepositData::new(
+            hopr_api::node::PixPoolId::ORIGINAL,
+            hopr_api::node::PixAddressId::new(
                 session_id,
                 hopr_protocol_pix::SsaIndex::new(ssa_index).expect("non-zero"),
             ),
-            data: data.into(),
-        }
+            data,
+        )
     }
 
     /// The pool answers a batch as a flat list, in whatever order it produced the entries, so the

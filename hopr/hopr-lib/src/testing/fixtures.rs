@@ -205,6 +205,7 @@ impl ClusterGuard {
                     return_path: routing,
                     capabilities,
                     pseudonym: None,
+                    pix_pool: Default::default(),
                     surb_management,
                     max_surbs_per_data_packet: 1,
                     flow_control: None,
@@ -1474,6 +1475,7 @@ pub async fn establish_pix_session_with_capabilities(
                 return_path: routing,
                 capabilities,
                 pseudonym: None,
+                pix_pool: Default::default(),
                 surb_management,
                 max_surbs_per_data_packet,
                 flow_control,
@@ -1572,16 +1574,14 @@ fn drive_exit_pix<T: Send + 'static>(
                     }
                 }
                 PixEvent::DepositDataRequest(request) => {
+                    let pool = request.pool;
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         let requested = PixMilestone::Requested(id);
                         let reading = probe(&requested);
                         let _ = emit(requested, std::time::Instant::now(), reading);
                         if created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                             .await
                             .is_err()
                         {
