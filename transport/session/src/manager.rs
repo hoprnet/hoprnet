@@ -22157,10 +22157,15 @@ mod tests {
     }
 
     /// A PIX offer that cannot fit the live-cycle budget is refused with `NoSlotsAvailable` without asking the
-    /// session server.
+    /// session server. The node's smallest batch counts, which in fixed mode is the configured one.
+    #[rstest::rstest]
+    #[case::dynamic_batch(true, 1)]
+    #[case::fixed_batch_of_two(false, 2)]
     #[test_log::test(tokio::test)]
-    async fn a_pix_offer_over_the_live_cycle_budget_is_refused_without_asking_the_session_server() -> anyhow::Result<()>
-    {
+    async fn a_pix_offer_over_the_live_cycle_budget_is_refused_without_asking_the_session_server(
+        #[case] allow_dynamic_ssa_batches: bool,
+        #[case] smallest_batch: usize,
+    ) -> anyhow::Result<()> {
         use crate::supervision::telemetry::probe;
 
         probe::reset();
@@ -22177,6 +22182,11 @@ mod tests {
                 maximum_sessions: 100,
                 pix_config: IncomingSessionPixConfig {
                     quota_range: 1..=small_params_quota(),
+                    supervision: SupervisorConfig {
+                        allow_dynamic_ssa_batches,
+                        ssas_per_request: 2,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 session_admission_timeout: Duration::from_millis(200),
@@ -22185,7 +22195,8 @@ mod tests {
             Some(admission),
         )?;
         // Leave one byte short of what the offer needs.
-        let outstanding = mgr.cfg.pix_config.max_live_cycle_bytes - cycle_budget_for(&small_pix_params(), 1) + 1;
+        let outstanding =
+            mgr.cfg.pix_config.max_live_cycle_bytes - cycle_budget_for(&small_pix_params(), smallest_batch) + 1;
         mgr.live_cycle_bytes.store(outstanding, Ordering::Relaxed);
 
         mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
