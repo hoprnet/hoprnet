@@ -32,6 +32,14 @@ pub struct Node {
 }
 
 pub fn create_blokli_client() -> anyhow::Result<BlokliTestClient<StaticState>> {
+    create_blokli_client_without_channel(None)
+}
+
+/// Same as [`create_blokli_client`], but without the channel `PEERS[source] -> PEERS[destination]`.
+pub fn create_blokli_client_without_channel(
+    missing: Option<(usize, usize)>,
+) -> anyhow::Result<BlokliTestClient<StaticState>> {
+    let keep = |source: usize, destination: usize| missing != Some((source, destination));
     Ok(BlokliTestStateBuilder::default()
         .with_accounts(PEERS.iter().enumerate().map(|(i, (chain_key, offchain_key))| {
             (
@@ -50,6 +58,7 @@ pub fn create_blokli_client() -> anyhow::Result<BlokliTestClient<StaticState>> {
             PEERS
                 .iter()
                 .enumerate()
+                .filter(|(i, _)| keep(*i, (i + 1) % PEERS.len()))
                 .map(|(i, (chain_key, _))| {
                     ChannelEntry::builder()
                         .source(chain_key)
@@ -61,17 +70,24 @@ pub fn create_blokli_client() -> anyhow::Result<BlokliTestClient<StaticState>> {
                         .build()
                         .unwrap()
                 })
-                .chain(PEERS.iter().enumerate().rev().map(|(i, (chain_key, _))| {
-                    ChannelEntry::builder()
-                        .source(chain_key)
-                        .destination(&PEERS[if i > 0 { i - 1 } else { PEERS.len() - 1 }].0)
-                        .balance(HoprBalance::new_base(100))
-                        .ticket_index(0)
-                        .status(ChannelStatus::Open)
-                        .epoch(1)
-                        .build()
-                        .unwrap()
-                })),
+                .chain(
+                    PEERS
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .filter(|(i, _)| keep(*i, if *i > 0 { *i - 1 } else { PEERS.len() - 1 }))
+                        .map(|(i, (chain_key, _))| {
+                            ChannelEntry::builder()
+                                .source(chain_key)
+                                .destination(&PEERS[if i > 0 { i - 1 } else { PEERS.len() - 1 }].0)
+                                .balance(HoprBalance::new_base(100))
+                                .ticket_index(0)
+                                .status(ChannelStatus::Open)
+                                .epoch(1)
+                                .build()
+                                .unwrap()
+                        }),
+                ),
         )
         .build_static_client())
 }
