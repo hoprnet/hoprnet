@@ -11361,7 +11361,6 @@ where
                 ssas_per_request,
                 ..self.cfg.pix_config.supervisor_config()
             };
-            // The Entry's announced SURB target is read once here; the allowance does not follow a later raise.
             let announced_surb_target =
                 self.announced_surb_target(initiation_options(session_req.additional_data) as u32);
             let (handle, action_rx) = spawn_supervisor_worker(
@@ -11796,7 +11795,7 @@ where
     }
 
     /// Applies a SURB buffer target the Entry announced for an Exit-side Session: the balancer's
-    /// set-point, the SURB ring and the fill reserve.
+    /// set-point, the SURB ring, the fill reserve and the share-less SURB allowance.
     ///
     /// What a `BalancerTarget` keep-alive does with its figure, and what a takeover does with the
     /// figure its `StartSession` carries, since the successor's Entry may have changed its target
@@ -11824,6 +11823,11 @@ where
         // a raise. The fill reserve is re-derived separately, after it, from the same
         // clamped figure: it follows a lowered target too.
         let announced = announced_raw.min(self.cfg.maximum_surb_buffer_size as u64);
+        // Only ever raised, so a flagged zero or a lowered target leaves the allowance as it is.
+        session_slot
+            .pix_supervisor
+            .shareless_surbs
+            .raise_announced_target(announced);
         let balanced = !session_slot.surb_mgmt.is_disabled();
         // A flagged announcement of zero is "no target", not "a target of zero": the Exit
         // reads zero that way everywhere (`BalancerStateValues::is_disabled`, the ring's
@@ -24632,6 +24636,36 @@ mod tests {
             mgr.announced_surb_target(u32::MAX),
             "clamped to the node's maximum"
         );
+    }
+
+    /// A target the Entry raises during the Session reaches the share-less tally, clamped to the node's maximum; a
+    /// lowered one does not.
+    #[test_log::test(tokio::test)]
+    async fn a_raised_surb_target_raises_the_one_the_shareless_allowance_is_read_from() -> anyhow::Result<()> {
+        let (mgr, _msg_rx, _new_session_rx, pseudonym) = exit_session_reporting_levels_with(
+            Capabilities::empty(),
+            64,
+            SessionManagerConfig {
+                maximum_surb_buffer_size: 50_000,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        for (announced, expected) in [(40_000, 40_000), (100, 40_000), (0, 40_000), (u64::MAX, 50_000)] {
+            mgr.handle_keep_alive(pseudonym, keep_alive_announcing(pseudonym, announced))
+                .await?;
+            let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+            assert_eq!(
+                expected,
+                slot.pix_supervisor
+                    .shareless_surbs
+                    .announced_target
+                    .load(Ordering::Relaxed),
+                "after announcing {announced}"
+            );
+        }
+        Ok(())
     }
 
     /// An Entry feeding a funded Session share-less SURBs gets it closed, however fast it sends them.
