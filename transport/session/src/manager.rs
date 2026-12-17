@@ -11035,6 +11035,54 @@ where
             }
         }
 
+        // A new Session this node would refuse anyway is refused before the session server is asked. These reads are
+        // not atomic and a takeover reuses its slot and budget; the reservations below still decide races.
+        if held.is_none() {
+            let full = || self.active_sessions.load(Ordering::Relaxed) >= self.incoming_session_limit();
+            // An idle-expired Session gives its slot back only when the cache's maintenance runs, so the check runs
+            // it before refusing, as the allocation below does.
+            if full() && {
+                self.sessions.run_pending_tasks();
+                full()
+            } {
+                debug!("no slots available for a new session, refusing before admission");
+                return self
+                    .refuse_session_start(
+                        reply_routing,
+                        &session_req,
+                        PixAdmissionRejection::NoSessionSlot,
+                        StartErrorReason::NoSlotsAvailable,
+                        "session error message due to lack of slots",
+                    )
+                    .await;
+            }
+            // Admission only narrows the node's `quota_range`, so its own policy gives the least batch this offer
+            // reserves. An offer outside the range has none and is left to the permanent parameter check below.
+            let node_policy = self.cfg.pix_config.effective_for(&SessionAdmissionDecision::default());
+            if let Some(params) = &offered
+                && let Some(min_batch) = node_policy.ssa_batch_size_for_quota(pix_params_to_quota(params))
+                && let requested = cycle_budget_for(params, min_batch)
+                && let outstanding = self.live_cycle_bytes.load(Ordering::Relaxed)
+                && outstanding.saturating_add(requested) > self.cfg.pix_config.max_live_cycle_bytes
+            {
+                debug!(
+                    requested,
+                    outstanding,
+                    ceiling = self.cfg.pix_config.max_live_cycle_bytes,
+                    "live-cycle budget cannot fit this PIX offer, refusing before admission"
+                );
+                return self
+                    .refuse_session_start(
+                        reply_routing,
+                        &session_req,
+                        PixAdmissionRejection::LiveCycleCapacity,
+                        StartErrorReason::NoSlotsAvailable,
+                        "session error message due to an exhausted live-cycle budget",
+                    )
+                    .await;
+            }
+        }
+
         let admission = match self.request_admission(session_id, &session_req, offered).await {
             Ok(decision) => decision,
             Err(reason) => {
@@ -21040,17 +21088,36 @@ mod tests {
         enforce_pix: bool,
         admission: Option<SessionAdmissionSink>,
     ) -> anyhow::Result<AdmissionFixture> {
-        use hopr_protocol_pix::{SsaGeneratorConfig, SsaReconstructorConfig};
-
-        let mgr = SessionManager::new(SessionManagerConfig {
-            pix_config: IncomingSessionPixConfig {
-                enforce_pix,
-                quota_range,
+        started_manager_admitting_with(
+            SessionManagerConfig {
+                pix_config: IncomingSessionPixConfig {
+                    enforce_pix,
+                    quota_range,
+                    ..Default::default()
+                },
+                session_admission_timeout: Duration::from_millis(200),
                 ..Default::default()
             },
-            session_admission_timeout: Duration::from_millis(200),
-            ..Default::default()
-        });
+            admission,
+        )
+    }
+
+    /// As [`started_manager_admitting_small_params`], from a complete `cfg`.
+    fn started_manager_admitting_with(
+        cfg: SessionManagerConfig,
+        admission: Option<SessionAdmissionSink>,
+    ) -> anyhow::Result<AdmissionFixture> {
+        Ok(started_manager_admitting_with_workers(cfg, admission)?.0)
+    }
+
+    /// As [`started_manager_admitting_with`], also returning the manager's background workers' abort handles.
+    fn started_manager_admitting_with_workers(
+        cfg: SessionManagerConfig,
+        admission: Option<SessionAdmissionSink>,
+    ) -> anyhow::Result<(AdmissionFixture, Vec<AbortHandle>)> {
+        use hopr_protocol_pix::{SsaGeneratorConfig, SsaReconstructorConfig};
+
+        let mgr = SessionManager::new(cfg);
 
         let pix_toolbox = pix_toolbox_with_pool(
             SsaShareGenerator::new(SsaGeneratorConfig {
@@ -21080,9 +21147,9 @@ mod tests {
 
         let (sender, handle) = mock_packet_planning(transport);
         let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
-        mgr.start(sender.clone(), new_session_tx, Some(pix_toolbox), admission)?;
+        let workers = mgr.start(sender.clone(), new_session_tx, Some(pix_toolbox), admission)?;
 
-        Ok((mgr, sender, handle, err_rx, new_session_rx))
+        Ok(((mgr, sender, handle, err_rx, new_session_rx), workers))
     }
 
     /// An Entry offering [`small_pix_params`], i.e. an offer the fixture's node accepts.
@@ -21644,8 +21711,17 @@ mod tests {
         budget: Option<RefusalReplyBudget>,
         admission: Option<SessionAdmissionSink>,
     ) -> anyhow::Result<RefusingFixture> {
+        manager_refusing_openings_with(0, budget, admission)
+    }
+
+    /// As [`manager_refusing_every_opening`], with `maximum_sessions` slots.
+    fn manager_refusing_openings_with(
+        maximum_sessions: usize,
+        budget: Option<RefusalReplyBudget>,
+        admission: Option<SessionAdmissionSink>,
+    ) -> anyhow::Result<RefusingFixture> {
         let mgr = RecordingManager::new(SessionManagerConfig {
-            maximum_sessions: 0,
+            maximum_sessions,
             refusal_reply_budget: budget,
             ..Default::default()
         });
@@ -21738,7 +21814,9 @@ mod tests {
 
         probe::reset();
         let (admission, handler) = spawn_admission_handler(|_| Err("not served here".into()));
-        let (mgr, mut sent, _new_sessions, _handles) = manager_refusing_every_opening(
+        // With room for Sessions: a full node refuses before it asks the session server.
+        let (mgr, mut sent, _new_sessions, _handles) = manager_refusing_openings_with(
+            10,
             Some(RefusalReplyBudget {
                 burst: 1,
                 refill_period: Duration::from_secs(3600),
@@ -21937,6 +22015,208 @@ mod tests {
             err_rx.await.is_err(),
             "no SessionError may be sent for an admitted session"
         );
+        handler.abort();
+        Ok(())
+    }
+
+    /// A node already at its incoming Session limit refuses a new Session with `NoSlotsAvailable` without asking
+    /// the session server.
+    #[test_log::test(tokio::test)]
+    async fn a_node_at_its_incoming_limit_refuses_without_asking_the_session_server() -> anyhow::Result<()> {
+        use crate::supervision::telemetry::probe;
+
+        probe::reset();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (admission, handler) = spawn_admission_handler({
+            let asked = asked.clone();
+            move |_| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Ok(SessionAdmissionDecision::default())
+            }
+        });
+        let (mgr, sender, transport, err_rx, _incoming) = started_manager_admitting_with(
+            SessionManagerConfig {
+                maximum_sessions: 2,
+                reserved_outgoing_sessions: Some(1),
+                pix_config: IncomingSessionPixConfig {
+                    quota_range: 1..=small_params_quota(),
+                    ..Default::default()
+                },
+                session_admission_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            Some(admission),
+        )?;
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
+            .await?;
+        assert_eq!(1, mgr.num_active_sessions());
+        assert_eq!(1, asked.load(Ordering::Relaxed));
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
+            .await?;
+        let err = timeout(Duration::from_secs(5), err_rx)
+            .await
+            .context("the refusal was not sent in time")?
+            .context("send_message was never called")?;
+        assert_eq!(StartErrorReason::NoSlotsAvailable, err.reason);
+        assert_eq!(
+            1,
+            asked.load(Ordering::Relaxed),
+            "the session server must not be asked again"
+        );
+        assert_eq!(1, mgr.num_active_sessions());
+        assert_eq!(1, probe::get("exit_control/refusal_no_session_slot/pix/sent"));
+
+        sender.close_channel();
+        transport.await??;
+        handler.abort();
+        Ok(())
+    }
+
+    /// An idle-expired Session that still holds the last incoming slot does not get a new Session refused early:
+    /// the early check runs the cache's maintenance before refusing, as the allocation does.
+    #[test_log::test(tokio::test)]
+    async fn an_expired_session_does_not_get_a_new_one_refused_early() -> anyhow::Result<()> {
+        use crate::supervision::telemetry::probe;
+
+        probe::reset();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (admission, handler) = spawn_admission_handler({
+            let asked = asked.clone();
+            move |_| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Ok(SessionAdmissionDecision::default())
+            }
+        });
+        let idle_timeout = Duration::from_millis(300);
+        let ((mgr, sender, transport, _err_rx, mut incoming), workers) = started_manager_admitting_with_workers(
+            SessionManagerConfig {
+                maximum_sessions: 2,
+                reserved_outgoing_sessions: Some(1),
+                idle_timeout,
+                pix_config: IncomingSessionPixConfig {
+                    quota_range: 1..=small_params_quota(),
+                    ..Default::default()
+                },
+                session_admission_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            Some(admission),
+        )?;
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
+            .await?;
+        assert_eq!(1, mgr.num_active_sessions());
+        timeout(Duration::from_secs(2), incoming.next())
+            .await
+            .context("the first Session was not announced")?;
+
+        // Keep the expiration worker from reclaiming the slot, so that only the early check can.
+        workers.iter().for_each(|w| w.abort());
+        tokio::time::sleep(idle_timeout * 3).await;
+        assert_eq!(
+            mgr.incoming_session_limit(),
+            mgr.active_sessions.load(Ordering::Relaxed),
+            "the expired Session must still hold the last slot"
+        );
+        let second = HoprPseudonym::random();
+        mgr.handle_incoming_session_initiation(second, pix_offer()).await?;
+        assert_eq!(2, asked.load(Ordering::Relaxed), "the session server must be asked");
+        assert!(mgr.sessions.contains_key(&second), "the new Session must be admitted");
+        assert_eq!(1, mgr.num_active_sessions(), "the expired Session gave its slot back");
+        assert_eq!(0, probe::get("exit_control/refusal_no_session_slot/pix/sent"));
+
+        sender.close_channel();
+        transport.await??;
+        handler.abort();
+        Ok(())
+    }
+
+    /// A PIX offer that cannot fit the live-cycle budget is refused with `NoSlotsAvailable` without asking the
+    /// session server.
+    #[test_log::test(tokio::test)]
+    async fn a_pix_offer_over_the_live_cycle_budget_is_refused_without_asking_the_session_server() -> anyhow::Result<()>
+    {
+        use crate::supervision::telemetry::probe;
+
+        probe::reset();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (admission, handler) = spawn_admission_handler({
+            let asked = asked.clone();
+            move |_| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Ok(SessionAdmissionDecision::default())
+            }
+        });
+        let (mgr, sender, transport, err_rx, _incoming) = started_manager_admitting_with(
+            SessionManagerConfig {
+                maximum_sessions: 100,
+                pix_config: IncomingSessionPixConfig {
+                    quota_range: 1..=small_params_quota(),
+                    ..Default::default()
+                },
+                session_admission_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            Some(admission),
+        )?;
+        // Leave one byte short of what the offer needs.
+        let outstanding = mgr.cfg.pix_config.max_live_cycle_bytes - cycle_budget_for(&small_pix_params(), 1) + 1;
+        mgr.live_cycle_bytes.store(outstanding, Ordering::Relaxed);
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
+            .await?;
+        let err = timeout(Duration::from_secs(5), err_rx)
+            .await
+            .context("the refusal was not sent in time")?
+            .context("send_message was never called")?;
+        assert_eq!(StartErrorReason::NoSlotsAvailable, err.reason);
+        assert_eq!(0, asked.load(Ordering::Relaxed), "the session server must not be asked");
+        assert_eq!(0, mgr.num_active_sessions());
+        assert_eq!(outstanding, mgr.live_cycle_bytes.load(Ordering::Relaxed));
+        assert_eq!(1, probe::get("exit_control/refusal_live_cycle_capacity/pix/sent"));
+
+        sender.close_channel();
+        transport.await??;
+        handler.abort();
+        Ok(())
+    }
+
+    /// An offer outside the node's `quota_range` is still refused as `UnacceptablePixParams` when the live-cycle
+    /// budget is also too tight for it, so the Entry does not retry what can never be accepted.
+    #[test_log::test(tokio::test)]
+    async fn an_out_of_range_offer_under_a_tight_budget_is_refused_as_unacceptable() -> anyhow::Result<()> {
+        use crate::supervision::telemetry::probe;
+
+        probe::reset();
+        let (admission, handler) = spawn_admission_handler(|_| Ok(SessionAdmissionDecision::default()));
+        let (mgr, sender, transport, err_rx, _incoming) = started_manager_admitting_with(
+            SessionManagerConfig {
+                maximum_sessions: 100,
+                pix_config: IncomingSessionPixConfig {
+                    quota_range: 1..=small_params_quota() - 1,
+                    ..Default::default()
+                },
+                session_admission_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            Some(admission),
+        )?;
+        mgr.live_cycle_bytes
+            .store(mgr.cfg.pix_config.max_live_cycle_bytes, Ordering::Relaxed);
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
+            .await?;
+        let err = timeout(Duration::from_secs(5), err_rx)
+            .await
+            .context("the refusal was not sent in time")?
+            .context("send_message was never called")?;
+        assert_eq!(StartErrorReason::UnacceptablePixParams, err.reason);
+        assert_eq!(0, probe::get("exit_control/refusal_live_cycle_capacity/pix/sent"));
+
+        sender.close_channel();
+        transport.await??;
         handler.abort();
         Ok(())
     }
@@ -36776,6 +37056,8 @@ mod tests {
         session_admission: Option<SessionAdmissionSink>,
         /// Bits OR-ed into the `additional_data` of the Entry's requests.
         additional_bits: u128,
+        /// The node's `maximum_sessions`, if the test narrows it.
+        maximum_sessions: Option<usize>,
     }
 
     impl Default for PaidExitOptions {
@@ -36797,6 +37079,7 @@ mod tests {
                 resume_capable: true,
                 session_admission: None,
                 additional_bits: 0,
+                maximum_sessions: None,
             }
         }
     }
@@ -36872,6 +37155,9 @@ mod tests {
     async fn paid_exit(options: PaidExitOptions) -> anyhow::Result<(PaidExit, IncomingSession)> {
         let params = fill_pix_params();
         let mgr = RecordingManager::new(SessionManagerConfig {
+            maximum_sessions: options
+                .maximum_sessions
+                .unwrap_or_else(|| SessionManagerConfig::default().maximum_sessions),
             surb_balance_notify_period: Some(KEEP_ALIVE_PERIOD),
             surb_resolution_wait: Duration::from_millis(100),
             // Fast enough that a test's writer, not the limiter, sets the organic rate.
@@ -38399,6 +38685,25 @@ mod tests {
         assert!(seen.errors.is_empty(), "{seen:?}");
         assert_eq!(0, seen.established, "{seen:?}");
         assert!(!exit.instance()?.is_superseded());
+        Ok(())
+    }
+
+    /// A takeover reuses its slot, so a node at its incoming limit still takes a held Session over.
+    #[test_log::test(tokio::test)]
+    async fn a_takeover_is_not_refused_by_the_early_capacity_check() -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions {
+            maximum_sessions: Some(1),
+            ..Default::default()
+        })
+        .await?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+        assert_eq!(1, exit.mgr.num_active_sessions());
+
+        exit.reconnect(MIN_CHALLENGE + 1).await?;
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(1, seen.resumed.len(), "{seen:?}");
+        assert!(seen.errors.is_empty(), "{seen:?}");
+        assert_eq!(MIN_CHALLENGE + 1, exit.instance()?.challenge);
         Ok(())
     }
 
