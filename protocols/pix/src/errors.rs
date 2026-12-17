@@ -28,6 +28,10 @@ pub enum PixError<P: std::fmt::Display> {
     /// the caller's log level allows.
     #[error("awaiting-acknowledgement buffer is at its configured byte budget; share dropped")]
     AckBufferFull,
+    /// The share was dropped because its peer is new and `max_tracked_peers` peers are already
+    /// tracked. Like [`Self::AckBufferFull`] it means share loss, so it is not an expected error.
+    #[error("tracked-peers cap reached; share from a new peer dropped")]
+    TrackedPeersFull,
     #[error("ssa commitment does not match ssa")]
     InvalidSsa,
     #[error("received duplicate commitment")]
