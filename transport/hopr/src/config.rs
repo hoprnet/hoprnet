@@ -639,6 +639,10 @@ pub struct PixGlobalConfig {
     /// should be. It used to be the other way: the surplus was excluded from the quota, so the
     /// rational Entry raised this dial to take traffic it was not billed for.
     ///
+    /// The first cycle's surplus also has to cover the packets the Exit serves before the deposit, up to 10 000 by
+    /// default, because some may bring back no shares. An explicit value should leave that many spare shares
+    /// (`num_ssa_parts × additional_shares`) on top of those meant for loss.
+    ///
     /// Capped at 255 because it is the other byte of that word, and at nothing tighter: how much
     /// insurance a path needs is a property of its loss rate, and the surplus that a 50 % loss needs
     /// exceeds the threshold at every split in the deployed range.

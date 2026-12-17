@@ -162,6 +162,16 @@ impl ServiceGate {
         self.front.store(front, Ordering::Release);
     }
 
+    /// What an unfunded front has not yet spent of the packets carried over to it, given the `served` count
+    /// just read. Those SURBs stay queued when the front fails, so the next one inherits them.
+    fn unspent_carry(&self, served: u64) -> u64 {
+        if self.funded.load(Ordering::Acquire) {
+            return 0;
+        }
+        let spent = served.saturating_sub(self.base.load(Ordering::Acquire));
+        self.unproven.load(Ordering::Acquire).saturating_sub(spent)
+    }
+
     /// Raise the credit to what `earned` packets of returned shares allow, returning whether it rose.
     fn raise_credit(&self, earned: u64) -> bool {
         let credit = earned
@@ -384,6 +394,7 @@ impl ServiceGate {
                 self.front.store(front.get(), Ordering::Release);
             }
             _ => {
+                let carried = carried.saturating_add(self.unspent_carry(served));
                 self.start_window(front.get(), served);
                 self.unproven
                     .store(carried.min(self.predeposit_budget), Ordering::Release);
@@ -411,6 +422,7 @@ impl ServiceGate {
     /// Parked credit waiters are woken to re-evaluate the predeposit branch.
     pub fn withhold_service(self: &Arc<Self>, front: Option<SsaIndex>, carried: u64, restore_allowance: bool) {
         let base = self.served.load(Ordering::Acquire);
+        let carried = carried.saturating_add(self.unspent_carry(base));
         if restore_allowance {
             self.remaining.store(self.predeposit_budget, Ordering::Release);
         }
@@ -891,6 +903,25 @@ mod tests {
             admitted_until_blocked(&gate)?,
             "quota + slack, less the 5 served before"
         );
+        Ok(())
+    }
+
+    /// The carried SURBs outlive an unfunded successor that fails, less those it already spent.
+    #[rstest::rstest]
+    #[case::next_unfunded(false)]
+    #[case::next_funded(true)]
+    fn unspent_carry_passes_on_when_an_unfunded_successor_fails(#[case] funded: bool) -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(20, 4, 100);
+        gate.release_service(idx(1), 0, 0);
+        gate.withhold_service(Some(idx(2)), 9, true);
+        for _ in 0..2 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        }
+        if !funded {
+            gate.withhold_service(Some(idx(3)), 0, false);
+        }
+        gate.release_service(idx(3), 0, 0);
+        assert_eq!(7 + 4, admitted_until_blocked(&gate)?);
         Ok(())
     }
 
