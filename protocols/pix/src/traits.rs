@@ -189,6 +189,9 @@ pub trait ExitAcknowledgementShareProcessor<S: PixSpec> {
     ///
     /// The `challenge` is the acknowledgement challenge that must correspond to the
     /// acknowledgement that will be awaited.
+    ///
+    /// Calls should be serialized: an implementation may drop a peer that holds no shares, and a share
+    /// inserted concurrently for that peer can then be lost. The packet pipeline calls this from one task.
     fn insert_encrypted_share(
         &self,
         peer: &OffchainPublicKey,

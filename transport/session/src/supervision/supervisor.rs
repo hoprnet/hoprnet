@@ -303,6 +303,19 @@ struct PendingResend {
 pub struct SharelessTally {
     pub(crate) total: std::sync::atomic::AtomicU64,
     pub(crate) threshold: std::sync::atomic::AtomicU64,
+    /// The largest SURB target the Entry has announced, `0` if none. Never lowered, since stock minted for a
+    /// larger target can still arrive after the Entry lowers it.
+    pub(crate) announced_target: std::sync::atomic::AtomicU64,
+}
+
+impl SharelessTally {
+    /// Records a SURB target the Entry announced, already clamped to the node's maximum.
+    ///
+    /// The supervisor needs no notice: it reads the target whenever it judges the total, before it closes anything.
+    pub(crate) fn raise_announced_target(&self, announced: u64) {
+        self.announced_target
+            .fetch_max(announced, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Default for SharelessTally {
@@ -310,6 +323,7 @@ impl Default for SharelessTally {
         Self {
             total: Default::default(),
             threshold: std::sync::atomic::AtomicU64::new(u64::MAX),
+            announced_target: Default::default(),
         }
     }
 }
@@ -328,11 +342,9 @@ pub struct SessionPixSupervisor {
     /// Session" in this module's documentation for why each of those follows from the Session having
     /// left rather than being separate policy.
     pub(crate) draining: bool,
-    /// The Session's share-less SURB total, counted by the manager and read here, and the threshold published to it.
+    /// The Session's share-less SURB total and the Entry's announced target, kept by the manager and read here, and
+    /// the threshold published to it.
     shareless: Option<std::sync::Arc<SharelessTally>>,
-    /// Share-less SURBs tolerated after the front's clocks arm: the configured cap, or twice the Entry's announced
-    /// SURB target if that is more.
-    shareless_allowance: u64,
     /// The threshold last published to the tally.
     shareless_published: u64,
     next_ssa_index: u32,
@@ -557,7 +569,6 @@ impl SessionPixSupervisor {
             closed: false,
             draining: false,
             shareless: None,
-            shareless_allowance: 0,
             shareless_published: u64::MAX,
             service_open: false,
             service_front: None,
@@ -865,14 +876,20 @@ impl SessionPixSupervisor {
 
     /// Gives the supervisor the Session's share-less SURB tally and the SURB target its Entry announced (`0` if none).
     ///
-    /// The allowance becomes `max(max_shareless_surbs, 2 * announced_surb_target)`, so an Entry with a deep buffer
-    /// can finish spending it before the next commitment.
+    /// A target the manager records in the tally later raises the allowance too.
     pub fn attach_shareless(&mut self, tally: std::sync::Arc<SharelessTally>, announced_surb_target: u64) {
-        self.shareless_allowance = self
-            .cfg
-            .max_shareless_surbs
-            .max(announced_surb_target.saturating_mul(2));
+        tally.raise_announced_target(announced_surb_target);
         self.shareless = Some(tally);
+    }
+
+    /// Share-less SURBs tolerated after the front's clocks arm: `max_shareless_surbs`, or twice the largest SURB
+    /// target the Entry has announced if that is more, which leaves room to fill a deep buffer before the next
+    /// commitment.
+    fn shareless_allowance(&self) -> u64 {
+        let announced = self.shareless.as_ref().map_or(0, |tally| {
+            tally.announced_target.load(std::sync::atomic::Ordering::SeqCst)
+        });
+        self.cfg.max_shareless_surbs.max(announced.saturating_mul(2))
     }
 
     fn shareless_total(&self) -> u64 {
@@ -906,7 +923,7 @@ impl SessionPixSupervisor {
             return false;
         };
         let threshold = match front.and_then(|idx| self.ssas[idx].shareless_at_front) {
-            Some(baseline) if !self.draining && !self.closed => baseline.saturating_add(self.shareless_allowance),
+            Some(baseline) if !self.draining && !self.closed => baseline.saturating_add(self.shareless_allowance()),
             _ => u64::MAX,
         };
         if threshold == self.shareless_published {
@@ -2617,7 +2634,7 @@ impl SessionPixSupervisor {
         let ssa = &self.ssas[idx];
         let total = self.shareless_total();
         let since_front = total.saturating_sub(baseline);
-        if since_front <= self.shareless_allowance {
+        if since_front <= self.shareless_allowance() {
             return Vec::new();
         }
 
@@ -3475,6 +3492,24 @@ mod tests {
             !shareless_close(&mut sup, &counter, 2 * target, start),
             "twice the target is tolerated"
         );
+        assert!(shareless_close(&mut sup, &counter, 2 * target + 1, start));
+    }
+
+    #[test]
+    fn the_allowance_follows_a_target_raised_after_the_front_armed_but_not_a_lowered_one() {
+        let start = Instant::now();
+        let (mut sup, counter) = shareless_front(shareless_cfg(true), 0, start);
+        assert_eq!(SHARELESS_ALLOWANCE, threshold(&counter));
+
+        let target = 10 * SHARELESS_ALLOWANCE;
+        counter.raise_announced_target(target);
+        counter.raise_announced_target(1);
+
+        assert!(
+            !shareless_close(&mut sup, &counter, 2 * target, start),
+            "twice the raised target is tolerated"
+        );
+        assert_eq!(2 * target, threshold(&counter), "the new threshold is published");
         assert!(shareless_close(&mut sup, &counter, 2 * target + 1, start));
     }
 

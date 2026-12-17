@@ -753,7 +753,8 @@ pub struct PixReconstructorConfig {
 
     /// Maximum number of peers tracked simultaneously with unacknowledged shares.
     ///
-    /// Defaults to 2000, minimum 10. See [`SsaReconstructorConfig::max_tracked_peers`].
+    /// Defaults to 2000, minimum 10. At the cap, shares from new peers are refused until a tracked peer
+    /// goes idle. See [`SsaReconstructorConfig::max_tracked_peers`].
     #[default(SsaReconstructorConfig::DEFAULT_MAX_TRACKED_PEERS)]
     pub max_tracked_peers: usize,
 
