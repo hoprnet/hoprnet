@@ -1689,9 +1689,15 @@ pub enum SessionPixAction {
         /// this many of its SURBs are still ahead of the successor's.
         carried: u64,
     },
-    /// Return the service gate to the predeposit allowance of the unfunded `front` cycle after a paid
-    /// handoff.
-    WithholdService { front: Option<SsaIndex> },
+    /// Put the service gate in predeposit mode for the unfunded `front` cycle.
+    WithholdService {
+        front: Option<SsaIndex>,
+        /// As in [`ReleaseService`](Self::ReleaseService), kept for when `front` is funded.
+        carried: u64,
+        /// Whether this follows a paid handoff, which restores the whole predeposit allowance. An
+        /// unfunded cycle that takes over from a failed unfunded one gets what that one left.
+        restore_allowance: bool,
+    },
     /// Raises the gate's egress credit for the funded `front` cycle: its returned shares now allow
     /// `earned` packets in total.
     ///
