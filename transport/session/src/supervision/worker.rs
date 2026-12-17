@@ -540,8 +540,20 @@ fn dispatch(actions: &[SessionPixAction], closed: bool, action_tx: &ActionTx, ga
 ///   its commitment deadline when it emitted the action, and its next tick emits another.
 /// - **Non-coalescible** actions (every other variant) are treated as fatal. If these cannot be delivered the channel
 ///   is genuinely wedged.
+///
+/// A [`WithholdService`](SessionPixAction::WithholdService) that leaves the gate in predeposit mode tells the driver
+/// nothing new, so it takes no slot.
 fn send_actions(actions: &[SessionPixAction], action_tx: &ActionTx) -> bool {
     for action in actions {
+        if matches!(
+            action,
+            SessionPixAction::WithholdService {
+                restore_allowance: false,
+                ..
+            }
+        ) {
+            continue;
+        }
         match action_tx.try_send(action.clone()) {
             Ok(()) => continue,
             Err(TrySendError::Full(item)) => {
@@ -636,6 +648,28 @@ mod tests {
             probe::get("cycles_total/requested"),
             probe::get("cycles_total/recovered") + probe::get("cycles_total/failed"),
         );
+    }
+
+    /// Retiring an unfunded front with an unfunded sibling needs a single action slot, as the gate's mode stays.
+    #[tokio::test]
+    async fn an_unfunded_front_change_takes_no_action_slot() {
+        let p = HoprPseudonym::random();
+        let now = Instant::now();
+        let cfg = SupervisorConfig {
+            ssas_per_request: 2,
+            max_failed_cycles: 2,
+            ..default_cfg()
+        };
+        let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(), p, now);
+        let id = |n: u32| SsaId::new(p, SsaIndex::new(n).expect("index"));
+        for n in 1..=2 {
+            sup.handle_event(&SessionPixEvent::SsaRequestSent(id(n)), now, 0);
+            sup.handle_event(&SessionPixEvent::CommitmentVerified(id(n)), now, 0);
+        }
+        let actions = sup.handle_event(&SessionPixEvent::DepositObserverClosed(id(1)), now, 0);
+        let gate = ServiceGate::with_quota(49, 10, 100);
+        let (tx, _rx) = crossfire::mpsc::bounded_async::<SessionPixAction>(1);
+        assert!(dispatch(&actions, false, &tx, &gate), "{actions:?}");
     }
 
     fn default_cfg() -> SupervisorConfig {
