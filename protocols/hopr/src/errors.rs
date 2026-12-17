@@ -2,7 +2,7 @@ use hopr_api::{
     Address,
     types::{
         crypto::{prelude::HalfKeyChallenge, types::OffchainPublicKey},
-        internal::prelude::ChannelId,
+        internal::prelude::{ChannelId, Ticket},
         primitive::balance::HoprBalance,
     },
 };
@@ -25,6 +25,12 @@ pub enum IncomingPacketError<E: std::error::Error> {
     /// Packet is decodable, but the ticket is invalid.
     #[error("packet from {0} is decodable, but the ticket is invalid: {1}")]
     InvalidTicket(Box<OffchainPublicKey>, TicketValidationError),
+    /// Packet is decodable, but its ticket index is already reserved by an unacknowledged ticket of the issuer.
+    ///
+    /// Carries the rejected ticket and its issuer, so that the rejection can be reported like a ticket
+    /// the ticket processor refused as a duplicate.
+    #[error("packet from {0} is decodable, but its ticket index is already accepted")]
+    DuplicateTicketIndex(Box<OffchainPublicKey>, Box<Ticket>, Address),
     /// Packet is a replay of one already seen.
     ///
     /// Unlike [`IncomingPacketError::ProcessingError`], this comes from the replay token: usually detected before
@@ -68,6 +74,11 @@ pub enum HoprProtocolError {
     /// by the replay tracker.
     #[error("ticket index {2} in channel {0} epoch {1} was already accepted")]
     DuplicateTicketIndex(ChannelId, u32, u64),
+
+    /// The incoming ticket's `(issuer, epoch, index)` is already reserved; internal to the decoder, which turns it
+    /// into [`IncomingPacketError::DuplicateTicketIndex`].
+    #[error("ticket index is already reserved")]
+    ReservedTicketIndex(Box<Ticket>, Address),
 
     #[error("chain resolver error: {0}")]
     ResolverError(#[source] anyhow::Error),

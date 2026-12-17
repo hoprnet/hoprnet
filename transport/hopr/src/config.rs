@@ -1388,6 +1388,15 @@ pub struct SessionGlobalConfig {
     #[cfg_attr(feature = "serde", serde(default))]
     pub reserved_outgoing_sessions: Option<usize>,
 
+    /// Capacity of the egress buffer an Exit holds for each incoming Session's replies.
+    ///
+    /// Caps the memory one Session can make the Exit pre-allocate, whatever SURB target the Entry announces.
+    /// Must be at least 1. Default (`None`) is the Session manager's default cap.
+    #[validate(range(min = 1))]
+    #[default(None)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exit_egress_buffer_cap: Option<usize>,
+
     /// Maximum retries to attempt to establish the Session
     /// Set 0 for no retries.
     ///
@@ -1680,6 +1689,17 @@ mod tests {
         assert!(with(100, Some(99)).validate().is_ok());
         assert!(with(100, Some(100)).validate().is_err());
         assert!(with(2, Some(5)).validate().is_err());
+    }
+
+    #[test]
+    fn exit_egress_buffer_cap_must_be_positive() {
+        let with = |exit_egress_buffer_cap| SessionGlobalConfig {
+            exit_egress_buffer_cap,
+            ..Default::default()
+        };
+        assert!(with(None).validate().is_ok());
+        assert!(with(Some(1)).validate().is_ok());
+        assert!(with(Some(0)).validate().is_err());
     }
 
     #[test]
