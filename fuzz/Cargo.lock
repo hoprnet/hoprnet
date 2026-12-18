@@ -3054,11 +3054,14 @@ dependencies = [
 name = "hopr-fuzz"
 version = "0.0.0"
 dependencies = [
+ "arbitrary",
  "hopr-crypto-packet",
  "hopr-protocol-app",
+ "hopr-protocol-pix",
  "hopr-protocol-start",
  "hopr-transport-session",
  "libfuzzer-sys",
+ "serde_cbor_2",
 ]
 
 [[package]]
