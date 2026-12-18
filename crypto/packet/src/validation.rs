@@ -3,7 +3,8 @@ use tracing::{debug, instrument};
 
 use crate::errors::{TicketValidationError, ValidationErrorKind};
 
-/// Minimum face value whose expected payout covers `min_ticket_amount` over `path_pos` hops.
+/// Minimum face value accepted for `min_ticket_amount` over `path_pos` hops: the smaller of
+/// the exact expected-value threshold and the ticket factory's floor-rounded price.
 fn min_face_value(min_ticket_amount: HoprBalance, win_prob: WinningProbability, path_pos: u8) -> HoprBalance {
     if min_ticket_amount.is_zero() {
         return HoprBalance::zero();
@@ -29,6 +30,8 @@ fn min_face_value(min_ticket_amount: HoprBalance, win_prob: WinningProbability, 
 
 /// Performs validations of the given unacknowledged ticket and channel.
 /// This is a higher-level function, hence it is not in `hopr-internal-types` crate.
+/// `path_pos` is this node's 1-based path position, i.e. the number of hops `min_ticket_amount` covers;
+/// values below 1 are treated as 1.
 #[instrument(level = "trace", skip_all, err)]
 pub fn validate_unacknowledged_ticket(
     ticket: Ticket,
@@ -52,11 +55,11 @@ pub fn validate_unacknowledged_ticket(
 
     let inner_ticket = verified_ticket.verified_ticket();
 
-    // The ticket face value MUST cover min_ticket_amount in expectation at its winning probability
+    // The ticket face value MUST meet the minimum acceptable for min_ticket_amount at its winning probability
     let min_face_value = min_face_value(min_ticket_amount, verified_ticket.win_prob(), path_pos);
     if inner_ticket.amount.lt(&min_face_value) {
         return Err(TicketValidationError {
-            kind: ValidationErrorKind::LowValue(min_ticket_amount),
+            kind: ValidationErrorKind::LowValue(min_face_value),
             ticket: (*inner_ticket).into(),
             issuer: Some(*verified_ticket.verified_issuer()),
         });
@@ -424,8 +427,8 @@ mod tests {
 
         let error = ret.expect_err("ticket whose expected value is below the minimum must be rejected");
         assert!(
-            matches!(error.kind, ValidationErrorKind::LowValue(_)),
-            "expected LowValue, got: {:?}",
+            matches!(error.kind, ValidationErrorKind::LowValue(value) if value == HoprBalance::from(6u64)),
+            "expected LowValue(6), got: {:?}",
             error.kind
         );
         Ok(())
