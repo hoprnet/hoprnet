@@ -1495,9 +1495,9 @@ mod session_config {
         /// forward path seconds before its first frame times out), its Entry has shown it reads the
         /// reports, and its SURB stock is above the keep-alive reserve, the Exit reports this often
         /// instead. The extra traffic is bounded by both: at most one SURB per report, never into the
-        /// reserve, and the normal period resumes within three degraded periods and one poll of the last loss or stall. A
-        /// Session that loses frames only occasionally therefore spends a few extra SURBs of its buffer
-        /// around each loss and nothing otherwise.
+        /// reserve, and the normal period resumes within three degraded periods and one poll of the last loss or
+        /// stall. A Session that loses frames only occasionally therefore spends a few extra SURBs of its
+        /// buffer around each loss and nothing otherwise.
         ///
         /// While the frames stall, the forward path is dark: the reports are all the Entry hears, and the Exit
         /// sends one every 100 ms, as long as this period is set (a fixed cadence, bounded by the same reserve).
