@@ -156,7 +156,7 @@ where
             handoff_mark,
         ) {
             Ok(()) => {}
-            Err(ReserveError::AlreadyReserved) => {
+            Err(ReserveError::IndexUsed) => {
                 // A replayed index must not get an outgoing ticket either.
                 return Err(HoprProtocolError::ReservedTicketIndex(
                     Box::new(*verified_incoming_ticket.verified_ticket()),
