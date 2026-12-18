@@ -476,7 +476,7 @@ pub type IncomingSession = hopr_api::node::IncomingSession<HoprSession>;
 /// Where a [`SessionAdmissionRequest`](hopr_api::node::SessionAdmissionRequest)'s answer is delivered.
 ///
 /// The error is a string rather than the session server's own type because that type is chosen by
-/// whoever installs the server and is unnameable from here — the same erasure the session-server
+/// whoever installs the server and is unnameable from here — the same erasure the session-exit
 /// wiring already performs when it logs a processing failure. The message is for the Exit's own
 /// operator; the peer is told only [`StartErrorReason::TargetNotAdmitted`].
 ///
@@ -1230,13 +1230,14 @@ mod tests {
     }
 
     fn deposit_entry(session_id: &SessionId, ssa_index: u32, data: &[u8]) -> PixDepositData {
-        PixDepositData {
-            id: hopr_api::node::PixAddressId::new(
+        PixDepositData::new(
+            hopr_api::node::PixPoolId::ORIGINAL,
+            hopr_api::node::PixAddressId::new(
                 session_id,
                 hopr_protocol_pix::SsaIndex::new(ssa_index).expect("non-zero"),
             ),
-            data: data.into(),
-        }
+            data,
+        )
     }
 
     /// The pool answers a batch as a flat list, in whatever order it produced the entries, so the

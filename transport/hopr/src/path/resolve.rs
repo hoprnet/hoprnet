@@ -134,8 +134,7 @@ where
                 // briefly so the pool can replenish before retrying — but only for `surb_wait`,
                 // after which no SURB is coming.
                 loop {
-                    hopr_transport_session::counters::ROUTING_RESOLUTION_ATTEMPTS
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::counters::ROUTING_RESOLUTION_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     trace!(?unresolved, "resolving routing for packet");
                     let pong = matches!(unresolved, DestinationRouting::Return(_))
                         && data.data.application_tag == hopr_protocol_app::prelude::ReservedTag::Ping.into();
@@ -189,7 +188,7 @@ where
                         // ping and is stored before the probe sees the ping, so if it is missing now, no
                         // other is coming.
                         Err(error) if error.is_surb() && (pong || std::time::Instant::now() >= deadline) => {
-                            hopr_transport_session::counters::ROUTING_RESOLUTION_SURB_TIMEOUTS
+                            crate::counters::ROUTING_RESOLUTION_SURB_TIMEOUTS
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if pong {
                                 // Not a warning: whether a ping brings a SURB is up to whoever sent it.
@@ -220,7 +219,7 @@ where
                             futures_timer::Delay::new(SURB_RETRY_INTERVAL).await;
                         }
                         Err(error) => {
-                            hopr_transport_session::counters::ROUTING_RESOLUTION_FAILURES
+                            crate::counters::ROUTING_RESOLUTION_FAILURES
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             error!(%error, "failed to resolve routing");
                             return None;
@@ -273,8 +272,7 @@ where
     let run = |pseudonym, resolution: Fut| resolution.map(move |resolved| (pseudonym, resolved));
     // A packet with no room to wait in is dropped as the wait running out drops one.
     let drop_unresolved = |pseudonym: HoprPseudonym, refund: SurbRefund| {
-        hopr_transport_session::counters::ROUTING_RESOLUTION_SURB_TIMEOUTS
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::counters::ROUTING_RESOLUTION_SURB_TIMEOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::debug!(%pseudonym, "dropping an outgoing packet: too many packets are waiting for a SURB");
         refund.give_back();
     };
@@ -612,7 +610,7 @@ mod tests {
     #[test_log::test(tokio::test)]
     async fn a_starved_return_packet_should_not_withhold_the_packets_behind_it() -> anyhow::Result<()> {
         let starved = HoprPseudonym::random();
-        let dropped_before = hopr_transport_session::counters::routing_resolution_surb_timeout_count();
+        let dropped_before = crate::counters::routing_resolution_surb_timeout_count();
 
         let input = futures::stream::iter(vec![
             (return_routing(starved), packet(0)),
@@ -651,7 +649,7 @@ mod tests {
         // operator with the same nothing the unbounded wait did: traffic missing and no signal
         // saying why.
         assert!(
-            hopr_transport_session::counters::routing_resolution_surb_timeout_count() > dropped_before,
+            crate::counters::routing_resolution_surb_timeout_count() > dropped_before,
             "the starved packet was dropped without being counted, so the condition stays invisible"
         );
 
@@ -804,7 +802,7 @@ mod tests {
             HoprPseudonym::random(),
         );
         let attempts = Arc::new(AtomicUsize::new(0));
-        let dropped_before = hopr_transport_session::counters::routing_resolution_surb_timeout_count();
+        let dropped_before = crate::counters::routing_resolution_surb_timeout_count();
 
         let starved_pong = pong(true)?;
         assert_eq!(
@@ -877,7 +875,7 @@ mod tests {
             "the dropped pong must give its counted SURB back exactly once"
         );
         assert!(
-            hopr_transport_session::counters::routing_resolution_surb_timeout_count() > dropped_before,
+            crate::counters::routing_resolution_surb_timeout_count() > dropped_before,
             "the dropped pong was not counted, so the drop stays invisible"
         );
 

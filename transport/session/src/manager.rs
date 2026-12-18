@@ -14,8 +14,8 @@ use futures_time::future::FutureExt as TimeExt;
 use hopr_api::{
     HoprBalance,
     node::{
-        OfferedIncentivization, PixAddressId, PixDepositData, PixDepositDataRequest, SessionAdmissionDecision,
-        SessionAdmissionRequest,
+        OfferedIncentivization, PixAddressId, PixDepositData, PixDepositDataRequest, PixPoolId,
+        SessionAdmissionDecision, SessionAdmissionRequest,
     },
     types::{
         crypto_random::Randomizable,
@@ -51,7 +51,7 @@ use crate::telemetry::{
 };
 use crate::{
     AdmissionToken, AgreedSsaQuota, Capabilities, Capability, ForwardReceiptSink, HoprSession, HoprSessionOutPixEvent,
-    IncomingSession, SESSION_MTU, SessionClientConfig, SessionId, SessionTarget, SurbAdmissionControl,
+    IncomingSession, SESSION_MTU, SessionEntryConfig, SessionId, SessionTarget, SurbAdmissionControl,
     SurbBalancerConfig,
     balancer::{
         AtomicSurbFlowEstimator, BalancerStateValues, MAX_WAIT_CHUNK, RateController, RateLimitSinkExt, SurbBalancer,
@@ -684,7 +684,7 @@ fn close_session(
 /// Deferring is only safe because the retire carries the [`AdmissionToken`] its `admit` returned and
 /// the store honours it only while it still names the pseudonym's current admission. Without that
 /// guard, a retire landing in the window could invalidate a *successor* Session's ring: the
-/// pseudonym is client-chosen ([`SessionClientConfig::pseudonym`]) and freely reusable, so a Session
+/// pseudonym is client-chosen ([`SessionEntryConfig::pseudonym`]) and freely reusable, so a Session
 /// can be re-established on the same one while the previous teardown is still waiting. That failure
 /// is worse than the one being fixed — the successor would go on inserting its SURBs into the small
 /// un-admitted quarantine with nothing logged anywhere — which is why the token is load-bearing here
@@ -702,7 +702,7 @@ fn close_session(
 /// — pays a no-op here rather than needing a separate "was it admitted?" flag threaded through the
 /// guard.
 ///
-/// [`SessionClientConfig::pseudonym`]: crate::SessionClientConfig::pseudonym
+/// [`SessionEntryConfig::pseudonym`]: crate::SessionEntryConfig::pseudonym
 #[tracing::instrument(level = "debug", skip(session_data, admission))]
 fn release_session_slot(
     session_id: SessionId,
@@ -884,7 +884,7 @@ const START_SESSION_LANE_DEPTH_FACTOR: usize = 2;
 /// figure is not reachable from [`SessionManagerConfig`].
 const MAX_CONCURRENT_START_SESSIONS: usize = 256;
 
-/// Concurrent session-server admission waits, held below the lane size so a slow server refuses
+/// Concurrent session-exit admission waits, held below the lane size so a slow server refuses
 /// with `Busy` instead of parking every handler.
 ///
 /// The session server bounds its own worker pool by the same figure: a permit is released when the
@@ -1575,15 +1575,18 @@ impl SessionSsaState {
 
     /// Removes and returns what this Exit sent for `ssa_index`, or empty data if it sent none.
     pub fn take_sent_deposit_data(&self, session_id: &SessionId, ssa_index: SsaIndex) -> PixDepositData {
-        PixDepositData {
-            id: PixAddressId::new(session_id, ssa_index),
-            data: self
-                .sent_deposit_data
+        // `ORIGINAL`: this node runs a single deposit pool. hopr-api 8.0.0 added a `pool` id so a
+        // node with several pools can tell their events apart (hoprnet/hopr-api#191); until this
+        // node runs more than one, the pool is always the original.
+        PixDepositData::new(
+            PixPoolId::ORIGINAL,
+            PixAddressId::new(session_id, ssa_index),
+            self.sent_deposit_data
                 .lock()
                 .remove(&ssa_index)
                 .map(|payload| payload.0)
                 .unwrap_or_default(),
-        }
+        )
     }
 
     /// Highest SSA index committed for this Session, `None` before the first batch.
@@ -3844,7 +3847,7 @@ pub struct IncomingSessionPixConfig {
     /// How long a paid PIX Session is kept after its data plane ends, awaiting its client's return.
     ///
     /// A client that reconnects under its paid pseudonym (see
-    /// [`SessionClientConfig::pseudonym`](crate::SessionClientConfig::pseudonym)) would otherwise be
+    /// [`SessionEntryConfig::pseudonym`](crate::SessionEntryConfig::pseudonym)) would otherwise be
     /// refused for as long as the old slot lives, and would then pay a second deposit for a quota it
     /// has not used up. When the data plane of an Exit-side PIX Session ends because the client closed
     /// or dropped it (`EmptyRead`), and a cycle of the Session is paid for or the
@@ -4644,7 +4647,7 @@ impl PixToolbox {
 /// from the counterparty overrides the estimate and restores production immediately, which is what
 /// makes it safe to act on an estimate that forward-path loss can inflate.
 ///
-/// This mechanism is configurable via the `surb_management` field in [`SessionClientConfig`].
+/// This mechanism is configurable via the `surb_management` field in [`SessionEntryConfig`].
 ///
 /// ### Possible scenarios
 ///
@@ -6748,7 +6751,7 @@ where
         &self,
         destination: Address,
         target: SessionTarget,
-        mut cfg: SessionClientConfig,
+        mut cfg: SessionEntryConfig,
     ) -> errors::Result<HoprSession> {
         // Validate session options before initiating a handshake over the network.
         crate::types::validate_session_options(cfg.capabilities, cfg.max_frame_age, cfg.flow_control.as_ref())?;
@@ -7837,12 +7840,14 @@ where
 
         let (deposit_data_created, deposit_data_rx) = futures::channel::mpsc::channel(ssa_indices.len().max(1));
 
+        // `ORIGINAL`: see `take_sent_deposit_data` above — this node has only one pool today.
         if let Err(error) = pix_toolbox
             .pix_events
-            .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest {
+            .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest::new(
+                PixPoolId::ORIGINAL,
                 deposit_ids,
                 deposit_data_created,
-            }))
+            )))
         {
             return Err(if matches!(error, crossfire::TrySendError::Full(_)) {
                 SessionManagerError::DepositPoolTooSlow(format!(
@@ -12834,14 +12839,16 @@ where
                     deposit_address,
                     quota_per_ssa,
                     // Rebuilt rather than carried: the `id` is not on the wire, because this message
-                    // already says which Session and which SSA these bytes belong to.
-                    deposit_data: PixDepositData {
-                        id: PixAddressId::new(&pseudonym, ssa_index),
-                        data: deposit_payloads
+                    // already says which Session and which SSA these bytes belong to. `ORIGINAL`:
+                    // see `take_sent_deposit_data` above — this node has only one pool today.
+                    deposit_data: PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        PixAddressId::new(&pseudonym, ssa_index),
+                        deposit_payloads
                             .remove(&ssa_index)
                             .map(|payload| payload.0)
                             .unwrap_or_default(),
-                    },
+                    ),
                 };
                 staged.push((quota, commitment_msgs));
             }
@@ -13344,7 +13351,7 @@ mod tests {
                 .new_session(
                     Address::default(),
                     SessionTarget::ExitNode(0),
-                    SessionClientConfig {
+                    SessionEntryConfig {
                         capabilities,
                         flow_control: Some(crate::FlowControlConfig::default()),
                         ..Default::default()
@@ -13362,7 +13369,7 @@ mod tests {
             .new_session(
                 Address::default(),
                 SessionTarget::ExitNode(0),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: Capabilities::empty(),
                     max_frame_age: Some(Duration::from_millis(50)),
                     ..Default::default()
@@ -14111,7 +14118,7 @@ mod tests {
             .new_session(
                 bob_peer,
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: None.into(),
                     pseudonym: alice_pseudonym.into(),
                     surb_management: None,
@@ -14181,7 +14188,7 @@ mod tests {
             .new_session(
                 bob_peer,
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: None.into(),
                     pseudonym: alice_pseudonym.into(),
                     surb_management: None,
@@ -14250,7 +14257,7 @@ mod tests {
                 .new_session(
                     self.bob,
                     SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse().expect("valid address"))),
-                    SessionClientConfig {
+                    SessionEntryConfig {
                         capabilities: None.into(),
                         pseudonym: self.pseudonym.into(),
                         surb_management: None,
@@ -14325,7 +14332,7 @@ mod tests {
                 mgr.new_session(
                     bob,
                     SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                    SessionClientConfig {
+                    SessionEntryConfig {
                         capabilities: None.into(),
                         pseudonym: pseudonym.into(),
                         surb_management: None,
@@ -14427,7 +14434,7 @@ mod tests {
             .new_session(
                 (&ChainKeypair::random()).into(),
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: None.into(),
                     surb_management: None,
                     ..Default::default()
@@ -14550,7 +14557,7 @@ mod tests {
         assert!(alice_mgr.is_started());
 
         let alice_pseudonym = HoprPseudonym::random();
-        let client_cfg = SessionClientConfig {
+        let client_cfg = SessionEntryConfig {
             capabilities: None.into(),
             pseudonym: alice_pseudonym.into(),
             surb_management: None,
@@ -14720,7 +14727,7 @@ mod tests {
             .new_session(
                 bob_peer,
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: None.into(),
                     pseudonym: None,
                     surb_management: None,
@@ -16744,7 +16751,7 @@ mod tests {
             .new_session(
                 bob_peer,
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: None.into(),
                     pseudonym: HoprPseudonym::random().into(),
                     surb_management: None,
@@ -19729,7 +19736,7 @@ mod tests {
 
     /// A teardown on a reused pseudonym must present *its own* admission's token, not the successor's.
     ///
-    /// The pseudonym is client-chosen (`SessionClientConfig::pseudonym`) and freely reusable, so
+    /// The pseudonym is client-chosen (`SessionEntryConfig::pseudonym`) and freely reusable, so
     /// "close Session A, open Session B on the same pseudonym" is a real sequence, not an exotic
     /// one. A's retire is deliberately deferred past the packet pipeline's SURB-resolution window —
     /// A's own return-routed notification needs its ring while the resolution stage looks it up — so
@@ -20301,7 +20308,7 @@ mod tests {
                 alice_mgr.new_session(
                     bob_peer,
                     SessionTarget::TcpStream(target.clone()),
-                    SessionClientConfig {
+                    SessionEntryConfig {
                         pseudonym: alice_pseudonym.into(),
                         capabilities: Capability::Segmentation.into(),
                         surb_management: Some(balancer_cfg),
@@ -20796,7 +20803,7 @@ mod tests {
                 .new_session(
                     peer_address,
                     SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                    SessionClientConfig {
+                    SessionEntryConfig {
                         surb_management: None,
                         ..Default::default()
                     },
@@ -21342,7 +21349,7 @@ mod tests {
     /// An offer this node cannot read is refused before the session server is troubled with it: no
     /// decision could rescue it, and the round trip would be spent to reach the same answer.
     #[test_log::test(tokio::test)]
-    async fn an_unreadable_offer_is_refused_without_asking_the_session_server() -> anyhow::Result<()> {
+    async fn an_unreadable_offer_is_refused_without_asking_the_session_exit() -> anyhow::Result<()> {
         let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let asked_by_handler = asked.clone();
         let (admission, handler) = spawn_admission_handler(move |_| {
@@ -21618,7 +21625,7 @@ mod tests {
             .new_session(
                 (&hopr_api::types::crypto::keypairs::ChainKeypair::random()).into(),
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     pseudonym: Some(HoprPseudonym::random()),
                     capabilities: Capability::Segmentation.into(),
                     surb_management: None,
@@ -22413,7 +22420,7 @@ mod tests {
     /// multiplication must make an overflowing candidate a refusal rather than a wrapped match.
     #[test]
     fn dynamic_ssa_batches_choose_the_smallest_satisfying_batch() {
-        // Through `effective_for` with an empty decision, which is the no-session-server path and
+        // Through `effective_for` with an empty decision, which is the no-session-exit path and
         // so yields exactly the node's configured policy.
         let config = |quota_range, ssas_per_request| {
             IncomingSessionPixConfig {
@@ -22610,7 +22617,7 @@ mod tests {
             .new_session(
                 Address::from(&ChainKeypair::random()),
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     surb_management: None,
                     ..Default::default()
                 },
@@ -22655,7 +22662,7 @@ mod tests {
             .new_session(
                 Address::from(&ChainKeypair::random()),
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     surb_management: None,
                     ..Default::default()
                 },
@@ -22716,7 +22723,7 @@ mod tests {
             .new_session(
                 bob_peer,
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: None.into(),
                     pseudonym: None,
                     surb_management: None,
@@ -25423,7 +25430,7 @@ mod tests {
             mgr.new_session(
                 (&ChainKeypair::random()).into(),
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities,
                     pseudonym: pseudonym.into(),
                     surb_management: balancer_target.map(|target_surb_buffer_size| SurbBalancerConfig {
@@ -26107,7 +26114,7 @@ mod tests {
             .new_session(
                 Address::from(&ChainKeypair::random()),
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: Capability::UsePIX.into(),
                     surb_management: None,
                     forward_path_options: RoutingOptions::Hops(1.try_into()?),
@@ -26166,7 +26173,7 @@ mod tests {
             .new_session(
                 Address::from(&ChainKeypair::random()),
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: Capability::UsePIX.into(),
                     surb_management: None,
                     forward_path_options: RoutingOptions::Hops(1.try_into()?),
@@ -28669,7 +28676,7 @@ mod tests {
             .new_session(
                 bob_peer,
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     pseudonym: alice_pseudonym.into(),
                     capabilities: None.into(),
                     surb_management: None,
@@ -30243,10 +30250,11 @@ mod tests {
             ssa_id: SsaId::new(pseudonym, ssa_index),
             deposit_address,
             quota_per_ssa: 1,
-            deposit_data: PixDepositData {
-                id: PixAddressId::new(&pseudonym, ssa_index),
-                data: Box::default(),
-            },
+            deposit_data: PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&pseudonym, ssa_index),
+                Box::<[u8]>::default(),
+            ),
         })
     }
 
@@ -32767,14 +32775,16 @@ mod tests {
 
         // What the pool sent: the right entry, then a same-index entry belonging to another Session.
         let replies = vec![
-            PixDepositData {
-                id: PixAddressId::new(&session_id, SsaIndex::MIN),
-                data: b"mine".as_slice().into(),
-            },
-            PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            },
+            PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&session_id, SsaIndex::MIN),
+                b"mine".as_slice(),
+            ),
+            PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            ),
         ];
 
         // Only the validated map is remembered, which is the whole point.
@@ -32882,14 +32892,15 @@ mod tests {
         let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
 
         let collected = request_deposit_data_answered_with(session_id, &batch, move |ids| {
-            std::iter::once(PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            })
-            .chain(ids.into_iter().map(|id| PixDepositData {
-                id,
-                data: b"mine".as_slice().into(),
-            }))
+            std::iter::once(PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            ))
+            .chain(
+                ids.into_iter()
+                    .map(|id| PixDepositData::new(PixPoolId::ORIGINAL, id, b"mine".as_slice())),
+            )
             .collect()
         })
         .await
@@ -32925,9 +32936,12 @@ mod tests {
         let collected = request_deposit_data_answered_with(session_id, &batch, |ids| {
             let mut replies = ids
                 .iter()
-                .map(|id| PixDepositData {
-                    id: *id,
-                    data: vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                .map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        *id,
+                        vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                    )
                 })
                 .collect::<Vec<_>>();
             // The repeat of the first answer is inserted before the last one, so counting items
@@ -32971,10 +32985,11 @@ mod tests {
             ids.iter()
                 .flat_map(|id| {
                     std::iter::repeat_n(
-                        PixDepositData {
-                            id: PixAddressId::new(&other_session, id.ssa_index()),
-                            data: b"someone else's".as_slice().into(),
-                        },
+                        PixDepositData::new(
+                            PixPoolId::ORIGINAL,
+                            PixAddressId::new(&other_session, id.ssa_index()),
+                            b"someone else's".as_slice(),
+                        ),
                         2,
                     )
                 })
@@ -33017,13 +33032,19 @@ mod tests {
             // One unusable reply per requested id, then the answers themselves — `2 * requested`
             // replies in total, with the one that closes the gap sitting on the boundary.
             ids.iter()
-                .map(|id| PixDepositData {
-                    id: PixAddressId::new(&other_session, id.ssa_index()),
-                    data: b"someone else's".as_slice().into(),
+                .map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        PixAddressId::new(&other_session, id.ssa_index()),
+                        b"someone else's".as_slice(),
+                    )
                 })
-                .chain(ids.iter().map(|id| PixDepositData {
-                    id: *id,
-                    data: vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                .chain(ids.iter().map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        *id,
+                        vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                    )
                 }))
                 .collect()
         })
@@ -33053,10 +33074,7 @@ mod tests {
 
         // The pool answers one SSA and holds the channel open, so only the deadline can end the read.
         let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(100), false, |ids| {
-            vec![PixDepositData {
-                id: ids[0],
-                data: b"mine".as_slice().into(),
-            }]
+            vec![PixDepositData::new(PixPoolId::ORIGINAL, ids[0], b"mine".as_slice())]
         })
         .await;
 
@@ -33081,10 +33099,7 @@ mod tests {
         let result = timeout(
             Duration::from_secs(1),
             request_deposit_data_pool(session_id, &batch, DEPOSIT_DATA_REQUEST_TIMEOUT, true, |ids| {
-                vec![PixDepositData {
-                    id: ids[0],
-                    data: b"mine".as_slice().into(),
-                }]
+                vec![PixDepositData::new(PixPoolId::ORIGINAL, ids[0], b"mine".as_slice())]
             }),
         )
         .await
@@ -33110,10 +33125,11 @@ mod tests {
         let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
 
         let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(100), false, move |_| {
-            vec![PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            }]
+            vec![PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            )]
         })
         .await;
 
@@ -33153,10 +33169,11 @@ mod tests {
             let (deposit_data_created, _rx) = futures::channel::mpsc::channel(1);
             if full
                 .pix_events
-                .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest {
-                    deposit_ids: Vec::new(),
+                .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest::new(
+                    PixPoolId::ORIGINAL,
+                    Vec::new(),
                     deposit_data_created,
-                }))
+                )))
                 .is_err()
             {
                 break;
@@ -34469,7 +34486,7 @@ mod tests {
     async fn start_session_sent_by_entry(
         forward_receipts: bool,
         with_sink: bool,
-        client: SessionClientConfig,
+        client: SessionEntryConfig,
     ) -> anyhow::Result<StartInitiation<SessionTarget, HoprSessionCapabilities>> {
         let mgr = SessionManager::new(SessionManagerConfig {
             initiation_timeout_base: Duration::from_millis(100),
@@ -34506,7 +34523,7 @@ mod tests {
             .new_session(
                 peer,
                 SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     pseudonym: HoprPseudonym::random().into(),
                     ..client
                 },
@@ -34524,7 +34541,7 @@ mod tests {
 
         let one: BoundedSize<{ RoutingOptions::MAX_INTERMEDIATE_HOPS }> = 1.try_into()?;
         let relay: Address = (&ChainKeypair::random()).into();
-        let client = || SessionClientConfig {
+        let client = || SessionEntryConfig {
             capabilities: None.into(),
             forward_path_options: RoutingOptions::Hops(one),
             ..Default::default()
@@ -34537,7 +34554,7 @@ mod tests {
                 "no SURB management",
                 true,
                 true,
-                SessionClientConfig {
+                SessionEntryConfig {
                     surb_management: None,
                     ..client()
                 },
@@ -34547,7 +34564,7 @@ mod tests {
                 "no rate control",
                 true,
                 true,
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: Capability::NoRateControl.into(),
                     ..client()
                 },
@@ -34557,7 +34574,7 @@ mod tests {
                 "zero hops",
                 true,
                 true,
-                SessionClientConfig {
+                SessionEntryConfig {
                     forward_path_options: RoutingOptions::Hops(BoundedSize::MIN),
                     ..client()
                 },
@@ -34567,7 +34584,7 @@ mod tests {
                 "explicit path",
                 true,
                 true,
-                SessionClientConfig {
+                SessionEntryConfig {
                     forward_path_options: RoutingOptions::IntermediatePath(vec![relay.into()].try_into()?),
                     ..client()
                 },
@@ -34801,7 +34818,7 @@ mod tests {
                 mgr.new_session(
                     (&ChainKeypair::random()).into(),
                     SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                    SessionClientConfig {
+                    SessionEntryConfig {
                         capabilities: Capabilities::empty(),
                         pseudonym: pseudonym.into(),
                         surb_management: Some(initial),
@@ -34948,7 +34965,7 @@ mod tests {
                 mgr.new_session(
                     (&ChainKeypair::random()).into(),
                     SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                    SessionClientConfig {
+                    SessionEntryConfig {
                         capabilities: Capabilities::empty(),
                         pseudonym: pseudonym.into(),
                         surb_management: None,
@@ -35026,7 +35043,7 @@ mod tests {
                 mgr.new_session(
                     (&ChainKeypair::random()).into(),
                     SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
-                    SessionClientConfig {
+                    SessionEntryConfig {
                         capabilities: Capabilities::empty(),
                         pseudonym: pseudonym.into(),
                         surb_management: None,
@@ -35603,8 +35620,8 @@ mod tests {
         })
     }
 
-    fn entry_cfg(capabilities: Capabilities, pseudonym: Option<HoprPseudonym>) -> SessionClientConfig {
-        SessionClientConfig {
+    fn entry_cfg(capabilities: Capabilities, pseudonym: Option<HoprPseudonym>) -> SessionEntryConfig {
+        SessionEntryConfig {
             capabilities,
             pseudonym,
             surb_management: None,
@@ -35629,7 +35646,7 @@ mod tests {
             self.mgr.pix_ledgers.get(pseudonym)
         }
 
-        async fn connect(&self, cfg: SessionClientConfig) -> anyhow::Result<HoprSession> {
+        async fn connect(&self, cfg: SessionEntryConfig) -> anyhow::Result<HoprSession> {
             timeout(
                 Duration::from_secs(5),
                 self.mgr.new_session(
@@ -36630,8 +36647,8 @@ mod tests {
     }
 
     /// An Entry that balances SURBs, so that its setup outlasts the Exit's reply.
-    fn balanced_entry_cfg(pseudonym: HoprPseudonym) -> SessionClientConfig {
-        SessionClientConfig {
+    fn balanced_entry_cfg(pseudonym: HoprPseudonym) -> SessionEntryConfig {
+        SessionEntryConfig {
             surb_management: Some(SurbBalancerConfig {
                 target_surb_buffer_size: 100,
                 max_surbs_per_sec: 100,

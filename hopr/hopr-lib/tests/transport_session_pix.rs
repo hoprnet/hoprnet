@@ -10,19 +10,19 @@
 //!   4. [Exit]  `PrivateKeyRecovered` — quota exhausted, key recovered → SessionManager requests next SSA → goto 1
 
 use hopr_lib::testing::fixtures::{MINIMUM_INCOMING_WIN_PROB, TEST_GLOBAL_TIMEOUT, TestNodeConfig, build_role_cluster};
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 use hopr_lib::testing::fixtures::{
     PixClusterChain, PixMilestone, build_pix_cluster_with_global_config, establish_pix_session_with_surbs,
     open_path_channels, spawn_exit_pix_driver,
 };
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 use {
     anyhow::Context,
     futures::{AsyncReadExt, AsyncWriteExt, SinkExt, StreamExt},
     hopr_api::types::primitive::prelude::HoprBalance,
     hopr_lib::{
-        HoprSessionClientConfig,
-        api::node::{HasExitIncentivization, HasTransportApi, HoprSessionClientOperations, PixDepositData, PixEvent},
+        HoprSessionEntryConfig,
+        api::node::{HasExitIncentivization, HasTransportApi, HoprSessionEntryOperations, PixDepositData, PixEvent},
         exports::{
             network::types::prelude::{IpOrHost, SealedHost},
             transport::session::{IncomingSessionPixConfig, SupervisorConfig},
@@ -84,7 +84,7 @@ const SSA_BATCH: usize = 3;
 /// [`capture_n_hop_pix_session`] case completes 3 cycles well inside a minute — because the point of
 /// the bound is not to be tight. It is to turn "the Exit stopped requesting SSAs" into a named
 /// failure instead of a bare `rstest` timeout that says only that the test did not finish.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[allow(unexpected_cfgs)]
 const BATCH_OBSERVATION_BUDGET: Duration = if cfg!(coverage) {
     Duration::from_secs(300)
@@ -103,7 +103,7 @@ const BATCH_OBSERVATION_BUDGET: Duration = if cfg!(coverage) {
 /// reset by traffic arriving on it. Leaving the Entry at the fixture default of 2.5 s therefore
 /// evicts it a few seconds into any test where the Exit is legitimately quiet — which reads exactly
 /// like the Exit tearing the Session down.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn build_pix_cluster(
     hops: usize,
     exit_pix: IncomingSessionPixConfig,
@@ -118,7 +118,7 @@ async fn build_pix_cluster(
 /// Only [`batched_ssa_request_drives_pix_cycles`] needs this. The batch size is not negotiated, so an
 /// Exit asking for more SSAs per request than the Entry accepts has every request refused — raising
 /// one side means raising the other in step, and this is the other side.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn build_pix_cluster_with_entry_cap(
     hops: usize,
     exit_pix: IncomingSessionPixConfig,
@@ -143,7 +143,7 @@ async fn build_pix_cluster_with_entry_cap(
 /// life and never hands it back, so there is no way to *close* one from a test; a
 /// [`SessionCaptureServer`](hopr_lib::testing::dummies::SessionCaptureServer) parks instead and hands
 /// the `IncomingSession` out, which is what makes the Exit-side close reachable at all.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn build_pix_cluster_with_exit_server<Srv>(
     hops: usize,
     exit_pix: IncomingSessionPixConfig,
@@ -151,7 +151,7 @@ async fn build_pix_cluster_with_exit_server<Srv>(
     exit_server: Srv,
 ) -> anyhow::Result<hopr_lib::testing::fixtures::RoleClusterGuard>
 where
-    Srv: hopr_api::node::HoprSessionServer<
+    Srv: hopr_api::node::HoprSessionExit<
             Session = hopr_lib::exports::transport::IncomingSession,
             Error: std::fmt::Display,
         > + Clone
@@ -164,7 +164,7 @@ where
 }
 
 /// The cluster the three builders above are all a special case of.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn build_pix_cluster_with<Srv>(
     hops: usize,
     exit_pix: IncomingSessionPixConfig,
@@ -174,7 +174,7 @@ async fn build_pix_cluster_with<Srv>(
     entry_establish_retry_timeout: Option<Duration>,
 ) -> anyhow::Result<hopr_lib::testing::fixtures::RoleClusterGuard>
 where
-    Srv: hopr_api::node::HoprSessionServer<
+    Srv: hopr_api::node::HoprSessionExit<
             Session = hopr_lib::exports::transport::IncomingSession,
             Error: std::fmt::Display,
         > + Clone
@@ -201,7 +201,7 @@ where
 }
 
 /// Connects Entry → Exit with PIX enabled.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn establish_pix_session(
     cluster: &hopr_lib::testing::fixtures::RoleClusterGuard,
     hops: usize,
@@ -221,7 +221,7 @@ async fn establish_pix_session(
 ///   default here and what most of these tests use, but it is the rate-controlled branch that every gnosis client opens
 ///   — and the only one on which the Entry announces its SURB buffer target, which is what fill's reserve is derived
 ///   from. [`idle_session_is_completed_by_exit_fill`] runs over both.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn establish_pix_session_with(
     cluster: &hopr_lib::testing::fixtures::RoleClusterGuard,
     hops: usize,
@@ -232,7 +232,7 @@ async fn establish_pix_session_with(
 }
 
 /// As [`establish_pix_session`], but under a pseudonym the caller names, the way a client reconnects.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn establish_pix_session_under(
     cluster: &hopr_lib::testing::fixtures::RoleClusterGuard,
     hops: usize,
@@ -243,7 +243,7 @@ async fn establish_pix_session_under(
 
 /// As [`establish_pix_session_under`], with the Entry's SURB balancer and the Exit's rate control under
 /// the caller's control (see [`establish_pix_session_with`]).
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn establish_pix_session_under_with(
     cluster: &hopr_lib::testing::fixtures::RoleClusterGuard,
     hops: usize,
@@ -257,7 +257,7 @@ async fn establish_pix_session_under_with(
 }
 
 /// [`establish_pix_session_under_with`], keeping the library's own error (the outer error is a timeout).
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn try_establish_pix_session_under_with(
     cluster: &hopr_lib::testing::fixtures::RoleClusterGuard,
     hops: usize,
@@ -276,7 +276,7 @@ async fn try_establish_pix_session_under_with(
         cluster.entry.inner().connect_to(
             cluster.exit.address(),
             SessionTarget::UdpStream(SealedHost::Plain(IpOrHost::from_str(":0")?)),
-            HoprSessionClientConfig {
+            HoprSessionEntryConfig {
                 forward_path: routing,
                 return_path: routing,
                 capabilities,
@@ -310,7 +310,7 @@ async fn try_establish_pix_session_under_with(
 /// Entry announced — a quarter of [`idle_surb_balancer`]'s 64 on the rate-controlled branch, and a
 /// quarter of the Exit's own fallback on the `NoRateControl` branch, which announces no target at
 /// all. Overriding it here would test the override rather than the derivation.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 fn fill_pix_config(fill: hopr_lib::exports::transport::session::PixFillConfig) -> IncomingSessionPixConfig {
     IncomingSessionPixConfig {
         resume_window: IncomingSessionPixConfig::default().resume_window,
@@ -344,7 +344,7 @@ fn fill_pix_config(fill: hopr_lib::exports::transport::session::PixFillConfig) -
 /// round trips in a couple of seconds, which at [`PIX_PARAMS`]' 32-packet cycles is several whole
 /// cycles — enough to leave the Exit's SURB FIFO holding a run of share-less SURBs minted between one
 /// cycle and the next, which no rate of fill can get past before the idle deadline.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn echo_n(session: &mut hopr_lib::HoprSession, count: usize, pace: Duration) -> usize {
     let mut completed = 0usize;
     for _ in 0..count {
@@ -373,7 +373,7 @@ async fn echo_n(session: &mut hopr_lib::HoprSession, count: usize, pace: Duratio
 }
 
 /// Collects milestones until `done` accepts the set, or the budget expires.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 async fn await_milestones(
     rx: &mut futures::channel::mpsc::UnboundedReceiver<(PixMilestone, std::time::Instant)>,
     budget: Duration,
@@ -406,7 +406,7 @@ async fn await_milestones(
 /// Production does not have the problem: the shipped 7 000 SURBs against a 454 656-packet cycle is
 /// one per cent of a cycle, so the share-less run between cycles is a rounding error rather than the
 /// whole buffer.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 fn idle_surb_balancer() -> hopr_lib::SurbBalancerConfig {
     hopr_lib::SurbBalancerConfig {
         // Two cycles at PIX_PARAMS' 8 x (2 + 2) emitted shares.
@@ -421,7 +421,7 @@ fn idle_surb_balancer() -> hopr_lib::SurbBalancerConfig {
 /// Shares only travel with data-packet acknowledgements, so a PIX cycle makes no progress without
 /// traffic. The stop *reason* is reported rather than a bare "died" flag because the three ways this
 /// loop can end are not equivalent evidence — see [`EchoStop`].
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 fn spawn_echo_task(
     session: hopr_lib::HoprSession,
     stopped: EchoStopCell,
@@ -463,7 +463,7 @@ fn spawn_echo_task(
 /// while the Session is very much alive. Only the write side distinguishes them — a PIX closure sends
 /// the Entry a `SessionError`, the Entry closes its own half, and the next write fails; a gate stall
 /// never fails a write.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EchoStop {
     /// The Session is closed: the write half is gone.
@@ -474,7 +474,7 @@ enum EchoStop {
     ReadTimedOut,
 }
 
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 impl EchoStop {
     /// Whether this outcome actually establishes that the Session was closed.
     fn is_closure(self) -> bool {
@@ -483,11 +483,11 @@ impl EchoStop {
 }
 
 /// Shared slot the echo task reports its stop reason into, with the instant it happened.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[derive(Clone, Default)]
 struct EchoStopCell(std::sync::Arc<std::sync::Mutex<Option<(EchoStop, std::time::Instant)>>>);
 
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 impl EchoStopCell {
     fn set(&self, stop: EchoStop) {
         let mut guard = self.0.lock().expect("echo stop cell poisoned");
@@ -499,7 +499,7 @@ impl EchoStopCell {
     }
 }
 
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1, 1)]
 #[case(1, usize::MAX)]
@@ -658,13 +658,11 @@ async fn capture_n_hop_pix_session(
                         // fails the Session if it goes unanswered, so a test driving PIX cycles has to
                         // answer it. Empty data is a valid answer: it says the pool has nothing to
                         // attach, which is what this test models.
+                        let pool = request.pool;
                         let mut created = request.deposit_data_created;
                         for id in request.deposit_ids {
                             created
-                                .send(PixDepositData {
-                                    id,
-                                    data: Box::default(),
-                                })
+                                .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                                 .await
                                 .context("failed to answer the deposit data request")?;
                         }
@@ -728,7 +726,7 @@ async fn capture_n_hop_pix_session(
 ///   against `max_deposit_wait`. Every other clock is configured far out of reach, so no other deadline can land inside
 ///   the asserted window: the commitment clock is 60 s *and* was cleared when the commitment verified, recovery
 ///   deadlines need a funded cycle, and the idle timeouts are 90 s.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1)]
 #[serial]
@@ -824,13 +822,11 @@ async fn deposit_timeout_closes_session(#[case] hops: usize) -> anyhow::Result<(
                             // on. Unanswered, the Session dies of *that* rather than of the deposit
                             // deadline under test — and it dies before the Entry ever commits, so
                             // the clock this test measures is never armed at all.
+                            let pool = request.pool;
                             let mut created = request.deposit_data_created;
                             for id in request.deposit_ids {
                                 created
-                                    .send(PixDepositData {
-                                        id,
-                                        data: Box::default(),
-                                    })
+                                    .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                                     .await
                                     .context("failed to answer the deposit data request")?;
                             }
@@ -908,7 +904,7 @@ async fn deposit_timeout_closes_session(#[case] hops: usize) -> anyhow::Result<(
 /// (`surb_balance_notify_period: None`) so that eviction tests can work. In production it is what
 /// keeps the Entry's own session slot from idling out while the Exit is quiet; here the long
 /// `idle_timeout` passed to `build_pix_cluster` stands in for it.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1)]
 #[serial]
@@ -986,13 +982,11 @@ async fn strict_prepay_serves_nothing_before_the_deposit(#[case] hops: usize) ->
                 // Stands in for the deposit pool. Left unanswered, the Exit never gets as far as
                 // asking for a deposit, and the `notifier_rx` below never resolves.
                 PixEvent::DepositDataRequest(request) => {
+                    let pool = request.pool;
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         if created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                             .await
                             .is_err()
                         {
@@ -1049,7 +1043,7 @@ async fn strict_prepay_serves_nothing_before_the_deposit(#[case] hops: usize) ->
 /// Shares only travel with data-packet acknowledgements, so the deadline is provoked by funding the
 /// SSA while no traffic is flowing and then waiting it out. Recovery makes no progress in that
 /// window, and the backstop fires. Traffic starts afterwards purely to observe the closure.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1)]
 #[serial]
@@ -1127,13 +1121,11 @@ async fn recovery_hard_deadline_closes_session(#[case] hops: usize) -> anyhow::R
                 // unanswered, no deposit is ever asked for and the `bail!` below is what this test
                 // reports — naming the Exit where the fault would be the missing pool.
                 PixEvent::DepositDataRequest(request) => {
+                    let pool = request.pool;
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                             .await
                             .context("failed to answer the deposit data request")?;
                     }
@@ -1200,7 +1192,7 @@ async fn recovery_hard_deadline_closes_session(#[case] hops: usize) -> anyhow::R
 /// rather than from this node's own fallback. Fill itself is unaffected by the shaping, since the
 /// keep-alive stream carries its own rate controller rather than riding the data path's, and this is
 /// what says so rather than leaving it to be inferred from the code.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1, false)]
 #[case(1, true)]
@@ -1316,7 +1308,7 @@ async fn idle_session_is_completed_by_exit_fill(#[case] hops: usize, #[case] rat
 /// [`PIX_PARAMS`]' 32-packet cycle against the 45 s aim point, fill alone needs about forty seconds,
 /// so closing a few seconds in leaves most of the cycle outstanding — and no successor may be funded
 /// after the close, since a drained Session has no quota left to serve one with.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1, true)]
 #[case(1, false)]
@@ -1448,7 +1440,7 @@ async fn a_closed_exit_session_drains_its_surbs_into_the_funded_cycle(
 /// the start. A planner replaying its opening rate would over-send by however much the application
 /// already contributed; one that never re-planned at all would keep filling at the heartbeat it fell
 /// to while the application was busy, and the cycle would strand.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1)]
 #[serial]
@@ -1522,7 +1514,7 @@ async fn fill_resumes_after_organic_traffic_stops(#[case] hops: usize) -> anyhow
 /// a real cluster: an application sending far above the required rate completes its cycles and keeps
 /// echoing throughout, so the extra stream neither starves the data path of SURBs nor wedges the
 /// egress gate behind its own traffic.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1)]
 #[serial]
@@ -1573,7 +1565,7 @@ async fn fill_yields_to_organic_traffic(#[case] hops: usize) -> anyhow::Result<(
 /// precisely so that it cannot stall the node — sends nothing and the cycle strands exactly as it
 /// would have before. Its sibling above, with fill disabled outright, isolates the deadline itself;
 /// this one shows that turning fill *on* does not disarm it.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1)]
 #[serial]
@@ -1623,13 +1615,11 @@ async fn recovery_hard_deadline_closes_a_session_fill_cannot_supply(#[case] hops
                     return anyhow::Ok(());
                 }
                 PixEvent::DepositDataRequest(request) => {
+                    let pool = request.pool;
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                             .await
                             .context("failed to answer the deposit data request")?;
                     }
@@ -1668,7 +1658,7 @@ async fn recovery_hard_deadline_closes_a_session_fill_cannot_supply(#[case] hops
 ///
 /// `SessionManager` has a unit test for the rejection itself; what this adds is that it surfaces to
 /// the client as a failed `connect_to` rather than being swallowed somewhere in the Start protocol.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1)]
 #[serial]
@@ -1707,7 +1697,7 @@ async fn enforce_pix_rejects_non_pix_session(#[case] hops: usize) -> anyhow::Res
         cluster.entry.inner().connect_to(
             cluster.exit.address(),
             SessionTarget::UdpStream(SealedHost::Plain(ip)),
-            HoprSessionClientConfig {
+            HoprSessionEntryConfig {
                 forward_path: routing,
                 return_path: routing,
                 capabilities: SessionCapability::Segmentation | SessionCapability::NoRateControl,
@@ -1766,7 +1756,7 @@ async fn enforce_pix_rejects_non_pix_session(#[case] hops: usize) -> anyhow::Res
 ///     rolling.
 ///  3. **Indices are contiguous and addresses unique** across both batches — a batch is allocated as `first .. first +
 ///     batch`, and a wrapped or reused index would collide with a live cycle.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1)]
 #[serial]
@@ -1881,13 +1871,11 @@ async fn batched_ssa_request_drives_pix_cycles(#[case] hops: usize) -> anyhow::R
                         }
                         PixEvent::DepositDataRequest(request) => {
                             // See the first test: unanswered, this is fatal to the Session.
+                            let pool = request.pool;
                             let mut created = request.deposit_data_created;
                             for id in request.deposit_ids {
                                 created
-                                    .send(PixDepositData {
-                                        id,
-                                        data: Box::default(),
-                                    })
+                                    .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                                     .await
                                     .context("failed to answer the deposit data request")?;
                             }
@@ -2011,7 +1999,7 @@ async fn a_raised_surb_target_widens_the_exits_ring(#[case] hops: usize) -> anyh
         cluster.entry.inner().connect_to(
             cluster.exit.address(),
             SessionTarget::UdpStream(SealedHost::Plain(ip)),
-            HoprSessionClientConfig {
+            HoprSessionEntryConfig {
                 forward_path: routing,
                 return_path: routing,
                 // Rate control on, which is the branch on which the Entry announces a target at
@@ -2097,7 +2085,7 @@ async fn a_raised_surb_target_widens_the_exits_ring(#[case] hops: usize) -> anyh
 /// 3. A Session is opened under `p`: it fails with `Rejected(NotResumable)`. The Entry's retry delay is far beyond the
 ///    connect timeout, so a retry would show as a timeout rather than as a slow success.
 /// 4. A Session under a fresh pseudonym `p'` is funded at `(p', 1)` and echoes.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1)]
 #[serial]
@@ -2198,16 +2186,16 @@ async fn a_reconnect_under_the_same_pseudonym_after_the_exit_closed_the_session_
 }
 
 /// An echo server that counts the Sessions it holds and the ones that have ended.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[derive(Clone, Default)]
 struct TrackingEchoServer {
     started: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ended: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[async_trait::async_trait]
-impl hopr_api::node::HoprSessionServer for TrackingEchoServer {
+impl hopr_api::node::HoprSessionExit for TrackingEchoServer {
     type Error = hopr_lib::errors::HoprLibError;
     type Session = hopr_lib::exports::transport::IncomingSession;
 
@@ -2233,7 +2221,7 @@ impl hopr_api::node::HoprSessionServer for TrackingEchoServer {
     }
 }
 
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 impl TrackingEchoServer {
     /// Sessions the server holds right now.
     fn live(&self) -> usize {
@@ -2245,7 +2233,7 @@ impl TrackingEchoServer {
 }
 
 /// What the two nodes' PIX event streams said about one pseudonym, as they said it.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[derive(Default, Debug)]
 struct PixTally {
     /// Deposit-data requests the Exit made, by SSA index.
@@ -2260,7 +2248,7 @@ struct PixTally {
 
 /// Answers the Exit's PIX events as [`spawn_exit_pix_driver`] does, and tallies the events of both
 /// nodes for `pseudonym`.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 fn spawn_pix_tally(
     cluster: &hopr_lib::testing::fixtures::RoleClusterGuard,
     pseudonym: hopr_lib::api::types::internal::protocol::HoprPseudonym,
@@ -2291,12 +2279,17 @@ fn spawn_pix_tally(
                         shared.lock().unwrap().recovered.push(data.id.ssa_index().get());
                     }
                     PixEvent::DepositDataRequest(request) => {
+                        let pool = request.pool;
                         let mut created = request.deposit_data_created;
                         for id in request.deposit_ids {
                             if id.session_id() == pseudonym {
                                 shared.lock().unwrap().deposit_data_requests.push(id.ssa_index().get());
                             }
-                            if created.send(PixDepositData { id, data: Box::default() }).await.is_err() {
+                            if created
+                                .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -2311,7 +2304,7 @@ fn spawn_pix_tally(
 }
 
 /// How a client leaves the Session it will reconnect from.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[derive(Clone, Copy, Debug)]
 enum Leave {
     /// A clean close, whose terminating segment reaches the Exit.
@@ -2333,7 +2326,7 @@ enum Leave {
 ///    next request is for SSA 2.
 ///
 /// Compiled here, to be run on a cluster.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1, Leave::Close)]
 #[case(1, Leave::Drop)]
@@ -2411,7 +2404,7 @@ async fn a_reconnect_under_the_same_pseudonym_takes_over_the_paid_session(
         Leave::Drop => {
             // Nothing tells the Exit, which still holds the Session live. The reconnect's challenge is
             // greater than the one the Session was established by, which is what lets it take the live
-            // Session over (see `SessionClientConfig::pseudonym`).
+            // Session over (see `SessionEntryConfig::pseudonym`).
             drop(first);
         }
     }
@@ -2497,7 +2490,7 @@ async fn a_reconnect_under_the_same_pseudonym_takes_over_the_paid_session(
 ///    cycle was funded during the window, which the drain or close would have stranded.
 ///
 /// Compiled here, to be run on a cluster.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1)]
 #[serial]
@@ -2584,14 +2577,14 @@ async fn a_closed_session_that_never_returns_ends_at_the_window_and_funds_no_suc
 }
 
 /// Captures the first incoming Session, so that a test can close it on the Exit, and echoes every later one.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[derive(Clone)]
 struct CaptureThenEchoServer {
     captured: std::sync::Arc<std::sync::Mutex<Option<hopr_lib::exports::transport::IncomingSession>>>,
     seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 impl CaptureThenEchoServer {
     #[allow(clippy::type_complexity)]
     fn new() -> (
@@ -2609,9 +2602,9 @@ impl CaptureThenEchoServer {
     }
 }
 
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[async_trait::async_trait]
-impl hopr_api::node::HoprSessionServer for CaptureThenEchoServer {
+impl hopr_api::node::HoprSessionExit for CaptureThenEchoServer {
     type Error = hopr_lib::errors::HoprLibError;
     type Session = hopr_lib::exports::transport::IncomingSession;
 
@@ -2635,7 +2628,7 @@ impl hopr_api::node::HoprSessionServer for CaptureThenEchoServer {
 
 /// Whether the Exit signalled `milestone`-kind progress for `(pseudonym, index)`: the deposit (`recovered` false) or
 /// the recovery of the cycle's key (`recovered` true).
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 fn cycle_signalled(
     seen: &[(PixMilestone, std::time::Instant)],
     recovered: bool,
@@ -2660,7 +2653,7 @@ fn cycle_signalled(
 ///    `Rejected(NotResumable)`.
 /// 3. A Session under a fresh pseudonym `p'` is funded at `(p', 1)`, and echo traffic drives it until `(p', 1)`
 ///    recovers.
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 #[rstest]
 #[case(1, 2)]
 #[case(1, 12)]

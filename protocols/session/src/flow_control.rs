@@ -41,8 +41,9 @@ use std::{
 /// Defaults are conservative: the window starts at the floor and grows only on
 /// proven delivery, with the opt-in tail-tolerance knobs disabled.
 ///
-/// Flow control is enabled per session by setting `SessionClientConfig::flow_control`
-/// to `Some(...)`. Passing `None` leaves the session unpaced.
+/// Flow control is enabled per-session by *providing* this config (the transport's
+/// `SessionEntryConfig::flow_control` is an `Option` — `None` leaves the session unpaced with
+/// today's behaviour), so there is no separate `enabled` flag.
 #[derive(Clone, Copy, Debug, PartialEq, smart_default::SmartDefault)]
 pub struct FlowControlConfig {
     /// Minimum in-flight bytes that are always admitted, regardless of delivery feedback or SURB
@@ -120,8 +121,8 @@ impl FlowControlConfig {
     /// # Migration
     ///
     /// Previously this profile also implied a 2-second `max_frame_age` bound. `max_frame_age` now
-    /// lives on the session configuration (`HoprSessionConfig`, `SessionClientConfig`,
-    /// `HoprSessionClientConfig`, `HoprSessionClientExplicitPathConfig`), so reliable callers
+    /// lives on the session configuration (`HoprSessionConfig`, `SessionEntryConfig`,
+    /// `HoprSessionEntryConfig`, `HoprSessionEntryExplicitPathConfig`), so reliable callers
     /// using `Some(FlowControlConfig::robust())` with default session settings keep the 8-retry
     /// budget without an age cap. Set `max_frame_age: Some(Duration::from_secs(2))` on the session
     /// configuration to retain the previous staleness bound.

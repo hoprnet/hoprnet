@@ -5,8 +5,8 @@ use std::str::FromStr;
 
 use anyhow::Context;
 use hopr_lib::{
-    HopRouting, HoprSessionClientConfig,
-    api::node::{HasTransportApi, HoprSessionClientOperations, IncentiveChannelOperations},
+    HopRouting, HoprSessionEntryConfig,
+    api::node::{HasTransportApi, HoprSessionEntryOperations, IncentiveChannelOperations},
     config::HostType,
     exports::{
         network::types::prelude::{IpOrHost, SealedHost},
@@ -108,7 +108,7 @@ async fn session_should_be_kept_alive_over_ipv6(ipv6_cluster: &Option<ClusterGua
         .connect_to(
             dst.address(),
             SessionTarget::UdpStream(SealedHost::Plain(IpOrHost::from_str(":0")?)),
-            HoprSessionClientConfig {
+            HoprSessionEntryConfig {
                 forward_path: HopRouting::try_from(0_usize)?,
                 return_path: HopRouting::try_from(0_usize)?,
                 capabilities: SessionCapabilities::empty(),

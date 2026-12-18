@@ -408,15 +408,13 @@ pub fn answering_deposit_pool_after(
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
+                    let pool = request.pool;
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         let data = answer(&id);
                         if futures::SinkExt::send(
                             &mut created,
-                            hopr_api::node::PixDepositData {
-                                id,
-                                data: data.into_boxed_slice(),
-                            },
+                            hopr_api::node::PixDepositData::new(pool, id, data.into_boxed_slice()),
                         )
                         .await
                         .is_err()
