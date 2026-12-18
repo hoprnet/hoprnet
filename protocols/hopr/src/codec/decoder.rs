@@ -133,6 +133,7 @@ where
                 &incoming_channel,
                 minimum_ticket_price,
                 win_prob,
+                fwd.path_pos,
                 remaining_balance,
                 &self.channels_dst,
             )
