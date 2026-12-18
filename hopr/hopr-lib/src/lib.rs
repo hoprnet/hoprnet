@@ -1035,6 +1035,7 @@ mod tests {
             flow_control: None,
             max_frame_age: Some(Duration::from_secs(2)),
             max_frames_behind_gap: Some(8),
+            pix_pool: Default::default(),
         })
         .context("explicit path config conversion must succeed")?;
 

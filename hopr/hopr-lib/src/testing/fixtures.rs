@@ -261,6 +261,7 @@ impl ClusterGuard {
                     flow_control: None,
                     max_frame_age: None,
                     max_frames_behind_gap: None,
+                    pix_pool: Default::default(),
                 },
             )
             .timeout(futures_time::time::Duration::from(timeout))

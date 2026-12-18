@@ -271,6 +271,7 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
             quota_range: batch_quota..=batch_quota,
             enforce_pix: false,
             max_live_cycle_bytes: IncomingSessionPixConfig::default().max_live_cycle_bytes,
+            pools: IncomingSessionPixConfig::default().pools,
             supervision: SupervisorConfig {
                 ssas_per_request: SSA_BATCH,
                 ..Default::default()
