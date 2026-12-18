@@ -276,6 +276,9 @@ pub enum PixAdmissionRejection {
     NoPixSupport,
     /// The offer could not be decoded, or fell outside the accepted quota range.
     UnacceptableParams,
+    /// The offer named a deposit pool this node does not serve. `UnacceptablePixParams` on the wire,
+    /// like [`UnacceptableParams`](Self::UnacceptableParams).
+    UnsupportedPool,
     /// The session server refused this target, or refused it on the offered terms.
     TargetPolicy,
     /// The node's `max_live_cycle_bytes` budget could not cover this Session's reconstructor state.
@@ -1425,6 +1428,7 @@ mod tests {
             PixAdmissionRejection::DirectReturnPath.to_string()
         );
         assert_eq!("not_resumable", PixAdmissionRejection::NotResumable.to_string());
+        assert_eq!("unsupported_pool", PixAdmissionRejection::UnsupportedPool.to_string());
     }
 
     /// A refusal is only a PIX admission refusal if the peer was asking for PIX.
@@ -1441,6 +1445,7 @@ mod tests {
         for reason in [
             PixAdmissionRejection::NoPixSupport,
             PixAdmissionRejection::UnacceptableParams,
+            PixAdmissionRejection::UnsupportedPool,
             PixAdmissionRejection::TargetPolicy,
             PixAdmissionRejection::LiveCycleCapacity,
             PixAdmissionRejection::NoSessionSlot,

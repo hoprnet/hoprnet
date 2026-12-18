@@ -1781,10 +1781,11 @@ where
 pub(crate) fn recovered_ssa_to_pix_event(
     rec: &RecoveredSsa<SimplePseudonym, <HoprPixSpec as PixSpec>::AddressPrivateKey>,
 ) -> PixEvent {
-    PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered {
-        id: PixAddressId::new(rec.ssa_id.pseudonym(), rec.ssa_id.ssa_index()),
-        secret: PixDepositSecret(rec.ssa.secret().clone()),
-    })
+    PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered::new(
+        rec.pool,
+        PixAddressId::new(rec.ssa_id.pseudonym(), rec.ssa_id.ssa_index()),
+        PixDepositSecret(rec.ssa.secret().clone()),
+    ))
 }
 
 /// How many PIX share resolutions may be dispatched into the [`SessionManager`] at once.
@@ -1804,15 +1805,16 @@ fn session_pix_event_to_pix_event(event: HoprSessionOutPixEvent) -> PixEvent {
             deposit_address,
             quota_per_ssa,
             deposit_data,
-        }) => PixEvent::NewDepositAddress(PixNewDepositAddress {
-            id: PixAddressId::new(ssa_id.pseudonym(), ssa_id.ssa_index()),
-            address: deposit_address.into(),
-            quota: quota_per_ssa,
+        }) => PixEvent::NewDepositAddress(PixNewDepositAddress::new(
+            PixAddressId::new(ssa_id.pseudonym(), ssa_id.ssa_index()),
+            deposit_address.into(),
+            quota_per_ssa,
             // What the Exit attached to this SSA in its `SsaRequest`, rebuilt by the Session layer
             // from the message. Empty when the Exit's pool produced none — `PixDepositData::is_empty`
-            // is what tells the two apart, so there is nothing to signal here.
+            // is what tells the two apart, so there is nothing to signal here. It names the
+            // Session's deposit pool.
             deposit_data,
-        }),
+        )),
         HoprSessionOutPixEvent::DepositNeeded(
             AgreedSsaQuota {
                 ssa_id,
@@ -1821,17 +1823,17 @@ fn session_pix_event_to_pix_event(event: HoprSessionOutPixEvent) -> PixEvent {
                 deposit_data,
             },
             notifier,
-        ) => PixEvent::DepositAddressReceived(PixDepositAddressReceived {
-            id: PixAddressId::new(ssa_id.pseudonym(), ssa_id.ssa_index()),
-            address: deposit_address.into(),
-            quota: quota_per_ssa,
+        ) => PixEvent::DepositAddressReceived(PixDepositAddressReceived::new(
+            PixAddressId::new(ssa_id.pseudonym(), ssa_id.ssa_index()),
+            deposit_address.into(),
+            quota_per_ssa,
             // This node's own data coming back to it: the pool produced it for this SSA before the
             // request went out, and gets it returned now that the address it pays for is known.
             deposit_data,
             // Not optional as of hopr-api 4.0.1: the Exit always has a channel to report the deposit
             // on, and every `DepositAddressReceived` this maps from carries one.
-            deposit_updated: notifier,
-        }),
+            notifier,
+        )),
         // Straight through: `PixDepositDataRequest` is the pool's own request type, and the Session
         // layer neither adds to it nor reads the answers off the channel it carries.
         HoprSessionOutPixEvent::DepositDataRequest(request) => PixEvent::DepositDataRequest(request),

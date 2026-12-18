@@ -2354,6 +2354,54 @@ mod tests {
         assert_eq!(cfg, round_trip);
     }
 
+    /// The pools an Exit serves are a list of ids with optional narrower terms. A configuration
+    /// written before pools existed serves the original pool.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn incoming_pix_pools_deserialize_from_a_list_of_ids() {
+        use hopr_api::node::PixPoolId;
+        use hopr_transport_session::IncomingPixPoolConfig;
+
+        let cfg: HoprProtocolConfig = serde_json::from_str("{}").expect("an empty config must deserialize");
+        assert_eq!(
+            vec![IncomingPixPoolConfig::new(PixPoolId::ORIGINAL)],
+            cfg.incoming_session_pix_config.pools
+        );
+
+        let json = r#"{
+            "incoming_session_pix_config": {
+                "pools": [
+                    { "id": 0 },
+                    { "id": 3, "quota_range": { "start": 200000000, "end": 300000000 }, "ssas_per_request": 1 }
+                ]
+            }
+        }"#;
+        let cfg: HoprProtocolConfig = serde_json::from_str(json).expect("a list of pools must deserialize");
+        assert_eq!(
+            vec![
+                IncomingPixPoolConfig::new(PixPoolId::ORIGINAL),
+                IncomingPixPoolConfig {
+                    quota_range: Some(200_000_000..=300_000_000),
+                    ssas_per_request: Some(1),
+                    ..IncomingPixPoolConfig::new(PixPoolId::new(3))
+                },
+            ],
+            cfg.incoming_session_pix_config.pools
+        );
+        let reread: HoprProtocolConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).expect("must serialize")).expect("must deserialize");
+        assert_eq!(
+            cfg.incoming_session_pix_config.pools,
+            reread.incoming_session_pix_config.pools
+        );
+
+        let misspelt = r#"{ "incoming_session_pix_config": { "pools": [ { "id": 0, "quota": 1 } ] } }"#;
+        assert!(
+            serde_json::from_str::<HoprProtocolConfig>(misspelt).is_err(),
+            "an unknown pool setting must be refused"
+        );
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn pix_configs_are_reachable_from_serialized_config() {

@@ -33,7 +33,7 @@ pub use hopr_protocol_session::{AcknowledgementMode, flow_control::FlowControlCo
 pub use hopr_utils::network_types::types::*;
 pub use manager::{
     DEFAULT_EXIT_EGRESS_BUFFER_CAP, DEFAULT_MAX_SSAS_PER_SSA_REQUEST, DEFAULT_SSAS_PER_SSA_REQUEST,
-    DEPOSIT_DATA_REQUEST_TIMEOUT, DispatchResult, DropReason, IncomingSessionPixConfig,
+    DEPOSIT_DATA_REQUEST_TIMEOUT, DispatchResult, DropReason, IncomingPixPoolConfig, IncomingSessionPixConfig,
     MAX_ASSUMED_SESSION_PACKET_RATE, MAX_OVERLAPPING_BATCHES, MAX_SSA_BATCH_SIZE, MIN_SURB_BUFFER_DURATION, PixToolbox,
     START_SESSION_ADMISSION_CONCURRENCY, SessionManager, SessionManagerConfig, cycle_budget_for,
     max_cycle_budget_for_quota, validate_incoming_session_pix_config,
@@ -173,6 +173,14 @@ pub struct SessionClientConfig {
     /// openers and the SURB generation are all held in memory.
     #[default(None)]
     pub pseudonym: Option<hopr_api::types::internal::protocol::HoprPseudonym>,
+    /// The deposit pool a PIX Session settles in. An Exit that does not serve it refuses the Session
+    /// with `UnacceptablePixParams`. Ignored without [`Capability::UsePIX`].
+    ///
+    /// A pseudonym's PIX accounting belongs to one pool: reusing the pseudonym with another pool starts
+    /// it afresh, and so cannot resume the earlier Session.
+    ///
+    /// Default is the original pool.
+    pub pix_pool: hopr_api::node::PixPoolId,
     /// Enable automatic SURB management for the Session.
     #[default(Some(SurbBalancerConfig::default()))]
     pub surb_management: Option<SurbBalancerConfig>,
