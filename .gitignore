@@ -232,3 +232,8 @@ jeprof-pull-*/
 # Local generated artifacts
 /tmp/
 /output/
+
+# cargo-fuzz: generated corpus and crash artifacts (checked-in seeds live in fuzz/seeds/)
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
