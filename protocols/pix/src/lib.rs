@@ -368,9 +368,8 @@ pub const MAX_COMMITMENT_RETRANSMISSIONS: u8 = 8;
 /// drained eighteen cycles, some eight million shares, by which point the polynomials are gone and
 /// 2.4 MB is the entire residue.
 ///
-/// Clearing the entry outright at Session teardown would release both sooner, and is worth doing for
-/// the polynomial term; [`SsaShareGenerator::forget`] exists for it, but no production path calls it
-/// today.
+/// Clearing the entry outright at Session teardown would release both sooner; `hopr-transport-session`
+/// calls [`SsaShareGenerator::forget`] when it evicts a parked ledger, which bounds closed Sessions' state.
 pub const MAX_RETAINED_COMMITMENT_CYCLES: usize = 18;
 
 /// Minimum SSA polynomial threshold.
