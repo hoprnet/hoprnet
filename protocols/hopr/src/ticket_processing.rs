@@ -311,7 +311,7 @@ where
             ));
         }
 
-        self.unacknowledged_tickets
+        let awaiting = self.unacknowledged_tickets
             .get_with_by_ref(next_hop, || {
                 // LRU so that, at capacity, the oldest unacknowledged tickets are discarded (they are the
                 // least likely to still be acknowledged): moka's default TinyLFU would instead refuse the
@@ -343,8 +343,23 @@ where
                 }
 
                 builder.build()
-            })
-            .insert(challenge, ticket);
+            });
+
+        // The acknowledgement lookup is keyed by the challenge alone, so a sender reusing the same
+        // acknowledgement hint across different tickets would overwrite the earlier unacknowledged
+        // tickets and leave only the latest redeemable. Reject such collisions atomically, mirroring
+        // the ticket-index tracking above.
+        if !awaiting
+            .entry_by_ref(&challenge)
+            .or_insert_with(|| ticket)
+            .is_fresh()
+        {
+            tracing::debug!(%challenge, channel_epoch, index, "duplicate acknowledgement challenge rejected");
+            // The decoder reserved this very key for the packet being rejected.
+            self.unacked_value_ledger.release(&issuer, channel_epoch, index);
+            return Err(HoprProtocolError::InvalidState("duplicate acknowledgement challenge"));
+        }
+        drop(awaiting);
 
         #[cfg(all(feature = "telemetry", not(test)))]
         {
@@ -930,6 +945,76 @@ mod tests {
             ),
             "expected DuplicateTicketIndex, got: {:?}",
             result
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ticket_processor_should_reject_duplicate_acknowledgement_challenge() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let node = create_node(1, &blokli_client).await?;
+        let ticket_processor = HoprUnacknowledgedTicketProcessor::new(
+            node.chain_api.clone(),
+            node.chain_key.clone(),
+            Hash::default(),
+            HoprUnacknowledgedTicketProcessorConfig::default(),
+        );
+        let ledger = ticket_processor.unacked_value_ledger();
+        let issuer = PEERS[0].0.public().to_address();
+        let amount = HoprBalance::from(10_u32);
+
+        // Two tickets on distinct indices and with distinct ticket challenges, but sharing the
+        // acknowledgement challenge (the cache key used by `acknowledge_tickets`).
+        let ack_share = HalfKey::random();
+        let challenge = ack_share.to_challenge()?;
+        let first_ticket = build_unack_ticket(1, 1, &ack_share).context("should build first ticket")?;
+        let second_ticket = build_unack_ticket(2, 1, &ack_share).context("should build second ticket")?;
+
+        ticket_processor.insert_unacknowledged_ticket(PEERS[2].1.public(), challenge, first_ticket)?;
+
+        // The decoder reserved the second ticket's key before handing it to the processor.
+        ledger
+            .try_reserve(
+                &issuer,
+                1,
+                2,
+                amount,
+                amount,
+                HoprBalance::new_base(100),
+                HoprBalance::zero(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let result = ticket_processor.insert_unacknowledged_ticket(PEERS[2].1.public(), challenge, second_ticket);
+        assert!(
+            matches!(result, Err(HoprProtocolError::InvalidState(_))),
+            "expected duplicate acknowledgement challenge to be rejected, got: {:?}",
+            result
+        );
+        assert_eq!(
+            HoprBalance::zero(),
+            ledger.reserved(&issuer),
+            "the rejected duplicate must release its ledger reservation"
+        );
+
+        // The incumbent ticket must remain intact and be the one acknowledged.
+        let awaiting = ticket_processor
+            .unacknowledged_tickets
+            .get(PEERS[2].1.public())
+            .context("the next hop should have an unacknowledged-ticket cache")?;
+        let incumbent = awaiting
+            .get(&challenge)
+            .context("the incumbent ticket must remain in the cache")?;
+        assert_eq!(1, incumbent.verified_ticket().index);
+
+        let acks = vec![VerifiedAcknowledgement::new(ack_share, &PEERS[2].1).leak()];
+        let resolutions = ticket_processor.acknowledge_tickets(*PEERS[2].1.public(), acks)?;
+        assert_eq!(1, resolutions.len());
+        assert!(
+            matches!(resolutions[0], ResolvedAcknowledgement::RelayingWin(_)),
+            "expected the incumbent ticket to be redeemable, got: {:?}",
+            resolutions[0]
         );
 
         Ok(())
