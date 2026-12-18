@@ -311,52 +311,50 @@ where
             ));
         }
 
-        let awaiting = self.unacknowledged_tickets
-            .get_with_by_ref(next_hop, || {
-                // LRU so that, at capacity, the oldest unacknowledged tickets are discarded (they are the
-                // least likely to still be acknowledged): moka's default TinyLFU would instead refuse the
-                // newest ones.
-                #[allow(unused_mut)]
-                let mut builder = moka::sync::Cache::builder()
-                    .time_to_live(self.cfg.unack_ticket_timeout)
-                    .max_capacity(self.cfg.max_unack_tickets as u64)
-                    .eviction_policy(moka::policy::EvictionPolicy::lru());
+        let awaiting = self.unacknowledged_tickets.get_with_by_ref(next_hop, || {
+            // LRU so that, at capacity, the oldest unacknowledged tickets are discarded (they are the
+            // least likely to still be acknowledged): moka's default TinyLFU would instead refuse the
+            // newest ones.
+            #[allow(unused_mut)]
+            let mut builder = moka::sync::Cache::builder()
+                .time_to_live(self.cfg.unack_ticket_timeout)
+                .max_capacity(self.cfg.max_unack_tickets as u64)
+                .eviction_policy(moka::policy::EvictionPolicy::lru());
 
-                #[cfg(all(feature = "telemetry", not(test)))]
-                {
-                    UNACK_PEERS.increment(1.0);
+            #[cfg(all(feature = "telemetry", not(test)))]
+            {
+                UNACK_PEERS.increment(1.0);
 
-                    let next_hop = *next_hop;
-                    builder = builder.eviction_listener(move |_, _, cause| {
-                        let peer_id = PER_PEER_ENABLED.then(|| next_hop.to_peerid_str());
-                        UNACK_TICKETS.decrement(1.0);
-                        UNACK_TICKETS_PER_PEER.decrement(&[peer_id.as_deref().unwrap_or("redacted")], 1.0);
+                let next_hop = *next_hop;
+                builder = builder.eviction_listener(move |_, _, cause| {
+                    let peer_id = PER_PEER_ENABLED.then(|| next_hop.to_peerid_str());
+                    UNACK_TICKETS.decrement(1.0);
+                    UNACK_TICKETS_PER_PEER.decrement(&[peer_id.as_deref().unwrap_or("redacted")], 1.0);
 
-                        // Only count Expired/Size removals as evictions (not Explicit or Replaced)
-                        if matches!(
-                            cause,
-                            moka::notification::RemovalCause::Expired | moka::notification::RemovalCause::Size
-                        ) {
-                            UNACK_EVICTIONS.increment();
-                        }
-                    });
-                }
+                    // Only count Expired/Size removals as evictions (not Explicit or Replaced)
+                    if matches!(
+                        cause,
+                        moka::notification::RemovalCause::Expired | moka::notification::RemovalCause::Size
+                    ) {
+                        UNACK_EVICTIONS.increment();
+                    }
+                });
+            }
 
-                builder.build()
-            });
+            builder.build()
+        });
 
         // The acknowledgement lookup is keyed by the challenge alone, so a sender reusing the same
         // acknowledgement hint across different tickets would overwrite the earlier unacknowledged
         // tickets and leave only the latest redeemable. Reject such collisions atomically, mirroring
         // the ticket-index tracking above.
-        if !awaiting
-            .entry_by_ref(&challenge)
-            .or_insert_with(|| ticket)
-            .is_fresh()
-        {
+        if !awaiting.entry_by_ref(&challenge).or_insert_with(|| ticket).is_fresh() {
             tracing::debug!(%challenge, channel_epoch, index, "duplicate acknowledgement challenge rejected");
             // The decoder reserved this very key for the packet being rejected.
             self.unacked_value_ledger.release(&issuer, channel_epoch, index);
+            // The ticket was not accepted, so release its index claim as well: the tracker must only
+            // refuse indices of tickets that were actually accepted.
+            self.seen_ticket_indices.invalidate(&key);
             return Err(HoprProtocolError::InvalidState("duplicate acknowledgement challenge"));
         }
         drop(awaiting);
@@ -998,7 +996,17 @@ mod tests {
             "the rejected duplicate must release its ledger reservation"
         );
 
-        // The incumbent ticket must remain intact and be the one acknowledged.
+        // The rejected ticket was not accepted, so its index must not stay claimed: a retry on the
+        // same index with a fresh acknowledgement challenge must be accepted.
+        let retry_ack_share = HalfKey::random();
+        let retry_ticket = build_unack_ticket(2, 1, &retry_ack_share).context("should build retry ticket")?;
+        ticket_processor.insert_unacknowledged_ticket(
+            PEERS[2].1.public(),
+            retry_ack_share.to_challenge()?,
+            retry_ticket,
+        )?;
+
+        // The incumbent ticket must remain intact and both accepted tickets must be acknowledged.
         let awaiting = ticket_processor
             .unacknowledged_tickets
             .get(PEERS[2].1.public())
@@ -1008,13 +1016,18 @@ mod tests {
             .context("the incumbent ticket must remain in the cache")?;
         assert_eq!(1, incumbent.verified_ticket().index);
 
-        let acks = vec![VerifiedAcknowledgement::new(ack_share, &PEERS[2].1).leak()];
+        let acks = vec![
+            VerifiedAcknowledgement::new(ack_share, &PEERS[2].1).leak(),
+            VerifiedAcknowledgement::new(retry_ack_share, &PEERS[2].1).leak(),
+        ];
         let resolutions = ticket_processor.acknowledge_tickets(*PEERS[2].1.public(), acks)?;
-        assert_eq!(1, resolutions.len());
+        assert_eq!(2, resolutions.len());
         assert!(
-            matches!(resolutions[0], ResolvedAcknowledgement::RelayingWin(_)),
-            "expected the incumbent ticket to be redeemable, got: {:?}",
-            resolutions[0]
+            resolutions
+                .iter()
+                .all(|resolution| matches!(resolution, ResolvedAcknowledgement::RelayingWin(_))),
+            "expected the accepted tickets to be redeemable, got: {:?}",
+            resolutions
         );
 
         Ok(())
