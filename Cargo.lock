@@ -4087,7 +4087,8 @@ dependencies = [
 [[package]]
 name = "hopr-chain-connector"
 version = "0.39.0"
-source = "git+https://github.com/hoprnet/hopr-impls?branch=chore%2Fhopr-api-8#fd6d4471fe5ac3fbb260f12d6ac2e6bd40b02060"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "006876c50b8cf801f379bdbed65a3cf5a0bab09ad8841a8f9efa6e99e43edf01"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4146,7 +4147,8 @@ dependencies = [
 [[package]]
 name = "hopr-ct-full-network"
 version = "0.16.0"
-source = "git+https://github.com/hoprnet/hopr-impls?branch=chore%2Fhopr-api-8#fd6d4471fe5ac3fbb260f12d6ac2e6bd40b02060"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a370bb371959503e5df9d234639401e1437beba146980fb2d215171b10466592"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -4214,7 +4216,8 @@ dependencies = [
 [[package]]
 name = "hopr-network-graph"
 version = "0.17.0"
-source = "git+https://github.com/hoprnet/hopr-impls?branch=chore%2Fhopr-api-8#fd6d4471fe5ac3fbb260f12d6ac2e6bd40b02060"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc9633d5ad6506a0a86c0b3757ecfd555f9af23234613036ab7a0008ff684164"
 dependencies = [
  "anyhow",
  "bimap",
@@ -4386,7 +4389,8 @@ dependencies = [
 [[package]]
 name = "hopr-ticket-manager"
 version = "0.13.0"
-source = "git+https://github.com/hoprnet/hopr-impls?branch=chore%2Fhopr-api-8#fd6d4471fe5ac3fbb260f12d6ac2e6bd40b02060"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78623cf3d62657e839f9e59a276cf558399b4080d6bb1b2fd5365dc521958d1a"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4499,7 +4503,8 @@ dependencies = [
 [[package]]
 name = "hopr-transport-p2p"
 version = "0.17.0"
-source = "git+https://github.com/hoprnet/hopr-impls?branch=chore%2Fhopr-api-8#fd6d4471fe5ac3fbb260f12d6ac2e6bd40b02060"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "207c483f7c4e15d6aa8d3c1ac569b590365db55dff05f17ff2f7d7fea991ea18"
 dependencies = [
  "async-broadcast",
  "async-trait",
