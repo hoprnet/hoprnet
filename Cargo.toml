@@ -246,10 +246,8 @@ similar.opt-level = 3
 [workspace.metadata.cargo-shear]
 ignored = ["oas3", "hopr-session-server-forwarder", "hopr-utils-session"]
 
-# Until hopr-utilities 0.24.0 (hoprnet/hopr-utilities#81) and the hopr-impls crates built against
-# hopr-api 8 (hoprnet/hopr-impls#172) are released.
+# Until the hopr-impls crates built against hopr-api 8 (hoprnet/hopr-impls#172) are released.
 [patch.crates-io]
-hopr-utilities = { git = "https://github.com/hoprnet/hopr-utilities", branch = "chore/hopr-api-8" }
 hopr-chain-connector = { git = "https://github.com/hoprnet/hopr-impls", branch = "chore/hopr-api-8" }
 hopr-ct-full-network = { git = "https://github.com/hoprnet/hopr-impls", branch = "chore/hopr-api-8" }
 hopr-network-graph = { git = "https://github.com/hoprnet/hopr-impls", branch = "chore/hopr-api-8" }

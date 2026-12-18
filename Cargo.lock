@@ -4729,7 +4729,8 @@ dependencies = [
 [[package]]
 name = "hopr-utilities"
 version = "0.24.0"
-source = "git+https://github.com/hoprnet/hopr-utilities?branch=chore%2Fhopr-api-8#e90eee730913435c50f81eace5970610e0c1b139"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb60cb6495d501b718595549c965aa08f65e6f4d4707e629363a58e26e11445"
 dependencies = [
  "anyhow",
  "arrayvec",
