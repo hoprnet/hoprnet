@@ -218,6 +218,9 @@ pub trait PacketDecoder {
 
     /// Decodes the `data` received from the given [`sender`](PeerId)
     /// returns the corresponding [`IncomingPacket`] if the decoding into a HOPR packet was successful.
+    ///
+    /// Before returning [`IncomingPacket::Forwarded`], the decoder must refuse a ticket index the issuer already used
+    /// in that channel epoch: the pipeline and the [`UnacknowledgedTicketProcessor`] do not check it again.
     fn decode(&self, sender: PeerId, data: Bytes) -> Result<IncomingPacket, IncomingPacketError<Self::Error>>;
 }
 
