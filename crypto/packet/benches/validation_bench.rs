@@ -49,6 +49,7 @@ pub fn validate_ticket_bench(c: &mut Criterion) {
                 &channel,
                 HoprBalance::new_base(10),
                 WinningProbability::ALWAYS,
+                1,
                 HoprBalance::new_base(200),
                 &Default::default(),
             )
