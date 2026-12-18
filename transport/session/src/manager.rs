@@ -214,9 +214,9 @@ fn acquire_egress_permit(
 /// One cost is left, and accepted as bounded: a writer parked on the gate that the gate then admits
 /// has been counted as served by the gate (its served counter, and its predeposit allowance while
 /// unfunded), though its packet is cut and no progress follows. Across a takeover the gate is kept,
-/// so the old plane's parked writer costs the new one a single unit of its served-without-progress
-/// ceiling. A sink drives one send at a time, so a plane has at most one such writer, once per
-/// takeover, against a ceiling of thousands of packets (`max_served_without_progress`). A gate
+/// so the old plane's parked writer costs the new one a single unit of its egress credit. A sink drives
+/// one send at a time, so a plane has at most one such writer, once per takeover, against a slack
+/// of thousands of packets (`max_served_without_progress`). A gate
 /// operation that undid the count would have to do so across a mode change and a progress snapshot
 /// without ever being able to over-credit, which is a worse trade than one packet.
 fn acquire_egress_permit_for(
@@ -4904,7 +4904,7 @@ impl PixToolbox {
 /// reaches the front, and its deposit releases the egress gate only while it is there. When a paid
 /// front leaves—whether recovered or retired after a tolerated failure—an unfunded successor
 /// restores its own bounded predeposit allowance; an already funded successor stays open but starts
-/// a fresh served-without-progress ceiling.
+/// a fresh credit window.
 ///
 /// ### 5. SSA Collection, Recovery and Pipelining
 ///
@@ -8215,11 +8215,11 @@ where
                             }
                         }
                     }
-                    SessionPixAction::ReleaseService => {
+                    SessionPixAction::ReleaseService { .. } => {
                         #[cfg(feature = "telemetry")]
                         crate::telemetry::set_pix_gate_mode(&session_id, true);
                     }
-                    SessionPixAction::WithholdService => {
+                    SessionPixAction::WithholdService { .. } => {
                         #[cfg(feature = "telemetry")]
                         crate::telemetry::set_pix_gate_mode(&session_id, false);
                     }
@@ -8230,7 +8230,7 @@ where
                     // notifications come per acknowledgement batch per Session, so it runs at most once
                     // a second node-wide (`HELD_SHARES_REFRESH_PERIOD`), not on every notification.
                     // Progress behind the front asks for the same refresh, with nothing for the gate.
-                    SessionPixAction::ProgressNotification | SessionPixAction::RefreshHeldShares =>
+                    SessionPixAction::ProgressNotification { .. } | SessionPixAction::RefreshHeldShares =>
                     {
                         #[cfg(feature = "telemetry")]
                         if crate::telemetry::pix::held_shares_refresh_due() {
@@ -33427,7 +33427,7 @@ mod tests {
         );
 
         // Funding wakes the parked writer, which ends the episode.
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         timeout(Duration::from_secs(5), permit)
             .await
             .context("funding must wake the parked packet")?
@@ -33630,7 +33630,7 @@ mod tests {
             futures::poll!(&mut parked).is_pending(),
             "the packet must park rather than resolve"
         );
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let (_, data) = timeout(Duration::from_secs(5), parked)
             .await
             .context("funding must wake the parked packet")?
@@ -34626,7 +34626,7 @@ mod tests {
         let gate = ServiceGate::new(0, 10);
         let (routing, data) = data_packet()?;
         let permit = acquire_egress_permit(Some(gate.clone()), routing, data);
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         timeout(Duration::from_secs(5), permit)
             .await
             .context("funding must wake the parked packet")?
@@ -35334,7 +35334,7 @@ mod tests {
 
         // Superseded while it waits; then funded.
         instance.supersede();
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let outcome = timeout(Duration::from_secs(5), parked)
             .await
             .context("the parked write must resolve")?;
@@ -38682,7 +38682,7 @@ mod tests {
         let _ = exit.originated(Duration::from_millis(100)).await;
 
         // The gate is funded: the parked writer is admitted, and must be refused all the same.
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let outcome = timeout(Duration::from_secs(3), parked)
             .await
             .context("the writer must end")??;

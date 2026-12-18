@@ -161,7 +161,7 @@ impl PixCycleEvent {
 pub enum PixGateBlock {
     /// The unfunded front has spent its whole predeposit allowance.
     PredepositExhausted,
-    /// Funded service has run its full ceiling ahead of the shares coming back.
+    /// Funded service has used up the credit of the shares that came back, slack included.
     ShareLag,
     /// The gate was poisoned: the Session is being torn down and will serve nothing further.
     Closed,
@@ -1777,7 +1777,7 @@ mod tests {
         );
 
         // Funded service lands in the other bucket, and the allowance total is untouched.
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         for _ in 0..3 {
             assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         }
@@ -1836,7 +1836,7 @@ mod tests {
         probe::reset();
         let gate = ServiceGate::new(0, 100);
         let telemetry = PixSessionTelemetry::new(gate.clone());
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
 
         for _ in 0..6 {
             assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
