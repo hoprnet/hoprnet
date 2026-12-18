@@ -1440,7 +1440,7 @@ pub async fn open_path_channels_funded(cluster: &RoleClusterGuard, hops: usize, 
 }
 
 /// Opens a PIX Session with the caller choosing how many SURBs each data packet may carry
-/// (`HoprSessionClientConfig::max_surbs_per_data_packet`).
+/// (`HoprSessionEntryConfig::max_surbs_per_data_packet`).
 ///
 /// `1` follows the Entry's SURB balancer; `usize::MAX` fills every packet with SURBs regardless, the
 /// shape that reproduces an Entry out-producing its Exit.
@@ -1485,7 +1485,7 @@ pub async fn establish_pix_session_with_capabilities(
         cluster.entry.inner().connect_to(
             cluster.exit.address(),
             SessionTarget::UdpStream(SealedHost::Plain(ip)),
-            HoprSessionClientConfig {
+            HoprSessionEntryConfig {
                 forward_path: routing,
                 return_path: routing,
                 capabilities,
@@ -1588,16 +1588,14 @@ fn drive_exit_pix<T: Send + 'static>(
                     }
                 }
                 PixEvent::DepositDataRequest(request) => {
+                    let pool = request.pool;
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         let requested = PixMilestone::Requested(id);
                         let reading = probe(&requested);
                         let _ = emit(requested, std::time::Instant::now(), reading);
                         if created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                             .await
                             .is_err()
                         {

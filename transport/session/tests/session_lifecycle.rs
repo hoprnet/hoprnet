@@ -1121,7 +1121,7 @@ async fn a_no_delay_session_should_deliver_every_wireguard_datagram_size_whole()
             alice_mgr.new_session(
                 bob_peer,
                 SessionTarget::UdpStream(SealedHost::Plain("127.0.0.1:51820".parse()?)),
-                SessionClientConfig {
+                SessionEntryConfig {
                     forward_path_options: one_hop.clone(),
                     return_path_options: one_hop,
                     pseudonym: alice_pseudonym.into(),

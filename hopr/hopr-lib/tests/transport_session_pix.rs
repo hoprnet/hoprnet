@@ -10,7 +10,7 @@
 //!   4. [Exit]  `PrivateKeyRecovered` — quota exhausted, key recovered → SessionManager requests next SSA → goto 1
 
 use hopr_lib::testing::fixtures::{MINIMUM_INCOMING_WIN_PROB, TEST_GLOBAL_TIMEOUT, TestNodeConfig, build_role_cluster};
-#[cfg(feature = "session-client")]
+#[cfg(feature = "session-entry")]
 use hopr_lib::testing::fixtures::{
     PixClusterChain, PixMilestone, build_pix_cluster_with_global_config, establish_pix_session_with_surbs,
     open_path_channels, spawn_exit_pix_driver,
@@ -658,13 +658,11 @@ async fn capture_n_hop_pix_session(
                         // fails the Session if it goes unanswered, so a test driving PIX cycles has to
                         // answer it. Empty data is a valid answer: it says the pool has nothing to
                         // attach, which is what this test models.
+                        let pool = request.pool;
                         let mut created = request.deposit_data_created;
                         for id in request.deposit_ids {
                             created
-                                .send(PixDepositData {
-                                    id,
-                                    data: Box::default(),
-                                })
+                                .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                                 .await
                                 .context("failed to answer the deposit data request")?;
                         }
@@ -824,13 +822,11 @@ async fn deposit_timeout_closes_session(#[case] hops: usize) -> anyhow::Result<(
                             // on. Unanswered, the Session dies of *that* rather than of the deposit
                             // deadline under test — and it dies before the Entry ever commits, so
                             // the clock this test measures is never armed at all.
+                            let pool = request.pool;
                             let mut created = request.deposit_data_created;
                             for id in request.deposit_ids {
                                 created
-                                    .send(PixDepositData {
-                                        id,
-                                        data: Box::default(),
-                                    })
+                                    .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                                     .await
                                     .context("failed to answer the deposit data request")?;
                             }
@@ -986,13 +982,11 @@ async fn strict_prepay_serves_nothing_before_the_deposit(#[case] hops: usize) ->
                 // Stands in for the deposit pool. Left unanswered, the Exit never gets as far as
                 // asking for a deposit, and the `notifier_rx` below never resolves.
                 PixEvent::DepositDataRequest(request) => {
+                    let pool = request.pool;
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         if created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                             .await
                             .is_err()
                         {
@@ -1127,13 +1121,11 @@ async fn recovery_hard_deadline_closes_session(#[case] hops: usize) -> anyhow::R
                 // unanswered, no deposit is ever asked for and the `bail!` below is what this test
                 // reports — naming the Exit where the fault would be the missing pool.
                 PixEvent::DepositDataRequest(request) => {
+                    let pool = request.pool;
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                             .await
                             .context("failed to answer the deposit data request")?;
                     }
@@ -1623,13 +1615,11 @@ async fn recovery_hard_deadline_closes_a_session_fill_cannot_supply(#[case] hops
                     return anyhow::Ok(());
                 }
                 PixEvent::DepositDataRequest(request) => {
+                    let pool = request.pool;
                     let mut created = request.deposit_data_created;
                     for id in request.deposit_ids {
                         created
-                            .send(PixDepositData {
-                                id,
-                                data: Box::default(),
-                            })
+                            .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                             .await
                             .context("failed to answer the deposit data request")?;
                     }
@@ -1881,13 +1871,11 @@ async fn batched_ssa_request_drives_pix_cycles(#[case] hops: usize) -> anyhow::R
                         }
                         PixEvent::DepositDataRequest(request) => {
                             // See the first test: unanswered, this is fatal to the Session.
+                            let pool = request.pool;
                             let mut created = request.deposit_data_created;
                             for id in request.deposit_ids {
                                 created
-                                    .send(PixDepositData {
-                                        id,
-                                        data: Box::default(),
-                                    })
+                                    .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
                                     .await
                                     .context("failed to answer the deposit data request")?;
                             }
@@ -2291,12 +2279,17 @@ fn spawn_pix_tally(
                         shared.lock().unwrap().recovered.push(data.id.ssa_index().get());
                     }
                     PixEvent::DepositDataRequest(request) => {
+                        let pool = request.pool;
                         let mut created = request.deposit_data_created;
                         for id in request.deposit_ids {
                             if id.session_id() == pseudonym {
                                 shared.lock().unwrap().deposit_data_requests.push(id.ssa_index().get());
                             }
-                            if created.send(PixDepositData { id, data: Box::default() }).await.is_err() {
+                            if created
+                                .send(PixDepositData::new(pool, id, Box::<[u8]>::default()))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }

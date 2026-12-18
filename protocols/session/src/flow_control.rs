@@ -121,8 +121,8 @@ impl FlowControlConfig {
     /// # Migration
     ///
     /// Previously this profile also implied a 2-second `max_frame_age` bound. `max_frame_age` now
-    /// lives on the session configuration (`HoprSessionConfig`, `SessionClientConfig`,
-    /// `HoprSessionClientConfig`, `HoprSessionClientExplicitPathConfig`), so reliable callers
+    /// lives on the session configuration (`HoprSessionConfig`, `SessionEntryConfig`,
+    /// `HoprSessionEntryConfig`, `HoprSessionEntryExplicitPathConfig`), so reliable callers
     /// using `Some(FlowControlConfig::robust())` with default session settings keep the 8-retry
     /// budget without an age cap. Set `max_frame_age: Some(Duration::from_secs(2))` on the session
     /// configuration to retain the previous staleness bound.

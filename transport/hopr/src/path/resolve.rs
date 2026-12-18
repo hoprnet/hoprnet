@@ -272,8 +272,7 @@ where
     let run = |pseudonym, resolution: Fut| resolution.map(move |resolved| (pseudonym, resolved));
     // A packet with no room to wait in is dropped as the wait running out drops one.
     let drop_unresolved = |pseudonym: HoprPseudonym, refund: SurbRefund| {
-        hopr_transport_session::counters::ROUTING_RESOLUTION_SURB_TIMEOUTS
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::counters::ROUTING_RESOLUTION_SURB_TIMEOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::debug!(%pseudonym, "dropping an outgoing packet: too many packets are waiting for a SURB");
         refund.give_back();
     };
@@ -803,7 +802,7 @@ mod tests {
             HoprPseudonym::random(),
         );
         let attempts = Arc::new(AtomicUsize::new(0));
-        let dropped_before = hopr_transport_session::counters::routing_resolution_surb_timeout_count();
+        let dropped_before = crate::counters::routing_resolution_surb_timeout_count();
 
         let starved_pong = pong(true)?;
         assert_eq!(
@@ -876,7 +875,7 @@ mod tests {
             "the dropped pong must give its counted SURB back exactly once"
         );
         assert!(
-            hopr_transport_session::counters::routing_resolution_surb_timeout_count() > dropped_before,
+            crate::counters::routing_resolution_surb_timeout_count() > dropped_before,
             "the dropped pong was not counted, so the drop stays invisible"
         );
 

@@ -4046,8 +4046,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-api"
-version = "6.2.0"
-source = "git+https://github.com/hoprnet/hopr-api?rev=9d1902d306bfe68dc73bded165a1def8e87476ea#9d1902d306bfe68dc73bded165a1def8e87476ea"
+version = "8.1.0"
+source = "git+https://github.com/hoprnet/hopr-api?rev=59808b5d24a8453940608d848dc5b61e26937b80#59808b5d24a8453940608d848dc5b61e26937b80"
 dependencies = [
  "async-trait",
  "atomic_enum",
@@ -4055,29 +4055,7 @@ dependencies = [
  "chrono",
  "futures",
  "futures-concurrency",
- "hopr-types 6.0.1",
- "libp2p-identity 0.2.14",
- "num_enum",
- "serde",
- "serde_bytes",
- "strum",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "hopr-api"
-version = "7.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8974e40209ac56db6b73ccf7deb82e8d30175e5f1b0e7ab3c47cf9bacbfa5e02"
-dependencies = [
- "async-trait",
- "atomic_enum",
- "auto_impl",
- "chrono",
- "futures",
- "futures-concurrency",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "libp2p-identity 0.3.1",
  "num_enum",
  "serde",
@@ -4107,9 +4085,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-chain-connector"
-version = "0.38.0"
+version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3acc14c70ef05d3c4adb8fbb3197d6789836d6505e29b1582efd39dd11cbc3bd"
+checksum = "006876c50b8cf801f379bdbed65a3cf5a0bab09ad8841a8f9efa6e99e43edf01"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4121,7 +4099,7 @@ dependencies = [
  "futures",
  "futures-concurrency",
  "futures-time",
- "hopr-api 7.0.0",
+ "hopr-api",
  "hopr-utilities",
  "moka",
  "parking_lot 0.12.5",
@@ -4149,7 +4127,7 @@ dependencies = [
  "flagset",
  "hex-literal",
  "hopr-protocol-pix",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "hopr-utilities",
  "lazy_static",
  "mimalloc",
@@ -4167,15 +4145,15 @@ dependencies = [
 
 [[package]]
 name = "hopr-ct-full-network"
-version = "0.13.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b2da1489517d6f094404968d7186d67e898b7c94b13579b160976716d26228a"
+checksum = "a370bb371959503e5df9d234639401e1437beba146980fb2d215171b10466592"
 dependencies = [
  "anyhow",
  "cfg-if",
  "futures",
  "futures-time",
- "hopr-api 7.0.0",
+ "hopr-api",
  "hopr-network-graph",
  "hopr-utilities",
  "smart-default",
@@ -4199,7 +4177,7 @@ dependencies = [
  "futures-concurrency",
  "futures-time",
  "hex-literal",
- "hopr-api 6.2.0",
+ "hopr-api",
  "hopr-chain-connector",
  "hopr-ct-full-network",
  "hopr-lib",
@@ -4211,8 +4189,8 @@ dependencies = [
  "humantime-serde",
  "insta",
  "lazy_static",
- "opentelemetry-prometheus-text-exporter 0.4.0",
- "opentelemetry_sdk 0.33.1",
+ "opentelemetry-prometheus-text-exporter",
+ "opentelemetry_sdk",
  "parking_lot 0.12.5",
  "pprof",
  "rand 0.10.4",
@@ -4236,15 +4214,15 @@ dependencies = [
 
 [[package]]
 name = "hopr-network-graph"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7da363e1b2358c2ab81c3e5767135f8aec2c0d95f0d479485f32d249da9ff258"
+checksum = "fc9633d5ad6506a0a86c0b3757ecfd555f9af23234613036ab7a0008ff684164"
 dependencies = [
  "anyhow",
  "bimap",
  "futures",
  "futures-time",
- "hopr-api 7.0.0",
+ "hopr-api",
  "hopr-utilities",
  "humantime-serde",
  "indexmap 2.14.2",
@@ -4276,7 +4254,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "hopr-crypto-packet",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "serde",
  "strum",
  "thiserror 2.0.21",
@@ -4294,7 +4272,7 @@ dependencies = [
  "cfg_eval",
  "criterion",
  "hex-literal",
- "hopr-api 6.2.0",
+ "hopr-api",
  "hopr-chain-connector",
  "hopr-crypto-packet",
  "hopr-protocol-pix",
@@ -4329,7 +4307,7 @@ dependencies = [
  "const-hex",
  "criterion",
  "elliptic-curve-tools",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "hopr-utilities",
  "moka",
  "parking_lot 0.12.5",
@@ -4364,7 +4342,7 @@ dependencies = [
  "hex-literal",
  "hopr-crypto-packet",
  "hopr-protocol-app",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "hopr-utilities",
  "indexmap 2.14.2",
  "insta",
@@ -4399,7 +4377,7 @@ dependencies = [
  "hopr-crypto-packet",
  "hopr-protocol-app",
  "hopr-protocol-pix",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "rstest",
  "serde",
  "serde_cbor_2",
@@ -4409,9 +4387,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-ticket-manager"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57d3305e1b6eaeb28d8f54d8bba6376271ca1d20b6bce120440dd5211fea8c03"
+checksum = "78623cf3d62657e839f9e59a276cf558399b4080d6bb1b2fd5365dc521958d1a"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4419,7 +4397,7 @@ dependencies = [
  "dashmap",
  "futures",
  "hashbrown 0.17.2",
- "hopr-api 7.0.0",
+ "hopr-api",
  "hopr-utilities",
  "parking_lot 0.12.5",
  "postcard",
@@ -4451,7 +4429,7 @@ dependencies = [
  "futures-timer",
  "halfbrown",
  "hex-literal",
- "hopr-api 6.2.0",
+ "hopr-api",
  "hopr-chain-connector",
  "hopr-crypto-packet",
  "hopr-network-graph",
@@ -4506,7 +4484,7 @@ dependencies = [
  "criterion",
  "futures",
  "futures-timer",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "humantime-serde",
  "insta",
  "lazy_static",
@@ -4524,9 +4502,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-p2p"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "781a6996402b9a5d4a5da0ea81e692c3184350925e1fba6977c6c0e839d9f8b1"
+checksum = "207c483f7c4e15d6aa8d3c1ac569b590365db55dff05f17ff2f7d7fea991ea18"
 dependencies = [
  "async-broadcast",
  "async-trait",
@@ -4536,7 +4514,7 @@ dependencies = [
  "futures-time",
  "futures-timer",
  "hickory-resolver",
- "hopr-api 7.0.0",
+ "hopr-api",
  "hopr-utilities",
  "libp2p",
  "libp2p-stream",
@@ -4559,7 +4537,7 @@ dependencies = [
  "futures",
  "futures-concurrency",
  "hex-literal",
- "hopr-api 6.2.0",
+ "hopr-api",
  "hopr-crypto-packet",
  "hopr-protocol-app",
  "hopr-transport-tag-allocator",
@@ -4592,7 +4570,7 @@ dependencies = [
  "flagset",
  "futures",
  "futures-time",
- "hopr-api 6.2.0",
+ "hopr-api",
  "hopr-crypto-packet",
  "hopr-protocol-app",
  "hopr-protocol-pix",
@@ -4691,72 +4669,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-types"
-version = "6.0.1"
+version = "7.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a3dbe796ad822378bcf9b8ed8c6f8eaac14763ce21cadd05ed5de0344cc0944"
-dependencies = [
- "aes",
- "anyhow",
- "aquamarine",
- "ark-bn254 0.6.0",
- "ark-ec 0.6.0",
- "ark-ff 0.6.0",
- "ark-serialize 0.6.0",
- "arrayvec",
- "async-trait",
- "babyjubjub-ec",
- "bigdecimal",
- "blake3",
- "chacha20",
- "chrono",
- "cipher",
- "const-hex",
- "ctr",
- "curve25519-dalek 5.1.0",
- "digest 0.11.3",
- "ed25519-dalek 3.0.0",
- "elliptic-curve 0.14.3",
- "float-cmp",
- "hash2curve",
- "hex-literal",
- "hybrid-array",
- "k256 0.14.0",
- "lazy_static",
- "libp2p-identity 0.2.14",
- "multiaddr 0.18.2",
- "num_enum",
- "opentelemetry 0.32.0",
- "opentelemetry-prometheus-text-exporter 0.3.0",
- "opentelemetry_sdk 0.32.1",
- "poly1305",
- "primitive-types 0.14.0",
- "rand 0.10.4",
- "rayon",
- "regex",
- "rlp 0.6.1",
- "scrypt",
- "secp256k1 0.31.1",
- "serde",
- "serde_bytes",
- "serde_json",
- "serde_with",
- "sha2 0.11.1",
- "sha3 0.12.0",
- "smart-default",
- "strum",
- "subtle",
- "thiserror 2.0.21",
- "tracing",
- "typenum",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "hopr-types"
-version = "7.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1af7391c930f7f0ec6255d0824f77f158cc2e26e7da315189dc4290a2d63eeb"
+checksum = "c1b51bdf74a8cd46e27beb5c11f1ca7ef9ec6f3316a78c9489b0e85b24aed5ad"
 dependencies = [
  "aes",
  "anyhow",
@@ -4789,18 +4704,20 @@ dependencies = [
  "libp2p-identity 0.3.1",
  "multiaddr 0.19.1",
  "num_enum",
- "opentelemetry 0.33.1",
- "opentelemetry-prometheus-text-exporter 0.4.0",
- "opentelemetry_sdk 0.33.1",
+ "opentelemetry",
+ "opentelemetry-prometheus-text-exporter",
+ "opentelemetry_sdk",
  "poly1305",
  "primitive-types 0.14.0",
  "rand 0.10.4",
  "rayon",
  "regex",
  "rlp 0.6.1",
+ "scrypt",
  "secp256k1 0.33.1",
  "serde",
  "serde_bytes",
+ "serde_json",
  "serde_with",
  "sha2 0.11.1",
  "sha3 0.12.0",
@@ -4810,14 +4727,15 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "typenum",
+ "uuid",
  "zeroize",
 ]
 
 [[package]]
 name = "hopr-utilities"
-version = "0.23.0"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a8276c5885ec6930e94e15e39f276e216f5907357aebf91b4f38590b1a9fff2"
+checksum = "0bb60cb6495d501b718595549c965aa08f65e6f4d4707e629363a58e26e11445"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -4833,8 +4751,8 @@ dependencies = [
  "futures",
  "futures-time",
  "hickory-resolver",
- "hopr-api 7.0.0",
- "hopr-types 7.0.0",
+ "hopr-api",
+ "hopr-types 7.1.0",
  "indexmap 2.14.2",
  "lazy_static",
  "libc",
@@ -4866,7 +4784,7 @@ dependencies = [
  "dashmap",
  "futures",
  "futures-time",
- "hopr-api 6.2.0",
+ "hopr-api",
  "hopr-lib",
  "hopr-transport",
  "hopr-utilities",
@@ -5865,7 +5783,6 @@ dependencies = [
  "multihash",
  "prost",
  "rand 0.8.8",
- "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tracing",
@@ -6666,20 +6583,6 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "opentelemetry"
-version = "0.32.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0142c63252a9e054e68a4c61a5778f7b14f576274d593f8ce883d191a099682"
-dependencies = [
- "futures-core",
- "futures-sink",
- "js-sys",
- "pin-project-lite",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "opentelemetry"
 version = "0.33.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee"
@@ -6694,40 +6597,13 @@ dependencies = [
 
 [[package]]
 name = "opentelemetry-prometheus-text-exporter"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4fe57ea90b12f643a366aa7c4fa5cfb54bd1cf252f55368337e40534b278a68"
-dependencies = [
- "opentelemetry 0.32.0",
- "opentelemetry_sdk 0.32.1",
- "smartstring",
-]
-
-[[package]]
-name = "opentelemetry-prometheus-text-exporter"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "884d95dfaf00ec1e068b5786ced2ab28f2d264cb3ff2cfd98a7408eed0207e85"
 dependencies = [
- "opentelemetry 0.33.1",
- "opentelemetry_sdk 0.33.1",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "smartstring",
-]
-
-[[package]]
-name = "opentelemetry_sdk"
-version = "0.32.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b59f80e1ac4d5ff7a2db8fb6c80badb7f0f3f858211fba08dd9aaec750894f9"
-dependencies = [
- "futures-channel",
- "futures-executor",
- "futures-util",
- "opentelemetry 0.32.0",
- "percent-encoding",
- "portable-atomic",
- "rand 0.9.5",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6739,7 +6615,7 @@ dependencies = [
  "futures-channel",
  "futures-executor",
  "futures-util",
- "opentelemetry 0.33.1",
+ "opentelemetry",
  "percent-encoding",
  "portable-atomic",
  "rand 0.9.5",

@@ -14,8 +14,8 @@ use futures_time::future::FutureExt as TimeExt;
 use hopr_api::{
     HoprBalance,
     node::{
-        OfferedIncentivization, PixAddressId, PixDepositData, PixDepositDataRequest, SessionAdmissionDecision,
-        SessionAdmissionRequest,
+        OfferedIncentivization, PixAddressId, PixDepositData, PixDepositDataRequest, PixPoolId,
+        SessionAdmissionDecision, SessionAdmissionRequest,
     },
     types::{
         crypto_random::Randomizable,
@@ -1575,15 +1575,18 @@ impl SessionSsaState {
 
     /// Removes and returns what this Exit sent for `ssa_index`, or empty data if it sent none.
     pub fn take_sent_deposit_data(&self, session_id: &SessionId, ssa_index: SsaIndex) -> PixDepositData {
-        PixDepositData {
-            id: PixAddressId::new(session_id, ssa_index),
-            data: self
-                .sent_deposit_data
+        // `ORIGINAL`: this node runs a single deposit pool. hopr-api 8.0.0 added a `pool` id so a
+        // node with several pools can tell their events apart (hoprnet/hopr-api#191); until this
+        // node runs more than one, the pool is always the original.
+        PixDepositData::new(
+            PixPoolId::ORIGINAL,
+            PixAddressId::new(session_id, ssa_index),
+            self.sent_deposit_data
                 .lock()
                 .remove(&ssa_index)
                 .map(|payload| payload.0)
                 .unwrap_or_default(),
-        }
+        )
     }
 
     /// Highest SSA index committed for this Session, `None` before the first batch.
@@ -7837,12 +7840,14 @@ where
 
         let (deposit_data_created, deposit_data_rx) = futures::channel::mpsc::channel(ssa_indices.len().max(1));
 
+        // `ORIGINAL`: see `take_sent_deposit_data` above — this node has only one pool today.
         if let Err(error) = pix_toolbox
             .pix_events
-            .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest {
+            .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest::new(
+                PixPoolId::ORIGINAL,
                 deposit_ids,
                 deposit_data_created,
-            }))
+            )))
         {
             return Err(if matches!(error, crossfire::TrySendError::Full(_)) {
                 SessionManagerError::DepositPoolTooSlow(format!(
@@ -12834,14 +12839,16 @@ where
                     deposit_address,
                     quota_per_ssa,
                     // Rebuilt rather than carried: the `id` is not on the wire, because this message
-                    // already says which Session and which SSA these bytes belong to.
-                    deposit_data: PixDepositData {
-                        id: PixAddressId::new(&pseudonym, ssa_index),
-                        data: deposit_payloads
+                    // already says which Session and which SSA these bytes belong to. `ORIGINAL`:
+                    // see `take_sent_deposit_data` above — this node has only one pool today.
+                    deposit_data: PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        PixAddressId::new(&pseudonym, ssa_index),
+                        deposit_payloads
                             .remove(&ssa_index)
                             .map(|payload| payload.0)
                             .unwrap_or_default(),
-                    },
+                    ),
                 };
                 staged.push((quota, commitment_msgs));
             }
@@ -13344,7 +13351,7 @@ mod tests {
                 .new_session(
                     Address::default(),
                     SessionTarget::ExitNode(0),
-                    SessionClientConfig {
+                    SessionEntryConfig {
                         capabilities,
                         flow_control: Some(crate::FlowControlConfig::default()),
                         ..Default::default()
@@ -13362,7 +13369,7 @@ mod tests {
             .new_session(
                 Address::default(),
                 SessionTarget::ExitNode(0),
-                SessionClientConfig {
+                SessionEntryConfig {
                     capabilities: Capabilities::empty(),
                     max_frame_age: Some(Duration::from_millis(50)),
                     ..Default::default()
@@ -30243,10 +30250,11 @@ mod tests {
             ssa_id: SsaId::new(pseudonym, ssa_index),
             deposit_address,
             quota_per_ssa: 1,
-            deposit_data: PixDepositData {
-                id: PixAddressId::new(&pseudonym, ssa_index),
-                data: Box::default(),
-            },
+            deposit_data: PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&pseudonym, ssa_index),
+                Box::<[u8]>::default(),
+            ),
         })
     }
 
@@ -32767,14 +32775,16 @@ mod tests {
 
         // What the pool sent: the right entry, then a same-index entry belonging to another Session.
         let replies = vec![
-            PixDepositData {
-                id: PixAddressId::new(&session_id, SsaIndex::MIN),
-                data: b"mine".as_slice().into(),
-            },
-            PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            },
+            PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&session_id, SsaIndex::MIN),
+                b"mine".as_slice(),
+            ),
+            PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            ),
         ];
 
         // Only the validated map is remembered, which is the whole point.
@@ -32882,14 +32892,15 @@ mod tests {
         let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
 
         let collected = request_deposit_data_answered_with(session_id, &batch, move |ids| {
-            std::iter::once(PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            })
-            .chain(ids.into_iter().map(|id| PixDepositData {
-                id,
-                data: b"mine".as_slice().into(),
-            }))
+            std::iter::once(PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            ))
+            .chain(
+                ids.into_iter()
+                    .map(|id| PixDepositData::new(PixPoolId::ORIGINAL, id, b"mine".as_slice())),
+            )
             .collect()
         })
         .await
@@ -32925,9 +32936,12 @@ mod tests {
         let collected = request_deposit_data_answered_with(session_id, &batch, |ids| {
             let mut replies = ids
                 .iter()
-                .map(|id| PixDepositData {
-                    id: *id,
-                    data: vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                .map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        *id,
+                        vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                    )
                 })
                 .collect::<Vec<_>>();
             // The repeat of the first answer is inserted before the last one, so counting items
@@ -32971,10 +32985,11 @@ mod tests {
             ids.iter()
                 .flat_map(|id| {
                     std::iter::repeat_n(
-                        PixDepositData {
-                            id: PixAddressId::new(&other_session, id.ssa_index()),
-                            data: b"someone else's".as_slice().into(),
-                        },
+                        PixDepositData::new(
+                            PixPoolId::ORIGINAL,
+                            PixAddressId::new(&other_session, id.ssa_index()),
+                            b"someone else's".as_slice(),
+                        ),
                         2,
                     )
                 })
@@ -33017,13 +33032,19 @@ mod tests {
             // One unusable reply per requested id, then the answers themselves — `2 * requested`
             // replies in total, with the one that closes the gap sitting on the boundary.
             ids.iter()
-                .map(|id| PixDepositData {
-                    id: PixAddressId::new(&other_session, id.ssa_index()),
-                    data: b"someone else's".as_slice().into(),
+                .map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        PixAddressId::new(&other_session, id.ssa_index()),
+                        b"someone else's".as_slice(),
+                    )
                 })
-                .chain(ids.iter().map(|id| PixDepositData {
-                    id: *id,
-                    data: vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                .chain(ids.iter().map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        *id,
+                        vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                    )
                 }))
                 .collect()
         })
@@ -33053,10 +33074,7 @@ mod tests {
 
         // The pool answers one SSA and holds the channel open, so only the deadline can end the read.
         let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(100), false, |ids| {
-            vec![PixDepositData {
-                id: ids[0],
-                data: b"mine".as_slice().into(),
-            }]
+            vec![PixDepositData::new(PixPoolId::ORIGINAL, ids[0], b"mine".as_slice())]
         })
         .await;
 
@@ -33081,10 +33099,7 @@ mod tests {
         let result = timeout(
             Duration::from_secs(1),
             request_deposit_data_pool(session_id, &batch, DEPOSIT_DATA_REQUEST_TIMEOUT, true, |ids| {
-                vec![PixDepositData {
-                    id: ids[0],
-                    data: b"mine".as_slice().into(),
-                }]
+                vec![PixDepositData::new(PixPoolId::ORIGINAL, ids[0], b"mine".as_slice())]
             }),
         )
         .await
@@ -33110,10 +33125,11 @@ mod tests {
         let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
 
         let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(100), false, move |_| {
-            vec![PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            }]
+            vec![PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            )]
         })
         .await;
 
@@ -33153,10 +33169,11 @@ mod tests {
             let (deposit_data_created, _rx) = futures::channel::mpsc::channel(1);
             if full
                 .pix_events
-                .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest {
-                    deposit_ids: Vec::new(),
+                .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest::new(
+                    PixPoolId::ORIGINAL,
+                    Vec::new(),
                     deposit_data_created,
-                }))
+                )))
                 .is_err()
             {
                 break;

@@ -143,9 +143,9 @@ tracing = "0.1.44"
 validator = { version = "0.21.0", features = ["derive"] }
 vsss-rs = { version = "6.0.1", default-features = false }
 
-hopr-api = { version = "6.1.0" }
+hopr-api = { version = "8.1.0" }
 hopr-types = { version = "7.0.0", features = ["use-bindings"] }
-hopr-utils = { package = "hopr-utilities", version = "0.23.0", default-features = false }
+hopr-utils = { package = "hopr-utilities", version = "0.24.0", default-features = false }
 hopr-utils-session = { version = "1.3.0", path = "utils-session" }
 hopr-utils-tracing = { version = "0.1.0", path = "utils-tracing", default-features = false }
 
@@ -165,7 +165,7 @@ hopr-protocol-pix = { version = "0.4.0", path = "protocols/pix", default-feature
 ] }
 hopr-protocol-session = { version = "3.0.0", path = "protocols/session", default-features = false }
 hopr-protocol-start = { version = "5.0.0", path = "protocols/start", default-features = false }
-hopr-ticket-manager = { version = "0.12.0" }
+hopr-ticket-manager = { version = "0.13.0" }
 # Defaults are off in the workspace entry so a consumer can choose them: node roles and the PIX
 # curve are build-wide decisions, and a default that cannot be turned off makes the role fence
 # meaningless. Consumers that want them list them explicitly (`hopr-lib` forwards its own
@@ -175,13 +175,13 @@ hopr-transport-mixer = { version = "1.0.0", path = "transport/mixer", default-fe
 hopr-transport-probe = { version = "0.9.0", path = "transport/probe", default-features = false }
 hopr-transport-session = { version = "0.41.0", path = "transport/session", default-features = false }
 hopr-transport-tag-allocator = { version = "0.3.0", path = "transport/tag-allocator", default-features = false }
-hopr-chain-connector = { version = "0.38.0" }
+hopr-chain-connector = { version = "0.39.0" }
 
 # referential implementations (published to crates.io)
 hopr-session-exit-forwarder = { version = "0.8.0", default-features = false }
-hopr-transport-p2p = { version = "0.16.0", features = ["transport-quic"] }
-hopr-ct-full-network = { version = "0.13.0", default-features = false }
-hopr-network-graph = { version = "0.14.0", default-features = false }
+hopr-transport-p2p = { version = "0.17.0", features = ["transport-quic"] }
+hopr-ct-full-network = { version = "0.16.0", default-features = false }
+hopr-network-graph = { version = "0.17.0", default-features = false }
 
 [profile.dev]
 panic = "abort"
@@ -253,7 +253,7 @@ similar.opt-level = 3
 [workspace.metadata.cargo-shear]
 ignored = ["oas3", "hopr-session-exit-forwarder", "hopr-utils-session"]
 
-# Temporary: hopr-api's entry/exit naming (hoprnet/hopr-api#181, 6.2.0) is not released yet. Drop this
+# Temporary: hopr-api's entry/exit naming (hoprnet/hopr-api#181, 8.1.0) is not released yet. Drop this
 # patch and use the published version once it is; CI's no-git-dependencies check fails until then.
 [patch.crates-io]
-hopr-api = { git = "https://github.com/hoprnet/hopr-api", rev = "9d1902d306bfe68dc73bded165a1def8e87476ea" }
+hopr-api = { git = "https://github.com/hoprnet/hopr-api", rev = "59808b5d24a8453940608d848dc5b61e26937b80" }
