@@ -3795,6 +3795,26 @@ pub enum DispatchResult {
 pub struct IncomingSessionPixConfig {
     /// If set to true, incoming Session without the [`Capability::UsePIX`] will be rejected.
     ///
+    /// Off by default, so a production Exit must enable it: without it, a Session opened without PIX is served
+    /// unpaid for as long as it likes.
+    ///
+    /// Enabling it refuses every client without PIX. That includes every client with a 0-hop return path, since
+    /// PIX over a direct return path is refused. The session server can override it per target in either
+    /// direction, so [`SessionAdmissionDecision::with_enforce_pix`]`(false)` exempts one.
+    ///
+    /// A Session for which it is enforced is PIX-supervised, but its first payment can still take up to
+    /// [`SupervisorConfig::max_ssa_delivery_time`] plus [`SupervisorConfig::max_deposit_wait`], each multiplied
+    /// by the batch size and counted from the opening request being sent. At the defaults that is about 80 s.
+    /// Until then the Entry is sent at most [`SupervisorConfig::max_predeposit_packets`] packets of the Session
+    /// protocol. The Exit's SSA requests and keep-alives are not gated, and neither is Entry-to-Exit data.
+    ///
+    /// All three can be lowered, at a price:
+    /// - A smaller `max_predeposit_packets` makes the application wait for the deposit, down to strict prepay of the
+    ///   return path at zero.
+    /// - A shorter `max_ssa_delivery_time` or `max_deposit_wait` adds no latency, but closes honest Sessions whose
+    ///   commitment or deposit arrives late. `max_ssa_delivery_time` must stay above `commitment_recommit_interval`
+    ///   and `ssa_request_resend_interval` (3 s each by default).
+    ///
     /// Default `false`.
     #[default(false)]
     pub enforce_pix: bool,
