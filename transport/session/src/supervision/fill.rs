@@ -34,7 +34,7 @@
 //! that is being filled and making no progress is invisible to it: the idle rule keeps re-arming
 //! because, as far as it can see, nothing was served. Left alone, an Exit would fill a doomed cycle —
 //! one whose polynomial failed — at `max_rate` for the whole of `max_recovery_time`. An Entry supplying
-//! SURBs that carry no shares is closed by `max_recovery_silence`. The rule below is the bound that the gate-based
+//! SURBs that carry no shares is closed by `max_shareless_surbs`. The rule below is the bound that the gate-based
 //! one cannot supply: once the target has not moved for `max_recovery_idle`, fill falls back to the
 //! heartbeat and stays there until the cycle moves again.
 
