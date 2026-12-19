@@ -539,7 +539,10 @@ mod tests {
         assert_eq!(ad_1, ad_2);
 
         assert!(ApplicationData::try_from([0_u8; Tag::SIZE - 1].as_ref()).is_err());
-        assert!(ApplicationData::try_from([0_u8; ApplicationData::PAYLOAD_SIZE + Tag::SIZE + 1].as_ref()).is_err());
+        assert!(
+            ApplicationData::try_from([0_u8; ApplicationData::MAX_RECEIVED_PAYLOAD_SIZE + Tag::SIZE + 1].as_ref())
+                .is_err()
+        );
 
         Ok(())
     }
@@ -566,7 +569,7 @@ mod tests {
         assert_eq!(encoded[Tag::SIZE..].as_ptr(), decoded.plain_text.as_ptr());
 
         assert!(ApplicationData::try_from(Bytes::from(vec![0_u8; Tag::SIZE - 1])).is_err());
-        assert!(ApplicationData::try_from(Bytes::from(vec![0_u8; HoprPacket::PAYLOAD_SIZE + 1])).is_err());
+        assert!(ApplicationData::try_from(Bytes::from(vec![0_u8; HoprPacket::MAX_RECEIVED_PAYLOAD_SIZE + 1])).is_err());
 
         Ok(())
     }
