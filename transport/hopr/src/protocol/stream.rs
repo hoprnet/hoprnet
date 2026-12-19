@@ -216,6 +216,7 @@ async fn pump_coalesced_writes<St, T, S>(
     mut frame_writer: S,
     coalesce_target_bytes: usize,
     coalesce_delay: Duration,
+    mut on_first_write: impl FnMut() + Send,
 ) -> Result<(), S::Error>
 where
     St: Stream<Item = T> + Unpin,
@@ -225,6 +226,19 @@ where
     let mut batch = BatchState::Idle;
     let mut timer = Delay::new(Duration::ZERO);
     let mut last_arrival: Option<Instant> = None;
+    // Fires once, on this pump's first successful write — the signal a caller needs to tell
+    // "this peer's egress recovered" apart from "a fresh pump merely started" (opening a new
+    // stream does not prove the remote resumed reading; a write actually landing does).
+    //
+    // `feed()` only enqueues into the sink's internal buffer and returns without touching the
+    // IO whenever that buffer is under its backpressure boundary — true of a freshly reopened
+    // pump's empty buffer every time. The write only reaches the wire at the next successful
+    // `flush()`, which may be the one later in this same iteration, or a deferred one once the
+    // batch's coalescing deadline or the next item's catch-up flush fires. `pending_write_confirmation`
+    // tracks "a feed since the last notification is still unconfirmed"; it is set after a feed and
+    // only turned into the actual notification once a flush that follows it actually succeeds.
+    let mut notified_first_write = false;
+    let mut pending_write_confirmation = false;
 
     loop {
         let event = match batch {
@@ -250,11 +264,19 @@ where
         match event {
             WritePumpEvent::FlushTimer => {
                 frame_writer.flush().await?;
+                if pending_write_confirmation {
+                    notified_first_write = true;
+                    pending_write_confirmation = false;
+                    on_first_write();
+                }
                 batch = BatchState::Idle;
             }
             WritePumpEvent::Closed => {
                 if matches!(batch, BatchState::Pending { .. }) {
                     frame_writer.flush().await?;
+                    if pending_write_confirmation {
+                        on_first_write();
+                    }
                 }
                 return frame_writer.close().await;
             }
@@ -264,6 +286,11 @@ where
                     && now >= deadline
                 {
                     frame_writer.flush().await?;
+                    if pending_write_confirmation {
+                        notified_first_write = true;
+                        pending_write_confirmation = false;
+                        on_first_write();
+                    }
                     batch = BatchState::Idle;
                 }
 
@@ -280,9 +307,18 @@ where
 
                 frame_writer.feed(item).await?;
 
+                if !notified_first_write {
+                    pending_write_confirmation = true;
+                }
+
                 let isolated = !in_burst && was_idle;
                 if coalesce_delay.is_zero() || isolated || next_bytes >= coalesce_target_bytes {
                     frame_writer.flush().await?;
+                    if pending_write_confirmation {
+                        notified_first_write = true;
+                        pending_write_confirmation = false;
+                        on_first_write();
+                    }
                     batch = BatchState::Idle;
                 } else {
                     batch = match batch {
@@ -312,6 +348,18 @@ where
     cache: PeerStreamCache<C::Item>,
     codec: C,
     ingress_from_peers: Sender<(PeerId, C::Item)>,
+    /// Peers whose write pump most recently ended in `EgressWriteError::Stalled` and have not
+    /// since had a write succeed. Short-TTL: a peer that never recovers must not stay marked
+    /// forever, and a stale mark could otherwise pair with an unrelated, much-later success.
+    stalled_peers: moka::sync::Cache<PeerId, ()>,
+    /// Emits a peer at most once per stall episode, the moment its egress pump's first write
+    /// after the stall succeeds — i.e. local congestion to that peer has genuinely cleared, not
+    /// merely that a reconnect was attempted. A full or dropped receiver silently drops the
+    /// event (logged at debug) rather than retrying: the mark is already cleared by the time the
+    /// send is attempted, and this pump's first-write callback only ever fires once, so there is
+    /// no later opportunity within the same pump to report it anyway. `None` when nothing
+    /// consumes recovery events (e.g. most tests).
+    recovered_peers: Option<Sender<PeerId>>,
 }
 
 /// Spawn the write and read pump tasks for an open peer stream.
@@ -341,6 +389,9 @@ fn spawn_stream_pumps<S, C>(
     let token_write = token.clone();
     let codec = ctx.codec.clone();
     let ingress_from_peers = ctx.ingress_from_peers.clone();
+    let stalled_peers_for_inspect = ctx.stalled_peers.clone();
+    let stalled_peers_for_recovery = ctx.stalled_peers.clone();
+    let recovered_peers = ctx.recovered_peers.clone();
 
     let mut frame_writer = FramedWrite::new(stream_tx.compat_write(), codec.clone());
 
@@ -374,10 +425,23 @@ fn spawn_stream_pumps<S, C>(
                 frame_writer,
                 coalesce_target_bytes,
                 stream_cfg.egress_coalesce_delay,
+                move || {
+                    // Only a peer this pump's own stall marked gets a recovery event — an
+                    // ordinary pump that never stalled has nothing to clear, so it never fires.
+                    if stalled_peers_for_recovery.remove(&peer).is_some()
+                        && let Some(mut recovered_peers) = recovered_peers.clone()
+                        && let Err(error) = recovered_peers.try_send(peer)
+                    {
+                        tracing::debug!(%peer, %error, "failed to notify egress recovery; receiver full or dropped");
+                    }
+                },
             )
         })
         .inspect(move |res| {
             tracing::debug!(%peer, ?res, component = "stream", "writing stream with peer finished");
+            if matches!(res, Err(EgressWriteError::Stalled { .. })) {
+                stalled_peers_for_inspect.insert(peer, ());
+            }
         })
         .then(move |_| async move {
             if cache_for_write
@@ -426,6 +490,7 @@ pub async fn process_stream_protocol<C, V>(
     codec: C,
     control: V,
     stream_cfg: crate::config::StreamProtocolConfig,
+    recovered_peers: Option<Sender<PeerId>>,
 ) -> super::errors::Result<(
     Sender<(PeerId, <C as Decoder>::Item)>, // impl Sink<(PeerId, <C as Decoder>::Item)>,
     Receiver<(PeerId, <C as Decoder>::Item)>, // impl Stream<Item = (PeerId, <C as Decoder>::Item)>,
@@ -461,6 +526,15 @@ where
         cache: cache_out.clone(),
         codec,
         ingress_from_peers: tx_in,
+        // Bounded TTL: a mark from a peer that never recovers must age out rather than pair
+        // with an unrelated success much later. 300s is two orders of magnitude past the
+        // default `egress_backpressure_timeout` (2s) -- generous enough that a reconnect still
+        // in flight is never mistaken for an expired mark, while still bounding memory.
+        stalled_peers: moka::sync::Cache::builder()
+            .max_capacity(2000)
+            .time_to_live(Duration::from_secs(300))
+            .build(),
+        recovered_peers,
     });
 
     let pump_ctx_ingress = pump_ctx.clone();
@@ -677,6 +751,76 @@ mod tests {
         }
     }
 
+    /// Stalls permanently on its first `recovers_after_open` opens, then returns a healthy IO —
+    /// simulating a peer whose egress recovers once its connection is reopened after a stall.
+    #[derive(Clone, Default, Debug)]
+    struct IntermittentControl {
+        open_calls: Arc<AtomicUsize>,
+        recovers_after_open: usize,
+    }
+
+    impl IntermittentControl {
+        fn open_calls(&self) -> usize {
+            self.open_calls.load(Ordering::Relaxed)
+        }
+    }
+
+    enum IntermittentIo {
+        Stalled(StalledWriteIo),
+        Healthy(AsyncBinaryStreamChannel),
+    }
+
+    impl AsyncRead for IntermittentIo {
+        fn poll_read(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+            match self.get_mut() {
+                IntermittentIo::Stalled(io) => Pin::new(io).poll_read(cx, buf),
+                IntermittentIo::Healthy(io) => Pin::new(io).poll_read(cx, buf),
+            }
+        }
+    }
+
+    impl AsyncWrite for IntermittentIo {
+        fn poll_write(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            match self.get_mut() {
+                IntermittentIo::Stalled(io) => Pin::new(io).poll_write(cx, buf),
+                IntermittentIo::Healthy(io) => Pin::new(io).poll_write(cx, buf),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                IntermittentIo::Stalled(io) => Pin::new(io).poll_flush(cx),
+                IntermittentIo::Healthy(io) => Pin::new(io).poll_flush(cx),
+            }
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                IntermittentIo::Stalled(io) => Pin::new(io).poll_close(cx),
+                IntermittentIo::Healthy(io) => Pin::new(io).poll_close(cx),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl hopr_api::network::traits::NetworkStreamControl for IntermittentControl {
+        fn accept(
+            self,
+        ) -> Result<impl Stream<Item = (PeerId, impl AsyncRead + AsyncWrite + Send)> + Send, impl std::error::Error>
+        {
+            Ok::<_, std::io::Error>(futures::stream::empty::<(PeerId, IntermittentIo)>())
+        }
+
+        async fn open(self, _peer: PeerId) -> Result<impl AsyncRead + AsyncWrite + Send, impl std::error::Error> {
+            let call = self.open_calls.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, std::io::Error>(if call < self.recovers_after_open {
+                IntermittentIo::Stalled(StalledWriteIo)
+            } else {
+                IntermittentIo::Healthy(AsyncBinaryStreamChannel::new())
+            })
+        }
+    }
+
     struct AsyncBinaryStreamChannel {
         read: async_channel_io::ChannelReader,
         write: async_channel_io::ChannelWriter,
@@ -885,6 +1029,7 @@ mod tests {
                 per_peer_channel_capacity: 64,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -929,6 +1074,7 @@ mod tests {
                 per_peer_channel_capacity: 128,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -983,6 +1129,7 @@ mod tests {
                 egress_backpressure_timeout: STALL_TIMEOUT,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1048,6 +1195,7 @@ mod tests {
                 egress_backpressure_timeout: STALL_TIMEOUT,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1086,6 +1234,207 @@ mod tests {
             control.open_calls(),
         );
 
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Congestion-clear recovery signal — a peer whose egress pump stalled and
+    // was evicted must fire exactly one recovery event the first time a write
+    // to it succeeds again (not merely on reconnect, and not more than once
+    // per stall episode). An ordinary peer that never stalled must fire none.
+    // -----------------------------------------------------------------------
+
+    /// A peer whose pump stalls, gets evicted, and whose reopened connection then accepts
+    /// writes must fire exactly one recovery event — not on the reopen itself (which only
+    /// proves a fresh QUIC stream exists, not that the remote resumed reading), and not
+    /// again for every subsequent successful send on the same, now-healthy connection.
+    #[tokio::test]
+    async fn stalled_peer_egress_recovery_fires_exactly_once_after_a_genuine_stall() -> anyhow::Result<()> {
+        const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+        let control = IntermittentControl {
+            open_calls: Arc::new(AtomicUsize::new(0)),
+            // First open stalls permanently; the second (post-eviction reopen) is healthy.
+            recovers_after_open: 1,
+        };
+        let (recovered_tx, mut recovered_rx) = channel::<PeerId>(8);
+        let (mut tx_out, _rx_in) = process_stream_protocol(
+            BytesCodec::new(),
+            control.clone(),
+            crate::config::StreamProtocolConfig {
+                per_peer_channel_capacity: 4,
+                frame_writer_backpressure_bytes: 1,
+                egress_backpressure_timeout: STALL_TIMEOUT,
+                ..Default::default()
+            },
+            Some(recovered_tx.clone()),
+        )
+        .await?;
+
+        let peer = PeerId::random();
+        let msg = BytesMut::from(&b"payload"[..]);
+
+        tx_out.send((peer, msg.clone())).await.context("first send")?;
+        assert!(
+            wait_for(2, || control.open_calls() >= 1).await,
+            "stream was never opened"
+        );
+
+        // Nothing has stalled yet — the reopen that follows must not, on its own, fire a recovery.
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "a reopen must not be reported as recovery before any stall happened"
+        );
+
+        // Keep sending past the stall timeout so the pump terminates and the next send reopens
+        // onto the now-healthy IO.
+        let mut sends = 0;
+        while control.open_calls() < 2 && sends < 200 {
+            let _ = tx_out.send((peer, msg.clone())).await;
+            sends += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            wait_for(3, || control.open_calls() >= 2).await,
+            "stalled write pump never reopened (open_calls={})",
+            control.open_calls()
+        );
+
+        // The reopened connection is healthy; the next send must succeed and fire recovery exactly once.
+        tx_out
+            .send((peer, msg.clone()))
+            .await
+            .context("send on reopened connection")?;
+        let recovered = tokio::time::timeout(Duration::from_secs(2), recovered_rx.next())
+            .await
+            .context("no recovery event within 2s of the genuine stall clearing")?;
+        assert_eq!(
+            recovered,
+            Some(peer),
+            "recovery event must name the peer that recovered"
+        );
+
+        // Further successful sends on the same, still-healthy connection must not re-fire.
+        for _ in 0..5 {
+            tx_out.send((peer, msg.clone())).await.context("further healthy send")?;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "recovery must fire once per stall episode, not once per successful send"
+        );
+
+        drop(recovered_tx);
+        Ok(())
+    }
+
+    /// A reopen is not a recovery: if the reopened connection stalls again just as hard as the
+    /// first one, no write ever actually reaches the wire, so no recovery event may fire — even
+    /// though `feed()` can still enqueue into the sink's buffer before the stall is detected.
+    /// This is the case the naive "notify right after `feed()`" approach gets wrong: a feed
+    /// succeeding is not proof a write landed.
+    #[tokio::test]
+    async fn a_reopen_that_stalls_again_never_fires_a_recovery_event() -> anyhow::Result<()> {
+        const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+        let control = IntermittentControl {
+            open_calls: Arc::new(AtomicUsize::new(0)),
+            // Both the first open and the post-eviction reopen stall permanently.
+            recovers_after_open: 2,
+        };
+        let (recovered_tx, mut recovered_rx) = channel::<PeerId>(8);
+        let (mut tx_out, _rx_in) = process_stream_protocol(
+            BytesCodec::new(),
+            control.clone(),
+            crate::config::StreamProtocolConfig {
+                per_peer_channel_capacity: 4,
+                frame_writer_backpressure_bytes: 1,
+                egress_backpressure_timeout: STALL_TIMEOUT,
+                ..Default::default()
+            },
+            Some(recovered_tx.clone()),
+        )
+        .await?;
+
+        let peer = PeerId::random();
+        let msg = BytesMut::from(&b"payload"[..]);
+
+        tx_out.send((peer, msg.clone())).await.context("first send")?;
+        assert!(
+            wait_for(2, || control.open_calls() >= 1).await,
+            "stream was never opened"
+        );
+
+        // Keep sending past the stall timeout so the first pump terminates and the next send
+        // reopens onto a connection that is, per `recovers_after_open: 2`, still stalled.
+        let mut sends = 0;
+        while control.open_calls() < 2 && sends < 200 {
+            let _ = tx_out.send((peer, msg.clone())).await;
+            sends += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            wait_for(3, || control.open_calls() >= 2).await,
+            "stalled write pump never reopened (open_calls={})",
+            control.open_calls()
+        );
+
+        // Send into the reopened-but-still-stalled connection and check well before the stall
+        // timeout would evict it into a third (per `recovers_after_open: 2`, healthy) open.
+        // Under the broken "notify on feed" behaviour this would already have fired after the
+        // reopen's first successful enqueue; under the fix it must not, because no flush
+        // following that feed ever actually succeeds.
+        for _ in 0..3 {
+            let _ = tx_out.send((peer, msg.clone())).await;
+        }
+        tokio::time::sleep(STALL_TIMEOUT / 2).await;
+
+        assert_eq!(
+            control.open_calls(),
+            2,
+            "test invariant: must still be on the second (stalled) connection, not a third (healthy) one"
+        );
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "a reopened connection that stalls again must not be reported as recovered"
+        );
+
+        drop(recovered_tx);
+        Ok(())
+    }
+
+    /// A peer that is simply healthy from the start — never stalled, never evicted — must never
+    /// fire a recovery event. There is nothing to recover from.
+    #[tokio::test]
+    async fn healthy_peer_without_any_stall_never_fires_a_recovery_event() -> anyhow::Result<()> {
+        let control = IntermittentControl {
+            open_calls: Arc::new(AtomicUsize::new(0)),
+            // Healthy from the very first open.
+            recovers_after_open: 0,
+        };
+        let (recovered_tx, mut recovered_rx) = channel::<PeerId>(8);
+        let (mut tx_out, _rx_in) = process_stream_protocol(
+            BytesCodec::new(),
+            control,
+            crate::config::StreamProtocolConfig {
+                per_peer_channel_capacity: 64,
+                ..Default::default()
+            },
+            Some(recovered_tx),
+        )
+        .await?;
+
+        let peer = PeerId::random();
+        let msg = BytesMut::from(&b"payload"[..]);
+        for _ in 0..10 {
+            tx_out.send((peer, msg.clone())).await.context("healthy send")?;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "a peer that never stalled must never fire a recovery event"
+        );
         Ok(())
     }
 
@@ -1361,6 +1710,7 @@ mod tests {
                 egress_backpressure_timeout: STALL_TIMEOUT,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1480,6 +1830,7 @@ mod tests {
                 stream_open_timeout: std::time::Duration::from_millis(2_000),
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1549,6 +1900,7 @@ mod tests {
                 per_peer_channel_capacity: 64,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1694,6 +2046,7 @@ mod tests {
                 frame_writer_backpressure_bytes: 1,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1850,6 +2203,7 @@ mod tests {
                 write_sizes: write_sizes.clone(),
             },
             crate::config::StreamProtocolConfig::default(),
+            None,
         )
         .await?;
 
@@ -1907,6 +2261,7 @@ mod tests {
                 egress_coalesce_delay: Duration::from_secs(5),
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1939,6 +2294,7 @@ mod tests {
             sink,
             4 * crate::protocol::HOPR_PACKET_SIZE,
             Duration::from_secs(5),
+            || {},
         ));
         tx.send(bytes::Bytes::from(vec![1u8; crate::protocol::HOPR_PACKET_SIZE]))
             .await
@@ -1973,6 +2329,7 @@ mod tests {
             sink,
             4 * crate::protocol::HOPR_PACKET_SIZE,
             Duration::ZERO,
+            || {},
         ));
         for _ in 0..3 {
             tx.send(bytes::Bytes::from(vec![3u8; crate::protocol::HOPR_PACKET_SIZE]))
@@ -2004,6 +2361,7 @@ mod tests {
             sink,
             4 * crate::protocol::HOPR_PACKET_SIZE,
             Duration::from_millis(40),
+            || {},
         ));
         for i in 0..3 {
             if i > 0 {
@@ -2080,6 +2438,7 @@ mod tests {
             sink,
             4 * crate::protocol::HOPR_PACKET_SIZE,
             COALESCE_DELAY,
+            || {},
         ));
 
         // Drive until packet 0 flushes (isolated) and packet 1 is buffered as a below-target burst

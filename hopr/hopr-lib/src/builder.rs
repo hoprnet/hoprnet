@@ -1305,7 +1305,27 @@ macro_rules! impl_build_methods {
 // and specialize both directly to `()` when disabled. There is no placeholder trait.
 macro_rules! impl_node_builders {
     ([$($dump:tt)*], [$($dump_arg:tt)*]) => {
-        // When session-server is ON: build methods only on HoprBuilderWithSession
+        // When session-server is ON: build methods only on HoprBuilderWithSession. Split from
+        // `into_parts` below: only the build methods call into `run_relay`/`run_exit`/`run_entry`
+        // and need `FocusedLoopback` for the congestion-clear recovery trigger -- putting the
+        // bound on a shared impl block would narrow `into_parts` (and any `Graph` a downstream
+        // consumer supplies to it) for no reason.
+        #[cfg(feature = "session-server")]
+        impl<Chain, Graph, Net, Ct $($dump)*> HoprBuilderWithSession<Chain, Graph, Net, Ct, Dump>
+        where
+            Chain: HoprChainApi + Clone + Send + Sync + 'static,
+            Graph: HoprGraphApi<HoprNodeId = hopr_api::OffchainPublicKey> + Clone + Send + Sync + 'static,
+            <Graph as hopr_api::graph::NetworkGraphTraverse>::Observed:
+                hopr_api::graph::traits::EdgeObservableRead + Send + 'static,
+            <Graph as hopr_api::graph::NetworkGraphWrite>::Observed: hopr_api::graph::traits::EdgeObservableWrite + Send,
+            // Needed by `run_relay`/`run_exit`/`run_entry`'s congestion-clear recovery trigger.
+            Graph: hopr_network_graph::FocusedLoopback,
+            Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
+            Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
+        {
+            impl_build_methods!();
+        }
+
         #[cfg(feature = "session-server")]
         impl<Chain, Graph, Net, Ct $($dump)*> HoprBuilderWithSession<Chain, Graph, Net, Ct, Dump>
         where
@@ -1317,8 +1337,6 @@ macro_rules! impl_node_builders {
             Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
             Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
         {
-            impl_build_methods!();
-
             fn into_parts(self) -> BuildParts<Chain, Graph, Net, Ct $($dump_arg)*> {
                 let mut processes = AbortableList::<HoprLibProcess>::default();
                 processes.insert(HoprLibProcess::SessionServer, self.session_handle);
@@ -1327,7 +1345,24 @@ macro_rules! impl_node_builders {
             }
         }
 
-        // When session-server is OFF: build methods directly on HoprBuilderConfigured
+        // When session-server is OFF: build methods directly on HoprBuilderConfigured. Same
+        // split as above, for the same reason.
+        #[cfg(not(feature = "session-server"))]
+        impl<Chain, Graph, Net, Ct $($dump)*> HoprBuilderConfigured<Chain, Graph, Net, Ct, Dump>
+        where
+            Chain: HoprChainApi + Clone + Send + Sync + 'static,
+            Graph: HoprGraphApi<HoprNodeId = hopr_api::OffchainPublicKey> + Clone + Send + Sync + 'static,
+            <Graph as hopr_api::graph::NetworkGraphTraverse>::Observed:
+                hopr_api::graph::traits::EdgeObservableRead + Send + 'static,
+            <Graph as hopr_api::graph::NetworkGraphWrite>::Observed: hopr_api::graph::traits::EdgeObservableWrite + Send,
+            // Needed by `run_relay`/`run_exit`/`run_entry`'s congestion-clear recovery trigger.
+            Graph: hopr_network_graph::FocusedLoopback,
+            Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
+            Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
+        {
+            impl_build_methods!();
+        }
+
         #[cfg(not(feature = "session-server"))]
         impl<Chain, Graph, Net, Ct $($dump)*> HoprBuilderConfigured<Chain, Graph, Net, Ct, Dump>
         where
@@ -1339,8 +1374,6 @@ macro_rules! impl_node_builders {
             Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
             Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
         {
-            impl_build_methods!();
-
             fn into_parts(self) -> BuildParts<Chain, Graph, Net, Ct $($dump_arg)*> {
                 let (tx, _rx) = futures::channel::mpsc::channel::<IncomingSession>(1);
                 let processes = AbortableList::<HoprLibProcess>::default();
