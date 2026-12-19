@@ -85,7 +85,9 @@ use hopr_protocol_pix::ShareResolution;
 /// `poisson_channel`, `channel` and `MixerSink` are reached through this module.
 pub use hopr_transport_mixer as mixer;
 pub use hopr_transport_probe::{
-    Dial, NeighborTelemetry, PathTelemetry, ProbeControl, errors::ProbeError, ping::PingQueryReplier,
+    Dial, NeighborTelemetry, PathTelemetry, ProbeControl,
+    errors::ProbeError,
+    ping::{ManualProbeRequest, PingQueryReplier},
 };
 use hopr_transport_probe::{
     Probe,
@@ -1488,7 +1490,7 @@ where
             .unwrap_or(128);
         debug!(capacity = manual_ping_channel_capacity, "Creating manual ping channel");
         let (manual_ping_tx, manual_ping_rx_raw) =
-            crossfire::mpsc::bounded_async::<(OffchainPublicKey, PingQueryReplier)>(manual_ping_channel_capacity);
+            crossfire::mpsc::bounded_async::<ManualProbeRequest>(manual_ping_channel_capacity);
         let manual_ping_rx = manual_ping_rx_raw.into_stream();
 
         // -- ack silence detector (shadow mode: logs and counts, acts on nothing)

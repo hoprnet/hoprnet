@@ -29,7 +29,7 @@ use crate::{
     config::ProbeConfig,
     content::Message,
     control::{ProbeControl, paced},
-    ping::PingQueryReplier,
+    ping::{ManualProbeRequest, PingQueryReplier},
     types::{NeighborProbe, NeighborTelemetry, PathTelemetry},
 };
 
@@ -295,7 +295,7 @@ impl Probe {
     where
         T: futures::Sink<(DestinationRouting, ApplicationDataOut)> + Clone + Send + Sync + Unpin + 'static,
         T::Error: Send,
-        V: futures::Stream<Item = (OffchainPublicKey, PingQueryReplier)> + Send + 'static,
+        V: futures::Stream<Item = ManualProbeRequest> + Send + 'static,
         Tr: ProbingTrafficGeneration + Send + Sync + 'static,
         G: NetworkGraphView + NetworkGraphUpdate + Clone + Send + Sync + 'static,
     {
@@ -397,14 +397,21 @@ impl Probe {
         let direct_neighbors =
             probing_routes
                 .map(|peer| (peer, None))
-                .merge(manual_events.filter_map(|(peer, notifier)| async move {
-                    let routing = DestinationRouting::Forward {
-                        destination: Box::new(peer.into()),
-                        pseudonym: Some(HoprPseudonym::random()),
-                        forward_options: RoutingOptions::Hops(0.try_into().expect("0 is a valid u8")),
-                        return_options: Some(RoutingOptions::Hops(0.try_into().expect("0 is a valid u8"))),
-                    };
-                    Some((ProbeRouting::Neighbor(routing), Some(notifier)))
+                .merge(manual_events.filter_map(|request| async move {
+                    match request {
+                        ManualProbeRequest::Neighbor(peer, notifier) => {
+                            let routing = DestinationRouting::Forward {
+                                destination: Box::new(peer.into()),
+                                pseudonym: Some(HoprPseudonym::random()),
+                                forward_options: RoutingOptions::Hops(0.try_into().expect("0 is a valid u8")),
+                                return_options: Some(RoutingOptions::Hops(0.try_into().expect("0 is a valid u8"))),
+                            };
+                            Some((ProbeRouting::Neighbor(routing), Some(notifier)))
+                        }
+                        ManualProbeRequest::Loopback(routing, path_id) => {
+                            Some((ProbeRouting::Looping((routing, path_id)), None))
+                        }
+                    }
                 }));
 
         let tag_allocator = self.tag_allocator.clone();
@@ -876,7 +883,7 @@ mod tests {
         probe_classifier: TestClassifier,
         from_probing_to_network_rx: futures::channel::mpsc::Receiver<(DestinationRouting, ApplicationDataOut)>,
         from_probing_to_network_tx: futures::channel::mpsc::Sender<(DestinationRouting, ApplicationDataOut)>,
-        manual_probe_tx: futures::channel::mpsc::Sender<(OffchainPublicKey, PingQueryReplier)>,
+        manual_probe_tx: futures::channel::mpsc::Sender<ManualProbeRequest>,
     }
 
     /// Run probe producers and classifiers with bounded test channels.
@@ -916,8 +923,7 @@ mod tests {
         let (from_probing_to_network_tx, from_probing_to_network_rx) =
             futures::channel::mpsc::channel::<(DestinationRouting, ApplicationDataOut)>(100);
 
-        let (manual_probe_tx, manual_probe_rx) =
-            futures::channel::mpsc::channel::<(OffchainPublicKey, PingQueryReplier)>(100);
+        let (manual_probe_tx, manual_probe_rx) = futures::channel::mpsc::channel::<ManualProbeRequest>(100);
 
         let (jhs, probe_classifier) = probe
             .continuously_scan(
@@ -1015,7 +1021,9 @@ mod tests {
             let probe_classifier = iface.probe_classifier;
 
             let (tx, mut rx) = futures::channel::mpsc::channel::<std::result::Result<Duration, ()>>(128);
-            manual_probe_tx.send((NEIGHBOURS[0], PingQueryReplier::new(tx))).await?;
+            manual_probe_tx
+                .send(ManualProbeRequest::Neighbor(NEIGHBOURS[0], PingQueryReplier::new(tx)))
+                .await?;
 
             let _jh: hopr_utils::runtime::prelude::JoinHandle<()> = tokio::spawn(async move {
                 from_probing_to_network_rx
@@ -1058,7 +1066,9 @@ mod tests {
             let probe_classifier = iface.probe_classifier;
 
             let (tx, mut rx) = futures::channel::mpsc::channel::<std::result::Result<Duration, ()>>(128);
-            manual_probe_tx.send((NEIGHBOURS[0], PingQueryReplier::new(tx))).await?;
+            manual_probe_tx
+                .send(ManualProbeRequest::Neighbor(NEIGHBOURS[0], PingQueryReplier::new(tx)))
+                .await?;
 
             let _jh: hopr_utils::runtime::prelude::JoinHandle<()> = tokio::spawn(async move {
                 from_probing_to_network_rx
@@ -1474,8 +1484,7 @@ mod tests {
 
         let (to_network_tx, mut to_network_rx) =
             futures::channel::mpsc::channel::<(DestinationRouting, ApplicationDataOut)>(100);
-        let (_manual_probe_tx, manual_probe_rx) =
-            futures::channel::mpsc::channel::<(OffchainPublicKey, PingQueryReplier)>(100);
+        let (_manual_probe_tx, manual_probe_rx) = futures::channel::mpsc::channel::<ManualProbeRequest>(100);
         let store = PeerStore {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
@@ -1555,8 +1564,7 @@ mod tests {
 
         let (from_probing_to_network_tx, mut from_probing_to_network_rx) =
             futures::channel::mpsc::channel::<(DestinationRouting, ApplicationDataOut)>(100);
-        let (mut manual_probe_tx, manual_probe_rx) =
-            futures::channel::mpsc::channel::<(OffchainPublicKey, PingQueryReplier)>(100);
+        let (mut manual_probe_tx, manual_probe_rx) = futures::channel::mpsc::channel::<ManualProbeRequest>(100);
 
         let store = PeerStore {
             me: *OFFCHAIN_KEYPAIR.public(),
@@ -1573,7 +1581,9 @@ mod tests {
 
         if is_manual {
             let (tx, _rx) = futures::channel::mpsc::channel::<std::result::Result<Duration, ()>>(128);
-            manual_probe_tx.send((NEIGHBOURS[0], PingQueryReplier::new(tx))).await?;
+            manual_probe_tx
+                .send(ManualProbeRequest::Neighbor(NEIGHBOURS[0], PingQueryReplier::new(tx)))
+                .await?;
         }
 
         let (routing, data_out) =
@@ -1657,6 +1667,118 @@ mod tests {
         assert_eq!(classifier.active_path_probes.entry_count(), 0);
         Ok(())
     }
+
+    /// A caller-supplied loopback path, injected through the manual probe channel rather
+    /// than the background traffic generator, reaches the pipeline as `ProbeRouting::Looping`
+    /// and gets registered in `active_path_probes` the same way a background-generated one does.
+    #[tokio::test]
+    async fn a_manually_injected_loopback_reaches_the_pipeline_and_registers_its_tag() -> anyhow::Result<()> {
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::from_millis(200),
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+        let store = PeerStore {
+            me: *OFFCHAIN_KEYPAIR.public(),
+            get_peers: Arc::new(RwLock::new(VecDeque::new())),
+            on_finished: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        test_with_probing(cfg, store, move |iface: TestInterface| async move {
+            let mut manual = iface.manual_probe_tx;
+            let routing = DestinationRouting::Forward {
+                destination: Box::new((*OFFCHAIN_KEYPAIR.public()).into()),
+                pseudonym: Some(HoprPseudonym::random()),
+                forward_options: RoutingOptions::Hops(1.try_into().expect("1 is a valid u8")),
+                return_options: None,
+            };
+            let path_id: hopr_api::types::internal::routing::PathId = [1, 2, 3, 4, 5];
+            manual.send(ManualProbeRequest::Loopback(routing, path_id)).await?;
+
+            let mut outbound = iface.from_probing_to_network_rx;
+            let (_routing, data_out) = tokio::time::timeout(std::time::Duration::from_secs(1), outbound.next())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no probe emitted"))?;
+
+            let packet_info = data_out
+                .packet_info
+                .ok_or_else(|| anyhow::anyhow!("probe must carry explicit OutgoingPacketInfo"))?;
+            assert_eq!(
+                packet_info.max_surbs_in_packet, 0,
+                "a loopback probe must request zero SURBs (self-routed, never replied to)"
+            );
+
+            let tag = data_out.data.application_tag;
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if iface.probe_classifier.active_path_probes.get(&tag).await.is_some() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+
+            anyhow::Ok(())
+        })
+        .await
+    }
+
+    /// A second manually injected loopback probe is emitted right after the first, even while the
+    /// pacing dial is set to an interval far longer than the test's own timeout -- both join the
+    /// emission stream after the pacing gate, the same way manual neighbor pings always have. A
+    /// single injected item alone wouldn't catch a regression here: `paced()` never delays the
+    /// first item it ever sees ("the first probe is not delayed"), so only a *second* item proves
+    /// the gap isn't being applied. Regression guard for routing a manual loopback through
+    /// `paced()` instead of merging it in afterward.
+    #[tokio::test]
+    async fn a_second_manually_injected_loopback_is_not_delayed_by_the_pacing_dial() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::from_millis(500),
+            interval: std::time::Duration::ZERO,
+            pace: std::time::Duration::from_secs(5),
+            ..Default::default()
+        };
+        let store = PeerStore {
+            me: *OFFCHAIN_KEYPAIR.public(),
+            get_peers: Arc::new(RwLock::new(VecDeque::new())),
+            on_finished: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        test_with_probing(cfg, store, move |iface: TestInterface| async move {
+            let mut manual = iface.manual_probe_tx;
+            let make_request = || {
+                let routing = DestinationRouting::Forward {
+                    destination: Box::new((*OFFCHAIN_KEYPAIR.public()).into()),
+                    pseudonym: Some(HoprPseudonym::random()),
+                    forward_options: RoutingOptions::Hops(1.try_into().expect("1 is a valid u8")),
+                    return_options: None,
+                };
+                let path_id: hopr_api::types::internal::routing::PathId = [1, 2, 3, 4, 5];
+                ManualProbeRequest::Loopback(routing, path_id)
+            };
+
+            let mut outbound = iface.from_probing_to_network_rx;
+
+            manual.send(make_request()).await?;
+            tokio::time::timeout(std::time::Duration::from_millis(200), outbound.next())
+                .await
+                .context("the first manually injected loopback must be emitted promptly")?
+                .ok_or_else(|| anyhow::anyhow!("no probe emitted for the first request"))?;
+
+            manual.send(make_request()).await?;
+            tokio::time::timeout(std::time::Duration::from_millis(200), outbound.next())
+                .await
+                .context("a second manually injected loopback must also be emitted well within the 5s pace interval")?
+                .ok_or_else(|| anyhow::anyhow!("no probe emitted for the second request"))?;
+
+            anyhow::Ok(())
+        })
+        .await
+    }
+
     #[tokio::test]
     /// A timed-out neighbor probe notifies its caller and updates the graph exactly once.
     async fn neighbor_expiry_updates_the_graph_once() -> anyhow::Result<()> {
@@ -1673,7 +1795,9 @@ mod tests {
         test_with_probing(cfg, store.clone(), move |iface: TestInterface| async move {
             let mut manual = iface.manual_probe_tx;
             let (tx, mut rx) = futures::channel::mpsc::channel(8);
-            manual.send((NEIGHBOURS[0], PingQueryReplier::new(tx))).await?;
+            manual
+                .send(ManualProbeRequest::Neighbor(NEIGHBOURS[0], PingQueryReplier::new(tx)))
+                .await?;
             // Consume the outbound packet without returning a pong.
             let mut outbound = iface.from_probing_to_network_rx;
             tokio::time::timeout(std::time::Duration::from_secs(2), outbound.next()).await?;
