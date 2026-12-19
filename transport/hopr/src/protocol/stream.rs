@@ -326,10 +326,13 @@ where
     /// since had a write succeed. Short-TTL: a peer that never recovers must not stay marked
     /// forever, and a stale mark could otherwise pair with an unrelated, much-later success.
     stalled_peers: moka::sync::Cache<PeerId, ()>,
-    /// Emits a peer exactly once per stall episode, the moment its egress pump's first write
+    /// Emits a peer at most once per stall episode, the moment its egress pump's first write
     /// after the stall succeeds — i.e. local congestion to that peer has genuinely cleared, not
-    /// merely that a reconnect was attempted. `None` when nothing consumes recovery events (e.g.
-    /// most tests).
+    /// merely that a reconnect was attempted. A full or dropped receiver silently drops the
+    /// event (logged at debug) rather than retrying: the mark is already cleared by the time the
+    /// send is attempted, and this pump's first-write callback only ever fires once, so there is
+    /// no later opportunity within the same pump to report it anyway. `None` when nothing
+    /// consumes recovery events (e.g. most tests).
     recovered_peers: Option<Sender<PeerId>>,
 }
 
@@ -497,8 +500,10 @@ where
         cache: cache_out.clone(),
         codec,
         ingress_from_peers: tx_in,
-        // Short TTL: a mark from a peer that never recovers must age out rather than pair with
-        // an unrelated success much later. A few stall timeouts' worth of headroom is plenty.
+        // Bounded TTL: a mark from a peer that never recovers must age out rather than pair
+        // with an unrelated success much later. 300s is two orders of magnitude past the
+        // default `egress_backpressure_timeout` (2s) -- generous enough that a reconnect still
+        // in flight is never mistaken for an expired mark, while still bounding memory.
         stalled_peers: moka::sync::Cache::builder()
             .max_capacity(2000)
             .time_to_live(Duration::from_secs(300))
