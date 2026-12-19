@@ -4,14 +4,33 @@ use futures::{
     StreamExt,
     channel::mpsc::{Sender, channel},
 };
-use hopr_api::{OffchainPublicKey, graph::NetworkGraphError};
+use hopr_api::{
+    OffchainPublicKey,
+    graph::NetworkGraphError,
+    types::internal::routing::{DestinationRouting, PathId},
+};
 use hopr_utils::runtime::prelude::timeout_fut;
 use tracing::{debug, warn};
 
 use crate::errors::{ProbeError, Result};
 
 /// Heartbeat send ping TX type
-pub type HeartbeatSendPingTx = crossfire::MAsyncTx<crossfire::mpsc::Array<(OffchainPublicKey, PingQueryReplier)>>;
+pub type HeartbeatSendPingTx = crossfire::MAsyncTx<crossfire::mpsc::Array<ManualProbeRequest>>;
+
+/// A manually/explicitly triggered probe request, injected into the probe pipeline
+/// unpaced -- it joins the emission stream after the rate-limiting gate, the same way
+/// a manual neighbor ping always has, so it is never delayed or dropped by the pacing dial.
+#[derive(Debug, Clone)]
+pub enum ManualProbeRequest {
+    /// Direct 0-hop reachability check of an immediate neighbor.
+    Neighbor(OffchainPublicKey, PingQueryReplier),
+    /// A targeted loopback round-trip over a caller-supplied path. Carries no reply
+    /// notifier: the result is credited into the channel graph the same way any other
+    /// loopback probe's result is (via the Tag-keyed `active_path_probes` cache), not
+    /// synchronously returned to the caller -- matching how `ProbeRouting::Looping` has
+    /// always behaved for background-generated loops.
+    Loopback(DestinationRouting, PathId),
+}
 
 /// Configuration for the `Ping` mechanism
 #[derive(Debug, Clone, PartialEq, Eq, smart_default::SmartDefault)]
@@ -69,7 +88,7 @@ impl Pinger {
         let (tx, mut rx) = channel::<PingQueryResult>(1);
         let replier = PingQueryReplier::new(tx);
 
-        if let Err(error) = self.send_ping.try_send((*peer, replier)) {
+        if let Err(error) = self.send_ping.try_send(ManualProbeRequest::Neighbor(*peer, replier)) {
             warn!(%peer, %error, "Failed to initiate a ping request");
         }
 
@@ -92,6 +111,17 @@ impl Pinger {
                     Box::new(*peer),
                 )))
             }
+        }
+    }
+
+    /// Triggers a targeted loopback round-trip over `path` immediately, bypassing the probe
+    /// pacing dial -- the same way a manual neighbor ping always has. Fire-and-forget: the
+    /// result is credited into the channel graph through the normal loopback-probe path,
+    /// not returned to the caller (see [`ManualProbeRequest::Loopback`]).
+    #[tracing::instrument(level = "info", skip(self))]
+    pub fn loopback(&self, routing: DestinationRouting, path_id: PathId) {
+        if let Err(error) = self.send_ping.try_send(ManualProbeRequest::Loopback(routing, path_id)) {
+            warn!(%error, "Failed to initiate a manual loopback probe");
         }
     }
 }
@@ -142,15 +172,17 @@ mod tests {
 
     #[tokio::test]
     async fn pinger_should_return_an_error_if_the_latency_is_longer_than_the_configure_timeout() -> anyhow::Result<()> {
-        let (tx, rx) = crossfire::mpsc::bounded_async::<(OffchainPublicKey, PingQueryReplier)>(256);
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(256);
 
         let delay = Duration::from_millis(10);
         let delaying_channel = tokio::task::spawn(async move {
             let mut rx_stream = rx.into_stream();
-            while let Some((_peer, replier)) = rx_stream.next().await {
-                tokio::time::sleep(delay).await;
+            while let Some(request) = rx_stream.next().await {
+                if let ManualProbeRequest::Neighbor(_peer, replier) = request {
+                    tokio::time::sleep(delay).await;
 
-                replier.notify(Ok(delay));
+                    replier.notify(Ok(delay));
+                }
             }
         });
 
@@ -163,6 +195,36 @@ mod tests {
         assert!(pinger.ping(&OffchainPublicKey::from_privkey(&SECRET_0)?).await.is_err());
 
         delaying_channel.abort();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pinger_loopback_should_send_a_manual_loopback_request() -> anyhow::Result<()> {
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(1);
+        let pinger = Pinger::new(PingConfig::default(), tx);
+
+        let peer = OffchainPublicKey::from_privkey(&SECRET_0)?;
+        let routing = DestinationRouting::Forward {
+            destination: Box::new(peer.into()),
+            pseudonym: Some(hopr_api::types::crypto_random::Randomizable::random()),
+            forward_options: hopr_api::types::internal::routing::RoutingOptions::Hops(
+                1.try_into().expect("1 is a valid u8"),
+            ),
+            return_options: None,
+        };
+        let path_id: PathId = [1, 2, 3, 4, 5];
+
+        pinger.loopback(routing, path_id);
+
+        let request = tokio::time::timeout(Duration::from_millis(100), rx.into_stream().next())
+            .await?
+            .ok_or_else(|| anyhow!("no request sent"))?;
+
+        match request {
+            ManualProbeRequest::Loopback(_, received_path_id) => assert_eq!(received_path_id, path_id),
+            ManualProbeRequest::Neighbor(..) => anyhow::bail!("expected a Loopback request"),
+        }
 
         Ok(())
     }
