@@ -117,7 +117,12 @@ impl Pinger {
     /// pacing dial -- the same way a manual neighbor ping always has. Fire-and-forget: the
     /// result is credited into the channel graph through the normal loopback-probe path,
     /// not returned to the caller (see [`ManualProbeRequest::Loopback`]).
-    #[tracing::instrument(level = "info", skip(self))]
+    ///
+    /// `routing` must actually be a self-routed loop and `path_id` must name it -- this method
+    /// does not validate either. Build both with
+    /// [`TaggedDestinationRouting::loopback`](crate::types::TaggedDestinationRouting::loopback),
+    /// the same constructor the background loopback prober uses.
+    #[tracing::instrument(level = "info", skip(self, routing))]
     pub fn loopback(&self, routing: DestinationRouting, path_id: PathId) {
         if let Err(error) = self.send_ping.try_send(ManualProbeRequest::Loopback(routing, path_id)) {
             warn!(%error, "Failed to initiate a manual loopback probe");

@@ -301,8 +301,9 @@ impl Probe {
     {
         let max_parallel_probes = self.cfg.max_parallel_probes;
 
-        // The generator keeps no clock: the dial sets how often it is pulled. Manual pings join after this
-        // gate, so they are never delayed or stopped by it.
+        // The generator keeps no clock: the dial sets how often it is pulled. Manually injected
+        // probes -- neighbor pings and loopbacks alike -- join after this gate, so they are never
+        // delayed or stopped by it.
         let probing_routes = paced(probing_traffic_generator.build(), &self.control, self.cfg.pace);
 
         // Currently active probes
@@ -1762,17 +1763,30 @@ mod tests {
 
             let mut outbound = iface.from_probing_to_network_rx;
 
+            let assert_is_loopback = |data_out: &ApplicationDataOut, which: &str| -> anyhow::Result<()> {
+                let packet_info = data_out
+                    .packet_info
+                    .with_context(|| format!("{which} probe must carry explicit OutgoingPacketInfo"))?;
+                anyhow::ensure!(
+                    packet_info.max_surbs_in_packet == 0,
+                    "{which} probe must be the injected loopback (zero SURBs), not a background-generated item"
+                );
+                Ok(())
+            };
+
             manual.send(make_request()).await?;
-            tokio::time::timeout(std::time::Duration::from_millis(200), outbound.next())
+            let (_routing, data_out) = tokio::time::timeout(std::time::Duration::from_millis(200), outbound.next())
                 .await
                 .context("the first manually injected loopback must be emitted promptly")?
                 .ok_or_else(|| anyhow::anyhow!("no probe emitted for the first request"))?;
+            assert_is_loopback(&data_out, "first")?;
 
             manual.send(make_request()).await?;
-            tokio::time::timeout(std::time::Duration::from_millis(200), outbound.next())
+            let (_routing, data_out) = tokio::time::timeout(std::time::Duration::from_millis(200), outbound.next())
                 .await
                 .context("a second manually injected loopback must also be emitted well within the 5s pace interval")?
                 .ok_or_else(|| anyhow::anyhow!("no probe emitted for the second request"))?;
+            assert_is_loopback(&data_out, "second")?;
 
             anyhow::Ok(())
         })
