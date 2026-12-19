@@ -308,6 +308,20 @@ async fn watch_congestion_recovery<Graph>(
 {
     use futures::StreamExt as _;
 
+    /// `focused_loopback` ranks loops that merely have an edge into or out of the given exit set
+    /// above loops that actually traverse it, so the top-ranked candidate is not guaranteed to
+    /// cross the peer being confirmed. Requesting several candidates and picking the first one
+    /// that genuinely contains the peer makes that check possible without searching indefinitely.
+    const LOOPBACK_CANDIDATES: usize = 8;
+
+    /// Minimum spacing between loopback injections from this trigger, across all peers. A single
+    /// congestion episode plausibly stalls several peers together, which would otherwise recover
+    /// in a burst and fire that many unpaced probes back into a node still climbing out of its own
+    /// overload. One probe every half second is frequent enough to still beat the background
+    /// prober's own schedule by a wide margin while bounding the burst.
+    const MIN_INJECTION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+    let mut last_injected: Option<std::time::Instant> = None;
+
     while let Some(peer_id) = recovered_peers.next().await {
         let opk = match peer_id_to_public_key(&peer_id) {
             Ok(opk) => opk,
@@ -317,17 +331,36 @@ async fn watch_congestion_recovery<Graph>(
             }
         };
 
+        if let Some(last) = last_injected
+            && last.elapsed() < MIN_INJECTION_INTERVAL
+        {
+            tracing::debug!(peer = %opk, "skipping congestion-recovery probe, another one was injected too recently");
+            continue;
+        }
+
         let exits = std::iter::once(opk).collect::<std::collections::HashSet<_>>();
         // Exactly `MIN_LOOPBACK_HOPS`: the shortest loop that still proves `opk` forwards, so
         // confirmation does not wait on a longer path than necessary.
-        let Some((path, path_id, _relevance)) = graph
-            .focused_loopback(hopr_network_graph::MIN_LOOPBACK_HOPS, Some(1), &exits)
-            .into_iter()
-            .next()
-        else {
-            tracing::debug!(peer = %opk, "no loopback path available yet to confirm egress recovery");
+        let candidates =
+            graph.focused_loopback(hopr_network_graph::MIN_LOOPBACK_HOPS, Some(LOOPBACK_CANDIDATES), &exits);
+        let Some((path, path_id, _relevance)) = candidates.into_iter().find(|(path, ..)| path.contains(&opk)) else {
+            tracing::debug!(peer = %opk, "no loopback path traversing the recovered peer is available yet");
             continue;
         };
+
+        // `focused_loopback` returns the relays with `me` appended as the closing hop (and,
+        // rarely, `me` leading too). `TaggedDestinationRouting::loopback` appends `me` again as
+        // the destination, so the raw path would otherwise contain `me` twice -- which path
+        // validation rejects on every single confirmation probe. Strip it first, the same way
+        // the other consumer of `focused_loopback` (hopr-ct-full-network's `strip_loopback_endpoints`)
+        // already has to.
+        let mut path = path;
+        if path.last() == Some(&me) {
+            path.pop();
+        }
+        if path.first() == Some(&me) {
+            path.remove(0);
+        }
 
         let path: Vec<NodeId> = path.into_iter().map(Into::into).collect();
         let path: BoundedVec<NodeId, { hopr_api::types::internal::routing::RoutingOptions::MAX_INTERMEDIATE_HOPS }> =
@@ -342,12 +375,131 @@ async fn watch_congestion_recovery<Graph>(
         let routing: DestinationRouting =
             hopr_transport_probe::types::TaggedDestinationRouting::loopback(Box::new(me.into()), path).into();
         ping.loopback(routing, path_id);
+        last_injected = Some(std::time::Instant::now());
     }
 
     tracing::debug!(
         task = %HoprTransportProcess::CongestionRecoveryProbe,
         "long-running background task finished"
     );
+}
+
+#[cfg(test)]
+mod congestion_recovery_tests {
+    use hopr_network_graph::FocusRelevance;
+
+    use super::*;
+
+    fn key(seed: u8) -> OffchainPublicKey {
+        *OffchainKeypair::from_secret(&[seed; 32])
+            .expect("valid secret")
+            .public()
+    }
+
+    #[derive(Clone)]
+    struct StubGraph {
+        candidates: Vec<(Vec<OffchainPublicKey>, hopr_api::network::PathId, FocusRelevance)>,
+    }
+
+    impl FocusedLoopback for StubGraph {
+        fn focused_loopback(
+            &self,
+            _hops: usize,
+            _take_count: Option<usize>,
+            _exits: &std::collections::HashSet<OffchainPublicKey>,
+        ) -> Vec<(Vec<OffchainPublicKey>, hopr_api::network::PathId, FocusRelevance)> {
+            self.candidates.clone()
+        }
+    }
+
+    /// `focused_loopback` ranks a loop that merely has an edge into/out of the exit above one
+    /// that actually traverses it, and always appends `me` as the closing hop. This proves two
+    /// things at once: the emitted path picks the candidate that genuinely contains the
+    /// recovered peer (skipping the higher-ranked one that doesn't), and it strips `me` before
+    /// handing the path to `Pinger::loopback` -- which otherwise appends `me` again as the
+    /// destination and fails path validation on every single confirmation probe.
+    #[tokio::test]
+    async fn emitted_loopback_excludes_me_and_contains_the_recovered_peer() -> anyhow::Result<()> {
+        let me = key(1);
+        let other_a = key(2);
+        let other_b = key(3);
+        let opk = key(4); // the peer that just recovered
+
+        let graph = StubGraph {
+            candidates: vec![
+                // Ranked first (Forward), but does not traverse `opk` -- must be skipped.
+                (vec![other_a, other_b, me], [1u64; 5], FocusRelevance::Forward),
+                // Ranked second (Return), genuinely traverses `opk` -- must be the one picked.
+                (vec![other_a, opk, me], [2u64; 5], FocusRelevance::Return),
+            ],
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        let (mut recovered_tx, recovered_rx) = futures::channel::mpsc::channel(4);
+        recovered_tx.try_send(PeerId::from(opk))?;
+        drop(recovered_tx);
+
+        watch_congestion_recovery(me, graph, ping, recovered_rx).await;
+
+        let request = tokio::time::timeout(std::time::Duration::from_millis(200), rx.into_stream().next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no loopback request was sent"))?;
+
+        let routing = match request {
+            ManualProbeRequest::Loopback(routing, _path_id) => routing,
+            ManualProbeRequest::Neighbor(..) => anyhow::bail!("expected a Loopback request"),
+        };
+
+        let path = match routing {
+            DestinationRouting::Forward {
+                forward_options: RoutingOptions::IntermediatePath(path),
+                ..
+            } => path,
+            other => anyhow::bail!("expected an intermediate-path forward routing, got {other:?}"),
+        };
+
+        let relays: Vec<NodeId> = path.into_iter().collect();
+        assert_eq!(relays, vec![NodeId::from(other_a), NodeId::from(opk)]);
+
+        Ok(())
+    }
+
+    /// If none of the ranked candidates actually traverse the recovered peer, no loopback must
+    /// be sent at all -- sending one anyway would confirm the wrong relay.
+    #[tokio::test]
+    async fn no_request_is_sent_when_no_candidate_contains_the_recovered_peer() -> anyhow::Result<()> {
+        let me = key(1);
+        let other_a = key(2);
+        let other_b = key(3);
+        let opk = key(4);
+
+        let graph = StubGraph {
+            candidates: vec![(vec![other_a, other_b, me], [1u64; 5], FocusRelevance::Forward)],
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        let (mut recovered_tx, recovered_rx) = futures::channel::mpsc::channel(4);
+        recovered_tx.try_send(PeerId::from(opk))?;
+        drop(recovered_tx);
+
+        watch_congestion_recovery(me, graph, ping, recovered_rx).await;
+
+        // `watch_congestion_recovery` already ran to completion above (its one recovered-peer
+        // event was processed, then the stream closed): `ping`'s sender is already dropped, so
+        // the channel just closes with nothing in it rather than hanging -- a timeout here would
+        // indicate something unexpectedly blocking, which is itself worth surfacing as an error.
+        let request = tokio::time::timeout(std::time::Duration::from_millis(100), rx.into_stream().next()).await?;
+        assert!(
+            request.is_none(),
+            "no loopback request should be sent when no candidate traverses the recovered peer, got {request:?}"
+        );
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, strum::Display)]
