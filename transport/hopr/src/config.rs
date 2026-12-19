@@ -233,6 +233,15 @@ fn default_surb_flush_interval() -> Duration {
     DEFAULT_SURB_FLUSH_INTERVAL
 }
 
+/// How often the recovery trigger rechecks `FocusedLoopback::surb_anomalous_peers`.
+///
+/// See [`HoprProtocolConfig::surb_collapse_recheck_interval`] for the reasoning behind the value.
+const DEFAULT_SURB_COLLAPSE_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+fn default_surb_collapse_recheck_interval() -> Duration {
+    DEFAULT_SURB_COLLAPSE_RECHECK_INTERVAL
+}
+
 /// Simulated per-packet transit latency inserted between the mixer and the wire.
 ///
 /// When set on a node's config, every packet emitted by the mixer is held for a
@@ -478,6 +487,23 @@ pub struct HoprProtocolConfig {
         serde(default = "default_surb_flush_interval", with = "humantime_serde")
     )]
     pub surb_flush_interval: Duration,
+    /// How often the recovery trigger rechecks `FocusedLoopback::surb_anomalous_peers` for peers
+    /// worth a forced confirming loopback.
+    ///
+    /// Shorter than the background prober's own cycle (`probe.interval`, default 5 s) that this
+    /// recheck exists to beat, but at or above `surb_flush_interval` (default 1 s) -- the cadence
+    /// at which SURB round-trip counts actually reach the graph -- so each tick has a chance to
+    /// see fresh data rather than re-reading the same snapshot. Checking faster than the shared
+    /// rate-limit floor the trigger injects under (500 ms) would gain nothing: a peer reported on
+    /// back-to-back ticks just waits out that window either way.
+    ///
+    /// Default is 2 seconds.
+    #[default(default_surb_collapse_recheck_interval())]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_surb_collapse_recheck_interval", with = "humantime_serde")
+    )]
+    pub surb_collapse_recheck_interval: Duration,
     /// How long a relayer's SURB reply races are remembered when judging its health, in multiples of
     /// its own typical margin plus spread. Longer is steadier but slower to notice a stall and to
     /// forgive a recovery. `0` judges dead or healthy only.
