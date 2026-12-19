@@ -4165,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-lib"
-version = "5.0.0-rc.14"
+version = "5.0.0-rc.15"
 dependencies = [
  "anyhow",
  "async-broadcast",

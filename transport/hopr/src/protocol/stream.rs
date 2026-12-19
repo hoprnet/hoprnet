@@ -274,6 +274,12 @@ where
             WritePumpEvent::Closed => {
                 if matches!(batch, BatchState::Pending { .. }) {
                     frame_writer.flush().await?;
+                    // Unlike every other call site, this one does not also set
+                    // `notified_first_write`/clear `pending_write_confirmation`: the function
+                    // returns unconditionally right below, so there is no later read left to
+                    // guard against, and clippy's dataflow analysis (correctly) rejects the
+                    // dead assignment. If this branch ever stops returning immediately, add
+                    // those two updates back, matching the other three call sites.
                     if pending_write_confirmation {
                         on_first_write();
                     }
