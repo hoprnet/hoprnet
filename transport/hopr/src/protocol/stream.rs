@@ -229,7 +229,16 @@ where
     // Fires once, on this pump's first successful write — the signal a caller needs to tell
     // "this peer's egress recovered" apart from "a fresh pump merely started" (opening a new
     // stream does not prove the remote resumed reading; a write actually landing does).
+    //
+    // `feed()` only enqueues into the sink's internal buffer and returns without touching the
+    // IO whenever that buffer is under its backpressure boundary — true of a freshly reopened
+    // pump's empty buffer every time. The write only reaches the wire at the next successful
+    // `flush()`, which may be the one later in this same iteration, or a deferred one once the
+    // batch's coalescing deadline or the next item's catch-up flush fires. `pending_write_confirmation`
+    // tracks "a feed since the last notification is still unconfirmed"; it is set after a feed and
+    // only turned into the actual notification once a flush that follows it actually succeeds.
     let mut notified_first_write = false;
+    let mut pending_write_confirmation = false;
 
     loop {
         let event = match batch {
@@ -255,11 +264,19 @@ where
         match event {
             WritePumpEvent::FlushTimer => {
                 frame_writer.flush().await?;
+                if pending_write_confirmation {
+                    notified_first_write = true;
+                    pending_write_confirmation = false;
+                    on_first_write();
+                }
                 batch = BatchState::Idle;
             }
             WritePumpEvent::Closed => {
                 if matches!(batch, BatchState::Pending { .. }) {
                     frame_writer.flush().await?;
+                    if pending_write_confirmation {
+                        on_first_write();
+                    }
                 }
                 return frame_writer.close().await;
             }
@@ -269,6 +286,11 @@ where
                     && now >= deadline
                 {
                     frame_writer.flush().await?;
+                    if pending_write_confirmation {
+                        notified_first_write = true;
+                        pending_write_confirmation = false;
+                        on_first_write();
+                    }
                     batch = BatchState::Idle;
                 }
 
@@ -286,13 +308,17 @@ where
                 frame_writer.feed(item).await?;
 
                 if !notified_first_write {
-                    notified_first_write = true;
-                    on_first_write();
+                    pending_write_confirmation = true;
                 }
 
                 let isolated = !in_burst && was_idle;
                 if coalesce_delay.is_zero() || isolated || next_bytes >= coalesce_target_bytes {
                     frame_writer.flush().await?;
+                    if pending_write_confirmation {
+                        notified_first_write = true;
+                        pending_write_confirmation = false;
+                        on_first_write();
+                    }
                     batch = BatchState::Idle;
                 } else {
                     batch = match batch {
@@ -1296,6 +1322,81 @@ mod tests {
         assert!(
             recovered_rx.try_recv().is_err(),
             "recovery must fire once per stall episode, not once per successful send"
+        );
+
+        drop(recovered_tx);
+        Ok(())
+    }
+
+    /// A reopen is not a recovery: if the reopened connection stalls again just as hard as the
+    /// first one, no write ever actually reaches the wire, so no recovery event may fire — even
+    /// though `feed()` can still enqueue into the sink's buffer before the stall is detected.
+    /// This is the case the naive "notify right after `feed()`" approach gets wrong: a feed
+    /// succeeding is not proof a write landed.
+    #[tokio::test]
+    async fn a_reopen_that_stalls_again_never_fires_a_recovery_event() -> anyhow::Result<()> {
+        const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+        let control = IntermittentControl {
+            open_calls: Arc::new(AtomicUsize::new(0)),
+            // Both the first open and the post-eviction reopen stall permanently.
+            recovers_after_open: 2,
+        };
+        let (recovered_tx, mut recovered_rx) = channel::<PeerId>(8);
+        let (mut tx_out, _rx_in) = process_stream_protocol(
+            BytesCodec::new(),
+            control.clone(),
+            crate::config::StreamProtocolConfig {
+                per_peer_channel_capacity: 4,
+                frame_writer_backpressure_bytes: 1,
+                egress_backpressure_timeout: STALL_TIMEOUT,
+                ..Default::default()
+            },
+            Some(recovered_tx.clone()),
+        )
+        .await?;
+
+        let peer = PeerId::random();
+        let msg = BytesMut::from(&b"payload"[..]);
+
+        tx_out.send((peer, msg.clone())).await.context("first send")?;
+        assert!(
+            wait_for(2, || control.open_calls() >= 1).await,
+            "stream was never opened"
+        );
+
+        // Keep sending past the stall timeout so the first pump terminates and the next send
+        // reopens onto a connection that is, per `recovers_after_open: 2`, still stalled.
+        let mut sends = 0;
+        while control.open_calls() < 2 && sends < 200 {
+            let _ = tx_out.send((peer, msg.clone())).await;
+            sends += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            wait_for(3, || control.open_calls() >= 2).await,
+            "stalled write pump never reopened (open_calls={})",
+            control.open_calls()
+        );
+
+        // Send into the reopened-but-still-stalled connection and check well before the stall
+        // timeout would evict it into a third (per `recovers_after_open: 2`, healthy) open.
+        // Under the broken "notify on feed" behaviour this would already have fired after the
+        // reopen's first successful enqueue; under the fix it must not, because no flush
+        // following that feed ever actually succeeds.
+        for _ in 0..3 {
+            let _ = tx_out.send((peer, msg.clone())).await;
+        }
+        tokio::time::sleep(STALL_TIMEOUT / 2).await;
+
+        assert_eq!(
+            control.open_calls(),
+            2,
+            "test invariant: must still be on the second (stalled) connection, not a third (healthy) one"
+        );
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "a reopened connection that stalls again must not be reported as recovered"
         );
 
         drop(recovered_tx);
