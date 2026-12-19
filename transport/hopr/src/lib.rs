@@ -144,9 +144,13 @@ use hopr_api::{
     chain::{ChainReadTicketOperations, ChainWriteTicketOperations, PixDepositSecret},
     node::{PixAddressId, PixDepositAddressReceived, PixEvent, PixNewDepositAddress, PixPrivateKeyRecovered},
     tickets::TicketFactory,
-    types::internal::routing::DestinationRouting,
+    types::{
+        internal::{NodeId, routing::DestinationRouting},
+        primitive::bounded::BoundedVec,
+    },
 };
 use hopr_crypto_packet::HoprShareResolution;
+use hopr_network_graph::FocusedLoopback;
 use rust_stream_ext_concurrent::then_concurrent::StreamThenConcurrentExt;
 
 lazy_static::lazy_static! {
@@ -301,6 +305,66 @@ pub fn peer_id_to_public_key(peer_id: &PeerId) -> crate::errors::Result<Offchain
     })
 }
 
+/// Watches for peers whose egress congestion just cleared ([`protocol::stream::process_stream_protocol`]'s
+/// `recovered_peers`) and triggers a targeted loopback through each one, so the channel graph's
+/// starvation verdict on it can clear from a genuine confirmation instead of waiting for the next
+/// scheduled background probe.
+///
+/// Fire-and-forget by design, matching [`Pinger::loopback`]: a peer this node has no loopback path
+/// to yet (e.g. too few funded channels nearby) is silently skipped, not retried — the next
+/// recovery event for the same peer (or the background prober, eventually) gets another chance.
+async fn watch_congestion_recovery<Graph>(
+    me: OffchainPublicKey,
+    graph: Graph,
+    ping: Pinger,
+    mut recovered_peers: futures::channel::mpsc::Receiver<PeerId>,
+) where
+    Graph: FocusedLoopback,
+{
+    use futures::StreamExt as _;
+
+    while let Some(peer_id) = recovered_peers.next().await {
+        let opk = match peer_id_to_public_key(&peer_id) {
+            Ok(opk) => opk,
+            Err(error) => {
+                tracing::debug!(%peer_id, %error, "failed to resolve recovered peer's offchain public key");
+                continue;
+            }
+        };
+
+        let exits = std::iter::once(opk).collect::<std::collections::HashSet<_>>();
+        // Exactly `MIN_LOOPBACK_HOPS`: the shortest loop that still proves `opk` forwards, so
+        // confirmation does not wait on a longer path than necessary.
+        let Some((path, path_id, _relevance)) = graph
+            .focused_loopback(hopr_network_graph::MIN_LOOPBACK_HOPS, Some(1), &exits)
+            .into_iter()
+            .next()
+        else {
+            tracing::debug!(peer = %opk, "no loopback path available yet to confirm egress recovery");
+            continue;
+        };
+
+        let path: Vec<NodeId> = path.into_iter().map(Into::into).collect();
+        let path: BoundedVec<NodeId, { hopr_api::types::internal::routing::RoutingOptions::MAX_INTERMEDIATE_HOPS }> =
+            match path.try_into() {
+                Ok(path) => path,
+                Err(error) => {
+                    tracing::warn!(peer = %opk, %error, "recovered loopback path exceeds the max intermediate hops");
+                    continue;
+                }
+            };
+
+        let routing: DestinationRouting =
+            hopr_transport_probe::types::TaggedDestinationRouting::loopback(Box::new(me.into()), path).into();
+        ping.loopback(routing, path_id);
+    }
+
+    tracing::debug!(
+        task = %HoprTransportProcess::CongestionRecoveryProbe,
+        "long-running background task finished"
+    );
+}
+
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, strum::Display)]
 pub enum HoprTransportProcess {
     #[strum(to_string = "component responsible for the transport medium (libp2p swarm)")]
@@ -326,6 +390,11 @@ pub enum HoprTransportProcess {
     AckSilence,
     #[strum(to_string = "mixer→wire forwarder")]
     MixerForwarder,
+    /// Watches for a peer whose egress congestion just cleared and triggers a targeted loopback
+    /// through it, so the channel graph's starvation verdict on it clears faster than the
+    /// natural background-prober schedule would.
+    #[strum(to_string = "congestion-clear loopback trigger")]
+    CongestionRecoveryProbe,
     #[cfg(feature = "capture")]
     #[strum(to_string = "packet capture")]
     Capture,
@@ -804,6 +873,7 @@ where
         TFact: TicketFactory + Clone + Send + Sync + 'static,
         PixEvt: futures::Sink<PixEvent> + Clone + Unpin + Send + 'static,
         PixEvt::Error: std::error::Error + Clone + Sync + Send + 'static,
+        Graph: FocusedLoopback,
     {
         self.run_inner(
             protocol::NodeType::Relay,
@@ -849,6 +919,7 @@ where
         TFact: TicketFactory + Clone + Send + Sync + 'static,
         PixEvt: futures::Sink<PixEvent> + Clone + Unpin + Send + 'static,
         PixEvt::Error: std::error::Error + Clone + Sync + Send + 'static,
+        Graph: FocusedLoopback,
     {
         self.run_inner(
             protocol::NodeType::Exit,
@@ -886,6 +957,7 @@ where
         TFact: TicketFactory + Clone + Send + Sync + 'static,
         PixEvt: futures::Sink<PixEvent> + Clone + Unpin + Send + 'static,
         PixEvt::Error: std::error::Error + Clone + Sync + Send + 'static,
+        Graph: FocusedLoopback,
     {
         self.run_inner(
             protocol::NodeType::Entry,
@@ -932,6 +1004,10 @@ where
         TFact: TicketFactory + Clone + Send + Sync + 'static,
         PixEvt: futures::Sink<PixEvent> + Clone + Unpin + Send + 'static,
         PixEvt::Error: std::error::Error + Clone + Sync + Send + 'static,
+        // Scoped to this method rather than the whole impl block: only the congestion-clear
+        // recovery trigger needs a concrete loopback-path-generation capability, and a `Graph`
+        // mock used elsewhere for `HoprTransport<Chain, Graph, Net>` need not implement it.
+        Graph: FocusedLoopback,
     {
         let mut processes = AbortableList::<HoprTransportProcess>::default();
 
@@ -959,8 +1035,16 @@ where
         let transport_layer_process = network_process;
 
         let msg_codec = crate::protocol::HoprBinaryCodec {};
-        let (wire_msg_tx, wire_msg_rx) =
-            protocol::stream::process_stream_protocol(msg_codec, transport_network.clone(), self.cfg.stream).await?;
+        // Peers whose egress congestion just cleared, so a targeted loopback can confirm
+        // recovery immediately rather than waiting for the next scheduled background probe.
+        let (recovered_peers_tx, recovered_peers_rx) = futures::channel::mpsc::channel::<PeerId>(128);
+        let (wire_msg_tx, wire_msg_rx) = protocol::stream::process_stream_protocol(
+            msg_codec,
+            transport_network.clone(),
+            self.cfg.stream,
+            Some(recovered_peers_tx),
+        )
+        .await?;
 
         // Shared mixing channel: all per-destination clones of `mixing_channel_tx` push into one
         // heap, so cross-destination packets are mixed together rather than each destination
@@ -1546,6 +1630,16 @@ where
                 manual_ping_tx,
             ))
             .map_err(|_| HoprTransportError::Api("must set the ticket aggregation writer only once".into()))?;
+
+        processes.insert(
+            HoprTransportProcess::CongestionRecoveryProbe,
+            hopr_utils::spawn_as_abortable!(watch_congestion_recovery(
+                *self.packet_key.public(),
+                self.graph.clone(),
+                self.ping.get().expect("just set above").clone(),
+                recovered_peers_rx,
+            )),
+        );
 
         // Wire incoming: cover-traffic-filtered stream → probe classify → (session dispatch).
         // This stage must run in a background task, so the pipeline drains even when the

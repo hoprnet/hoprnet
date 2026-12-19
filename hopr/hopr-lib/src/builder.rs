@@ -1314,6 +1314,8 @@ macro_rules! impl_node_builders {
             <Graph as hopr_api::graph::NetworkGraphTraverse>::Observed:
                 hopr_api::graph::traits::EdgeObservableRead + Send + 'static,
             <Graph as hopr_api::graph::NetworkGraphWrite>::Observed: hopr_api::graph::traits::EdgeObservableWrite + Send,
+            // Needed by `run_relay`/`run_exit`/`run_entry`'s congestion-clear recovery trigger.
+            Graph: hopr_network_graph::FocusedLoopback,
             Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
             Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
         {
@@ -1336,6 +1338,8 @@ macro_rules! impl_node_builders {
             <Graph as hopr_api::graph::NetworkGraphTraverse>::Observed:
                 hopr_api::graph::traits::EdgeObservableRead + Send + 'static,
             <Graph as hopr_api::graph::NetworkGraphWrite>::Observed: hopr_api::graph::traits::EdgeObservableWrite + Send,
+            // Needed by `run_relay`/`run_exit`/`run_entry`'s congestion-clear recovery trigger.
+            Graph: hopr_network_graph::FocusedLoopback,
             Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
             Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
         {
