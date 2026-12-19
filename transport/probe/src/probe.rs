@@ -1728,7 +1728,7 @@ mod tests {
     /// pacing dial is set to an interval far longer than the test's own timeout -- both join the
     /// emission stream after the pacing gate, the same way manual neighbor pings always have. A
     /// single injected item alone wouldn't catch a regression here: `paced()` never delays the
-    /// first item it ever sees ("the first probe is not delayed"), so only a *second* item proves
+    /// first item it ever sees ("The first item is not delayed"), so only a *second* item proves
     /// the gap isn't being applied. Regression guard for routing a manual loopback through
     /// `paced()` instead of merging it in afterward.
     #[tokio::test]
