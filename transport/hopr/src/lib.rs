@@ -341,6 +341,15 @@ const LOOPBACK_CANDIDATES: usize = 8;
 /// to beat. The window is not scaled by burst size; a future revision may need to.
 const MIN_INJECTION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Most peers drawn from a single `surb_anomalous_peers` recheck tick.
+///
+/// The snapshot scans every edge in the graph, and most peers it flags are exactly the ones
+/// `focused_loopback`'s own connected/funded-edge requirements then reject -- so a tick with many
+/// flagged peers could otherwise run that many synchronous searches back-to-back before this task
+/// next yields. Capping the batch bounds that work; a peer left over this tick is still anomalous
+/// and is reconsidered on the next one, since this is a live recheck, not a queue.
+const MAX_ANOMALOUS_PEERS_PER_TICK: usize = 16;
+
 /// Watches two sources of peers worth a forced confirming loopback and triggers one through each,
 /// through a single shared rate limiter:
 ///
@@ -392,7 +401,14 @@ async fn watch_recovery_triggers<Graph, Ticks>(
             }
         })
     });
-    let anomalous = surb_anomaly_ticks.flat_map(|()| futures::stream::iter(graph.surb_anomalous_peers()));
+    let anomalous = surb_anomaly_ticks.flat_map(|()| {
+        futures::stream::iter(
+            graph
+                .surb_anomalous_peers()
+                .into_iter()
+                .take(MAX_ANOMALOUS_PEERS_PER_TICK),
+        )
+    });
 
     let mut triggered = recovered.merge(anomalous);
     while let Some(opk) = triggered.next().await {
@@ -932,6 +948,42 @@ mod recovery_trigger_tests {
         assert!(
             matches!(extra, Err(_) | Ok(None)),
             "no more than three confirmations should have been sent for three ticks, got {extra:?}"
+        );
+
+        Ok(())
+    }
+
+    /// Only the first `MAX_ANOMALOUS_PEERS_PER_TICK` peers of a single tick's snapshot are
+    /// considered. The peers within the cap have no loopback candidate at all, and the one peer
+    /// beyond it does -- so the cap's presence is directly observable: a request is sent only if
+    /// the excess peer was (wrongly) reached despite the cap.
+    #[tokio::test]
+    async fn only_the_batch_cap_worth_of_anomalous_peers_is_considered_per_tick() -> anyhow::Result<()> {
+        let me = key(1);
+        let other = key(2);
+        let beyond_cap = key(200); // has a candidate, but must never be reached
+
+        let mut anomalous_peers: Vec<OffchainPublicKey> =
+            (0..MAX_ANOMALOUS_PEERS_PER_TICK as u8).map(|i| key(10 + i)).collect();
+        anomalous_peers.push(beyond_cap);
+
+        let graph = StubGraph {
+            candidates: vec![(vec![other, beyond_cap, me], [1u64; 5], FocusRelevance::Return)],
+            anomalous_peers,
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        let (recovered_tx, recovered_rx) = futures::channel::mpsc::channel(1);
+        drop(recovered_tx);
+
+        watch_recovery_triggers(me, graph, ping, recovered_rx, ticks(1)).await;
+
+        let request = tokio::time::timeout(std::time::Duration::from_millis(100), rx.into_stream().next()).await?;
+        assert!(
+            request.is_none(),
+            "the peer beyond the per-tick cap must not be considered, got {request:?}"
         );
 
         Ok(())
