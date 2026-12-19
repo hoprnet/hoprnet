@@ -27,8 +27,7 @@ pub enum ManualProbeRequest {
     /// A targeted loopback round-trip over a caller-supplied path. Carries no reply
     /// notifier: the result is credited into the channel graph the same way any other
     /// loopback probe's result is (via the Tag-keyed `active_path_probes` cache), not
-    /// synchronously returned to the caller -- matching how `ProbeRouting::Looping` has
-    /// always behaved for background-generated loops.
+    /// synchronously returned to the caller.
     Loopback(DestinationRouting, PathId),
 }
 
@@ -114,7 +113,7 @@ impl Pinger {
         }
     }
 
-    /// Triggers a targeted loopback round-trip over `path` immediately, bypassing the probe
+    /// Triggers a targeted loopback round-trip over `routing` immediately, bypassing the probe
     /// pacing dial -- the same way a manual neighbor ping always has. Fire-and-forget: the
     /// result is credited into the channel graph through the normal loopback-probe path,
     /// not returned to the caller (see [`ManualProbeRequest::Loopback`]).
