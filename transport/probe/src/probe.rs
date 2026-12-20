@@ -394,6 +394,26 @@ impl Probe {
 
         let mut processes = AbortableList::default();
 
+        // Both caches only sweep expired entries as a side effect of their own get/insert
+        // traffic (`classify`, here) -- so without this, a probe an idle node never answers
+        // (background or manually injected) can leave the graph's last verdict unchanged
+        // indefinitely instead of crediting the timeout. Driving it on a timer instead
+        // decouples timeout accounting from whether the node sees any other traffic.
+        let maintenance_neighbor_probes = active_neighbor_probes.clone();
+        let maintenance_path_probes = active_path_probes.clone();
+        processes.insert(
+            HoprProbeProcess::CacheMaintenance,
+            hopr_utils::spawn_as_abortable_named!("probe_cache_maintenance", async move {
+                let mut ticker = tokio::time::interval(timeout);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    maintenance_neighbor_probes.run_pending_tasks().await;
+                    maintenance_path_probes.run_pending_tasks().await;
+                }
+            }),
+        );
+
         // -- Emit probes --
         let direct_neighbors =
             probing_routes
@@ -1048,6 +1068,8 @@ mod tests {
     #[tokio::test]
     // #[tracing_test::traced_test]
     async fn probe_should_record_failure_on_manual_fail() -> anyhow::Result<()> {
+        use anyhow::Context;
+
         let cfg = ProbeConfig {
             timeout: std::time::Duration::from_millis(5),
             interval: std::time::Duration::from_secs(0),
@@ -1080,7 +1102,14 @@ mod tests {
                     .await;
             });
 
-            assert!(tokio::time::timeout(cfg.timeout * 2, rx.next()).await.is_err());
+            // Nothing else drives the cache's own get/insert traffic here, so without the
+            // periodic maintenance task this never arrives -- moka only sweeps expired entries
+            // as a side effect of other cache activity.
+            let result = tokio::time::timeout(cfg.timeout * 10, rx.next())
+                .await
+                .context("the manual probe's failure must be credited even on an otherwise idle node")?
+                .ok_or_else(|| anyhow::anyhow!("reply channel closed before a result arrived"))?;
+            assert!(result.is_err(), "an unanswered probe must be recorded as a failure");
 
             Ok(())
         })
