@@ -118,10 +118,15 @@ impl Pinger {
     /// result is credited into the channel graph through the normal loopback-probe path,
     /// not returned to the caller (see [`ManualProbeRequest::Loopback`]).
     ///
-    /// `routing` must actually be a self-routed loop and `path_id` must name it -- this method
-    /// does not validate either. Build both with
-    /// [`TaggedDestinationRouting::loopback`](crate::types::TaggedDestinationRouting::loopback),
-    /// the same constructor the background loopback prober uses.
+    /// `routing` must actually be a self-routed loop and `path_id` must name the same path --
+    /// this method does not validate either, and there is no single constructor for both.
+    /// [`TaggedDestinationRouting::loopback`](crate::types::TaggedDestinationRouting::loopback)
+    /// builds only the routing half, returning a
+    /// [`TaggedDestinationRouting`](crate::types::TaggedDestinationRouting) (`destination` set to
+    /// this node's own identity, `forward_options` a
+    /// [`RoutingOptions::IntermediatePath`](hopr_api::types::internal::routing::RoutingOptions::IntermediatePath)
+    /// over the chosen path) that converts to [`DestinationRouting::Forward`] via its `From`
+    /// impl; the caller derives `path_id` separately from that same path.
     #[tracing::instrument(level = "info", skip(self, routing))]
     pub fn loopback(&self, routing: DestinationRouting, path_id: PathId) {
         if let Err(error) = self.send_ping.try_send(ManualProbeRequest::Loopback(routing, path_id)) {
@@ -182,10 +187,16 @@ mod tests {
         let delaying_channel = tokio::task::spawn(async move {
             let mut rx_stream = rx.into_stream();
             while let Some(request) = rx_stream.next().await {
-                if let ManualProbeRequest::Neighbor(_peer, replier) = request {
-                    tokio::time::sleep(delay).await;
+                match request {
+                    ManualProbeRequest::Neighbor(_peer, replier) => {
+                        tokio::time::sleep(delay).await;
 
-                    replier.notify(Ok(delay));
+                        replier.notify(Ok(delay));
+                    }
+                    // This helper only exercises `Pinger::ping`, which never sends a `Loopback`
+                    // request; exhaustive on purpose so a future variant (or a test that starts
+                    // sending `Loopback` through here) doesn't silently do nothing.
+                    ManualProbeRequest::Loopback(..) => {}
                 }
             }
         });

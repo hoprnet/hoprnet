@@ -58,6 +58,31 @@ pub fn pong_timeout_drop_count() -> usize {
     PONG_TIMEOUT_DROPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Cumulative count of loopback probes (manual or background-generated) dropped because the
+/// probing telemetry tag pool was exhausted. Unlike the `Return`-routing rejection (which already
+/// logs at `error` level with a distinguishing reason) this drop previously had no signal at all
+/// beyond a bare `warn!`; `Pinger::loopback` is fire-and-forget, so this counter is the only way a
+/// caller or a metrics/debug consumer can tell it happened.
+pub static LOOPBACK_TAG_POOL_EXHAUSTED_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns the cumulative count of loopback probes dropped because the tag pool was exhausted.
+#[inline]
+pub fn loopback_tag_pool_exhausted_drop_count() -> usize {
+    LOOPBACK_TAG_POOL_EXHAUSTED_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Cumulative count of loopback probes (manual or background-generated) dropped because sending
+/// them onto the probe lane failed. Same rationale as [`LOOPBACK_TAG_POOL_EXHAUSTED_DROPS`]: this
+/// drop previously had no signal beyond a bare `error!`, and `Pinger::loopback`'s fire-and-forget
+/// contract means this counter is the only way to observe it externally.
+pub static LOOPBACK_SEND_FAILED_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns the cumulative count of loopback probes dropped because the probe-lane send failed.
+#[inline]
+pub fn loopback_send_failed_drop_count() -> usize {
+    LOOPBACK_SEND_FAILED_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 type CacheNeighborKey = (HoprPseudonym, NeighborProbe);
 type CacheNeighborValue = (Box<NodeId>, std::time::Duration, Option<PingQueryReplier>);
 
@@ -512,7 +537,18 @@ impl Probe {
                                     error = "logical error",
                                     "resolved transport routing is not forward"
                                 ),
-                                ProbeRouting::Looping((routing, path_id)) => {
+                                // A loopback's whole point is a self-routed loop: `Return` routing here is a
+                                // caller bug, not a transient failure. Reject it the same way the `Neighbor`
+                                // arm above rejects its own logical-error case -- emitting it anyway would
+                                // send nothing, time out, and get recorded as a false-negative edge
+                                // measurement (`ProbeLoopbackTimeout`) under the caller's `path_id`.
+                                ProbeRouting::Looping((DestinationRouting::Return(_surb_matcher), _path_id)) => {
+                                    tracing::error!(
+                                        error = "logical error",
+                                        "resolved transport routing for a loopback probe is not a self-loop"
+                                    )
+                                }
+                                ProbeRouting::Looping((routing @ DestinationRouting::Forward { .. }, path_id)) => {
                                     let message = Message::Telemetry(PathTelemetry {
                                         id: hopr_api::types::crypto_random::random_bytes(),
                                         path: std::array::from_fn(|i| path_id[i / 8].to_le_bytes()[i % 8]),
@@ -547,7 +583,9 @@ impl Probe {
                                                 ))
                                                 .await
                                             {
-                                                tracing::error!("failed to send out a ping");
+                                                LOOPBACK_SEND_FAILED_DROPS
+                                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                tracing::error!("failed to send out a loopback probe");
                                             } else {
                                                 // the object is constructed above, so will always match
                                                 if let Message::Telemetry(telemetry) = message {
@@ -560,6 +598,8 @@ impl Probe {
                                             tracing::error!("failed to construct data for path telemetry")
                                         }
                                     } else {
+                                        LOOPBACK_TAG_POOL_EXHAUSTED_DROPS
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                         tracing::warn!("probing telemetry tag pool exhausted, skipping loopback probe");
                                     }
                                 }
@@ -1820,6 +1860,333 @@ mod tests {
             anyhow::Ok(())
         })
         .await
+    }
+
+    /// A manual loopback whose routing is `Return` (not a genuine self-loop) is a caller bug,
+    /// mirroring the rejection `ProbeRouting::Neighbor` already applies to its own logical-error
+    /// case: log-and-drop, never emit the packet, never register a path-probe tag. Without this,
+    /// the request would time out and be recorded as a false-negative edge measurement
+    /// (`ProbeLoopbackTimeout`) under the caller's `path_id`, indistinguishable from a real dead
+    /// edge.
+    #[tokio::test]
+    async fn a_manual_loopback_with_return_routing_is_dropped_not_emitted() -> anyhow::Result<()> {
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::from_millis(200),
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+        let store = PeerStore {
+            me: *OFFCHAIN_KEYPAIR.public(),
+            get_peers: Arc::new(RwLock::new(VecDeque::new())),
+            on_finished: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        test_with_probing(cfg, store, move |iface: TestInterface| async move {
+            let mut manual = iface.manual_probe_tx;
+            let bogus_routing = DestinationRouting::Return(HoprPseudonym::random().into());
+            let path_id: hopr_api::types::internal::routing::PathId = [9, 9, 9, 9, 9];
+
+            manual
+                .send(ManualProbeRequest::Loopback(bogus_routing, path_id))
+                .await?;
+
+            let mut outbound = iface.from_probing_to_network_rx;
+            let emitted = tokio::time::timeout(std::time::Duration::from_millis(300), outbound.next()).await;
+            anyhow::ensure!(
+                emitted.is_err(),
+                "a Return-routed loopback must never be emitted onto the network, got {emitted:?}"
+            );
+            anyhow::ensure!(
+                iface.probe_classifier.active_path_probes.entry_count() == 0,
+                "a rejected loopback must never register a path-probe tag"
+            );
+
+            anyhow::Ok(())
+        })
+        .await
+    }
+
+    /// A sink whose every send fails outright, for forcing the loopback-emit send-failure path
+    /// without relying on egress backpressure (unlike `NeverReady`, which just never completes).
+    #[derive(Clone, Default)]
+    struct AlwaysErrSink;
+
+    impl futures::Sink<(DestinationRouting, ApplicationDataOut)> for AlwaysErrSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _item: (DestinationRouting, ApplicationDataOut),
+        ) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("forced send failure"))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn loopback_routing_to_self() -> DestinationRouting {
+        DestinationRouting::Forward {
+            destination: Box::new((*OFFCHAIN_KEYPAIR.public()).into()),
+            pseudonym: Some(HoprPseudonym::random()),
+            forward_options: RoutingOptions::Hops(1.try_into().expect("1 is a valid u8")),
+            return_options: None,
+        }
+    }
+
+    /// `Pinger::loopback` is fire-and-forget by design (#8884/#8885 depend on that staying true),
+    /// so a send failure on the probe lane is otherwise invisible. This asserts the drop is at
+    /// least countable by a metrics/debug consumer.
+    #[tokio::test]
+    async fn a_manual_loopback_increments_the_drop_counter_when_the_probe_lane_send_fails() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::from_millis(200),
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+
+        let allocators = hopr_transport_tag_allocator::create_allocators(
+            ReservedTag::range().end..u16::MAX as u64 + 1,
+            [
+                (hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry, 4000),
+                (hopr_transport_tag_allocator::Usage::ProvingTelemetry, 10000),
+            ],
+        )?;
+        let probing_allocator = allocators
+            .into_iter()
+            .find_map(|(u, alloc)| matches!(u, hopr_transport_tag_allocator::Usage::ProvingTelemetry).then_some(alloc))
+            .ok_or_else(|| anyhow::anyhow!("probing allocator should exist"))?;
+
+        let (mut manual_probe_tx, manual_probe_rx) = futures::channel::mpsc::channel::<ManualProbeRequest>(8);
+        let store = PeerStore {
+            me: *OFFCHAIN_KEYPAIR.public(),
+            get_peers: Arc::new(RwLock::new(VecDeque::new())),
+            on_finished: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        let (jhs, _classifier) = Probe::new(cfg, probing_allocator)
+            .continuously_scan(AlwaysErrSink, manual_probe_rx, TestProbeStrategy::ManualNeighbor, store)
+            .await;
+
+        let before = loopback_send_failed_drop_count();
+
+        manual_probe_tx
+            .send(ManualProbeRequest::Loopback(
+                loopback_routing_to_self(),
+                [1, 2, 3, 4, 5],
+            ))
+            .await?;
+
+        let counted = tokio::time::timeout(Duration::from_secs(1), async {
+            while loopback_send_failed_drop_count() == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        jhs.abort_all();
+        counted.context("the send-failure drop must be counted")?;
+        Ok(())
+    }
+
+    /// Same observability gap as above, for the tag-pool-exhaustion drop path.
+    #[tokio::test]
+    async fn a_manual_loopback_increments_the_drop_counter_when_the_tag_pool_is_exhausted() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::from_millis(200),
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+
+        // A single-tag partition: hold the only tag ourselves first so the probe's own
+        // `tag_allocator.allocate()` call is guaranteed to find the pool exhausted.
+        let allocators = hopr_transport_tag_allocator::create_allocators(
+            ReservedTag::range().end..ReservedTag::range().end + 2,
+            [
+                (hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry, 1),
+                (hopr_transport_tag_allocator::Usage::ProvingTelemetry, 1),
+            ],
+        )?;
+        let probing_allocator = allocators
+            .into_iter()
+            .find_map(|(u, alloc)| matches!(u, hopr_transport_tag_allocator::Usage::ProvingTelemetry).then_some(alloc))
+            .ok_or_else(|| anyhow::anyhow!("probing allocator should exist"))?;
+        let _held = probing_allocator
+            .allocate()
+            .ok_or_else(|| anyhow::anyhow!("the single tag should be allocatable"))?;
+
+        let (to_network_tx, _to_network_rx) =
+            futures::channel::mpsc::channel::<(DestinationRouting, ApplicationDataOut)>(8);
+        let (mut manual_probe_tx, manual_probe_rx) = futures::channel::mpsc::channel::<ManualProbeRequest>(8);
+        let store = PeerStore {
+            me: *OFFCHAIN_KEYPAIR.public(),
+            get_peers: Arc::new(RwLock::new(VecDeque::new())),
+            on_finished: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        let (jhs, _classifier) = Probe::new(cfg, probing_allocator)
+            .continuously_scan(to_network_tx, manual_probe_rx, TestProbeStrategy::ManualNeighbor, store)
+            .await;
+
+        let before = loopback_tag_pool_exhausted_drop_count();
+
+        manual_probe_tx
+            .send(ManualProbeRequest::Loopback(
+                loopback_routing_to_self(),
+                [1, 2, 3, 4, 5],
+            ))
+            .await?;
+
+        let counted = tokio::time::timeout(Duration::from_secs(1), async {
+            while loopback_tag_pool_exhausted_drop_count() == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        jhs.abort_all();
+        counted.context("the tag-pool-exhausted drop must be counted")?;
+        Ok(())
+    }
+
+    /// Worst-case queueing bound for a manual loopback under `pace: 0` with a saturated probe
+    /// lane -- distinct from `a_second_manually_injected_loopback_is_not_delayed_by_the_pacing_dial`
+    /// above, which already guards the pacing-gate-bypass regression using a nonzero pace; with
+    /// `pace: 0` the `paced()` gate costs nothing regardless of which stream it sits on
+    /// (`gap == Duration::ZERO`), so this test cannot and does not re-prove that bypass. What it
+    /// bounds instead is purely the lane + concurrency saturation case.
+    ///
+    /// `MAXIMUM_PROBE_MSG_OUTGOING_BUFFER_SIZE` -- production's *default* probe-lane bound,
+    /// defined in `transport/hopr/src/constants.rs` (this crate is generic over whatever sink the
+    /// caller wires in, so it does not define the constant itself; operators can also raise it up
+    /// to `MAXIMUM_CONFIGURED_PROBE_LANE_CAPACITY` = 32) -- is 16; `DEFAULT_MAX_PARALLEL_PROBES`
+    /// (this crate's own `ProbeConfig` default) is 50. `for_each_concurrent` never runs more than
+    /// `max_parallel_probes` item-futures at once regardless of the sink's exact backpressure
+    /// mechanics, so at most 16 + 50 = 66 background probes can ever be queued or in flight ahead
+    /// of a manual loopback. (The test's own `futures::channel::mpsc` has a higher effective
+    /// capacity than its bound alone -- each live sender clone reserves an extra slot, so items
+    /// enqueue and the producer task parks at flush rather than blocking on a literally-full
+    /// buffer the way production's strict-capacity sink would; this changes the queueing
+    /// mechanics but not the 66 upper bound, since that bound comes from the concurrency limit,
+    /// not from exactly how the sink blocks.) Draining on the order of 66 in-memory channel items
+    /// involves no real network I/O, so it should take low milliseconds; 5s is a 100x+ generous
+    /// margin that still catches genuine unbounded starvation, e.g. a merge that starves the
+    /// manual branch indefinitely under load.
+    #[tokio::test]
+    async fn a_manual_loopback_is_bounded_by_the_lane_and_concurrency_limits_under_zero_pace() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        const PRODUCTION_PROBE_LANE_CAPACITY: usize = 16;
+
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::from_secs(5),
+            interval: std::time::Duration::ZERO,
+            pace: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+        let max_parallel_probes = cfg.max_parallel_probes;
+        anyhow::ensure!(
+            max_parallel_probes == 50,
+            "test's documented worst case assumes the crate's own default of 50 (DEFAULT_MAX_PARALLEL_PROBES); the \
+             default changed, update the bound"
+        );
+
+        let allocators = hopr_transport_tag_allocator::create_allocators(
+            ReservedTag::range().end..u16::MAX as u64 + 1,
+            [
+                (hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry, 4000),
+                (hopr_transport_tag_allocator::Usage::ProvingTelemetry, 10000),
+            ],
+        )?;
+        let probing_allocator = allocators
+            .into_iter()
+            .find_map(|(u, alloc)| matches!(u, hopr_transport_tag_allocator::Usage::ProvingTelemetry).then_some(alloc))
+            .ok_or_else(|| anyhow::anyhow!("probing allocator should exist"))?;
+
+        let (to_network_tx, mut to_network_rx) =
+            futures::channel::mpsc::channel::<(DestinationRouting, ApplicationDataOut)>(PRODUCTION_PROBE_LANE_CAPACITY);
+        let (mut manual_probe_tx, manual_probe_rx) = futures::channel::mpsc::channel::<ManualProbeRequest>(8);
+        let store = PeerStore {
+            me: *OFFCHAIN_KEYPAIR.public(),
+            get_peers: Arc::new(RwLock::new(VecDeque::new())),
+            on_finished: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        // Keeps the background generator alive only for this test's duration.
+        let owner = Arc::new(());
+        let (jhs, _classifier) = Probe::new(cfg, probing_allocator)
+            .continuously_scan(
+                to_network_tx,
+                manual_probe_rx,
+                TestProbeStrategy::NeighborWhileOwned(owner.clone()),
+                store,
+            )
+            .await;
+
+        // Let the unthrottled (`pace: 0`) generator saturate the lane (16) and the
+        // `for_each_concurrent` pool (50) while nothing drains `to_network_rx`. This state never
+        // grows past 66 pending items no matter how long we wait, since `for_each_concurrent`
+        // self-limits to `max_parallel_probes`.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        manual_probe_tx
+            .send(ManualProbeRequest::Loopback(
+                loopback_routing_to_self(),
+                [7, 7, 7, 7, 7],
+            ))
+            .await?;
+
+        let worst_case_ahead = PRODUCTION_PROBE_LANE_CAPACITY + max_parallel_probes;
+
+        let drained_before = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut drained = 0usize;
+            loop {
+                let (_, data_out) = to_network_rx.next().await.expect("the generator keeps the lane fed");
+                // Neighbor probes always request 1 SURB; a loopback probe always requests 0 (see
+                // the SURB-count regression test above) -- a reliable discriminator.
+                if data_out.packet_info.map(|i| i.max_surbs_in_packet) == Some(0) {
+                    break drained;
+                }
+                drained += 1;
+            }
+        })
+        .await;
+
+        drop(owner);
+        jhs.abort_all();
+
+        let drained_before =
+            drained_before.context("the manual loopback must surface within a bounded drain of the saturated lane")?;
+
+        anyhow::ensure!(
+            drained_before <= worst_case_ahead * 4,
+            "expected roughly at most {worst_case_ahead} background probes ahead of the manual loopback (lane \
+             {PRODUCTION_PROBE_LANE_CAPACITY} + concurrency {max_parallel_probes}), got {drained_before}"
+        );
+
+        Ok(())
     }
 
     #[tokio::test]
