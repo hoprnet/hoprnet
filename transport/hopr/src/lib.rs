@@ -326,10 +326,17 @@ async fn watch_congestion_recovery<Graph>(
 {
     use futures::StreamExt as _;
 
-    /// `focused_loopback` ranks loops that merely have an edge into or out of the given exit set
-    /// above loops that actually traverse it, so the top-ranked candidate is not guaranteed to
-    /// cross the peer being confirmed. Requesting several candidates and picking the first one
-    /// that genuinely contains the peer makes that check possible without searching indefinitely.
+    /// `focused_loopback` ranks a loop `Forward` the moment *any* relay in it has a graph edge
+    /// into one of the requested exits, wherever that relay sits in the path; only a loop with no
+    /// such edge anywhere, but that still closes back to `me` over a return edge, ranks `Return`
+    /// -- and `Forward` candidates are sorted ahead of `Return` ones. Both kinds of candidate
+    /// contain the peer being confirmed, so `path.contains` cannot tell them apart. What matters
+    /// here is whether `opk`'s own egress edge from `me` -- the one that just stalled -- is the
+    /// edge this loop actually sends over, which is true only when `opk` is the *first* relay
+    /// (`path.first() == Some(&opk)`): a loop that merely passes through `opk` later (reached via
+    /// some other first hop) never touches the stalled edge at all, even though it ranks higher.
+    /// Requesting several candidates and picking the first one that genuinely crosses that edge
+    /// makes this check possible without searching indefinitely.
     const LOOPBACK_CANDIDATES: usize = 8;
 
     /// Minimum spacing between loopback injections from this trigger, across all peers. A single
@@ -337,6 +344,12 @@ async fn watch_congestion_recovery<Graph>(
     /// in a burst and fire that many unpaced probes back into a node still climbing out of its own
     /// overload. One probe every half second is frequent enough to still beat the background
     /// prober's own schedule by a wide margin while bounding the burst.
+    ///
+    /// This serializes recovery confirmations: N peers recovering together take roughly
+    /// `N * MIN_INJECTION_INTERVAL` to all get probed, since each one waits out the shared window
+    /// before its injection fires. At 40 simultaneously-recovering peers that is about 20 s --
+    /// comparable to, and potentially slower than, the ~19 s starvation window this trigger exists
+    /// to beat. The window is not scaled by burst size; a future revision may need to.
     const MIN_INJECTION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
     let mut last_injected: Option<std::time::Instant> = None;
 
@@ -354,17 +367,21 @@ async fn watch_congestion_recovery<Graph>(
         // confirmation does not wait on a longer path than necessary.
         let candidates =
             graph.focused_loopback(hopr_network_graph::MIN_LOOPBACK_HOPS, Some(LOOPBACK_CANDIDATES), &exits);
-        let Some((path, path_id, _relevance)) = candidates.into_iter().find(|(path, ..)| path.contains(&opk)) else {
+        let Some((path, path_id, _relevance)) = candidates.into_iter().find(|(path, ..)| path.first() == Some(&opk))
+        else {
             tracing::debug!(peer = %opk, "no loopback path traversing the recovered peer is available yet");
             continue;
         };
 
-        // `focused_loopback` returns the relays with `me` appended as the closing hop (and,
-        // rarely, `me` leading too). `TaggedDestinationRouting::loopback` appends `me` again as
-        // the destination, so the raw path would otherwise contain `me` twice -- which path
-        // validation rejects on every single confirmation probe. Strip it first, the same way
-        // the other consumer of `focused_loopback` (hopr-ct-full-network's `strip_loopback_endpoints`)
-        // already has to.
+        // `focused_loopback` returns the relays with `me` appended as the closing hop.
+        // `TaggedDestinationRouting::loopback` appends `me` again as the destination, so the raw
+        // path would otherwise contain `me` twice -- which path validation rejects on every
+        // single confirmation probe. Strip it first, the same way the other consumer of
+        // `focused_loopback` (hopr-ct-full-network's `strip_loopback_endpoints`) already has to.
+        // The leading-`me` strip below is defensive only: the current `focused_loopback`
+        // invariants never produce a path with `me` leading (confirmed by mutation testing --
+        // removing this branch still passes every existing test), but it's cheap insurance
+        // against a future change to how that path is constructed.
         let mut path = path;
         if path.last() == Some(&me) {
             path.pop();
@@ -441,14 +458,18 @@ mod congestion_recovery_tests {
         }
     }
 
-    /// `focused_loopback` ranks a loop that merely has an edge into/out of the exit above one
-    /// that actually traverses it, and always appends `me` as the closing hop. This proves two
-    /// things at once: the emitted path picks the candidate that genuinely contains the
-    /// recovered peer (skipping the higher-ranked one that doesn't), and it strips `me` before
-    /// handing the path to `Pinger::loopback` -- which otherwise appends `me` again as the
-    /// destination and fails path validation on every single confirmation probe.
+    /// `focused_loopback` ranks `Forward` candidates -- any loop with a relay that has a graph
+    /// edge into the exit set, wherever that relay sits -- ahead of `Return` candidates, and
+    /// always appends `me` as the closing hop. Both candidates below genuinely contain `opk`, so
+    /// a `path.contains` check cannot distinguish them; only the second one actually sends over
+    /// `opk`'s own egress edge from `me` (the edge that stalled and just recovered), because `opk`
+    /// is its *first* relay. This proves two things at once: the emitted path picks the candidate
+    /// that crosses the recovered peer's own stalled edge (skipping the higher-ranked one that
+    /// merely passes through `opk` later), and it strips `me` before handing the path to
+    /// `Pinger::loopback` -- which otherwise appends `me` again as the destination and fails path
+    /// validation on every single confirmation probe.
     #[tokio::test]
-    async fn emitted_loopback_excludes_me_and_contains_the_recovered_peer() -> anyhow::Result<()> {
+    async fn emitted_loopback_crosses_the_recovered_peers_own_edge_and_excludes_me() -> anyhow::Result<()> {
         let me = key(1);
         let other_a = key(2);
         let other_b = key(3);
@@ -456,10 +477,13 @@ mod congestion_recovery_tests {
 
         let graph = StubGraph {
             candidates: vec![
-                // Ranked first (Forward), but does not traverse `opk` -- must be skipped.
-                (vec![other_a, other_b, me], [1u64; 5], FocusRelevance::Forward),
-                // Ranked second (Return), genuinely traverses `opk` -- must be the one picked.
-                (vec![other_a, opk, me], [2u64; 5], FocusRelevance::Return),
+                // Ranked first (Forward): `opk` is reached via `other_a`, so this loop never
+                // crosses `opk`'s own egress edge from `me` -- must be skipped despite ranking
+                // first.
+                (vec![other_a, opk, me], [1u64; 5], FocusRelevance::Forward),
+                // Ranked second (Return): `opk` is the first relay, so this loop's first leg is
+                // exactly the edge that stalled and recovered -- must be the one picked.
+                (vec![opk, other_b, me], [2u64; 5], FocusRelevance::Return),
             ],
         };
 
@@ -490,23 +514,23 @@ mod congestion_recovery_tests {
         };
 
         let relays: Vec<NodeId> = path.into_iter().collect();
-        assert_eq!(relays, vec![NodeId::from(other_a), NodeId::from(opk)]);
+        assert_eq!(relays, vec![NodeId::from(opk), NodeId::from(other_b)]);
 
         Ok(())
     }
 
-    /// The containing candidate is buried well past the first rank, proving the search actually
+    /// The crossing candidate is buried well past the first rank, proving the search actually
     /// walks the requested `LOOPBACK_CANDIDATES` candidates rather than only inspecting the
     /// first one -- a stub that ignored `take_count` (or production code that only looked at the
     /// top-ranked candidate) would pass a test with the match in first place just as easily.
     #[tokio::test]
-    async fn the_containing_candidate_is_found_even_when_ranked_well_below_the_top() -> anyhow::Result<()> {
+    async fn the_crossing_candidate_is_found_even_when_ranked_well_below_the_top() -> anyhow::Result<()> {
         let me = key(1);
         let opk = key(9); // the peer that just recovered
 
         let mut candidates = Vec::new();
         for i in 0..5 {
-            // None of these five traverse `opk`.
+            // None of these five have `opk` as their first relay.
             candidates.push((
                 vec![key(100 + i), key(101 + i), me],
                 [i as u64; 5],
@@ -514,8 +538,9 @@ mod congestion_recovery_tests {
             ));
         }
         // The sixth candidate (index 5, well within LOOPBACK_CANDIDATES's search window) is the
-        // only one that actually traverses the recovered peer.
-        candidates.push((vec![key(2), opk, me], [9u64; 5], FocusRelevance::Return));
+        // only one where `opk` is the first relay, i.e. the only one that crosses its own
+        // recovered egress edge.
+        candidates.push((vec![opk, key(2), me], [9u64; 5], FocusRelevance::Return));
 
         let graph = StubGraph { candidates };
 
@@ -546,15 +571,15 @@ mod congestion_recovery_tests {
         };
 
         let relays: Vec<NodeId> = path.into_iter().collect();
-        assert_eq!(relays, vec![NodeId::from(key(2)), NodeId::from(opk)]);
+        assert_eq!(relays, vec![NodeId::from(opk), NodeId::from(key(2))]);
 
         Ok(())
     }
 
-    /// If none of the ranked candidates actually traverse the recovered peer, no loopback must
-    /// be sent at all -- sending one anyway would confirm the wrong relay.
+    /// If none of the ranked candidates actually cross the recovered peer's own egress edge, no
+    /// loopback must be sent at all -- sending one anyway would confirm the wrong relay.
     #[tokio::test]
-    async fn no_request_is_sent_when_no_candidate_contains_the_recovered_peer() -> anyhow::Result<()> {
+    async fn no_request_is_sent_when_no_candidate_crosses_the_recovered_peer() -> anyhow::Result<()> {
         let me = key(1);
         let other_a = key(2);
         let other_b = key(3);
@@ -600,8 +625,8 @@ mod congestion_recovery_tests {
 
         let graph = StubGraph {
             candidates: vec![
-                (vec![other_a, opk_1, me], [1u64; 5], FocusRelevance::Return),
-                (vec![other_b, opk_2, me], [2u64; 5], FocusRelevance::Return),
+                (vec![opk_1, other_a, me], [1u64; 5], FocusRelevance::Return),
+                (vec![opk_2, other_b, me], [2u64; 5], FocusRelevance::Return),
             ],
         };
 
@@ -1318,6 +1343,9 @@ where
         let msg_codec = crate::protocol::HoprBinaryCodec {};
         // Peers whose egress congestion just cleared, so a targeted loopback can confirm
         // recovery immediately rather than waiting for the next scheduled background probe.
+        // Capacity 128 with `try_send` on the producer side: once 128 recovery events are queued
+        // without `watch_congestion_recovery` draining them, further ones are silently dropped
+        // (a debug log only) rather than applying backpressure to the egress write pump.
         let (recovered_peers_tx, recovered_peers_rx) = futures::channel::mpsc::channel::<PeerId>(128);
         let (wire_msg_tx, wire_msg_rx) = protocol::stream::process_stream_protocol(
             msg_codec,

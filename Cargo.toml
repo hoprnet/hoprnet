@@ -165,7 +165,7 @@ hopr-protocol-start = { version = "5.0.0", path = "protocols/start", default-fea
 hopr-ticket-manager = { version = "0.13.0" }
 hopr-transport = { version = "0.67.0", path = "transport/hopr" }
 hopr-transport-mixer = { version = "1.0.0", path = "transport/mixer", default-features = false }
-hopr-transport-probe = { version = "0.11.0", path = "transport/probe", default-features = false }
+hopr-transport-probe = { version = "0.12.0", path = "transport/probe", default-features = false }
 hopr-transport-session = { version = "0.43.0", path = "transport/session", default-features = false }
 hopr-transport-tag-allocator = { version = "0.3.0", path = "transport/tag-allocator", default-features = false }
 hopr-chain-connector = { version = "0.39.0" }
