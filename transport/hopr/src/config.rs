@@ -505,11 +505,13 @@ pub struct HoprProtocolConfig {
     /// worth a forced confirming loopback.
     ///
     /// Shorter than the background prober's own cycle (`probe.interval`, default 5 s) that this
-    /// recheck exists to beat, but at or above `surb_flush_interval` (default 1 s) -- the cadence
-    /// at which SURB round-trip counts actually reach the graph -- so each tick has a chance to
-    /// see fresh data rather than re-reading the same snapshot. Checking faster than the shared
-    /// rate-limit floor the trigger injects under (500 ms) would gain nothing: a peer reported on
-    /// back-to-back ticks just waits out that window either way.
+    /// recheck exists to beat. Ideally at or above `surb_flush_interval` (default 1 s) -- the
+    /// cadence at which SURB round-trip counts actually reach the graph -- so each tick has a
+    /// chance to see fresh data rather than re-reading the same snapshot; this is a rationale for
+    /// the chosen default, not a relationship validation enforces, since `surb_flush_interval` is
+    /// itself configurable and the only floor checked here is the rate-limit one below. Checking
+    /// faster than the shared rate-limit floor the trigger injects under (500 ms) would gain
+    /// nothing: a peer reported on back-to-back ticks just waits out that window either way.
     ///
     /// Default is 2 seconds. Must be at least 500 ms (the shared rate-limit floor): a shorter
     /// recheck would re-scan the graph for no gain -- every tick still waits out that same
