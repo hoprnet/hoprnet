@@ -104,6 +104,9 @@
 //! * **Recovery silence** — time without *any share arriving* at a funded front cycle, whether or not service is
 //!   consumed. Armed with the other recovery clocks and only while fill is enabled, refreshed only when `shares_seen`
 //!   advances, never re-armed.
+//! * **Share-less SURBs** — not a deadline but a count: once the Entry has supplied more than its share-less allowance
+//!   (`max_shareless_surbs`, or twice its largest announced SURB target if larger) without a share since the funded
+//!   front cycle's clocks armed, the Session closes. Applies with or without fill.
 //! * **Recovery hard deadline** — absolute per-SSA backstop, never extended. This is a resource guard (session slot +
 //!   reconstructor memory), not a liveliness mechanism.
 //!
@@ -351,11 +354,11 @@
 //! |---|---|
 //! | [`max_rate`](PixFillConfig::max_rate) | The instantaneous cost of one Session. Validated *upwards* too — `validate_incoming_session_pix_config` refuses a ceiling below the rate the widest accepted quota needs, because a filler that cannot finish is worse than none. |
 //! | [`min_surb_reserve`](PixFillConfig::min_surb_reserve) | Fill spending the SURBs the Session needs for its own replies. Not an optimisation: a return packet that finds no SURB holds every packet this node originates for `surb_resolution_wait`, so an over-eager filler stalls the Session it is saving. The SURB-level notification is exempt from the reserve, being the message that asks for more, but it still needs an Entry that refills and at least one SURB (see `PixFillControl::admit`). A ceiling rather than the figure used — the buffer it is measured against is the Entry's choice, so the effective reserve is never more than a quarter of the target the Entry announced. |
-//! | The stall rule | A doomed cycle burning `max_rate × max_recovery_time`; a share-less SURB supply is ended by [`max_recovery_silence`](SupervisorConfig::max_recovery_silence). Once the target has not moved for [`max_recovery_idle`](SupervisorConfig::max_recovery_idle), fill drops to its heartbeat until the cycle moves again. |
+//! | The stall rule | A doomed cycle burning `max_rate × max_recovery_time`; a share-less SURB supply is ended by [`max_shareless_surbs`](SupervisorConfig::max_shareless_surbs). Once the target has not moved for [`max_recovery_idle`](SupervisorConfig::max_recovery_idle), fill drops to its heartbeat until the cycle moves again. |
 //! | The existing deadlines and the service gate | Unchanged. Fill is not a way around the backstop: an Exit with nothing to send strands exactly as it did before. |
 //!
 //! The stall rule cannot be delegated to `max_recovery_idle` itself, and that is worth being explicit
-//! about (the silence bound, which is not service-gated, closes the Session at `max_recovery_silence`). The idle rule
+//! about (the share-less count closes a funded front cycle's Session at its allowance). The idle rule
 //! re-arms whenever no *gated* service was consumed since the last progress, and fill bypasses the gate exactly as the
 //! keep-alive stream it reuses does — so a Session whose only traffic is fill looks perfectly quiet to it and it never
 //! fires. The stall rule is the bound the gate-based one cannot supply.
@@ -576,6 +579,7 @@
 //! | `max_deposit_wait` | 60 s | An Entry that commits but never deposits — typically after it has already drawn the predeposit budget. |
 //! | `max_recovery_idle` | 60 s | An Entry, or a colluding first return relayer, consuming service while returning no shares. Service-gated, so a Session that is merely quiet is never punished. |
 //! | `max_recovery_silence` | 360 s | A funded Entry supplying share-less SURBs, or none, while keeping the slot alive. Not service-gated and never re-armed; armed only with fill on, and must stay above the fill heartbeat. |
+//! | `max_shareless_surbs` | 20 000 | A funded Entry supplying SURBs that carry no share. The gate already caps the served packets that bring none at `max_served_without_progress`, so this mainly frees the slot of a stalled Session and ends ungated fill early. Counts what arrived since the front cycle's clocks armed, so the stock sent before the commitment is excluded. The effective allowance is the larger of this value and twice the largest SURB target the Entry has announced, raises during the Session included. That covers a pre-funding straggler burst and the exhaustion transient before a successor is committed. Applies with or without fill. |
 //! | `max_recovery_time` | 4 h | A cycle that dribbles just enough progress to refresh the idle timer forever. A resource backstop for the slot and the reconstructor state, *not* the anti-drip rule. It must leave a whole cycle at the widest dimensions the node accepts — 454 656 packets of *full emission* at the defaults, the quantity `quota_range` prices — time to complete, or it closes honest Sessions instead. `validate_incoming_session_pix_config` judges that at `fill.max_rate` when fill is enabled (~42 min at the defaults) and at `MAX_ASSUMED_SESSION_PACKET_RATE` when it is not (~1.5 min). With fill it also sets the idle tariff; see "why four hours" on [`SupervisorConfig::max_recovery_time`]. |
 //! | `max_off_front_share_fraction` | 0.25 | An Entry spreading a batch's shares across all of its cycles, taking `ssas_per_request` quotas of service while completing none of them — and a cycle short of completion pays nothing at all. |
 //! | `min_share_order_sample` | 16384 | Convicting on a thin sample: the shares that legitimately cross a cycle boundary out of order while in flight. |
@@ -1070,6 +1074,22 @@ pub struct SupervisorConfig {
     #[serde(with = "humantime_serde")]
     pub max_recovery_silence: Duration,
 
+    /// How many SURBs without a PIX share the Entry may supply, since the funded front cycle's recovery clocks
+    /// armed, before the Session is closed with `shareless_surbs`.
+    ///
+    /// A conforming Entry mints share-less SURBs only before its first commitment and after it has exhausted every
+    /// committed cycle, so none are expected while the front cycle is funded. The effective allowance is the larger
+    /// of this value and twice the largest SURB target the Entry has announced, which covers stock that straggles in
+    /// after the baseline and the exhaustion transient before a successor is committed. The announced target is capped
+    /// at the node's `maximum_surb_buffer_size` (66,666 under `HoprTransport`, so an allowance of up to 133,332), and
+    /// one raised during the Session raises the allowance. Applies whether or not fill is enabled.
+    ///
+    /// Must be non-zero.
+    ///
+    /// Default: 20 000.
+    #[default(20_000)]
+    pub max_shareless_surbs: u64,
+
     /// Absolute per-SSA recovery deadline (immutable once set).
     ///
     /// This is a **resource backstop** (session slot + reconstructor memory),
@@ -1293,7 +1313,7 @@ pub struct SupervisorConfig {
 ///   replies, as a ceiling on a reserve derived per Session from the Entry's announced buffer target.
 /// * The stall rule holds fill at the heartbeat once the target cycle stops making progress, so a doomed cycle or a
 ///   doomed cycle cannot burn `max_rate × max_recovery_time` SURBs; a share-less SURB supply is ended by
-///   [`max_recovery_silence`](SupervisorConfig::max_recovery_silence).
+///   [`max_shareless_surbs`](SupervisorConfig::max_shareless_surbs).
 /// * The existing deadlines and the service gate are unchanged, and remain the backstop for a client that stops
 ///   supplying SURBs at all.
 #[derive(Debug, Clone, PartialEq, smart_default::SmartDefault, serde::Serialize, serde::Deserialize)]
@@ -1557,6 +1577,8 @@ pub enum SessionPixEvent {
     DepositObserverClosed(SsaId<HoprPseudonym>),
     /// Recovery progress snapshot from the reconstructor.
     RecoveryProgress(SsaRecoveryProgress<HoprPseudonym>),
+    /// The Session's count of SURBs without a PIX share advanced; the supervisor reads the shared counter.
+    SharelessSurbs,
     /// Early-recovery threshold reached.
     AlmostRecovered(SsaId<HoprPseudonym>),
     /// Full SSA recovery completed.
@@ -1712,6 +1734,9 @@ pub enum SessionPixCloseReason {
     RecoveryIdle,
     /// No share reached a funded front cycle for `max_recovery_silence`, regardless of service.
     RecoverySilence,
+    /// The Entry supplied more than its share-less allowance (`max_shareless_surbs`, or twice the largest SURB
+    /// target it has announced if that is larger) without a share to a funded front cycle.
+    SharelessSurbs,
     /// The per-SSA hard recovery deadline expired.
     RecoveryDeadline,
     /// A polynomial's share set failed to open its commitment.
@@ -1766,6 +1791,7 @@ pub use gate::{GateBlockReason, GateClosed, GateVerdict, ServiceGate};
 /// Same gate as [`SessionManager::pre_populate_session`](crate::SessionManager::pre_populate_session).
 #[cfg(any(feature = "benchmark", test))]
 pub use supervisor::SessionPixSupervisor;
+pub use supervisor::SharelessTally;
 pub use worker::{ActionRx, SessionPixSupervisorHandle, spawn_supervisor_worker};
 
 // ---------------------------------------------------------------------------
@@ -1833,6 +1859,11 @@ pub fn validate_pix_supervision(
     if cfg.max_failed_cycles == 0 {
         return Err(TransportSessionError::InvalidConfig(
             "max_failed_cycles must be non-zero".into(),
+        ));
+    }
+    if cfg.max_shareless_surbs == 0 {
+        return Err(TransportSessionError::InvalidConfig(
+            "max_shareless_surbs must be non-zero".into(),
         ));
     }
     if cfg.max_ssa_delivery_time.is_zero() {
@@ -2238,6 +2269,7 @@ mod tests {
             max_deposit_wait: Duration::from_secs(60),
             max_recovery_idle: Duration::from_secs(60),
             max_recovery_silence: Duration::from_secs(360),
+            max_shareless_surbs: 20_000,
             max_recovery_time: Duration::from_secs(3600),
             max_predeposit_packets: 1024,
             max_served_without_progress: 256,
@@ -2537,6 +2569,13 @@ mod tests {
     fn validation_rejects_zero_max_failed_cycles() {
         let mut cfg = valid_cfg();
         cfg.max_failed_cycles = 0;
+        assert!(validate_pix_supervision(&cfg, &valid_rcn_cfg()).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_zero_max_shareless_surbs() {
+        let mut cfg = valid_cfg();
+        cfg.max_shareless_surbs = 0;
         assert!(validate_pix_supervision(&cfg, &valid_rcn_cfg()).is_err());
     }
 
@@ -2878,6 +2917,7 @@ mod tests {
             SessionPixCloseReason::DepositObserverClosed,
             SessionPixCloseReason::RecoveryIdle,
             SessionPixCloseReason::RecoverySilence,
+            SessionPixCloseReason::SharelessSurbs,
             SessionPixCloseReason::RecoveryDeadline,
             SessionPixCloseReason::UnverifiableShares,
             SessionPixCloseReason::BatchServedOutOfOrder,
@@ -2896,6 +2936,7 @@ mod tests {
                 | SessionPixCloseReason::DepositObserverClosed
                 | SessionPixCloseReason::RecoveryIdle
                 | SessionPixCloseReason::RecoverySilence
+                | SessionPixCloseReason::SharelessSurbs
                 | SessionPixCloseReason::RecoveryDeadline
                 | SessionPixCloseReason::UnverifiableShares
                 | SessionPixCloseReason::BatchServedOutOfOrder
