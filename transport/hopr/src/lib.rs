@@ -335,8 +335,8 @@ pub fn peer_id_to_public_key(peer_id: &PeerId) -> crate::errors::Result<Offchain
 ///
 /// A pure Forward-before-Return sort followed by truncation would let a crossing (`opk`-first)
 /// candidate -- always `Return` for a single exit -- be silenced by 8 or more unrelated `Forward`
-/// candidates ranked ahead of it, no matter how many exist. `hopr-network-graph` (hopr-impls#176,
-/// pinned by this crate's `[patch.crates-io]`) closes exactly this gap in `focused_loopback`
+/// candidates ranked ahead of it, no matter how many exist. `hopr-network-graph` 0.18.0
+/// (hopr-impls#176) closes exactly this gap in `focused_loopback`
 /// itself: it partitions candidates into "crosses as first hop" and the rest, sorts each group
 /// Forward-before-Return independently, then fairly interleaves the two before truncating, so each
 /// group keeps at least `min(its own count, take_count / 2)` -- truncation can no longer let
