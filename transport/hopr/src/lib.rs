@@ -326,17 +326,27 @@ async fn watch_congestion_recovery<Graph>(
 {
     use futures::StreamExt as _;
 
-    /// `focused_loopback` ranks a loop `Forward` the moment *any* relay in it has a graph edge
-    /// into one of the requested exits, wherever that relay sits in the path; only a loop with no
-    /// such edge anywhere, but that still closes back to `me` over a return edge, ranks `Return`
-    /// -- and `Forward` candidates are sorted ahead of `Return` ones. Both kinds of candidate
-    /// contain the peer being confirmed, so `path.contains` cannot tell them apart. What matters
-    /// here is whether `opk`'s own egress edge from `me` -- the one that just stalled -- is the
-    /// edge this loop actually sends over, which is true only when `opk` is the *first* relay
-    /// (`path.first() == Some(&opk)`): a loop that merely passes through `opk` later (reached via
-    /// some other first hop) never touches the stalled edge at all, even though it ranks higher.
-    /// Requesting several candidates and picking the first one that genuinely crosses that edge
-    /// makes this check possible without searching indefinitely.
+    /// `focused_loopback` ranks a loop `Forward` when some relay in it has a graph edge into one
+    /// of the requested exits that is not already earlier in the same loop; everything else that
+    /// still closes back to `me` over a return edge ranks `Return` -- and `Forward` candidates are
+    /// sorted ahead of `Return` ones. With a single exit `opk`, this means: a loop where `opk` is
+    /// the *first* relay can never be `Forward` (`opk` is already "earlier in the loop" at every
+    /// position, including its own), so it is always `Return`; a loop where `opk` appears later is
+    /// always `Forward` (the relay immediately before it necessarily has an edge into `opk` --
+    /// that is the edge the search just walked). A `Forward` candidate need not even contain `opk`
+    /// as a relay in the usual sense; `path.contains` cannot tell these apart. What matters here is
+    /// whether `opk`'s own egress edge from `me` -- the one that just stalled -- is the edge this
+    /// loop actually sends over, which is true only when `opk` is the first relay
+    /// (`path.first() == Some(&opk)`).
+    ///
+    /// Consequence: every crossing (`opk`-first) candidate sorts after every non-crossing `Forward`
+    /// one, and `focused_loopback` truncates to this many candidates *after* that sort -- so if 8
+    /// or more `Forward` candidates exist near `opk`, no crossing candidate reaches this function
+    /// at all and the trigger silently no-ops for that peer. 8 is kept as-is: the one real-graph
+    /// reproduction that motivated this fix found only 2 total candidates, both examined here: the
+    /// gap only bites in denser topologies than that one, which haven't been measured. Widening
+    /// this constant would raise, not close, that threshold; closing it requires a ranking change
+    /// in `hopr-network-graph` itself, deliberately out of scope for this fix.
     const LOOPBACK_CANDIDATES: usize = 8;
 
     /// Minimum spacing between loopback injections from this trigger, across all peers. A single
@@ -577,7 +587,9 @@ mod congestion_recovery_tests {
     }
 
     /// If none of the ranked candidates actually cross the recovered peer's own egress edge, no
-    /// loopback must be sent at all -- sending one anyway would confirm the wrong relay.
+    /// loopback must be sent at all -- sending one anyway would confirm the wrong relay. The second
+    /// candidate genuinely contains `opk`, just not as the first relay: a `path.contains` check
+    /// would wrongly accept it, which is exactly the defect this fix closes.
     #[tokio::test]
     async fn no_request_is_sent_when_no_candidate_crosses_the_recovered_peer() -> anyhow::Result<()> {
         let me = key(1);
@@ -586,7 +598,10 @@ mod congestion_recovery_tests {
         let opk = key(4);
 
         let graph = StubGraph {
-            candidates: vec![(vec![other_a, other_b, me], [1u64; 5], FocusRelevance::Forward)],
+            candidates: vec![
+                (vec![other_a, other_b, me], [1u64; 5], FocusRelevance::Forward),
+                (vec![other_a, opk, me], [2u64; 5], FocusRelevance::Forward),
+            ],
         };
 
         let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
@@ -1344,8 +1359,9 @@ where
         // Peers whose egress congestion just cleared, so a targeted loopback can confirm
         // recovery immediately rather than waiting for the next scheduled background probe.
         // Capacity 128 with `try_send` on the producer side: once 128 recovery events are queued
-        // without `watch_congestion_recovery` draining them, further ones are silently dropped
-        // (a debug log only) rather than applying backpressure to the egress write pump.
+        // without `watch_congestion_recovery` draining them, further ones are dropped for good (a
+        // debug log only, no retry -- the stall marker that would re-arm them is already consumed
+        // before the `try_send`) rather than applying backpressure to the egress write pump.
         let (recovered_peers_tx, recovered_peers_rx) = futures::channel::mpsc::channel::<PeerId>(128);
         let (wire_msg_tx, wire_msg_rx) = protocol::stream::process_stream_protocol(
             msg_codec,
