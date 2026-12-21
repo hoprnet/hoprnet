@@ -549,23 +549,35 @@ impl Probe {
                                     )
                                 }
                                 ProbeRouting::Looping((routing @ DestinationRouting::Forward { .. }, path_id)) => {
-                                    let message = Message::Telemetry(PathTelemetry {
+                                    let telemetry = PathTelemetry {
                                         id: hopr_api::types::crypto_random::random_bytes(),
                                         path: std::array::from_fn(|i| path_id[i / 8].to_le_bytes()[i % 8]),
                                         timestamp: std::time::SystemTime::now()
                                             .duration_since(std::time::UNIX_EPOCH)
                                             .unwrap_or_default()
                                             .as_millis(),
-                                    });
+                                    };
+                                    let message = Message::Telemetry(telemetry);
 
                                     if let Some(allocated_tag) = tag_allocator.allocate() {
                                         let tag_value = allocated_tag.value();
+                                        let tag: Tag = tag_value.into();
 
                                         if let Ok(packet) = hopr_protocol_app::prelude::ApplicationData::new(
                                             tag_value,
                                             message.to_bytes().as_ref(),
                                         ) {
                                             let mut push_to_network = push_to_network.clone();
+
+                                            // Register before sending: `classify` runs on a different task and
+                                            // can observe a reply before this task observes `send`'s own `Ok`.
+                                            // Inserting only after `send(..).await` resolves leaves a window
+                                            // where a reply to a probe that genuinely went out finds no entry,
+                                            // and the belated insert then sits until it times out and gets
+                                            // wrongly recorded as `ProbeLoopbackTimeout`.
+                                            active_path_probes
+                                                .insert(tag, (telemetry, Arc::new(allocated_tag)))
+                                                .await;
 
                                             // Loopback telemetry probes are self-routed and never replied to via
                                             // SURB, so no SURBs should be bundled. See hoprnet/hoprnet#7972.
@@ -586,13 +598,10 @@ impl Probe {
                                                 LOOPBACK_SEND_FAILED_DROPS
                                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                                 tracing::error!("failed to send out a loopback probe");
-                                            } else {
-                                                // the object is constructed above, so will always match
-                                                if let Message::Telemetry(telemetry) = message {
-                                                    active_path_probes
-                                                        .insert(tag_value.into(), (telemetry, Arc::new(allocated_tag)))
-                                                        .await;
-                                                }
+                                                // The probe never went out, so leave no registration behind --
+                                                // otherwise it sits until its TTL expires and gets wrongly
+                                                // recorded as a timeout for a probe that was never sent.
+                                                active_path_probes.remove(&tag).await;
                                             }
                                         } else {
                                             tracing::error!("failed to construct data for path telemetry")
@@ -2186,6 +2195,214 @@ mod tests {
              {PRODUCTION_PROBE_LANE_CAPACITY} + concurrency {max_parallel_probes}), got {drained_before}"
         );
 
+        Ok(())
+    }
+
+    /// A sink that places a loopback packet on the wire immediately (`start_send` succeeds and
+    /// forwards the item) but keeps the outer `send(..).await` itself pending until released.
+    /// This models the gap a reply could race: the packet is observably out, but the Emit task
+    /// has not yet observed `send`'s own `Ok`.
+    ///
+    /// Single-probe-in-flight only: the shared gate keeps just the most recently registered
+    /// waker, so two concurrent sends through clones of the same sink would race each other's
+    /// wakeups. Fine for this test (one manual loopback at a time); do not reuse it for a
+    /// concurrency test without fixing that first.
+    #[derive(Clone)]
+    struct GatedLoopbackSink {
+        inner: futures::channel::mpsc::UnboundedSender<(DestinationRouting, ApplicationDataOut)>,
+        started: Arc<tokio::sync::Notify>,
+        gate: Arc<std::sync::Mutex<futures::channel::oneshot::Receiver<()>>>,
+    }
+
+    impl futures::Sink<(DestinationRouting, ApplicationDataOut)> for GatedLoopbackSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            item: (DestinationRouting, ApplicationDataOut),
+        ) -> Result<(), Self::Error> {
+            self.inner
+                .unbounded_send(item)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            self.started.notify_one();
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            let mut gate = self.gate.lock().expect("gate mutex poisoned");
+            match std::future::Future::poll(std::pin::Pin::new(&mut *gate), cx) {
+                std::task::Poll::Ready(_) => std::task::Poll::Ready(Ok(())),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// `classify` can run concurrently with the Emit task that sends a loopback probe, so a reply
+    /// arriving in the gap between the probe packet going out and the Emit task's own
+    /// `send(..).await` resolving to `Ok` must still find the registration. Before the fix,
+    /// `active_path_probes` was populated only after `send(..).await` resolved, so a reply racing
+    /// that resolution found no entry -- and once the belatedly-inserted entry itself expired, the
+    /// listener wrongly recorded `ProbeLoopbackTimeout` for a probe that actually succeeded. The
+    /// `GatedLoopbackSink` holds `poll_flush` pending after already accepting the item, modeling
+    /// that gap deterministically instead of relying on a real race.
+    #[tokio::test]
+    async fn a_manual_loopback_registers_its_tag_before_the_send_call_resolves() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::from_millis(200),
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+
+        let allocators = hopr_transport_tag_allocator::create_allocators(
+            ReservedTag::range().end..u16::MAX as u64 + 1,
+            [
+                (hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry, 4000),
+                (hopr_transport_tag_allocator::Usage::ProvingTelemetry, 10000),
+            ],
+        )?;
+        let probing_allocator = allocators
+            .into_iter()
+            .find_map(|(u, alloc)| matches!(u, hopr_transport_tag_allocator::Usage::ProvingTelemetry).then_some(alloc))
+            .ok_or_else(|| anyhow::anyhow!("probing allocator should exist"))?;
+
+        let (inner_tx, mut inner_rx) = futures::channel::mpsc::unbounded();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = futures::channel::oneshot::channel();
+        let sink = GatedLoopbackSink {
+            inner: inner_tx,
+            started: started.clone(),
+            gate: Arc::new(std::sync::Mutex::new(release_rx)),
+        };
+
+        let (mut manual_probe_tx, manual_probe_rx) = futures::channel::mpsc::channel::<ManualProbeRequest>(8);
+        let store = PeerStore {
+            me: *OFFCHAIN_KEYPAIR.public(),
+            get_peers: Arc::new(RwLock::new(VecDeque::new())),
+            on_finished: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        let (jhs, classifier) = Probe::new(cfg, probing_allocator)
+            .continuously_scan(sink, manual_probe_rx, TestProbeStrategy::ManualNeighbor, store)
+            .await;
+
+        manual_probe_tx
+            .send(ManualProbeRequest::Loopback(
+                loopback_routing_to_self(),
+                [3, 3, 3, 3, 3],
+            ))
+            .await?;
+
+        // The probe packet is now on the wire (`start_send` ran), but the Emit task's own
+        // `send(..).await` is still pending behind the gate.
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .context("the gated sink should observe the loopback packet")?;
+
+        let (_routing, data_out) = tokio::time::timeout(Duration::from_secs(1), inner_rx.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no probe observed on the wire"))?;
+        let tag = data_out.data.application_tag;
+
+        anyhow::ensure!(
+            classifier.active_path_probes.get(&tag).await.is_some(),
+            "the loopback tag must be registered before the send call resolves, not merely eventually"
+        );
+
+        let _ = release_tx.send(());
+        jhs.abort_all();
+        Ok(())
+    }
+
+    /// A send failure must not leave a dangling `active_path_probes` entry behind -- the
+    /// registration added ahead of the send (previous test) has to be undone if the send itself
+    /// never went out, or the entry would sit there until it times out and gets wrongly recorded
+    /// as a `ProbeLoopbackTimeout` for a probe that was never actually emitted.
+    #[tokio::test]
+    async fn a_failed_loopback_send_leaves_no_registered_tag() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        // A timeout far longer than this test's own 1s poll window: the assertion below must be
+        // satisfied by an explicit, prompt removal on send failure, not by the cache's own TTL
+        // eviction happening to land first (which would also wrongly record a `ProbeLoopbackTimeout`
+        // for what was actually a send failure).
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::from_secs(10),
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+
+        let allocators = hopr_transport_tag_allocator::create_allocators(
+            ReservedTag::range().end..u16::MAX as u64 + 1,
+            [
+                (hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry, 4000),
+                (hopr_transport_tag_allocator::Usage::ProvingTelemetry, 10000),
+            ],
+        )?;
+        let probing_allocator = allocators
+            .into_iter()
+            .find_map(|(u, alloc)| matches!(u, hopr_transport_tag_allocator::Usage::ProvingTelemetry).then_some(alloc))
+            .ok_or_else(|| anyhow::anyhow!("probing allocator should exist"))?;
+
+        let (mut manual_probe_tx, manual_probe_rx) = futures::channel::mpsc::channel::<ManualProbeRequest>(8);
+        let store = PeerStore {
+            me: *OFFCHAIN_KEYPAIR.public(),
+            get_peers: Arc::new(RwLock::new(VecDeque::new())),
+            on_finished: Arc::new(RwLock::new(Vec::new())),
+        };
+
+        let (jhs, classifier) = Probe::new(cfg, probing_allocator)
+            .continuously_scan(AlwaysErrSink, manual_probe_rx, TestProbeStrategy::ManualNeighbor, store)
+            .await;
+
+        let before = loopback_send_failed_drop_count();
+
+        manual_probe_tx
+            .send(ManualProbeRequest::Loopback(
+                loopback_routing_to_self(),
+                [4, 4, 4, 4, 4],
+            ))
+            .await?;
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while loopback_send_failed_drop_count() == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("the send-failure drop must be counted")?;
+
+        let cleaned_up = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                classifier.active_path_probes.run_pending_tasks().await;
+                if classifier.active_path_probes.entry_count() == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        jhs.abort_all();
+        cleaned_up.context("a failed send must not leave a dangling active_path_probes entry")?;
         Ok(())
     }
 

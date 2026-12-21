@@ -80,10 +80,13 @@ pub struct OutputPriorityConfig {
 
     /// Probes the probe lane may queue before the probe emitter observes backpressure.
     ///
-    /// The lane is small on purpose. `continuously_scan` records a probe in its timeout cache only
-    /// once the send returns, so whatever a probe waits in this lane is already inside its timeout:
-    /// every slot is budget a probe spends not being sent. A small lane keeps that wait short and
-    /// holds the emitter back instead, while the scheduler applies the share.
+    /// The lane is small on purpose. A neighbor probe is recorded in its timeout cache only once
+    /// its send returns, so a wait in this lane delays when that timeout clock starts rather than
+    /// eating into it. A loopback probe is recorded before the send instead, to close a race with
+    /// its reply classifier (`active_path_probes` in `transport/probe/src/probe.rs`), so for a
+    /// loopback probe a wait in this lane does eat into its timeout: every slot is budget that
+    /// kind of probe spends not being sent. A small lane keeps that wait short and holds the
+    /// emitter back instead, while the scheduler applies the share.
     ///
     /// Defaults to `MAXIMUM_PROBE_MSG_OUTGOING_BUFFER_SIZE`, which is 16.
     /// Valid values are in `1..=MAXIMUM_CONFIGURED_PROBE_LANE_CAPACITY`.
