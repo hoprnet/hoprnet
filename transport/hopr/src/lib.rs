@@ -333,14 +333,16 @@ pub fn peer_id_to_public_key(peer_id: &PeerId) -> crate::errors::Result<Offchain
 /// loop actually sends over, which is true only when `opk` is the first relay
 /// (`path.first() == Some(&opk)`).
 ///
-/// Consequence: every crossing (`opk`-first) candidate sorts after every non-crossing `Forward`
-/// one, and `focused_loopback` truncates to this many candidates *after* that sort -- so if 8
-/// or more `Forward` candidates exist near `opk`, no crossing candidate reaches this function
-/// at all and the trigger silently no-ops for that peer. 8 is kept as-is: the one real-graph
-/// reproduction that motivated this fix found only 2 total candidates, both examined here: the
-/// gap only bites in denser topologies than that one, which haven't been measured. Widening
-/// this constant would raise, not close, that threshold; closing it requires a ranking change
-/// in `hopr-network-graph` itself, deliberately out of scope for this fix.
+/// A pure Forward-before-Return sort followed by truncation would let a crossing (`opk`-first)
+/// candidate -- always `Return` for a single exit -- be silenced by 8 or more unrelated `Forward`
+/// candidates ranked ahead of it, no matter how many exist. `hopr-network-graph` (hopr-impls#176,
+/// pinned by this crate's `[patch.crates-io]`) closes exactly this gap in `focused_loopback`
+/// itself: it partitions candidates into "crosses as first hop" and the rest, sorts each group
+/// Forward-before-Return independently, then fairly interleaves the two before truncating, so each
+/// group keeps at least `min(its own count, take_count / 2)` -- truncation can no longer let
+/// either side's sheer count crowd the other out. 8 is kept as-is: the one real-graph reproduction
+/// that motivated the discriminator fix above found only 2 total candidates, well within this
+/// floor either way.
 const LOOPBACK_CANDIDATES: usize = 8;
 
 /// Minimum spacing between loopback injections from either recovery trigger, across all peers. A
@@ -574,7 +576,11 @@ mod recovery_trigger_tests {
         /// implementation's order is unspecified and varies call to call, so a stub that always
         /// returned the same order would make the cap's fairness argument pass for the wrong
         /// reason. A rotation, unlike a shuffle, keeps the assertions deterministic.
-        rotate_calls: std::cell::Cell<usize>,
+        ///
+        /// `Rc`-shared (not a bare `Cell`) so a test that clones the stub across more than one
+        /// `watch_recovery_triggers` call -- to inspect `attempted` in between -- keeps counting
+        /// from where the previous call left off, instead of every clone restarting at offset 0.
+        rotate_calls: std::rc::Rc<std::cell::Cell<usize>>,
         /// Every `exits` set `focused_loopback` was ever called with, flattened. Lets a test
         /// observe which peers the per-tick cap actually let through without needing a successful
         /// loopback injection (and the real rate-limit pacing that would come with one) for each.
@@ -1021,6 +1027,11 @@ mod recovery_trigger_tests {
     /// considered. The peers within the cap have no loopback candidate at all, and the one peer
     /// beyond it does -- so the cap's presence is directly observable: a request is sent only if
     /// the excess peer was (wrongly) reached despite the cap.
+    ///
+    /// Relies on `StubGraph::surb_anomalous_peers` returning `anomalous_peers` starting at
+    /// rotation offset 0, true only because this is the first (and only) call on this freshly
+    /// constructed stub -- a second call, or driving more than one tick, would rotate `beyond_cap`
+    /// into the cap's window and invalidate the setup below.
     #[tokio::test]
     async fn only_the_batch_cap_worth_of_anomalous_peers_is_considered_per_tick() -> anyhow::Result<()> {
         let me = key(1);
@@ -1063,6 +1074,12 @@ mod recovery_trigger_tests {
     /// all, `confirm_recovered_peer` returns immediately after consulting `focused_loopback` (never
     /// touching the shared rate limiter), so every one of more than a cap's worth of peers can be
     /// driven through many ticks fast, and every single one must eventually be attempted.
+    ///
+    /// Driven as two separate `watch_recovery_triggers` calls against clones of the same
+    /// (`Rc`-shared) stub, not one: a single combined run would prove "eventually everyone is
+    /// attempted", which would pass just as well with no cap at all. Checking `attempted`'s size
+    /// after exactly the first tick ties the assertion to the cap itself, not just to enough
+    /// ticks having elapsed.
     #[tokio::test]
     async fn every_peer_beyond_the_cap_is_eventually_reached_across_enough_ticks() -> anyhow::Result<()> {
         let me = key(1);
@@ -1079,19 +1096,31 @@ mod recovery_trigger_tests {
         };
         let attempted = graph.attempted.clone();
 
-        let (tx, _rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
-        let ping = Pinger::new(PingConfig::default(), tx);
+        {
+            let (tx, _rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+            let ping = Pinger::new(PingConfig::default(), tx);
+            let (recovered_tx, recovered_rx) = futures::channel::mpsc::channel(1);
+            drop(recovered_tx);
+            watch_recovery_triggers(me, graph.clone(), ping, recovered_rx, ticks(1)).await;
+        }
+        assert_eq!(
+            attempted.borrow().len(),
+            MAX_ANOMALOUS_PEERS_PER_TICK,
+            "a single tick must attempt exactly the cap's worth of peers, no more"
+        );
 
-        let (recovered_tx, recovered_rx) = futures::channel::mpsc::channel(1);
-        drop(recovered_tx);
-
-        // One tick per peer: guarantees every rotation offset 0..anomalous_peers.len() occurs at
-        // least once, so every peer falls inside the cap's window on at least one of them --
-        // each is excluded from only `anomalous_peers.len() - MAX_ANOMALOUS_PEERS_PER_TICK` of the
+        // The remaining ticks, continuing the same (`Rc`-shared) rotation state: one tick per
+        // peer in total guarantees every rotation offset occurs at least once, so every peer
+        // excluded from the first tick's window falls inside one of these instead -- each is
+        // excluded from only `anomalous_peers.len() - MAX_ANOMALOUS_PEERS_PER_TICK` of the
         // possible offsets, never all of them.
-        let surb_anomaly_ticks = ticks(anomalous_peers.len());
-
-        watch_recovery_triggers(me, graph, ping, recovered_rx, surb_anomaly_ticks).await;
+        {
+            let (tx, _rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+            let ping = Pinger::new(PingConfig::default(), tx);
+            let (recovered_tx, recovered_rx) = futures::channel::mpsc::channel(1);
+            drop(recovered_tx);
+            watch_recovery_triggers(me, graph.clone(), ping, recovered_rx, ticks(anomalous_peers.len() - 1)).await;
+        }
 
         let attempted = attempted.borrow();
         for peer in &anomalous_peers {
