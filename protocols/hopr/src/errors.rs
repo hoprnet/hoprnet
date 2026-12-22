@@ -25,10 +25,11 @@ pub enum IncomingPacketError<E: std::error::Error> {
     /// Packet is decodable, but the ticket is invalid.
     #[error("packet from {0} is decodable, but the ticket is invalid: {1}")]
     InvalidTicket(Box<OffchainPublicKey>, TicketValidationError),
-    /// Packet is decodable, but its issuer already used the ticket index, or the index is too old to tell.
+    /// Packet is decodable, but its issuer already used the ticket index, or the index is too old to tell or of a
+    /// past epoch.
     ///
     /// Carries the rejected ticket and its issuer, so that the rejection can be reported.
-    #[error("packet from {0} is decodable, but its ticket index is already accepted")]
+    #[error("packet from {0} is decodable, but its ticket index is already used, too old or of a past epoch")]
     DuplicateTicketIndex(Box<OffchainPublicKey>, Box<Ticket>, Address),
     /// Packet is a replay of one already seen.
     ///
