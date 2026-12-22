@@ -173,8 +173,8 @@ hopr-chain-connector = { version = "0.39.0" }
 # referential implementations (published to crates.io)
 hopr-session-server-forwarder = { version = "0.8.0", default-features = false }
 hopr-transport-p2p = { version = "0.17.0", features = ["transport-quic"] }
-hopr-ct-full-network = { version = "0.16.0", default-features = false }
-hopr-network-graph = { version = "0.17.0", default-features = false }
+hopr-ct-full-network = { version = "0.17.0", default-features = false }
+hopr-network-graph = { version = "0.18.0", default-features = false }
 
 [profile.dev]
 panic = "abort"

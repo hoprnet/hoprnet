@@ -4146,9 +4146,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-ct-full-network"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a370bb371959503e5df9d234639401e1437beba146980fb2d215171b10466592"
+checksum = "363a31f2e87e1bf21c6b5931cfcb9e07c1395536dbdddb609d7be3c3faacebaf"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -4215,11 +4215,12 @@ dependencies = [
 
 [[package]]
 name = "hopr-network-graph"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc9633d5ad6506a0a86c0b3757ecfd555f9af23234613036ab7a0008ff684164"
+checksum = "7ae6c38720278ee5c540ce65c4efdc1dbfa8bb0c65dfcb2e740dc97ce6c29cf4"
 dependencies = [
  "anyhow",
+ "auto_impl",
  "bimap",
  "futures",
  "futures-time",
