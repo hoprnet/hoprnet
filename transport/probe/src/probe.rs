@@ -192,7 +192,26 @@ where
     {
         let tag: Tag = in_data.data.application_tag;
 
-        if let Some(entry) = self.active_path_probes.remove(&tag).await {
+        // Routed through the same `entry(..).and_compute_with` machinery the confirmation step
+        // uses, not a plain `remove`: moka serializes concurrent `and_compute_with` calls on the
+        // same key against each other, but a plain `remove` goes through a separate code path
+        // that isn't excluded by that serialization. A plain `remove` here could still run
+        // between confirmation's read and its commit, so confirmation would resurrect an entry
+        // this call just removed.
+        let removed = self
+            .active_path_probes
+            .entry(tag)
+            .and_compute_with(|maybe_entry| async move {
+                match maybe_entry {
+                    Some(_) => moka::ops::compute::Op::Remove,
+                    None => moka::ops::compute::Op::Nop,
+                }
+            })
+            .await
+            .into_entry()
+            .map(moka::Entry::into_value);
+
+        if let Some(entry) = removed {
             let span = tracing::trace_span!("loopback_probe_reply", %pseudonym, %tag);
             let _entered = span.enter();
             tracing::trace!(%tag, "loopback probe successfully received");
@@ -2611,18 +2630,19 @@ mod tests {
             "the reply should have consumed the registration"
         );
 
-        // Only now does the Emit task's `send(..).await` resolve and run confirmation.
+        // Only now does the Emit task's `send(..).await` resolve and run confirmation. Don't
+        // assert on the registration's absence right after a short sleep here -- that would only
+        // prove confirmation hadn't run *yet*, not that it won't resurrect the registration once
+        // it does. Let what would be the confirmed entry's TTL pass, then force the cache to
+        // sweep it: that is the one assertion a resurrection can't sneak past, regardless of
+        // how long confirmation itself takes to run.
         let _ = release_tx.send(());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
+        tokio::time::sleep(cfg.timeout * 3).await;
+        classifier.active_path_probes.run_pending_tasks().await;
         anyhow::ensure!(
             classifier.active_path_probes.get(&tag).await.is_none(),
             "confirmation must not resurrect a registration a reply already consumed"
         );
-
-        // Let what would be the confirmed entry's TTL pass, then force the cache to sweep it.
-        tokio::time::sleep(cfg.timeout * 3).await;
-        classifier.active_path_probes.run_pending_tasks().await;
         assert_eq!(
             store.loopback_timeouts.load(std::sync::atomic::Ordering::Relaxed),
             0,
