@@ -25,6 +25,8 @@
 //! | `hopr_pix_sessions_active` | MultiGauge | Sessions | supervisor turn (census delta) | `gate_mode` = `predeposit\|funded` |
 //! | `hopr_pix_cycles_active` | MultiGauge | cycles | supervisor turn (census delta) | `phase` = `awaiting_commitment\|awaiting_deposit\|recovering\|paid_tail` |
 //! | `hopr_pix_predeposit_exposure_packets` | SimpleGauge | packets | supervisor turn (census delta) | — |
+//! | `hopr_pix_share_debt_packets` | SimpleGauge | packets | supervisor turn (census delta) | — |
+//! | `hopr_pix_share_debt_max_packets` | SimpleGauge | packets | supervisor turn (high-water mark of the above) | — |
 //! | `hopr_pix_live_cycle_bytes` | SimpleGauge | bytes | admission reservation / release | — |
 //! | `hopr_pix_held_shares` | SimpleGauge | shares | progress notification delivery and progress behind the front, at most once a second; cycle retirement and Session close (recomputed) | — |
 //! | `hopr_pix_cycle_bytes_reserved_total` | SimpleCounter | bytes | admission reservation | — |
@@ -100,6 +102,19 @@
 //! hopr_pix_predeposit_exposure_packets
 //! # alert: sustained above what this Exit is willing to donate
 //! avg_over_time(hopr_pix_predeposit_exposure_packets[15m]) > 1e6
+//! ```
+//!
+//! *Share debt.* Packets funded fronts have been served beyond what their returned shares and
+//! unproven packets have earned. Each funded Session contributes at most `max_served_without_progress`, and its
+//! egress parks when it does. A full reading does not always mean the Entry is behind: a front that has spent its
+//! quota reads full too, and packets carried over from its predecessor count towards that quota.
+//! The value is sampled on supervisor turns, so with fill off a Session whose Entry has gone silent can keep its last
+//! value for up to `max_recovery_idle`. `hopr_pix_share_debt_max_packets` is the highest value seen at a supervisor
+//! turn since start, reset only on restart:
+//!
+//! ```promql
+//! hopr_pix_share_debt_packets
+//! hopr_pix_share_debt_max_packets
 //! ```
 //!
 //! *Where the lifecycle is stuck.* Cycles piling up in one phase name the stalled step — commitments
@@ -296,6 +311,14 @@ lazy_static::lazy_static! {
         "hopr_pix_predeposit_exposure_packets",
         "Packets served by currently unfunded PIX fronts and not yet converted into funded service"
     ).unwrap();
+    static ref METRIC_PIX_SHARE_DEBT: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
+        "hopr_pix_share_debt_packets",
+        "Packets served by funded PIX fronts beyond what their returned shares and unproven packets have earned; each Session contributes at most max_served_without_progress"
+    ).unwrap();
+    static ref METRIC_PIX_SHARE_DEBT_MAX: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
+        "hopr_pix_share_debt_max_packets",
+        "Highest hopr_pix_share_debt_packets seen at a supervisor turn since start; reset only on restart"
+    ).unwrap();
     static ref METRIC_PIX_LIVE_CYCLE_BYTES: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
         "hopr_pix_live_cycle_bytes",
         "Reconstructor-cycle bytes currently reserved against the node's max_live_cycle_bytes"
@@ -440,6 +463,16 @@ pub(crate) fn add_cycles_active(phase: PixCyclePhase, delta: i64) {
 /// Moves `hopr_pix_predeposit_exposure_packets` by a signed delta.
 pub(crate) fn add_predeposit_exposure(delta: i128) {
     METRIC_PIX_PREDEPOSIT_EXPOSURE.increment(delta as f64);
+}
+
+/// Moves `hopr_pix_share_debt_packets` by a signed delta.
+pub(crate) fn add_share_debt(delta: i128) {
+    METRIC_PIX_SHARE_DEBT.increment(delta as f64);
+}
+
+/// Publishes the high-water mark of the share debt; sampled once per supervisor turn, never lowered.
+pub(crate) fn set_share_debt_max(peak: u64) {
+    METRIC_PIX_SHARE_DEBT_MAX.set(peak as f64);
 }
 
 /// Counts `count` cycles undergoing one lifecycle transition.
@@ -698,6 +731,8 @@ mod tests {
         add_ssa_requests_resent(2);
         add_opening_ssa_requests_resent(1);
         set_held_shares(3);
+        add_share_debt(2);
+        set_share_debt_max(2);
         record_admission_rejection(PixAdmissionRejection::LiveCycleCapacity);
         record_cycle_bytes_reserved(1024);
         add_egress_packets(PixGateMode::Predeposit, 7);
@@ -725,6 +760,8 @@ mod tests {
             "hopr_pix_ssa_requests_resent_total",
             "hopr_pix_opening_ssa_requests_resent_total",
             "hopr_pix_held_shares",
+            "hopr_pix_share_debt_packets",
+            "hopr_pix_share_debt_max_packets",
             "hopr_pix_admission_rejections_total{reason=\"live_cycle_capacity\"}",
             "hopr_pix_live_cycle_bytes",
             "hopr_pix_cycle_bytes_reserved_total",
