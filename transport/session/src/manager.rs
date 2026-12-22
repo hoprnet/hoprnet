@@ -2537,6 +2537,15 @@ impl SessionSlot {
     /// The part of [`takeover_refusal`](Self::takeover_refusal) that needs nothing admission decides, so that it can
     /// run before the session server is asked. Only the batch size depends on the admission result. The PIX
     /// parameters are compared when the request offered any.
+    /// The deposit pool of an Exit-side PIX Session, from the terms it was opened on.
+    fn exit_pix_pool(&self) -> Option<PixPoolId> {
+        self.exit_resume
+            .terms
+            .get()
+            .filter(|terms| terms.capabilities.contains(Capability::UsePIX))
+            .map(|terms| offered_pix_pool(terms.behaviour_bits))
+    }
+
     fn takeover_refusal_before_admission(
         &self,
         challenge: StartChallenge,
@@ -11236,6 +11245,33 @@ where
                     .refuse_takeover(&session_req, reply_routing, "held session not eligible")
                     .await;
             }
+        }
+
+        // A fresh request under a held pseudonym is refused as an occupied one further down, which an Entry retries.
+        // One that offers another pool than the held PIX Session's cannot succeed while that Session is held, so it
+        // is told `NotResumable` and the Entry continues under a fresh pseudonym.
+        if held.is_none()
+            && offered.is_some()
+            && self
+                .sessions
+                .get(&pseudonym)
+                .is_some_and(|slot| slot.exit_pix_pool().is_some_and(|pool| pool != offered_pool))
+        {
+            debug!(
+                challenge = session_req.challenge,
+                %session_id,
+                pool = %offered_pool,
+                "refusing a fresh PIX session: the pseudonym holds a session in another deposit pool"
+            );
+            return self
+                .refuse_session_start(
+                    reply_routing,
+                    &session_req,
+                    PixAdmissionRejection::TakeoverIneligible,
+                    StartErrorReason::NotResumable,
+                    "session error due to a held session in another PIX deposit pool",
+                )
+                .await;
         }
 
         // A new Session this node would refuse anyway is refused before the session server is asked. These reads are
@@ -41118,6 +41154,39 @@ mod tests {
             assert_eq!(vec![StartErrorReason::NotResumable], seen.errors, "{seen:?}");
             assert!(Arc::ptr_eq(&before, &after), "the held slot is untouched");
         }
+        Ok(())
+    }
+
+    /// A fresh request under a held pseudonym that offers another served pool cannot succeed while the
+    /// Session is held: it is told `NotResumable` rather than to retry, and the held Session is left alone.
+    #[test_log::test(tokio::test)]
+    async fn a_fresh_request_offering_another_pool_under_a_held_pseudonym_is_not_resumable() -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions {
+            pools: vec![
+                IncomingPixPoolConfig::new(PixPoolId::ORIGINAL),
+                IncomingPixPoolConfig::new(PixPoolId::new(1)),
+            ],
+            ..Default::default()
+        })
+        .await?;
+        let before = exit.instance()?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+
+        exit.additional_bits = pool_bits(1);
+        exit.start_fresh(MIN_CHALLENGE + 1).await?;
+
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(vec![StartErrorReason::NotResumable], seen.errors, "{seen:?}");
+        assert_eq!(0, seen.established + seen.resumed.len(), "{seen:?}");
+        assert!(
+            exit.incoming.try_recv().is_err(),
+            "nothing is handed to the application"
+        );
+        assert!(Arc::ptr_eq(&before, &exit.instance()?), "the held slot is untouched");
+        assert_eq!(
+            Some(PixPoolId::ORIGINAL),
+            exit.slot()?.current_ssa_state.get().map(SessionSsaState::pool)
+        );
         Ok(())
     }
 

@@ -288,7 +288,8 @@ pub enum PixAdmissionRejection {
     NoSessionSlot,
     /// This pseudonym holds a PIX Session slot that a resume request may not take over: it is not
     /// established, is an older attempt, is draining or poisoned, was never paid for, or was
-    /// negotiated on other terms. Answered `NotResumable`, unlike [`NoSessionSlot`](Self::NoSessionSlot).
+    /// negotiated on other terms. Also a fresh request that offers another deposit pool than the held
+    /// Session's. Answered `NotResumable`, unlike [`NoSessionSlot`](Self::NoSessionSlot).
     TakeoverIneligible,
     /// This node could not decide right now — the session server did not answer in time, or its
     /// request channel was full.
