@@ -176,8 +176,8 @@ pub struct SessionClientConfig {
     /// The deposit pool a PIX Session settles in. An Exit that does not serve it refuses the Session
     /// with `UnacceptablePixParams`. Ignored without [`Capability::UsePIX`].
     ///
-    /// A pseudonym's PIX accounting belongs to one pool: reusing the pseudonym with another pool starts
-    /// it afresh, and so cannot resume the earlier Session.
+    /// The pool is fixed for a pseudonym while this node holds PIX state for it: opening a Session under
+    /// it in another pool fails with `NotResumable`, and the caller continues under a fresh pseudonym.
     ///
     /// Default is the original pool.
     pub pix_pool: hopr_api::node::PixPoolId,

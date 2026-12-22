@@ -6825,6 +6825,17 @@ where
             .map(|slot| slot.instance.clone())
     }
 
+    /// The deposit pool of the PIX state this Entry holds for `pseudonym`: that of its live outgoing
+    /// Session, else of the ledger parked for it.
+    fn held_entry_pix_pool(&self, pseudonym: &HoprPseudonym) -> Option<PixPoolId> {
+        self.sessions
+            .get(pseudonym)
+            .filter(|live| matches!(live.routing_opts, DestinationRouting::Forward { .. }))
+            .and_then(|live| live.instance.ledger())
+            .or_else(|| self.pix_ledgers.get(pseudonym))
+            .and_then(|ledger| ledger.pool())
+    }
+
     /// Takes the PIX ledger of `pseudonym` for a new initiation: the one `live` (the superseded local
     /// Session's own) carries, else the one parked in the retention cache, else a new one.
     ///
@@ -6835,6 +6846,8 @@ where
     /// again if the initiation fails before a slot carries it. A ledger whose dimensions differ from the
     /// generator's current ones, or whose deposit pool differs from `pool`, is replaced, and the
     /// generator's state for the pseudonym forgotten with it: neither describes the other any more.
+    /// [`new_session`](Self::new_session) refuses a differing pool before it claims, so only the
+    /// dimensions replace a ledger in practice.
     fn claim_pix_ledger(
         &self,
         pseudonym: HoprPseudonym,
@@ -7063,6 +7076,19 @@ where
             pseudonym,
             token,
         };
+
+        // The pool is fixed for a pseudonym while this node holds PIX state for it. An `SsaRequest` names
+        // its Session by pseudonym alone, so a late one from the predecessor's Exit would be answered with
+        // a deposit in the new pool. Refused as an Exit holding the Session refuses it: the caller
+        // continues under a fresh pseudonym, and the held state stays for a return to its pool.
+        if pix_params.is_some()
+            && let Some(held) = self.held_entry_pix_pool(&pseudonym)
+            && held != cfg.pix_pool
+        {
+            debug!(%pseudonym, %held, offered = %cfg.pix_pool, "refusing a PIX session: the pseudonym holds PIX state of another deposit pool");
+            self.session_initiations.remove(&challenge);
+            return Err(TransportSessionError::Rejected(StartErrorReason::NotResumable));
+        }
 
         // A live outgoing Session under this pseudonym is the predecessor of this one: a client
         // reconnecting under the pseudonym it chose. It is closed here, scoped to its own instance, so
@@ -36770,31 +36796,50 @@ mod tests {
         Ok(())
     }
 
-    /// A pseudonym's PIX accounting belongs to one pool: a reconnect naming another pool starts
-    /// afresh, and so does not ask to resume.
+    /// The pool is fixed for a pseudonym while the Entry holds PIX state for it, live or parked: a
+    /// reconnect naming another pool is refused as an Exit holding the Session refuses it, nothing is
+    /// sent, and the held state stays for a return to its pool.
+    #[rstest]
+    #[case::the_predecessor_is_live(false)]
+    #[case::the_ledger_is_parked(true)]
     #[test_log::test(tokio::test)]
-    async fn a_reconnect_naming_another_pool_starts_afresh() -> anyhow::Result<()> {
+    async fn a_reconnect_naming_another_pool_is_refused_and_keeps_the_held_state(
+        #[case] parked: bool,
+    ) -> anyhow::Result<()> {
         let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
         let pseudonym = HoprPseudonym::random();
         let _first = rig.hold_state(pseudonym).await?;
         assert!(rig.watermark(&pseudonym).is_some());
+        if parked {
+            remove_slot_if(&rig.mgr.sessions, &pseudonym, |_| true).context("the slot is removed")?;
+            assert!(rig.parked_ledger(&pseudonym).is_some());
+        }
+        let sent = rig.initiations.lock().len();
 
-        let _second = rig.connect(entry_cfg_in_pool(3, Some(pseudonym))).await?;
-        assert!(!rig.last_attempt()?, "a Session in another pool is not a resume");
-        assert_eq!(
-            Some(PixPoolId::new(3)),
-            rig.initiations.lock().last().copied().map(offered_pix_pool)
-        );
-        assert_eq!(None, rig.watermark(&pseudonym), "the ledger of the other pool is gone");
-        assert!(rig.generator.emission_progress(&pseudonym).is_none());
-
-        // The same pool again continues what the second Session holds.
-        rig.request(pseudonym, 1)
+        let err = rig
+            .connect(entry_cfg_in_pool(3, Some(pseudonym)))
             .await
-            .context("the opening batch in the new pool")?;
+            .err()
+            .context("another pool under the pseudonym must be refused")?;
+        assert!(
+            matches!(
+                err.downcast_ref::<TransportSessionError>(),
+                Some(TransportSessionError::Rejected(StartErrorReason::NotResumable))
+            ),
+            "expected NotResumable, got {err:?}"
+        );
+        assert_eq!(sent, rig.initiations.lock().len(), "no StartSession is sent");
+        assert!(rig.generator.emission_progress(&pseudonym).is_some());
+        if parked {
+            assert!(rig.parked_ledger(&pseudonym).is_some(), "the ledger stays parked");
+        } else {
+            assert!(rig.watermark(&pseudonym).is_some(), "the live Session is untouched");
+        }
+
+        // The held pool again continues what the first Session holds.
         rig.reply_with(StubReply::Resumed(TEST_STREAM_BASE));
-        let _third = rig.connect(entry_cfg_in_pool(3, Some(pseudonym))).await?;
-        assert!(rig.last_attempt()?, "the same pool resumes");
+        let _second = rig.connect_pix(Some(pseudonym)).await?;
+        assert!(rig.last_attempt()?, "the held pool resumes");
         Ok(())
     }
 
