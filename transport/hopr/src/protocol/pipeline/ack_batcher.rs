@@ -134,7 +134,7 @@ impl PeerAckBatcher {
     }
 
     /// Drains all remaining buffered partial batches (used on upstream EOF).
-    pub(super) fn drain_all(&mut self) -> Vec<AckBatch> {
+    pub(crate) fn drain_all(&mut self) -> Vec<AckBatch> {
         self.deadlines.clear();
         self.groups.drain().map(|(peer, batch)| (peer, batch.acks)).collect()
     }

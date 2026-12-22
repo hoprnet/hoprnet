@@ -265,6 +265,11 @@ path = "tests/protocol/stress_throughput.rs"
 required-features = ["testing"]
 
 [[test]]
+name = "protocol_tile_engine_parity"
+path = "tests/protocol/tile_engine_parity.rs"
+required-features = ["testing", "tile-pipeline"]
+
+[[test]]
 name = "mixer_shared_heap"
 path = "tests/mixer_shared_heap.rs"
 

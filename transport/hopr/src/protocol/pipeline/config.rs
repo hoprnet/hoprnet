@@ -155,6 +155,100 @@ impl PoolArbitrationConfig {
     }
 }
 
+/// Memory budget profile for the tile-based Data Plane engine.
+#[cfg(feature = "tile-pipeline")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum TileMemoryProfile {
+    /// Lightweight edge client profile (4.5 MiB pre-allocated ceiling).
+    Edge,
+    /// Standard relay or exit node profile (48 MiB pre-allocated ceiling).
+    #[default]
+    Relay,
+    /// High-throughput multi-core server profile (176 MiB pre-allocated ceiling).
+    HighThroughput,
+}
+
+#[cfg(feature = "tile-pipeline")]
+impl TileMemoryProfile {
+    /// Converts this configuration variant into the corresponding [`hopr_tile::MemoryProfile`].
+    #[must_use]
+    pub const fn into_tile_profile(self) -> hopr_tile::MemoryProfile {
+        match self {
+            Self::Edge => hopr_tile::MemoryProfile::Edge,
+            Self::Relay => hopr_tile::MemoryProfile::Relay,
+            Self::HighThroughput => hopr_tile::MemoryProfile::HighThroughput,
+        }
+    }
+}
+
+/// Configuration for the opt-in tile-based Data Plane engine.
+#[cfg(feature = "tile-pipeline")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct TilePipelineConfig {
+    /// Number of dedicated SPHINX decode tiles (`None` selects a role-aware default).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub decode_tiles: Option<usize>,
+    /// Number of dedicated SPHINX encode tiles (`None` selects a role-aware default).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub encode_tiles: Option<usize>,
+    /// Pre-allocated slab and ring memory budget profile.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub memory_profile: TileMemoryProfile,
+    /// Pins dedicated decode and encode tile workers to OS threads via [`hopr_tile::ThreadedRunner`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pin_cores: bool,
+}
+
+#[cfg(feature = "tile-pipeline")]
+impl Validate for TilePipelineConfig {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let mut errors = ValidationErrors::new();
+        if self.decode_tiles == Some(0) {
+            errors.add("decode_tiles", ValidationError::new("must be greater than 0"));
+        }
+        if self.encode_tiles == Some(0) {
+            errors.add("encode_tiles", ValidationError::new("must be greater than 0"));
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+}
+
+/// Selects the internal packet pipeline execution engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum PipelineEngine {
+    /// Existing Tokio and Rayon packet pipeline (default).
+    #[default]
+    Legacy,
+    /// Single-owner tile Data Plane with bounded rings and pre-allocated 4 KiB slabs.
+    #[cfg(feature = "tile-pipeline")]
+    Tile(TilePipelineConfig),
+}
+
+impl Validate for PipelineEngine {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        match self {
+            Self::Legacy => Ok(()),
+            #[cfg(feature = "tile-pipeline")]
+            Self::Tile(cfg) => cfg.validate(),
+        }
+    }
+}
+
 /// Overall configuration of the input/output packet processing pipeline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Validate)]
 #[cfg_attr(
@@ -199,6 +293,10 @@ pub struct PacketPipelineConfig {
     #[validate(nested)]
     #[cfg_attr(feature = "serde", serde(default))]
     pub arbitration: PoolArbitrationConfig,
+    /// Internal packet pipeline execution engine.
+    #[validate(nested)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub engine: PipelineEngine,
 }
 
 #[cfg(all(test, feature = "serde"))]
@@ -286,5 +384,44 @@ mod tests {
         let cfg = AcknowledgementPipelineConfig::default();
         assert_eq!(std::time::Duration::from_millis(200), cfg.ack_buffer_interval);
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn pipeline_engine_defaults_to_legacy_when_omitted_in_yaml() {
+        let cfg = parse(None);
+        assert_eq!(cfg.engine, PipelineEngine::Legacy);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[cfg(feature = "tile-pipeline")]
+    #[test]
+    fn tile_pipeline_config_round_trips_yaml_and_rejects_zero_tile_counts() {
+        let doc = format!(
+            "{REQUIRED_FIELDS}engine:\n  tile:\n    decode_tiles: 2\n    encode_tiles: 1\n    memory_profile: edge\n    pin_cores: true\n"
+        );
+        let parsed: PacketPipelineConfig =
+            serde_saphyr::from_str(&doc).unwrap_or_else(|e| panic!("tile config must parse:\n{doc}\n{e}"));
+        assert_eq!(
+            parsed.engine,
+            PipelineEngine::Tile(TilePipelineConfig {
+                decode_tiles: Some(2),
+                encode_tiles: Some(1),
+                memory_profile: TileMemoryProfile::Edge,
+                pin_cores: true,
+            })
+        );
+        assert!(parsed.validate().is_ok());
+
+        let zero_decode = TilePipelineConfig {
+            decode_tiles: Some(0),
+            ..TilePipelineConfig::default()
+        };
+        assert!(zero_decode.validate().is_err());
+
+        let zero_encode = TilePipelineConfig {
+            encode_tiles: Some(0),
+            ..TilePipelineConfig::default()
+        };
+        assert!(zero_encode.validate().is_err());
     }
 }

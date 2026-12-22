@@ -7,7 +7,9 @@ mod config;
 use ack_batcher::PerPeerAckBatchStream;
 pub use builder::{PacketPipelineBuilder, Unset};
 use bytes::Bytes;
-pub use config::{AcknowledgementPipelineConfig, PacketPipelineConfig, PoolArbitrationConfig};
+pub use config::{AcknowledgementPipelineConfig, PacketPipelineConfig, PipelineEngine, PoolArbitrationConfig};
+#[cfg(feature = "tile-pipeline")]
+pub use config::{TileMemoryProfile, TilePipelineConfig};
 use futures::{SinkExt, StreamExt, future::Either};
 use futures_time::future::FutureExt as TimeExt;
 use hopr_api::{
@@ -39,7 +41,7 @@ const DEFAULT_ACK_INPUT_CONCURRENCY: usize = 10;
 /// Default concurrency for the outgoing acknowledgement processing pipeline when not overridden
 /// via [`AcknowledgementPipelineConfig::ack_output_concurrency`].
 const DEFAULT_ACK_OUTPUT_CONCURRENCY: usize = 10;
-const QUEUE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const QUEUE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 // Set well above the worst-case rayon queue wait so packets are never silently
 // dropped due to CPU contention.  The formula (Sphinx ~21 ms/packet, up to 64
 // concurrent tasks, 8-core rayon pool) gives a worst-case queue wait of
@@ -86,7 +88,7 @@ fn default_pipeline_concurrency(available_parallelism: usize) -> usize {
 /// Gated to the builds that actually use it (the telemetry counter, or tests): without this, a
 /// plain `--lib` build without `telemetry` would emit a dead-code warning, which is an error in CI.
 #[cfg(any(feature = "telemetry", test))]
-fn unack_rejection_metric_label<T: UnacknowledgedTicketProcessor>(error: &T::Error) -> &'static str {
+pub(crate) fn unack_rejection_metric_label<T: UnacknowledgedTicketProcessor>(error: &T::Error) -> &'static str {
     if T::is_duplicate_ticket_index_error(error) {
         "duplicate_ticket_index"
     } else {
@@ -97,7 +99,7 @@ fn unack_rejection_metric_label<T: UnacknowledgedTicketProcessor>(error: &T::Err
 /// Metric label for a duplicate ticket index detected by the decoder; the same one the ticket processor's rejection
 /// gets via [`unack_rejection_metric_label`].
 #[cfg(any(feature = "telemetry", test))]
-fn duplicate_index_rejection_metric_label() -> &'static str {
+pub(crate) fn duplicate_index_rejection_metric_label() -> &'static str {
     "duplicate_ticket_index"
 }
 
@@ -109,18 +111,18 @@ fn duplicate_index_rejection_metric_label() -> &'static str {
 /// A named function rather than a literal at the increment site, so the test can pin the label while the counter
 /// increment itself stays behind `#[cfg(all(feature = "telemetry", not(test)))]`.
 #[cfg(any(feature = "telemetry", test))]
-fn replay_rejection_metric_label() -> &'static str {
+pub(crate) fn replay_rejection_metric_label() -> &'static str {
     "replay"
 }
 
 #[cfg(all(feature = "telemetry", not(test)))]
 lazy_static::lazy_static! {
-    static ref METRIC_PACKET_COUNT:  hopr_api::types::telemetry::MultiCounter =  hopr_api::types::telemetry::MultiCounter::new(
+    pub(crate) static ref METRIC_PACKET_COUNT:  hopr_api::types::telemetry::MultiCounter =  hopr_api::types::telemetry::MultiCounter::new(
         "hopr_packets_count",
         "Number of processed packets of different types (sent, received, forwarded)",
         &["type"]
     ).unwrap();
-    static ref METRIC_PACKET_REJECTED_COUNT: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    pub(crate) static ref METRIC_PACKET_REJECTED_COUNT: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
         "hopr_packet_rejected_count",
         "Number of incoming packets rejected due various reasons; reason=duplicate_ticket_index counts packets dropped before forwarding because their ticket index was already accepted on the same channel and epoch (replayed index attack); reason=replay counts packets dropped during decoding, as soon as their replay token is derived, because it had already been seen (these are not acknowledged)",
         &["reason"]
@@ -133,30 +135,30 @@ lazy_static::lazy_static! {
         "hopr_packet_decode_timeouts_total",
         "Number of incoming packets dropped due to decode timeout (sustained rate indicates Rayon pool saturation)"
     ).unwrap();
-    static ref METRIC_VALIDATION_ERRORS: hopr_api::types::telemetry::MultiCounter =  hopr_api::types::telemetry::MultiCounter::new(
+    pub(crate) static ref METRIC_VALIDATION_ERRORS: hopr_api::types::telemetry::MultiCounter =  hopr_api::types::telemetry::MultiCounter::new(
         "hopr_packet_ticket_validation_errors",
         "Number of different ticket validation errors encountered during packet processing",
         &["type"]
     ).unwrap();
-    static ref METRIC_RECEIVED_ACKS: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    pub(crate) static ref METRIC_RECEIVED_ACKS: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
         "hopr_protocol_ack_received_count",
         "Number of received acknowledgements",
         &["valid"]
     ).unwrap();
-    static ref METRIC_SENT_ACKS: hopr_api::types::telemetry::SimpleCounter = hopr_api::types::telemetry::SimpleCounter::new(
+    pub(crate) static ref METRIC_SENT_ACKS: hopr_api::types::telemetry::SimpleCounter = hopr_api::types::telemetry::SimpleCounter::new(
         "hopr_protocol_ack_sent_count",
         "Number of sent message acknowledgements"
     ).unwrap();
-    static ref METRIC_SENT_ACK_BATCHES: hopr_api::types::telemetry::SimpleCounter = hopr_api::types::telemetry::SimpleCounter::new(
+    pub(crate) static ref METRIC_SENT_ACK_BATCHES: hopr_api::types::telemetry::SimpleCounter = hopr_api::types::telemetry::SimpleCounter::new(
         "hopr_protocol_ack_batches_sent_count",
         "Number of sent acknowledgement batch packets"
     ).unwrap();
-    static ref METRIC_TICKETS_COUNT: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+    pub(crate) static ref METRIC_TICKETS_COUNT: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
         "hopr_tickets_count",
         "Number of tickets by type (winning, losing, rejected)",
         &["type"]
     ).unwrap();
-    static ref METRIC_SHARE_INSERT_FAILURES: hopr_api::types::telemetry::SimpleCounter =
+    pub(crate) static ref METRIC_SHARE_INSERT_FAILURES: hopr_api::types::telemetry::SimpleCounter =
         hopr_api::types::telemetry::SimpleCounter::new(
             "hopr_pix_share_insert_failures",
             "Number of failed encrypted share insertions into the exit acknowledgement processor"
@@ -1231,6 +1233,24 @@ where
         lazy_static::initialize(&METRIC_PACKET_DECODE_TIMEOUTS);
         lazy_static::initialize(&METRIC_PACKET_REJECTED_COUNT);
         lazy_static::initialize(&METRIC_VALIDATION_ERRORS);
+    }
+
+    #[cfg(feature = "tile-pipeline")]
+    if let PipelineEngine::Tile(tile_cfg) = cfg.engine {
+        return crate::protocol::tile_pipeline::run_tile_packet_pipeline(
+            node_type,
+            packet_key,
+            wire_msg,
+            codec,
+            ticket_proc,
+            exit_ack_proc,
+            ticket_events,
+            ssa_events,
+            cfg,
+            tile_cfg,
+            api,
+            counters,
+        );
     }
 
     let (outgoing_ack_tx, outgoing_ack_rx) = hopr_utils::network_types::crossfire_sink::bounded_sink_channel::<
