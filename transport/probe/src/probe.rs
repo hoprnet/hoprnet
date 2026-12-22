@@ -92,14 +92,15 @@ type CacheNeighborValue = (Box<NodeId>, std::time::Duration, Option<PingQueryRep
 /// `a_manual_loopback_registers_its_tag_before_the_send_call_resolves`). `confirmed` starts `false` and
 /// only flips once the send itself completes: while it is `false`, an expiry means the send was still
 /// pending (e.g. a full egress lane), not a real path timeout, and the eviction listener must not record
-/// one for it.
+/// one for it. Confirming replaces this value outright (via `Cache::entry(..).and_compute_with`) rather
+/// than mutating it in place, so an older, already-evicted generation never observes a later one's state.
 #[derive(Clone)]
 struct PathProbeEntry {
     telemetry: PathTelemetry,
     // Never read: held only so the tag is released back to the pool on drop.
     #[allow(dead_code)]
     allocated_tag: Arc<AllocatedTag>,
-    confirmed: Arc<std::sync::atomic::AtomicBool>,
+    confirmed: bool,
 }
 
 impl PathProbeEntry {
@@ -107,7 +108,7 @@ impl PathProbeEntry {
         Self {
             telemetry,
             allocated_tag,
-            confirmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            confirmed: false,
         }
     }
 }
@@ -415,9 +416,7 @@ impl Probe {
             .max_capacity(100_000)
             .async_eviction_listener(
                 move |tag: Arc<Tag>, entry: PathProbeEntry, cause| -> moka::notification::ListenerFuture {
-                    if matches!(cause, moka::notification::RemovalCause::Expired)
-                        && entry.confirmed.load(std::sync::atomic::Ordering::Acquire)
-                    {
+                    if matches!(cause, moka::notification::RemovalCause::Expired) && entry.confirmed {
                         // If the eviction cause is expiration and the send was confirmed => record as a failed probe.
                         // An entry whose send never got confirmed is still pending (e.g. a full egress lane) or was
                         // already cleaned up by the failed-send path; either way it must not count as a path timeout.
@@ -626,12 +625,32 @@ impl Probe {
                                                 // recorded as a timeout for a probe that was never sent.
                                                 active_path_probes.remove(&tag).await;
                                             } else {
-                                                // The send is confirmed: re-insert to start the reply-timeout
-                                                // window from here, not from before the (possibly slow,
-                                                // lane-backpressured) send -- and to flip `confirmed` so an
-                                                // expiry from this point on counts as a real path timeout.
-                                                probe_entry.confirmed.store(true, std::sync::atomic::Ordering::Release);
-                                                active_path_probes.insert(tag, probe_entry).await;
+                                                // The send is confirmed: replace the pending registration with a
+                                                // confirmed one so the reply-timeout window starts from here, not
+                                                // from before the (possibly slow, lane-backpressured) send. This is
+                                                // a compute, not a plain re-insert: if `classify` already consumed
+                                                // the registration via a reply that raced this confirmation, the
+                                                // entry is gone and must stay gone -- re-inserting it here would
+                                                // resurrect an already-settled probe and risk a false timeout or a
+                                                // double credit for it.
+                                                active_path_probes
+                                                    .entry(tag)
+                                                    .and_compute_with(|maybe_entry| {
+                                                        let telemetry = probe_entry.telemetry;
+                                                        let allocated_tag = probe_entry.allocated_tag.clone();
+                                                        async move {
+                                                            if maybe_entry.is_some() {
+                                                                moka::ops::compute::Op::Put(PathProbeEntry {
+                                                                    telemetry,
+                                                                    allocated_tag,
+                                                                    confirmed: true,
+                                                                })
+                                                            } else {
+                                                                moka::ops::compute::Op::Nop
+                                                            }
+                                                        }
+                                                    })
+                                                    .await;
                                             }
                                         } else {
                                             tracing::error!("failed to construct data for path telemetry")
@@ -2506,6 +2525,110 @@ mod tests {
         );
 
         let _ = release_tx.send(());
+        jhs.abort_all();
+        Ok(())
+    }
+
+    /// A reply that classifies and consumes the registration while the send is still pending must
+    /// stay consumed: the later confirmation step must not resurrect it. Before the fix, confirming
+    /// unconditionally re-inserted the entry, so a reply racing the confirmation in this direction
+    /// would bring back an already-settled probe and risk crediting it twice or, once its fresh TTL
+    /// fired, recording a false timeout for a probe that had already succeeded.
+    #[tokio::test]
+    async fn a_reply_that_races_confirmation_is_not_resurrected() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::from_millis(200),
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+
+        let allocators = hopr_transport_tag_allocator::create_allocators(
+            ReservedTag::range().end..u16::MAX as u64 + 1,
+            [
+                (hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry, 4000),
+                (hopr_transport_tag_allocator::Usage::ProvingTelemetry, 10000),
+            ],
+        )?;
+        let probing_allocator = allocators
+            .into_iter()
+            .find_map(|(u, alloc)| matches!(u, hopr_transport_tag_allocator::Usage::ProvingTelemetry).then_some(alloc))
+            .ok_or_else(|| anyhow::anyhow!("probing allocator should exist"))?;
+
+        let (inner_tx, mut inner_rx) = futures::channel::mpsc::unbounded();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = futures::channel::oneshot::channel();
+        let sink = GatedLoopbackSink {
+            inner: inner_tx,
+            started: started.clone(),
+            gate: Arc::new(std::sync::Mutex::new(release_rx)),
+        };
+
+        let (mut manual_probe_tx, manual_probe_rx) = futures::channel::mpsc::channel::<ManualProbeRequest>(8);
+        let store = PeerStore {
+            me: *OFFCHAIN_KEYPAIR.public(),
+            get_peers: Arc::new(RwLock::new(VecDeque::new())),
+            on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+
+        let (jhs, classifier) = Probe::new(cfg, probing_allocator)
+            .continuously_scan(sink, manual_probe_rx, TestProbeStrategy::ManualNeighbor, store.clone())
+            .await;
+
+        manual_probe_tx
+            .send(ManualProbeRequest::Loopback(
+                loopback_routing_to_self(),
+                [7, 7, 7, 7, 7],
+            ))
+            .await?;
+
+        // The probe is on the wire and registered, but the Emit task's own `send(..).await` is
+        // still held pending behind the gate.
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .context("the gated sink should observe the loopback packet")?;
+        let (_routing, data_out) = tokio::time::timeout(Duration::from_secs(1), inner_rx.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no probe observed on the wire"))?;
+        let tag = data_out.data.application_tag;
+
+        // The reply arrives and is classified -- consuming the registration -- before the Emit
+        // task ever observes `send`'s own `Ok` and runs its confirmation step.
+        classifier
+            .classify(
+                futures::sink::drain(),
+                HoprPseudonym::random(),
+                ApplicationDataIn {
+                    data: data_out.data.clone(),
+                    packet_info: Default::default(),
+                },
+            )
+            .await;
+        anyhow::ensure!(
+            classifier.active_path_probes.get(&tag).await.is_none(),
+            "the reply should have consumed the registration"
+        );
+
+        // Only now does the Emit task's `send(..).await` resolve and run confirmation.
+        let _ = release_tx.send(());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        anyhow::ensure!(
+            classifier.active_path_probes.get(&tag).await.is_none(),
+            "confirmation must not resurrect a registration a reply already consumed"
+        );
+
+        // Let what would be the confirmed entry's TTL pass, then force the cache to sweep it.
+        tokio::time::sleep(cfg.timeout * 3).await;
+        classifier.active_path_probes.run_pending_tasks().await;
+        assert_eq!(
+            store.loopback_timeouts.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a resurrected registration must not go on to record a false path timeout"
+        );
+
         jhs.abort_all();
         Ok(())
     }
