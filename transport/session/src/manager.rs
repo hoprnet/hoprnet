@@ -214,9 +214,9 @@ fn acquire_egress_permit(
 /// One cost is left, and accepted as bounded: a writer parked on the gate that the gate then admits
 /// has been counted as served by the gate (its served counter, and its predeposit allowance while
 /// unfunded), though its packet is cut and no progress follows. Across a takeover the gate is kept,
-/// so the old plane's parked writer costs the new one a single unit of its served-without-progress
-/// ceiling. A sink drives one send at a time, so a plane has at most one such writer, once per
-/// takeover, against a ceiling of thousands of packets (`max_served_without_progress`). A gate
+/// so the old plane's parked writer costs the new one a single unit of its egress credit. A sink drives
+/// one send at a time, so a plane has at most one such writer, once per takeover, against a slack
+/// of thousands of packets (`max_served_without_progress`). A gate
 /// operation that undid the count would have to do so across a mode change and a progress snapshot
 /// without ever being able to over-credit, which is a worse trade than one packet.
 fn acquire_egress_permit_for(
@@ -3848,6 +3848,27 @@ impl IncomingPixPoolConfig {
 pub struct IncomingSessionPixConfig {
     /// If set to true, incoming Session without the [`Capability::UsePIX`] will be rejected.
     ///
+    /// Off by default, so a production Exit must enable it: without it, a Session opened without PIX is served
+    /// unpaid for as long as it likes.
+    ///
+    /// Enabling it refuses every client without PIX. That includes every client with a 0-hop return path, since
+    /// PIX over a direct return path is refused. The session server can override it per target in either
+    /// direction, so `SessionAdmissionDecision::with_enforce_pix(false)` exempts one.
+    ///
+    /// A Session for which it is enforced is PIX-supervised, but its first payment can still take up to
+    /// [`SupervisorConfig::max_ssa_delivery_time`] plus [`SupervisorConfig::max_deposit_wait`], each multiplied
+    /// by the batch size and counted from the opening request being sent. At the defaults that is about 80 s.
+    /// Per unfunded cycle, the Entry is sent at most [`SupervisorConfig::max_predeposit_packets`] packets of the
+    /// Session protocol before its deposit arrives. The Exit's SSA requests and keep-alives are not gated, and neither
+    /// is Entry-to-Exit data.
+    ///
+    /// All three can be lowered, at a price:
+    /// - A smaller `max_predeposit_packets` makes the application wait for the deposit, down to strict prepay of the
+    ///   return path at zero.
+    /// - A shorter `max_ssa_delivery_time` or `max_deposit_wait` adds no latency, but closes honest Sessions whose
+    ///   commitment or deposit arrives late. `max_ssa_delivery_time` must stay above `commitment_recommit_interval`
+    ///   and `ssa_request_resend_interval` (3 s each by default).
+    ///
     /// Default `false`.
     #[default(false)]
     pub enforce_pix: bool,
@@ -5008,7 +5029,7 @@ impl PixToolbox {
 /// reaches the front, and its deposit releases the egress gate only while it is there. When a paid
 /// front leaves—whether recovered or retired after a tolerated failure—an unfunded successor
 /// restores its own bounded predeposit allowance; an already funded successor stays open but starts
-/// a fresh served-without-progress ceiling.
+/// a fresh credit window.
 ///
 /// ### 5. SSA Collection, Recovery and Pipelining
 ///
@@ -8336,11 +8357,11 @@ where
                             }
                         }
                     }
-                    SessionPixAction::ReleaseService => {
+                    SessionPixAction::ReleaseService { .. } => {
                         #[cfg(feature = "telemetry")]
                         crate::telemetry::set_pix_gate_mode(&session_id, true);
                     }
-                    SessionPixAction::WithholdService => {
+                    SessionPixAction::WithholdService { .. } => {
                         #[cfg(feature = "telemetry")]
                         crate::telemetry::set_pix_gate_mode(&session_id, false);
                     }
@@ -8351,7 +8372,7 @@ where
                     // notifications come per acknowledgement batch per Session, so it runs at most once
                     // a second node-wide (`HELD_SHARES_REFRESH_PERIOD`), not on every notification.
                     // Progress behind the front asks for the same refresh, with nothing for the gate.
-                    SessionPixAction::ProgressNotification | SessionPixAction::RefreshHeldShares =>
+                    SessionPixAction::ProgressNotification { .. } | SessionPixAction::RefreshHeldShares =>
                     {
                         #[cfg(feature = "telemetry")]
                         if crate::telemetry::pix::held_shares_refresh_due() {
@@ -33981,7 +34002,7 @@ mod tests {
         );
 
         // Funding wakes the parked writer, which ends the episode.
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         timeout(Duration::from_secs(5), permit)
             .await
             .context("funding must wake the parked packet")?
@@ -34184,7 +34205,7 @@ mod tests {
             futures::poll!(&mut parked).is_pending(),
             "the packet must park rather than resolve"
         );
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let (_, data) = timeout(Duration::from_secs(5), parked)
             .await
             .context("funding must wake the parked packet")?
@@ -35180,7 +35201,7 @@ mod tests {
         let gate = ServiceGate::new(0, 10);
         let (routing, data) = data_packet()?;
         let permit = acquire_egress_permit(Some(gate.clone()), routing, data);
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         timeout(Duration::from_secs(5), permit)
             .await
             .context("funding must wake the parked packet")?
@@ -35888,7 +35909,7 @@ mod tests {
 
         // Superseded while it waits; then funded.
         instance.supersede();
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let outcome = timeout(Duration::from_secs(5), parked)
             .await
             .context("the parked write must resolve")?;
@@ -39354,7 +39375,7 @@ mod tests {
         let _ = exit.originated(Duration::from_millis(100)).await;
 
         // The gate is funded: the parked writer is admitted, and must be refused all the same.
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let outcome = timeout(Duration::from_secs(3), parked)
             .await
             .context("the writer must end")??;

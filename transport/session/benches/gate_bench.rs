@@ -81,7 +81,7 @@ impl Shape {
         match self {
             Self::Funded => {
                 let gate = ServiceGate::new(0, UNREACHABLE_CEILING);
-                gate.release_service();
+                gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
                 gate
             }
             // Sized so one block fits: a budget that ran out mid-block would silently turn this id
@@ -91,7 +91,7 @@ impl Shape {
                 // Funded with a ceiling of zero: every call takes the funded branch and is refused
                 // by the ceiling, without any state changing.
                 let gate = ServiceGate::new(0, 0);
-                gate.release_service();
+                gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
                 gate
             }
             // Strict prepay and unfunded: refuses on the allowance, for ever.
@@ -152,7 +152,7 @@ fn bench_contended(c: &mut Criterion) {
 
     group.bench_function(BenchmarkId::from_parameter(CONTENDING_THREADS), |b| {
         let gate = ServiceGate::new(0, UNREACHABLE_CEILING);
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
 
         b.iter(|| {
             // Threads are spawned inside the timed span deliberately: the alternative is a
