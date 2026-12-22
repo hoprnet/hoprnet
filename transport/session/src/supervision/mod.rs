@@ -1249,7 +1249,9 @@ pub struct SupervisorConfig {
     /// and share-less SURBs spent after funding. The key keeps its old name for configuration compatibility.
     ///
     /// What a predecessor left queued counts as `unproven` only up to the predeposit budget, so under strict
-    /// prepay it uses the slack too.
+    /// prepay it uses the slack too. Either way it counts towards the successor's quota: with `C` such packets the
+    /// successor serves at most `quota + slack - C` of its own, so its spare shares have to cover what `C` exceeds the
+    /// slack by, on top of its loss.
     ///
     /// Default: 2048 packets.
     #[default(2048)]
@@ -1699,7 +1701,8 @@ pub enum SessionPixAction {
         /// As in [`ReleaseService`](Self::ReleaseService), kept for when `front` is funded.
         carried: u64,
         /// Whether this follows a paid handoff, which restores the whole predeposit allowance. An
-        /// unfunded cycle that takes over from a failed unfunded one gets what that one left.
+        /// unfunded cycle that takes over from a failed unfunded one gets what that one left. The worker applies
+        /// either to the gate but forwards only a restoring one to the driver.
         restore_allowance: bool,
     },
     /// Raises the gate's egress credit for the funded `front` cycle: its returned shares now allow
