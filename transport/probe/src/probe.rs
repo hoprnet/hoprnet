@@ -1952,6 +1952,49 @@ mod tests {
         }
     }
 
+    /// Like `AlwaysErrSink`, but records the tag of the item it rejected and notifies a waiter --
+    /// so a test can wait on its own send attempt instead of a process-wide drop counter (which
+    /// another test's identical failure path could also advance).
+    #[derive(Clone)]
+    struct NotifyingErrSink {
+        sent_tag: Arc<std::sync::Mutex<Option<Tag>>>,
+        attempted: Arc<tokio::sync::Notify>,
+    }
+
+    impl futures::Sink<(DestinationRouting, ApplicationDataOut)> for NotifyingErrSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            item: (DestinationRouting, ApplicationDataOut),
+        ) -> Result<(), Self::Error> {
+            *self.sent_tag.lock().expect("sent_tag mutex poisoned") = Some(item.1.data.application_tag);
+            self.attempted.notify_one();
+            Err(std::io::Error::other("forced send failure"))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
     fn loopback_routing_to_self() -> DestinationRouting {
         DestinationRouting::Forward {
             destination: Box::new((*OFFCHAIN_KEYPAIR.public()).into()),
@@ -2369,11 +2412,15 @@ mod tests {
             on_finished: Arc::new(RwLock::new(Vec::new())),
         };
 
-        let (jhs, classifier) = Probe::new(cfg, probing_allocator)
-            .continuously_scan(AlwaysErrSink, manual_probe_rx, TestProbeStrategy::ManualNeighbor, store)
-            .await;
-
         let before = loopback_send_failed_drop_count();
+        let sink = NotifyingErrSink {
+            sent_tag: Arc::new(std::sync::Mutex::new(None)),
+            attempted: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        let (jhs, classifier) = Probe::new(cfg, probing_allocator)
+            .continuously_scan(sink.clone(), manual_probe_rx, TestProbeStrategy::ManualNeighbor, store)
+            .await;
 
         manual_probe_tx
             .send(ManualProbeRequest::Loopback(
@@ -2382,18 +2429,21 @@ mod tests {
             ))
             .await?;
 
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while loopback_send_failed_drop_count() == before {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("the send-failure drop must be counted")?;
+        // Wait on this test's own send attempt, not the process-wide drop counter: another test's
+        // identical failure path could advance that counter first and let this check pass on a
+        // cache that was never exercised by this test's own probe.
+        tokio::time::timeout(Duration::from_secs(1), sink.attempted.notified())
+            .await
+            .context("this test's own loopback send must be attempted")?;
+        let tag = sink
+            .sent_tag
+            .lock()
+            .expect("sent_tag mutex poisoned")
+            .ok_or_else(|| anyhow::anyhow!("the sink recorded no tag for its rejected send"))?;
 
         let cleaned_up = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
-                classifier.active_path_probes.run_pending_tasks().await;
-                if classifier.active_path_probes.entry_count() == 0 {
+                if classifier.active_path_probes.get(&tag).await.is_none() {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -2403,6 +2453,10 @@ mod tests {
 
         jhs.abort_all();
         cleaned_up.context("a failed send must not leave a dangling active_path_probes entry")?;
+        anyhow::ensure!(
+            loopback_send_failed_drop_count() > before,
+            "the send-failure drop must be counted"
+        );
         Ok(())
     }
 
