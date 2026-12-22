@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -496,6 +496,9 @@ pub struct SurbStoreConfig {
     pub pending_surb_max_bytes: u64,
 }
 
+/// Callback told how many share-less SURBs an insert carried, see [`MemorySurbStore::set_shareless_observer`].
+type SharelessObserver = Arc<dyn Fn(&HoprPseudonym, u64) + Send + Sync>;
+
 /// Basic [`SurbStore`] implementation based on an in-memory cache.
 ///
 /// This SURB store offers no persistence, and all SURBs and Reply Openers are lost once dropped.
@@ -549,6 +552,9 @@ pub struct MemorySurbStore {
     /// Relayers this node can no longer pay. Holds at most a handful of entries (our own closing
     /// channels), so a plain set behind an `RwLock` beats a concurrent map on this read-heavy path.
     invalidated_relayers: Arc<parking_lot::RwLock<std::collections::HashSet<HoprKeyIdent>>>,
+    /// Told about the share-less SURBs of every insert, before the store can refuse, supersede or evict any of them.
+    /// Shared by all clones.
+    shareless_observer: Arc<OnceLock<SharelessObserver>>,
     /// Current SURB-batch generation per pseudonym we originate for (sending side). Advanced on a
     /// return-path change so the replying side can drop SURBs for the superseded path.
     ///
@@ -990,6 +996,7 @@ impl MemorySurbStore {
                 .max_capacity(cfg.quarantine_max_pseudonyms.max(MINIMUM_QUARANTINE_PSEUDONYMS) as u64)
                 .build(),
             invalidated_relayers: Default::default(),
+            shareless_observer: Default::default(),
             generations: moka::sync::Cache::builder()
                 // Sending-side state, so it is sized and aged like the sibling sending-side
                 // `pseudonym_openers` cache — NOT like the receiving-side admitted/quarantine SURB
@@ -1097,6 +1104,14 @@ impl MemorySurbStore {
                 // No ring, or a successor's: nothing here is this caller's to widen.
                 _ => moka::ops::compute::Op::Nop,
             });
+    }
+
+    /// Sets the observer that is told, on every insert, how many of the batch's SURBs carry no PIX share.
+    ///
+    /// The count covers the whole batch, including SURBs the store then refuses, supersedes or evicts. The observer
+    /// can be set once and is shared by all clones; returns `false` if one was already set.
+    pub fn set_shareless_observer(&self, observer: SharelessObserver) -> bool {
+        self.shareless_observer.set(observer).is_ok()
     }
 
     /// SURBs held for `pseudonym` across both classes.
@@ -1600,6 +1615,13 @@ impl SurbStore for MemorySurbStore {
 
     #[tracing::instrument(skip_all, level = "trace", fields(%pseudonym, num_surbs = surbs.len()))]
     fn insert_surbs(&self, pseudonym: HoprPseudonym, mut surbs: Vec<(HoprSurbId, HoprSurb)>) -> SurbInsertOutcome {
+        if let Some(observer) = self.shareless_observer.get() {
+            let shareless = surbs.iter().filter(|(_, surb)| surb.ssa_index().is_none()).count();
+            if shareless > 0 {
+                observer(&pseudonym, shareless as u64);
+            }
+        }
+
         // A batch is one packet's worth of SURBs, minted by the creator at a single generation, so
         // the generation of the first stands for the whole batch. An empty batch carries no
         // generation and must not create or disturb the buffer.
@@ -1932,9 +1954,14 @@ pub trait SurbShareInfo {
 
 impl SurbShareInfo for HoprSurb {
     fn ssa_index(&self) -> Option<SsaIndex> {
+        // The packet builder ignores the share of a direct SURB, so such a SURB never delivers one.
+        if self.additional_data_receiver.proof_of_relay_values().chain_length() <= 1 {
+            return None;
+        }
         let share = self.additional_data_receiver.encrypted_partial_ssa_share();
-        // The very test the packet builder applies when it decides whether a reply carries this share
-        // (`!is_empty()`), so what the store calls share-bearing cannot drift from what the Exit sends.
+        // The same tests the packet builder applies when it decides whether a reply carries this share
+        // (a relayed path and `!is_empty()`), so what the store calls share-bearing cannot drift from what the
+        // Exit sends.
         if share.is_empty() {
             None
         } else {
@@ -2597,9 +2624,14 @@ mod tests {
     /// the only part written; the polynomial index and the scalar stay zero. Like [`surb_gen`], the SURB is
     /// built from its wire layout, whose parser performs no cryptographic validation.
     fn surb_share(first_relayer: HoprKeyIdent, ssa_index: u32) -> anyhow::Result<HoprSurb> {
+        surb_share_via(first_relayer, TWO_HOP, ssa_index)
+    }
+
+    /// As [`surb_share`], with the given chain length.
+    fn surb_share_via(first_relayer: HoprKeyIdent, chain_length: u8, ssa_index: u32) -> anyhow::Result<HoprSurb> {
         let ssa = SsaIndex::new(ssa_index).context("fixture: the SSA index must be non-zero")?;
 
-        let mut bytes = surb_via(first_relayer, TWO_HOP)?.into_boxed().into_vec();
+        let mut bytes = surb_via(first_relayer, chain_length)?.into_boxed().into_vec();
         let share_at = HoprSurb::SIZE - 1 - HoprEncryptedPartialSsaShare::SIZE;
         bytes[share_at..share_at + size_of::<SsaIndex>()].copy_from_slice(&ssa.get().to_be_bytes());
 
@@ -3853,6 +3885,87 @@ mod tests {
             "a zeroed share block carries no share"
         );
         assert_eq!(SsaIndex::new(7), surb_share(relayer, 7)?.ssa_index());
+
+        Ok(())
+    }
+
+    /// The packet builder ignores the share of a direct SURB, so the store must not call it share-bearing.
+    #[test]
+    fn hopr_surb_share_info_should_treat_a_direct_surb_as_share_less() -> anyhow::Result<()> {
+        let direct = surb_share_via(HoprKeyIdent::from(1u32), DIRECT, 7)?;
+        assert!(
+            !direct.additional_data_receiver.encrypted_partial_ssa_share().is_empty(),
+            "fixture: the direct SURB must carry a share block"
+        );
+        assert_eq!(None, direct.ssa_index());
+
+        Ok(())
+    }
+
+    fn observe_shareless(store: &MemorySurbStore) -> Arc<parking_lot::Mutex<Vec<(HoprPseudonym, u64)>>> {
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        assert!(store.set_shareless_observer(Arc::new(move |pseudonym, count| sink.lock().push((*pseudonym, count)))));
+        seen
+    }
+
+    #[test]
+    fn memory_surb_store_should_report_only_the_share_less_surbs_to_its_observer() -> anyhow::Result<()> {
+        let store = MemorySurbStore::default();
+        let seen = observe_shareless(&store);
+        let (pseudonym, other) = (HoprPseudonym::random(), HoprPseudonym::random());
+
+        store.insert_surbs(pseudonym, vec![plain_surb(1)?, share_surb(2)?, plain_surb(3)?]);
+        store.insert_surbs(other, vec![share_surb(4)?]);
+        store.insert_surbs(other, vec![([5u8; 8], surb_via(HoprKeyIdent::from(1u32), DIRECT)?)]);
+        store.insert_surbs(other, vec![]);
+
+        assert_eq!(vec![(pseudonym, 2), (other, 1)], *seen.lock());
+        assert!(
+            !store.set_shareless_observer(Arc::new(|_, _| {})),
+            "the observer is set once"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn memory_surb_store_should_report_share_less_surbs_it_then_refuses_or_supersedes() -> anyhow::Result<()> {
+        let store = MemorySurbStore::new(SurbStoreConfig {
+            quarantine_rb_capacity: 1,
+            ..Default::default()
+        });
+        let seen = observe_shareless(&store);
+        let relayer = HoprKeyIdent::from(1u32);
+        let pseudonym = HoprPseudonym::random();
+
+        // Unadmitted, the one-SURB quarantine ring takes the first share-less SURB and drops the rest.
+        let outcome = store.insert_surbs(pseudonym, vec![plain_surb(1)?, plain_surb(2)?, plain_surb(3)?]);
+        assert!(
+            outcome.evicted >= 2,
+            "fixture: the ring must drop SURBs, got {outcome:?}"
+        );
+        assert_eq!(vec![(pseudonym, 3)], *seen.lock());
+
+        // A newer generation supersedes the held SURB, and its own batch is counted regardless.
+        seen.lock().clear();
+        store.insert_surbs(pseudonym, vec![([4u8; 8], surb_gen(relayer, TWO_HOP, 1)?)]);
+        assert_eq!(vec![(pseudonym, 1)], *seen.lock());
+
+        Ok(())
+    }
+
+    #[test]
+    fn memory_surb_store_clones_should_share_the_shareless_observer() -> anyhow::Result<()> {
+        let store = MemorySurbStore::default();
+        let early_clone = store.clone();
+        let seen = observe_shareless(&store);
+        let pseudonym = HoprPseudonym::random();
+
+        early_clone.insert_surbs(pseudonym, vec![plain_surb(1)?]);
+        store.clone().insert_surbs(pseudonym, vec![plain_surb(2)?]);
+
+        assert_eq!(vec![(pseudonym, 1), (pseudonym, 1)], *seen.lock());
 
         Ok(())
     }
