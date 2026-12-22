@@ -595,7 +595,10 @@ mod recovery_trigger_tests {
             take_count: Option<usize>,
             exits: &std::collections::HashSet<OffchainPublicKey>,
         ) -> Vec<(Vec<OffchainPublicKey>, hopr_api::network::PathId, FocusRelevance)> {
-            self.attempted.lock().expect("not poisoned").extend(exits.iter().copied());
+            self.attempted
+                .lock()
+                .expect("not poisoned")
+                .extend(exits.iter().copied());
             let candidates = self.candidates.clone();
             match take_count {
                 Some(n) => candidates.into_iter().take(n).collect(),
