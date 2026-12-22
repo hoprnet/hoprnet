@@ -16,8 +16,10 @@ use hopr_protocol_pix::SsaRecoveryProgress;
 use hopr_utils::runtime::prelude::spawn;
 
 use super::{
-    PixParams, SessionPixAction, SessionPixCloseReason, SessionPixEvent, SupervisorConfig, gate::ServiceGate,
-    supervisor::SessionPixSupervisor, telemetry::PixSessionTelemetry,
+    PixParams, SessionPixAction, SessionPixCloseReason, SessionPixEvent, SupervisorConfig,
+    gate::ServiceGate,
+    supervisor::{SessionPixSupervisor, emitted_shares_per_ssa},
+    telemetry::PixSessionTelemetry,
 };
 
 // ---------------------------------------------------------------------------
@@ -144,7 +146,7 @@ impl SessionPixSupervisorHandle {
     /// indistinguishable from one that arrived out of order, and the next batch supersedes it.
     ///
     /// The one thing a drop delays is the [`ProgressNotification`](SessionPixAction::ProgressNotification)
-    /// that resets the gate's served-without-progress ceiling, so `max_served_without_progress` has
+    /// that raises the gate's egress credit, so `max_served_without_progress` has
     /// to leave room for a few missed snapshots. Since the command channel is drained by a state
     /// machine that performs no I/O, drops require a genuinely wedged worker.
     pub fn try_send_progress(&self, progress: SsaRecoveryProgress<HoprPseudonym>) -> bool {
@@ -217,7 +219,11 @@ pub fn spawn_supervisor_worker(
         dims.target_useful_shares().saturating_sub(1),
         cfg.max_predeposit_packets,
     );
-    let gate = ServiceGate::new(predeposit_budget, cfg.max_served_without_progress);
+    let gate = ServiceGate::with_quota(
+        predeposit_budget,
+        cfg.max_served_without_progress,
+        emitted_shares_per_ssa(&dims),
+    );
     let telemetry = Arc::new(PixSessionTelemetry::new(gate.clone()));
 
     let handle = SessionPixSupervisorHandle {
@@ -497,9 +503,15 @@ fn dispatch(actions: &[SessionPixAction], closed: bool, action_tx: &ActionTx, ga
         .take_while(|action| !matches!(action, SessionPixAction::Close(_)))
     {
         match action {
-            SessionPixAction::ReleaseService => gate.release_service(),
-            SessionPixAction::WithholdService => gate.withhold_service(),
-            SessionPixAction::ProgressNotification => gate.notify_progress(),
+            SessionPixAction::ReleaseService { front, earned, carried } => {
+                gate.release_service(*front, *earned, *carried)
+            }
+            SessionPixAction::WithholdService {
+                front,
+                carried,
+                restore_allowance,
+            } => gate.withhold_service(*front, *carried, *restore_allowance),
+            SessionPixAction::ProgressNotification { front, earned } => gate.credit_progress(*front, *earned),
             _ => {}
         }
     }
@@ -528,8 +540,20 @@ fn dispatch(actions: &[SessionPixAction], closed: bool, action_tx: &ActionTx, ga
 ///   its commitment deadline when it emitted the action, and its next tick emits another.
 /// - **Non-coalescible** actions (every other variant) are treated as fatal. If these cannot be delivered the channel
 ///   is genuinely wedged.
+///
+/// A [`WithholdService`](SessionPixAction::WithholdService) that leaves the gate in predeposit mode tells the driver
+/// nothing new, so it takes no slot.
 fn send_actions(actions: &[SessionPixAction], action_tx: &ActionTx) -> bool {
     for action in actions {
+        if matches!(
+            action,
+            SessionPixAction::WithholdService {
+                restore_allowance: false,
+                ..
+            }
+        ) {
+            continue;
+        }
         match action_tx.try_send(action.clone()) {
             Ok(()) => continue,
             Err(TrySendError::Full(item)) => {
@@ -554,7 +578,7 @@ fn send_actions(actions: &[SessionPixAction], action_tx: &ActionTx) -> bool {
 fn is_coalescible(action: &SessionPixAction) -> bool {
     matches!(
         action,
-        SessionPixAction::ProgressNotification
+        SessionPixAction::ProgressNotification { .. }
             | SessionPixAction::RefreshHeldShares
             | SessionPixAction::ResendSsaRequest { .. }
     )
@@ -624,6 +648,28 @@ mod tests {
             probe::get("cycles_total/requested"),
             probe::get("cycles_total/recovered") + probe::get("cycles_total/failed"),
         );
+    }
+
+    /// Retiring an unfunded front with an unfunded sibling needs a single action slot, as the gate's mode stays.
+    #[tokio::test]
+    async fn an_unfunded_front_change_takes_no_action_slot() {
+        let p = HoprPseudonym::random();
+        let now = Instant::now();
+        let cfg = SupervisorConfig {
+            ssas_per_request: 2,
+            max_failed_cycles: 2,
+            ..default_cfg()
+        };
+        let (mut sup, _) = SessionPixSupervisor::new(cfg, dims(), p, now);
+        let id = |n: u32| SsaId::new(p, SsaIndex::new(n).expect("index"));
+        for n in 1..=2 {
+            sup.handle_event(&SessionPixEvent::SsaRequestSent(id(n)), now, 0);
+            sup.handle_event(&SessionPixEvent::CommitmentVerified(id(n)), now, 0);
+        }
+        let actions = sup.handle_event(&SessionPixEvent::DepositObserverClosed(id(1)), now, 0);
+        let gate = ServiceGate::with_quota(49, 10, 100);
+        let (tx, _rx) = crossfire::mpsc::bounded_async::<SessionPixAction>(1);
+        assert!(dispatch(&actions, false, &tx, &gate), "{actions:?}");
     }
 
     fn default_cfg() -> SupervisorConfig {
@@ -728,7 +774,7 @@ mod tests {
         assert_eq!(handle.gate.served_total(), 0);
 
         // What the action driver does when it carries out `ReleaseService`.
-        handle.gate.release_service();
+        handle.gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         assert_eq!(
             GateVerdict::Admitted,
             handle.gate.try_acquire_sync().expect("a funded gate is not poisoned"),
@@ -1304,12 +1350,21 @@ mod tests {
 
         // Fill the channel so the next send hits TrySendError::Full.
         action_tx
-            .try_send(SessionPixAction::ReleaseService)
+            .try_send(SessionPixAction::ReleaseService {
+                front: SsaIndex::MIN,
+                earned: 0,
+                carried: 0,
+            })
             .context("filling the action channel before testing saturation")?;
 
         // Flood with coalescible actions — silently dropped, send_actions
         // returns true (session survives).
-        let progress: Vec<_> = (0..100).map(|_| SessionPixAction::ProgressNotification).collect();
+        let progress: Vec<_> = (0..100)
+            .map(|n| SessionPixAction::ProgressNotification {
+                front: SsaIndex::MIN,
+                earned: n,
+            })
+            .collect();
         assert!(send_actions(&progress, &action_tx));
 
         // A held-shares refresh is telemetry only, and the next one replaces it.
@@ -1340,7 +1395,14 @@ mod tests {
             &action_tx
         ));
 
-        assert!(!send_actions(&[SessionPixAction::WithholdService], &action_tx));
+        assert!(!send_actions(
+            &[SessionPixAction::WithholdService {
+                front: None,
+                carried: 0,
+                restore_allowance: true,
+            }],
+            &action_tx
+        ));
 
         // Non-coalescible action on the same full channel → returns false
         // (session must be terminated).
