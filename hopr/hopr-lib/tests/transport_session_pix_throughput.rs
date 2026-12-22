@@ -106,6 +106,8 @@ struct TransferStats {
 struct Sample {
     at: Instant,
     share_lag: f64,
+    /// `share_lag` episodes begun and not yet ended.
+    share_lag_open: f64,
     surplus: f64,
     useful: f64,
     /// Packets admitted by the egress gates, all modes.
@@ -128,9 +130,12 @@ fn sample(text: &str, before: &str) -> Sample {
     let d =
         |name: &str, label: &str, value: &str| metric(text, name, label, value) - metric(before, name, label, value);
     let f = |name: &str| family(text, name) - family(before, name);
+    let share_lag = d("hopr_pix_gate_blocks_total", "reason", "share_lag");
     Sample {
         at: Instant::now(),
-        share_lag: d("hopr_pix_gate_blocks_total", "reason", "share_lag"),
+        share_lag,
+        // An episode is counted when it begins and observed in the duration histogram when it ends.
+        share_lag_open: share_lag - d("hopr_pix_gate_block_seconds_count", "reason", "share_lag"),
         surplus: d("hopr_pix_shares_total", "kind", "surplus"),
         useful: d("hopr_pix_shares_total", "kind", "useful"),
         egress: f("hopr_pix_egress_packets_total"),
@@ -260,9 +265,10 @@ fn repeated_blocks(samples: &[Sample], seen: &Milestones) -> Vec<(Instant, f64)>
 #[derive(Debug, Clone, Copy)]
 struct Standstill {
     cycle: u32,
+    /// Measured between samples, so the real standstill can be up to two [`SAMPLE_EVERY`] longer.
     length: Duration,
-    /// `share_lag` blocks and cycle-own shares (useful ones above its baseline, surplus after the first of them) in
-    /// the stretch.
+    /// `share_lag` episodes begun in the stretch or still open at its start, and cycle-own shares (useful ones above
+    /// its baseline, surplus after the first of them) in the stretch.
     blocks: f64,
     shares: f64,
 }
@@ -317,7 +323,7 @@ fn standstills(
             out.push(Standstill {
                 cycle,
                 length: to.at.saturating_duration_since(from.at),
-                blocks: to.share_lag - from.share_lag,
+                blocks: to.share_lag - from.share_lag + from.share_lag_open,
                 shares: useful + surplus,
             });
         };
