@@ -630,6 +630,22 @@ mod congestion_recovery_tests {
     /// a burst. The rate limit must defer, not drop: both peers eventually get a loopback
     /// request, the second only after the shared minimum-injection window elapses -- losing the
     /// second peer entirely would defeat the feature in exactly the scenario it targets.
+    ///
+    /// Spawns the watcher so its internal rate-limit wait runs concurrently with this test reading
+    /// `rx`. Measuring total elapsed time after the watcher has *already finished* (awaiting it
+    /// first, as a naive version of this test would) can't actually tell the gap between the two
+    /// requests apart from unrelated work done before or after it -- it would pass even if the
+    /// 500 ms were spent somewhere that never gates consecutive requests, or if both injections
+    /// were (bug) for the *same* peer. The first-relay check below closes that second gap
+    /// directly.
+    ///
+    /// The elapsed-time clock starts *before* spawning the watcher, not after this test observes
+    /// the first request arrive: the watcher's own rate-limit window starts at its internal
+    /// `last_injected = Instant::now()`, set while processing the first event, strictly before
+    /// this test's `rx.next()` for that same request resolves. Starting the clock after that
+    /// point would only ever reduce the measured gap below the window actually enforced
+    /// (continuous scheduling/channel-hop time, not negative), as a flaky false failure, not a
+    /// false pass -- starting before makes the bound structurally exact in either direction.
     #[tokio::test]
     async fn a_second_peer_recovering_within_the_rate_limit_window_is_deferred_not_dropped() -> anyhow::Result<()> {
         let me = key(1);
@@ -654,33 +670,57 @@ mod congestion_recovery_tests {
         drop(recovered_tx);
 
         let started = std::time::Instant::now();
-        watch_congestion_recovery(me, graph, ping, recovered_rx).await;
-        let elapsed = started.elapsed();
-
-        // The function already awaited the deferred second injection internally before
-        // returning, so its own run time already spans the rate-limit window -- this is not a
-        // race against a background task.
-        assert!(
-            elapsed >= std::time::Duration::from_millis(500),
-            "the second injection must wait out the shared rate-limit window, took {elapsed:?}"
-        );
+        let watcher = tokio::spawn(watch_congestion_recovery(me, graph, ping, recovered_rx));
 
         let mut rx = rx.into_stream();
-        let first = tokio::time::timeout(std::time::Duration::from_millis(100), rx.next())
+        let first = tokio::time::timeout(std::time::Duration::from_millis(200), rx.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("first loopback request was never sent"))?;
-        let second = tokio::time::timeout(std::time::Duration::from_millis(100), rx.next())
+
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), rx.next())
             .await?
             .ok_or_else(|| {
                 anyhow::anyhow!("second loopback request was never sent -- the rate limit must defer, not drop")
             })?;
+        let gap = started.elapsed();
 
-        for request in [first, second] {
-            assert!(
-                matches!(request, ManualProbeRequest::Loopback(..)),
-                "expected a Loopback request, got {request:?}"
-            );
+        watcher
+            .await
+            .map_err(|error| anyhow::anyhow!("congestion-recovery watcher task panicked: {error}"))?;
+
+        assert!(
+            gap >= std::time::Duration::from_millis(500),
+            "the second request must arrive at least one rate-limit window after the watcher started, measured gap \
+             was {gap:?}"
+        );
+
+        fn first_relay(request: ManualProbeRequest) -> anyhow::Result<NodeId> {
+            let routing = match request {
+                ManualProbeRequest::Loopback(routing, _path_id) => routing,
+                ManualProbeRequest::Neighbor(..) => anyhow::bail!("expected a Loopback request"),
+            };
+            let path = match routing {
+                DestinationRouting::Forward {
+                    forward_options: RoutingOptions::IntermediatePath(path),
+                    ..
+                } => path,
+                other => anyhow::bail!("expected an intermediate-path forward routing, got {other:?}"),
+            };
+            path.into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("loopback path has no relays"))
         }
+
+        assert_eq!(
+            first_relay(first)?,
+            NodeId::from(opk_1),
+            "the first request must name the first peer that recovered"
+        );
+        assert_eq!(
+            first_relay(second)?,
+            NodeId::from(opk_2),
+            "the second request must name the second peer that recovered, in order -- not the same peer sent twice"
+        );
 
         Ok(())
     }
