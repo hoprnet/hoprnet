@@ -906,7 +906,7 @@ mod recovery_trigger_tests {
         let ping = Pinger::new(PingConfig::default(), tx);
 
         // No recovery events, ever: the congestion-clear source closes immediately.
-        let (recovered_tx, recovered_rx) = futures::channel::mpsc::channel(4);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
         drop(recovered_tx);
 
         watch_recovery_triggers(me, graph, ping, recovered_rx, ticks(1)).await;
@@ -945,7 +945,7 @@ mod recovery_trigger_tests {
         let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
         let ping = Pinger::new(PingConfig::default(), tx);
 
-        let (mut recovered_tx, recovered_rx) = futures::channel::mpsc::channel(4);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
         recovered_tx.try_send(PeerId::from(recovered_opk))?;
         drop(recovered_tx);
 
@@ -998,7 +998,7 @@ mod recovery_trigger_tests {
         let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
         let ping = Pinger::new(PingConfig::default(), tx);
 
-        let (recovered_tx, recovered_rx) = futures::channel::mpsc::channel(1);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(1);
         drop(recovered_tx);
         // Three ticks, all already buffered before the task starts: the graph reports the same
         // still-anomalous peer on every single one.
@@ -1062,7 +1062,7 @@ mod recovery_trigger_tests {
         let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
         let ping = Pinger::new(PingConfig::default(), tx);
 
-        let (recovered_tx, recovered_rx) = futures::channel::mpsc::channel(1);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(1);
         drop(recovered_tx);
 
         watch_recovery_triggers(me, graph, ping, recovered_rx, ticks(1)).await;
@@ -1110,7 +1110,7 @@ mod recovery_trigger_tests {
         {
             let (tx, _rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
             let ping = Pinger::new(PingConfig::default(), tx);
-            let (recovered_tx, recovered_rx) = futures::channel::mpsc::channel(1);
+            let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(1);
             drop(recovered_tx);
             watch_recovery_triggers(me, graph.clone(), ping, recovered_rx, ticks(1)).await;
         }
@@ -1128,7 +1128,7 @@ mod recovery_trigger_tests {
         {
             let (tx, _rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
             let ping = Pinger::new(PingConfig::default(), tx);
-            let (recovered_tx, recovered_rx) = futures::channel::mpsc::channel(1);
+            let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(1);
             drop(recovered_tx);
             watch_recovery_triggers(me, graph.clone(), ping, recovered_rx, ticks(anomalous_peers.len() - 1)).await;
         }
