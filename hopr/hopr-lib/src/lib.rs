@@ -357,6 +357,50 @@ pub fn prepare_tokio_runtime(
         .build()?)
 }
 
+/// Computes the default `(cpu_threads, io_threads)` split for [`prepare_tokio_runtime_for_tile`].
+///
+/// The tile Data Plane runs SPHINX crypto on its own OS threads and does not use the global Rayon
+/// pool, so Rayon defaults to 1 thread and Tokio defaults to 1 or 2 I/O worker threads.
+#[cfg(all(feature = "runtime-tokio", feature = "tile-pipeline"))]
+#[must_use]
+fn resolve_tile_runtime_threads(
+    avail_cores: Option<usize>,
+    num_cpu_threads: Option<std::num::NonZeroUsize>,
+    num_io_threads: Option<std::num::NonZeroUsize>,
+) -> (usize, usize) {
+    let cpu = num_cpu_threads.map_or(1, std::num::NonZeroUsize::get).max(1);
+    let io = num_io_threads
+        .map_or_else(|| avail_cores.unwrap_or(2).clamp(1, 2), std::num::NonZeroUsize::get)
+        .max(1);
+    (cpu, io)
+}
+
+/// Prepares a Tokio runtime sized for nodes running [`config::PipelineEngine::Tile`].
+///
+/// Leaves most CPU cores for the tile Data Plane by defaulting Tokio to 1 or 2 I/O worker threads
+/// (for `libp2p`, Blokli RPC, and the REST API) and Rayon to 1 thread, while honoring explicit
+/// operator overrides.
+///
+/// # Errors
+///
+/// Returns an error if the global CPU thread pool or the Tokio runtime fails to initialize.
+#[cfg(all(feature = "runtime-tokio", feature = "tile-pipeline"))]
+pub fn prepare_tokio_runtime_for_tile(
+    num_cpu_threads: Option<std::num::NonZeroUsize>,
+    num_io_threads: Option<std::num::NonZeroUsize>,
+    thread_stack_size: Option<usize>,
+) -> anyhow::Result<tokio::runtime::Runtime> {
+    let avail_cores = std::thread::available_parallelism()
+        .ok()
+        .map(std::num::NonZeroUsize::get);
+    let (cpu, io) = resolve_tile_runtime_threads(avail_cores, num_cpu_threads, num_io_threads);
+    prepare_tokio_runtime(
+        std::num::NonZeroUsize::new(cpu),
+        std::num::NonZeroUsize::new(io),
+        thread_stack_size,
+    )
+}
+
 /// Type alias used to send and receive transport data via a running HOPR node.
 pub type HoprTransportIO = hopr_transport::socket::HoprSocket<
     futures::stream::BoxStream<'static, ApplicationDataIn>,
@@ -1051,5 +1095,18 @@ mod tests {
             hopr_transport::RoutingOptions::IntermediatePath(_)
         ));
         Ok(())
+    }
+
+    #[cfg(all(feature = "runtime-tokio", feature = "tile-pipeline"))]
+    #[test]
+    fn tile_runtime_thread_split_leaves_cores_for_tile_threads() {
+        assert_eq!(resolve_tile_runtime_threads(Some(1), None, None), (1, 1));
+        assert_eq!(resolve_tile_runtime_threads(Some(2), None, None), (1, 2));
+        assert_eq!(resolve_tile_runtime_threads(Some(16), None, None), (1, 2));
+        assert_eq!(resolve_tile_runtime_threads(None, None, None), (1, 2));
+        assert_eq!(
+            resolve_tile_runtime_threads(Some(16), std::num::NonZeroUsize::new(3), std::num::NonZeroUsize::new(4),),
+            (3, 4)
+        );
     }
 }

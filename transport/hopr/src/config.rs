@@ -21,7 +21,10 @@ use hopr_transport_session::{
 use proc_macro_regex::regex;
 use validator::{Validate, ValidationError, ValidationErrors};
 
-use crate::{errors::HoprTransportError, protocol::PacketPipelineConfig};
+use crate::errors::HoprTransportError;
+pub use crate::protocol::{PacketPipelineConfig, PipelineEngine};
+#[cfg(feature = "tile-pipeline")]
+pub use crate::protocol::{TileMemoryProfile, TilePipelineConfig};
 
 const DEFAULT_COUNTER_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 

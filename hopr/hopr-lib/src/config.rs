@@ -1,11 +1,13 @@
 use std::time::Duration;
 
 use hopr_api::types::primitive::prelude::*;
+#[cfg(feature = "tile-pipeline")]
+pub use hopr_transport::config::{TileMemoryProfile, TilePipelineConfig};
 pub use hopr_transport::{
     TagAllocatorConfig,
     config::{
-        HoprPacketPipelineConfig, HoprProtocolConfig, HostConfig, HostType, MixerConfig, ProbeConfig,
-        SessionGlobalConfig, TransitLatencyConfig, TransportConfig, looks_like_domain,
+        HoprPacketPipelineConfig, HoprProtocolConfig, HostConfig, HostType, MixerConfig, PacketPipelineConfig,
+        PipelineEngine, ProbeConfig, SessionGlobalConfig, TransitLatencyConfig, TransportConfig, looks_like_domain,
     },
 };
 use validator::{Validate, ValidationError};

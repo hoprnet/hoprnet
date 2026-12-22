@@ -258,11 +258,7 @@ impl Validate for TilePipelineConfig {
 
 /// Selects the internal packet pipeline execution engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(rename_all = "snake_case")
-)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(rename_all = "snake_case"))]
 pub enum PipelineEngine {
     /// Existing Tokio and Rayon packet pipeline (default).
     #[default]
@@ -270,6 +266,87 @@ pub enum PipelineEngine {
     /// Single-owner tile Data Plane with bounded rings and pre-allocated 4 KiB slabs.
     #[cfg(feature = "tile-pipeline")]
     Tile(TilePipelineConfig),
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for PipelineEngine {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PipelineEngineVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PipelineEngineVisitor {
+            type Value = PipelineEngine;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                #[cfg(feature = "tile-pipeline")]
+                {
+                    f.write_str("\"legacy\", \"tile\", or a { tile: ... } mapping")
+                }
+                #[cfg(not(feature = "tile-pipeline"))]
+                {
+                    f.write_str("\"legacy\"")
+                }
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match value {
+                    "legacy" => Ok(PipelineEngine::Legacy),
+                    #[cfg(feature = "tile-pipeline")]
+                    "tile" => Ok(PipelineEngine::Tile(TilePipelineConfig::default())),
+                    other => Err(E::unknown_variant(
+                        other,
+                        #[cfg(feature = "tile-pipeline")]
+                        &["legacy", "tile"],
+                        #[cfg(not(feature = "tile-pipeline"))]
+                        &["legacy"],
+                    )),
+                }
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(serde::de::Error::invalid_length(0, &self));
+                };
+                let value = match key.as_str() {
+                    "legacy" => {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                        PipelineEngine::Legacy
+                    }
+                    #[cfg(feature = "tile-pipeline")]
+                    "tile" => PipelineEngine::Tile(map.next_value::<TilePipelineConfig>()?),
+                    other => {
+                        return Err(serde::de::Error::unknown_variant(
+                            other,
+                            #[cfg(feature = "tile-pipeline")]
+                            &["legacy", "tile"],
+                            #[cfg(not(feature = "tile-pipeline"))]
+                            &["legacy"],
+                        ));
+                    }
+                };
+                if let Some(extra) = map.next_key::<String>()? {
+                    return Err(serde::de::Error::unknown_field(
+                        &extra,
+                        #[cfg(feature = "tile-pipeline")]
+                        &["legacy", "tile"],
+                        #[cfg(not(feature = "tile-pipeline"))]
+                        &["legacy"],
+                    ));
+                }
+                Ok(value)
+            }
+        }
+
+        deserializer.deserialize_any(PipelineEngineVisitor)
+    }
 }
 
 impl Validate for PipelineEngine {
@@ -477,5 +554,17 @@ mod tests {
             .resolved_per_peer_egress_capacity(5_000),
             96
         );
+
+        let bare_tile: PacketPipelineConfig = serde_saphyr::from_str(&format!("{REQUIRED_FIELDS}engine: tile\n"))
+            .expect("bare tile engine shorthand must deserialize");
+        assert_eq!(bare_tile.engine, PipelineEngine::Tile(TilePipelineConfig::default()));
+
+        let round_trip_yaml = serde_saphyr::to_string(&parsed).expect("tile config must serialize to YAML");
+        let reparsed: PacketPipelineConfig =
+            serde_saphyr::from_str(&round_trip_yaml).expect("serialized tile config must round-trip");
+        assert_eq!(reparsed.engine, parsed.engine);
+
+        let invalid = serde_saphyr::from_str::<PacketPipelineConfig>(&format!("{REQUIRED_FIELDS}engine: unknown\n"));
+        assert!(invalid.is_err(), "unknown engine variant must be rejected");
     }
 }
