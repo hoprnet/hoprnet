@@ -19,7 +19,6 @@ use futures::{
 use futures_timer::Delay;
 use hopr_api::network::NetworkStreamControl;
 use libp2p::PeerId;
-use parking_lot::Mutex;
 use tokio_util::{
     codec::{Decoder, Encoder, FramedRead, FramedWrite},
     compat::{FuturesAsyncReadCompatExt, FuturesAsyncWriteCompatExt},
@@ -351,38 +350,6 @@ where
     }
 }
 
-/// A single [`Sender`] shared by every writer-pump task across every peer, so a full receiver's
-/// backpressure state is observed consistently instead of being reset by a fresh clone on every
-/// notification.
-///
-/// `futures::channel::mpsc::Sender::clone` hands back a brand-new handle that starts fully
-/// unparked (it has never been told the channel is full), so `try_send` on a freshly-cloned
-/// sender bypasses whatever backpressure every other live handle has already accumulated — it
-/// only fails once the receiver itself disconnects. Cloning a fresh sender per notification
-/// therefore defeats the receiver's bound entirely, no matter how small its buffer. Reusing one
-/// `Sender` instance (behind a mutex, since `Sender` itself is `!Sync`) makes the full-channel
-/// case actually reachable: the same handle gets parked once the channel fills, and stays parked
-/// until the receiver drains it.
-///
-/// `try_send` is synchronous and never blocks, so a plain (non-async) mutex is sufficient.
-#[derive(Clone)]
-struct RecoverySender(Arc<Mutex<Sender<PeerId>>>);
-
-impl RecoverySender {
-    fn new(sender: Sender<PeerId>) -> Self {
-        Self(Arc::new(Mutex::new(sender)))
-    }
-
-    /// Attempts to notify `peer`'s recovery. A full or dropped receiver is logged at debug and
-    /// otherwise ignored: the caller's stall mark is already cleared by the time this runs, and
-    /// retrying would just re-contend the same full channel.
-    fn notify(&self, peer: PeerId) {
-        if let Err(error) = self.0.lock().try_send(peer) {
-            tracing::debug!(%peer, %error, "failed to notify egress recovery; receiver full or dropped");
-        }
-    }
-}
-
 /// Shared state passed to [`spawn_stream_pumps`] for every opened or accepted peer stream.
 struct StreamPumpContext<C: Decoder>
 where
@@ -404,7 +371,15 @@ where
     /// permanently miss a mark that appears after this pump's own first write already landed. A
     /// full or dropped receiver silently drops the event (logged at debug) rather than retrying.
     /// `None` when nothing consumes recovery events (e.g. most tests).
-    recovered_peers: Option<RecoverySender>,
+    ///
+    /// `crossfire::MAsyncTx` rather than `futures::channel::mpsc::Sender`: a cloned `futures`
+    /// sender starts fully unparked (it has never been told the channel is full), so `try_send`
+    /// on a freshly-cloned handle bypasses whatever backpressure every other live handle already
+    /// accumulated, defeating the receiver's bound entirely. `MAsyncTx` clones share one
+    /// `Arc`-backed channel state instead, so the full-channel case is actually reachable without
+    /// wrapping it in a mutex: every writer-pump task across every peer shares the exact same
+    /// backpressure state.
+    recovered_peers: Option<crossfire::MAsyncTx<mpsc::Array<PeerId>>>,
 }
 
 /// Spawn the write and read pump tasks for an open peer stream.
@@ -481,8 +456,12 @@ fn spawn_stream_pumps<S, C>(
                     // never stalled, or one that already cleared this episode's mark, is a no-op.
                     if let Some(recovered_peers) = &recovered_peers
                         && stalled_peers_for_recovery.remove(&peer).is_some()
+                        && let Err(error) = recovered_peers.try_send(peer)
                     {
-                        recovered_peers.notify(peer);
+                        // A full or dropped receiver is logged at debug and otherwise ignored:
+                        // the stall mark above is already cleared, and retrying would just
+                        // re-contend the same full channel.
+                        tracing::debug!(%peer, %error, "failed to notify egress recovery; receiver full or dropped");
                     }
                 },
             )
@@ -540,7 +519,7 @@ pub async fn process_stream_protocol<C, V>(
     codec: C,
     control: V,
     stream_cfg: crate::config::StreamProtocolConfig,
-    recovered_peers: Option<Sender<PeerId>>,
+    recovered_peers: Option<crossfire::MAsyncTx<mpsc::Array<PeerId>>>,
 ) -> super::errors::Result<(
     Sender<(PeerId, <C as Decoder>::Item)>, // impl Sink<(PeerId, <C as Decoder>::Item)>,
     Receiver<(PeerId, <C as Decoder>::Item)>, // impl Stream<Item = (PeerId, <C as Decoder>::Item)>,
@@ -584,9 +563,7 @@ where
             .max_capacity(2000)
             .time_to_live(Duration::from_secs(300))
             .build(),
-        // Wrapped once here so every peer's writer-pump tasks share the exact same `Sender`
-        // instance (see `RecoverySender`'s doc) instead of each cloning their own.
-        recovered_peers: recovered_peers.map(RecoverySender::new),
+        recovered_peers,
     });
 
     let pump_ctx_ingress = pump_ctx.clone();
@@ -1421,7 +1398,7 @@ mod tests {
             // First open stalls permanently; the second (post-eviction reopen) is healthy.
             recovers_after_open: 1,
         };
-        let (recovered_tx, mut recovered_rx) = channel::<PeerId>(8);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(8);
         let (mut tx_out, _rx_in) = process_stream_protocol(
             BytesCodec::new(),
             control.clone(),
@@ -1469,14 +1446,10 @@ mod tests {
             .send((peer, msg.clone()))
             .await
             .context("send on reopened connection")?;
-        let recovered = tokio::time::timeout(Duration::from_secs(2), recovered_rx.next())
+        let recovered = tokio::time::timeout(Duration::from_secs(2), recovered_rx.recv())
             .await
             .context("no recovery event within 2s of the genuine stall clearing")?;
-        assert_eq!(
-            recovered,
-            Some(peer),
-            "recovery event must name the peer that recovered"
-        );
+        assert_eq!(recovered, Ok(peer), "recovery event must name the peer that recovered");
 
         // Further successful sends on the same, still-healthy connection must not re-fire.
         for _ in 0..5 {
@@ -1507,7 +1480,7 @@ mod tests {
             // Both the first open and the post-eviction reopen stall permanently.
             recovers_after_open: 2,
         };
-        let (recovered_tx, mut recovered_rx) = channel::<PeerId>(8);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(8);
         let (mut tx_out, _rx_in) = process_stream_protocol(
             BytesCodec::new(),
             control.clone(),
@@ -1578,7 +1551,7 @@ mod tests {
             // Healthy from the very first open.
             recovers_after_open: 0,
         };
-        let (recovered_tx, mut recovered_rx) = channel::<PeerId>(8);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(8);
         let (mut tx_out, _rx_in) = process_stream_protocol(
             BytesCodec::new(),
             control,
@@ -1617,7 +1590,7 @@ mod tests {
             // Every peer's first open stalls permanently; its post-eviction reopen is healthy.
             recovers_after_open: 1,
         };
-        let (recovered_tx, mut recovered_rx) = channel::<PeerId>(buffer);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(buffer);
         let (mut tx_out, _rx_in) = process_stream_protocol(
             BytesCodec::new(),
             control.clone(),
@@ -1722,7 +1695,7 @@ mod tests {
         const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
 
         let control = TwoPhaseControl::default();
-        let (recovered_tx, mut recovered_rx) = channel::<PeerId>(8);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(8);
         let (mut tx_out, _rx_in) = process_stream_protocol(
             BytesCodec::new(),
             control.clone(),
@@ -1786,7 +1759,7 @@ mod tests {
             .send((peer, msg.clone()))
             .await
             .context("send on the still-live replacement writer")?;
-        let recovered = tokio::time::timeout(Duration::from_secs(2), recovered_rx.next())
+        let recovered = tokio::time::timeout(Duration::from_secs(2), recovered_rx.recv())
             .await
             .context(
                 "no recovery event within 2s of a later successful write on the replacement writer -- a mark set \
@@ -1794,7 +1767,7 @@ mod tests {
             )?;
         assert_eq!(
             recovered,
-            Some(peer),
+            Ok(peer),
             "recovery event must name the peer whose mark was cleared"
         );
 

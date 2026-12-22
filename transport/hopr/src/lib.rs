@@ -320,11 +320,12 @@ async fn watch_congestion_recovery<Graph>(
     me: OffchainPublicKey,
     graph: Graph,
     ping: Pinger,
-    mut recovered_peers: futures::channel::mpsc::Receiver<PeerId>,
+    recovered_peers: crossfire::AsyncRx<crossfire::mpsc::Array<PeerId>>,
 ) where
     Graph: FocusedLoopback,
 {
     use futures::StreamExt as _;
+    let mut recovered_peers = recovered_peers.into_stream();
 
     /// `focused_loopback` ranks a loop `Forward` when some relay in it has a graph edge into one
     /// of the requested exits that is not already earlier in the same loop; everything else that
@@ -500,7 +501,7 @@ mod congestion_recovery_tests {
         let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
         let ping = Pinger::new(PingConfig::default(), tx);
 
-        let (mut recovered_tx, recovered_rx) = futures::channel::mpsc::channel(4);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
         recovered_tx.try_send(PeerId::from(opk))?;
         drop(recovered_tx);
 
@@ -557,7 +558,7 @@ mod congestion_recovery_tests {
         let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
         let ping = Pinger::new(PingConfig::default(), tx);
 
-        let (mut recovered_tx, recovered_rx) = futures::channel::mpsc::channel(4);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
         recovered_tx.try_send(PeerId::from(opk))?;
         drop(recovered_tx);
 
@@ -607,7 +608,7 @@ mod congestion_recovery_tests {
         let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
         let ping = Pinger::new(PingConfig::default(), tx);
 
-        let (mut recovered_tx, recovered_rx) = futures::channel::mpsc::channel(4);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
         recovered_tx.try_send(PeerId::from(opk))?;
         drop(recovered_tx);
 
@@ -664,7 +665,7 @@ mod congestion_recovery_tests {
         let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
         let ping = Pinger::new(PingConfig::default(), tx);
 
-        let (mut recovered_tx, recovered_rx) = futures::channel::mpsc::channel(4);
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
         recovered_tx.try_send(PeerId::from(opk_1))?;
         recovered_tx.try_send(PeerId::from(opk_2))?;
         drop(recovered_tx);
@@ -1402,7 +1403,7 @@ where
         // without `watch_congestion_recovery` draining them, further ones are dropped for good (a
         // debug log only, no retry -- the stall marker that would re-arm them is already consumed
         // before the `try_send`) rather than applying backpressure to the egress write pump.
-        let (recovered_peers_tx, recovered_peers_rx) = futures::channel::mpsc::channel::<PeerId>(128);
+        let (recovered_peers_tx, recovered_peers_rx) = crossfire::mpsc::bounded_async::<PeerId>(128);
         let (wire_msg_tx, wire_msg_rx) = protocol::stream::process_stream_protocol(
             msg_codec,
             transport_network.clone(),
