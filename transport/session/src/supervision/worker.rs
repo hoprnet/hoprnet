@@ -19,7 +19,7 @@ use super::{
     PixParams, SessionPixAction, SessionPixCloseReason, SessionPixEvent, SupervisorConfig,
     gate::ServiceGate,
     supervisor::{SessionPixSupervisor, emitted_shares_per_ssa},
-    telemetry::PixSessionTelemetry,
+    telemetry::{PixSessionSnapshot, PixSessionTelemetry},
 };
 
 // ---------------------------------------------------------------------------
@@ -403,7 +403,10 @@ fn publish_telemetry(
     gate: &Arc<ServiceGate>,
     telemetry: &Arc<PixSessionTelemetry>,
 ) {
-    let snapshot = supervisor.telemetry_snapshot(gate.predeposit_exposure());
+    let snapshot = PixSessionSnapshot {
+        share_debt_packets: gate.share_debt(),
+        ..supervisor.telemetry_snapshot(gate.predeposit_exposure())
+    };
     telemetry.publish(snapshot, supervisor.take_telemetry_events());
 }
 
