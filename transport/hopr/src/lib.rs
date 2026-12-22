@@ -975,6 +975,14 @@ where
         let (mixing_channel_tx, wire_msg_rx, fused_tile_egress) = if let Some(tile_cfg) = fused_tile_cfg {
             let per_peer_capacity =
                 tile_cfg.resolved_per_peer_egress_capacity(self.cfg.stream.per_peer_channel_capacity);
+            tracing::info!(
+                memory_profile = ?tile_cfg.memory_profile,
+                decode_tiles = ?tile_cfg.decode_tiles,
+                encode_tiles = ?tile_cfg.encode_tiles,
+                per_peer_capacity,
+                mixer = ?mixer_cfg,
+                "starting tile packet pipeline with fused MixTile and PerPeerEgressTile"
+            );
             let (tile_peer_egress, wire_msg_rx) = protocol::stream::process_stream_protocol_tile(
                 msg_codec,
                 transport_network.clone(),
@@ -991,6 +999,14 @@ where
                 }),
             )
         } else {
+            if let protocol::PipelineEngine::Tile(tile_cfg) = self.cfg.packet.pipeline.engine {
+                tracing::info!(
+                    memory_profile = ?tile_cfg.memory_profile,
+                    mixer = ?mixer_cfg,
+                    has_transit_latency = transit_latency_cfg.is_some(),
+                    "starting tile packet pipeline with legacy MixerForwarder fallback"
+                );
+            }
             let (wire_msg_tx, wire_msg_rx) =
                 protocol::stream::process_stream_protocol(msg_codec, transport_network.clone(), self.cfg.stream)
                     .await?;
