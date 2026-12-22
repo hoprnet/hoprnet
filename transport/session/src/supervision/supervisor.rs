@@ -3615,7 +3615,9 @@ mod tests {
             "the sweep closes: {actions:?}"
         );
         assert!(
-            !actions.iter().any(|a| matches!(a, SessionPixAction::ReleaseService)),
+            !actions
+                .iter()
+                .any(|a| matches!(a, SessionPixAction::ReleaseService { .. })),
             "a closed Session releases no service: {actions:?}"
         );
         assert!(sup.closed);

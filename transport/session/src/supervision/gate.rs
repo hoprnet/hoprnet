@@ -379,7 +379,8 @@ impl ServiceGate {
     ///
     /// `earned` is what the shares already accepted for `front` allow (see
     /// [`credit_progress`](Self::credit_progress)). `carried` is how many SURBs its predecessor left
-    /// ahead of it; packets on them count as unproven too, up to the predeposit budget.
+    /// ahead of it; packets on them count as unproven too, up to the predeposit budget. They also count towards
+    /// the quota, so they shrink the room left for `front`'s own packets.
     pub fn release_service(self: &Arc<Self>, front: SsaIndex, earned: u64, carried: u64) {
         let served = self.served.load(Ordering::Acquire);
         let funded = self.funded.load(Ordering::Acquire);
