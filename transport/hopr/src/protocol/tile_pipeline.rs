@@ -34,6 +34,12 @@ use crate::{protocol::pipeline::ack_batcher::PeerAckBatcher, trace_context::With
 
 const MAX_BATCH: usize = 32;
 
+/// Handle that lets external producers wake a parked tile once it attaches its [`TileWaker`].
+pub type SharedTileWaker = Arc<OnceLock<Arc<TileWaker>>>;
+
+type TicketSinkTx = crossfire::Tx<crossfire::spsc::Array<AckBatchMsg>>;
+type TicketSinkRx = crossfire::Rx<crossfire::spsc::Array<AckBatchMsg>>;
+
 /// Immutable lookup table mapping compact `u32` peer indices (carried in [`FragDesc::peer_idx`])
 /// to `(OffchainPublicKey, PeerId)` pairs without copying 32-byte keys across rings.
 #[derive(Debug, Clone)]
@@ -81,6 +87,16 @@ pub struct EncodeRequest {
     pub enqueued_ns: u64,
     /// Optional explicit peer override for synthetic multi-peer egress benchmarks.
     pub peer_override: Option<u32>,
+    /// Optional caller metadata copied verbatim into [`FragDesc::meta`] (e.g. pseudonym + sequence).
+    pub meta: [u8; 32],
+}
+
+/// Incoming acknowledgement batch forwarded from a [`DecodeTile`] to [`TicketTile`].
+pub struct AckBatchMsg {
+    /// Upstream peer that sent the acknowledgements.
+    pub peer: OffchainPublicKey,
+    /// Unverified acknowledgements decoded from the wire packet.
+    pub acks: Vec<Acknowledgement>,
 }
 
 /// Dedicated SPHINX decoding tile owning its own input ring and calling [`PacketDecoder::decode`]
@@ -94,6 +110,7 @@ pub struct DecodeTile<D, T> {
     from_net: LinkRx<FragDesc>,
     to_mix: LinkTx<FragDesc>,
     to_ack_out: LinkTx<FragDesc>,
+    to_ticket: Option<(TicketSinkTx, SharedTileWaker)>,
     free_rx: FreeTx,
     stop: Arc<AtomicBool>,
     batch: [FragDesc; MAX_BATCH],
@@ -124,10 +141,18 @@ impl<D, T> DecodeTile<D, T> {
             from_net,
             to_mix,
             to_ack_out,
+            to_ticket: None,
             free_rx,
             stop,
             batch: [FragDesc::default(); MAX_BATCH],
         }
+    }
+
+    /// Attaches a [`TicketTile`] sink so decoded acknowledgement packets are verified off the decode path.
+    #[must_use]
+    pub fn with_ticket_sink(mut self, tx: TicketSinkTx, waker: SharedTileWaker) -> Self {
+        self.to_ticket = Some((tx, waker));
+        self
     }
 }
 
@@ -236,7 +261,24 @@ where
                     let _ = self.free_rx.try_free(desc.slot_idx);
                     out_count += 1;
                 }
-                Ok(IncomingPacket::Acknowledgement(_)) | Err(_) => {
+                Ok(IncomingPacket::Acknowledgement(ack_pkt)) => {
+                    let _ = self.free_rx.try_free(desc.slot_idx);
+                    if let Some((ref tx, ref waker)) = self.to_ticket {
+                        let msg = AckBatchMsg {
+                            peer: ack_pkt.previous_hop,
+                            acks: ack_pkt.received_acks,
+                        };
+                        if tx.try_send(msg).is_ok() {
+                            if let Some(w) = waker.get() {
+                                w.wake_if_parked();
+                            }
+                            out_count += 1;
+                        } else {
+                            metrics.drops_backpressure.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(_) => {
                     let _ = self.free_rx.try_free(desc.slot_idx);
                     metrics.drops_backpressure.fetch_add(1, Ordering::Relaxed);
                 }
@@ -348,6 +390,7 @@ where
                         .peer_override
                         .or_else(|| self.peers.index_of(&packet.next_hop))
                         .unwrap_or(0);
+                    desc.meta = req.meta;
                     if self.to_mix.try_push_no_wake(desc).is_err() {
                         self.slab.free_local(slot_idx);
                         metrics.drops_backpressure.fetch_add(1, Ordering::Relaxed);
@@ -801,5 +844,70 @@ impl Tile for PerPeerEgressTile {
             metrics.drops_backpressure.fetch_add(dropped, Ordering::Relaxed);
         }
         TickOutcome::DidWork(n as u32)
+    }
+}
+
+/// Ticket acknowledgement verification tile running [`UnacknowledgedTicketProcessor::acknowledge_tickets`]
+/// off the [`DecodeTile`] critical path.
+pub struct TicketTile<T> {
+    ticket_proc: Arc<T>,
+    from_decodes: Vec<TicketSinkRx>,
+    waker: SharedTileWaker,
+    stop: Arc<AtomicBool>,
+}
+
+impl<T> TicketTile<T> {
+    /// Creates a ticket verification tile and returns its waker handle for upstream decode tiles.
+    #[must_use]
+    pub fn new(ticket_proc: Arc<T>, from_decodes: Vec<TicketSinkRx>, stop: Arc<AtomicBool>) -> (Self, SharedTileWaker) {
+        let waker = Arc::new(OnceLock::new());
+        let tile = Self {
+            ticket_proc,
+            from_decodes,
+            waker: Arc::clone(&waker),
+            stop,
+        };
+        (tile, waker)
+    }
+}
+
+impl<T> Tile for TicketTile<T>
+where
+    T: UnacknowledgedTicketProcessor + Send + Sync + 'static,
+{
+    fn name(&self) -> &str {
+        "ticket"
+    }
+
+    fn attach_waker(&mut self, waker: &Arc<TileWaker>) {
+        let _ = self.waker.set(Arc::clone(waker));
+    }
+
+    fn poll(&mut self, now_ns: u64, metrics: &TileMetrics) -> TickOutcome {
+        if self.stop.load(Ordering::Relaxed) {
+            return TickOutcome::Shutdown;
+        }
+        let mut processed = 0u64;
+        for rx in &mut self.from_decodes {
+            let mut count = 0usize;
+            while count < 16 {
+                let Ok(msg) = rx.try_recv() else {
+                    break;
+                };
+                let ack_len = msg.acks.len() as u64;
+                let _ = self.ticket_proc.acknowledge_tickets(msg.peer, msg.acks);
+                processed += ack_len.max(1);
+                count += 1;
+            }
+        }
+        if processed > 0 {
+            metrics.frags_in.fetch_add(processed, Ordering::Relaxed);
+            metrics.frags_out.fetch_add(processed, Ordering::Relaxed);
+            TickOutcome::DidWork(processed as u32)
+        } else {
+            TickOutcome::Idle {
+                next_deadline_ns: Some(now_ns + 500_000),
+            }
+        }
     }
 }
