@@ -447,7 +447,12 @@ async fn watch_recovery_triggers<Graph, Ticks>(
         } else {
             let start = anomaly_cursor % len;
             anomaly_cursor = anomaly_cursor.wrapping_add(MAX_ANOMALOUS_PEERS_PER_TICK);
-            peers.into_iter().cycle().skip(start).take(MAX_ANOMALOUS_PEERS_PER_TICK).collect()
+            peers
+                .into_iter()
+                .cycle()
+                .skip(start)
+                .take(MAX_ANOMALOUS_PEERS_PER_TICK)
+                .collect()
         };
         futures::stream::iter(window)
     });
