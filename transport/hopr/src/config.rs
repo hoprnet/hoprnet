@@ -233,6 +233,29 @@ fn default_surb_flush_interval() -> Duration {
     DEFAULT_SURB_FLUSH_INTERVAL
 }
 
+/// How often the recovery trigger rechecks `FocusedLoopback::surb_anomalous_peers`.
+///
+/// See [`HoprProtocolConfig::surb_collapse_recheck_interval`] for the reasoning behind the value.
+const DEFAULT_SURB_COLLAPSE_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Floor of [`HoprProtocolConfig::surb_collapse_recheck_interval`]: the recovery trigger's own
+/// shared rate-limit window. See that field's doc for why a shorter recheck gains nothing.
+const MIN_SURB_COLLAPSE_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+fn default_surb_collapse_recheck_interval() -> Duration {
+    DEFAULT_SURB_COLLAPSE_RECHECK_INTERVAL
+}
+
+fn validate_surb_collapse_recheck_interval(value: &Duration) -> Result<(), ValidationError> {
+    if *value >= MIN_SURB_COLLAPSE_RECHECK_INTERVAL {
+        Ok(())
+    } else {
+        Err(ValidationError::new(
+            "surb_collapse_recheck_interval must be at least 500 ms",
+        ))
+    }
+}
+
 /// Simulated per-packet transit latency inserted between the mixer and the wire.
 ///
 /// When set on a node's config, every packet emitted by the mixer is held for a
@@ -478,6 +501,28 @@ pub struct HoprProtocolConfig {
         serde(default = "default_surb_flush_interval", with = "humantime_serde")
     )]
     pub surb_flush_interval: Duration,
+    /// How often the recovery trigger rechecks `FocusedLoopback::surb_anomalous_peers` for peers
+    /// worth a forced confirming loopback.
+    ///
+    /// Shorter than the background prober's own cycle (`probe.interval`, default 5 s) that this
+    /// recheck exists to beat. Ideally at or above `surb_flush_interval` (default 1 s) -- the
+    /// cadence at which SURB round-trip counts actually reach the graph -- so each tick has a
+    /// chance to see fresh data rather than re-reading the same snapshot; this is a rationale for
+    /// the chosen default, not a relationship validation enforces, since `surb_flush_interval` is
+    /// itself configurable and the only floor checked here is the rate-limit one below. Checking
+    /// faster than the shared rate-limit floor the trigger injects under (500 ms) would gain
+    /// nothing: a peer reported on back-to-back ticks just waits out that window either way.
+    ///
+    /// Default is 2 seconds. Must be at least 500 ms (the shared rate-limit floor): a shorter
+    /// recheck would re-scan the graph for no gain -- every tick still waits out that same
+    /// floor -- and a `0` interval free-runs the recheck as fast as the executor allows.
+    #[default(default_surb_collapse_recheck_interval())]
+    #[validate(custom(function = "validate_surb_collapse_recheck_interval"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_surb_collapse_recheck_interval", with = "humantime_serde")
+    )]
+    pub surb_collapse_recheck_interval: Duration,
     /// How long a relayer's SURB reply races are remembered when judging its health, in multiples of
     /// its own typical margin plus spread. Longer is steadier but slower to notice a stall and to
     /// forgive a recovery. `0` judges dead or healthy only.
@@ -1670,6 +1715,26 @@ mod tests {
             ..Default::default()
         };
         assert!(accepted.validate().is_ok());
+    }
+
+    /// A recheck faster than the recovery trigger's own shared rate-limit floor gains nothing and
+    /// a `0` interval would free-run the recheck -- both must be rejected.
+    #[test]
+    fn surb_collapse_recheck_interval_rejects_below_the_rate_limit_floor() {
+        assert!(HoprProtocolConfig::default().validate().is_ok());
+
+        let too_fast = HoprProtocolConfig {
+            surb_collapse_recheck_interval: Duration::from_millis(499),
+            ..Default::default()
+        };
+        let error = too_fast.validate().expect_err("a sub-floor interval must be rejected");
+        assert!(error.field_errors().contains_key("surb_collapse_recheck_interval"));
+
+        let at_floor = HoprProtocolConfig {
+            surb_collapse_recheck_interval: Duration::from_millis(500),
+            ..Default::default()
+        };
+        assert!(at_floor.validate().is_ok(), "the floor itself must be accepted");
     }
 
     #[test]

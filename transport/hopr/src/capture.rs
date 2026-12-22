@@ -446,7 +446,7 @@ mod tests {
             types::{HalfKey, Hash},
         },
         crypto_random::Randomizable,
-        internal::prelude::{HoprPseudonym, TicketBuilder, VerifiedAcknowledgement, WinningProbability},
+        internal::prelude::{TicketBuilder, VerifiedAcknowledgement, WinningProbability},
         primitive::{
             prelude::{Address, BytesRepresentable},
             primitives::EthereumChallenge,
@@ -456,9 +456,12 @@ mod tests {
     use hopr_crypto_packet::prelude::PacketSignal;
     use hopr_protocol_app::prelude::ApplicationData;
     use hopr_protocol_session::types::*;
-    use hopr_protocol_start::{KeepAliveMessage, StartErrorReason, StartErrorType, StartEstablished, StartInitiation};
+    use hopr_protocol_start::{
+        ErrorIdentifier, KeepAliveFlag, KeepAliveMessage, StartErrorReason, StartErrorType, StartEstablished,
+        StartInitiation,
+    };
     use hopr_transport_probe::types::{NeighborProbe, PathTelemetry};
-    use hopr_transport_session::{Capability, HoprSessionCapabilities, SessionId, SessionTarget};
+    use hopr_transport_session::{Capability, HoprStartProtocol, SessionId, SessionTarget};
     use hopr_utils::network_types::types::SealedHost;
 
     use super::*;
@@ -475,6 +478,7 @@ mod tests {
                 packet_tag: hopr_api::types::crypto_random::random_bytes(),
                 previous_hop: *OffchainKeypair::random().public(),
                 sender: SimplePseudonym::random(),
+                replied_on_surb: None,
                 plain_text: ApplicationData::new(10u64, &hex!("deadbeef"))?.to_bytes().into(),
                 ack_key: HalfKey::random(),
                 info: Default::default(),
@@ -507,6 +511,7 @@ mod tests {
                 packet_tag: hopr_api::types::crypto_random::random_bytes(),
                 previous_hop: *OffchainKeypair::random().public(),
                 sender: SimplePseudonym::random(),
+                replied_on_surb: None,
                 plain_text: ApplicationData::new(1024_u64, msg.into_encoded().into_vec())?
                     .to_bytes()
                     .into(),
@@ -532,6 +537,7 @@ mod tests {
                 packet_tag: hopr_api::types::crypto_random::random_bytes(),
                 previous_hop: *OffchainKeypair::random().public(),
                 sender: SimplePseudonym::random(),
+                replied_on_surb: None,
                 plain_text: ApplicationData::new(1024_u64, msg.into_encoded().into_vec())?
                     .to_bytes()
                     .into(),
@@ -550,6 +556,7 @@ mod tests {
                 packet_tag: hopr_api::types::crypto_random::random_bytes(),
                 previous_hop: *OffchainKeypair::random().public(),
                 sender: SimplePseudonym::random(),
+                replied_on_surb: None,
                 plain_text: ApplicationData::new(1024_u64, msg.into_encoded().into_vec())?
                     .to_bytes()
                     .into(),
@@ -571,6 +578,7 @@ mod tests {
                 packet_tag: hopr_api::types::crypto_random::random_bytes(),
                 previous_hop: *OffchainKeypair::random().public(),
                 sender: SimplePseudonym::random(),
+                replied_on_surb: None,
                 plain_text: ApplicationData::new(1024_u64, msg.into_encoded().into_vec())?
                     .to_bytes()
                     .into(),
@@ -602,7 +610,7 @@ mod tests {
                 packet_tag: hopr_api::types::crypto_random::random_bytes(),
                 previous_hop: *OffchainKeypair::random().public(),
                 next_hop: *OffchainKeypair::random().public(),
-                data: Box::new([0x08]),
+                data: Bytes::from_static(&[0x08]),
                 ack_challenge: HalfKeyChallenge::default(),
                 received_ticket: ticket.into_unacknowledged(HalfKey::random()),
                 ack_key_prev_hop: HalfKey::random(),
@@ -676,11 +684,7 @@ mod tests {
             me,
             next_hop: *OffchainKeypair::random().public(),
             ack_challenge: hk.as_ref().into(),
-            data: ApplicationData::try_from(hopr_protocol_start::StartProtocol::<
-                SessionId,
-                SessionTarget,
-                HoprSessionCapabilities,
-            >::StartSession(StartInitiation {
+            data: ApplicationData::try_from(HoprStartProtocol::StartSession(StartInitiation {
                 challenge: 0x01234567_89abcdef,
                 target: SessionTarget::UdpStream(SealedHost::Plain("some-dns-name.com:1234".parse()?)),
                 capabilities: (Capability::Segmentation | Capability::NoRateControl).into(),
@@ -702,12 +706,8 @@ mod tests {
             me,
             next_hop: *OffchainKeypair::random().public(),
             ack_challenge: hk.as_ref().into(),
-            data: ApplicationData::try_from(hopr_protocol_start::StartProtocol::<
-                SessionId,
-                SessionTarget,
-                HoprSessionCapabilities,
-            >::SessionError(StartErrorType {
-                challenge: 0x01234567_89abcdef,
+            data: ApplicationData::try_from(HoprStartProtocol::SessionError(StartErrorType {
+                identifier: ErrorIdentifier::Challenge(0x01234567_89abcdef),
                 reason: StartErrorReason::Busy,
             }))?
             .to_bytes()
@@ -726,13 +726,9 @@ mod tests {
             me,
             next_hop: *OffchainKeypair::random().public(),
             ack_challenge: hk.as_ref().into(),
-            data: ApplicationData::try_from(hopr_protocol_start::StartProtocol::<
-                SessionId,
-                SessionTarget,
-                HoprSessionCapabilities,
-            >::SessionEstablished(StartEstablished {
+            data: ApplicationData::try_from(HoprStartProtocol::SessionEstablished(StartEstablished {
                 orig_challenge: 0x01234567_89abcdef,
-                session_id: SessionId::new(1234u64, HoprPseudonym::random()),
+                session_id: SessionId::random(),
             }))?
             .to_bytes()
             .into_vec()
@@ -750,13 +746,9 @@ mod tests {
             me,
             next_hop: *OffchainKeypair::random().public(),
             ack_challenge: hk.as_ref().into(),
-            data: ApplicationData::try_from(hopr_protocol_start::StartProtocol::<
-                SessionId,
-                SessionTarget,
-                HoprSessionCapabilities,
-            >::KeepAlive(KeepAliveMessage {
-                session_id: SessionId::new(1234u64, HoprPseudonym::random()),
-                flags: 0xff,
+            data: ApplicationData::try_from(HoprStartProtocol::KeepAlive(KeepAliveMessage {
+                session_id: SessionId::random(),
+                flags: KeepAliveFlag::BalancerTarget | KeepAliveFlag::BalancerState | KeepAliveFlag::ManualPing,
                 additional_data: 0xffffffff,
             }))?
             .to_bytes()
