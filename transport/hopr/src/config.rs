@@ -426,6 +426,13 @@ pub struct HoprProtocolConfig {
     #[cfg_attr(feature = "serde", serde(default))]
     pub pix: PixGlobalConfig,
     /// Per-node PIX session configuration for incoming sessions.
+    ///
+    /// Production Exits must set `enforce_pix`, which defaults to `false`. It refuses clients without PIX,
+    /// including every client with a 0-hop return path, unless the session server exempts their target.
+    ///
+    /// The `supervision` limits apply to PIX Sessions only. `max_ssa_delivery_time` and `max_deposit_wait` bound
+    /// how long the first payment can take. `max_predeposit_packets` bounds the Session packets sent per unfunded
+    /// cycle.
     #[validate(custom(function = "validate_incoming_session_pix_config"))]
     #[cfg_attr(feature = "serde", serde(default))]
     pub incoming_session_pix_config: IncomingSessionPixConfig,
@@ -632,6 +639,10 @@ pub struct PixGlobalConfig {
     /// Raising it therefore costs money rather than earning free service, which is the way round it
     /// should be. It used to be the other way: the surplus was excluded from the quota, so the
     /// rational Entry raised this dial to take traffic it was not billed for.
+    ///
+    /// The first cycle's surplus also has to cover the packets the Exit serves before the deposit, up to 10 000 by
+    /// default, because some may bring back no shares. An explicit value should leave that many spare shares
+    /// (`num_ssa_parts × additional_shares`) on top of those meant for loss.
     ///
     /// Capped at 255 because it is the other byte of that word, and at nothing tighter: how much
     /// insurance a path needs is a property of its loss rate, and the surplus that a 50 % loss needs
