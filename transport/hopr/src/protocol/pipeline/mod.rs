@@ -71,12 +71,6 @@ fn default_pipeline_concurrency(available_parallelism: usize) -> usize {
     available_parallelism.max(1) * PIPELINE_CONCURRENCY_PER_CPU
 }
 
-/// Metric label for a ticket index the decoder refused as already used.
-#[cfg(any(feature = "telemetry", test))]
-fn duplicate_index_rejection_metric_label() -> &'static str {
-    "duplicate_ticket_index"
-}
-
 /// Metric label a replayed packet is rejected under.
 ///
 /// Unlike `duplicate_ticket_index` this is not a ticket failure, so it gets a label of its own rather than sharing
@@ -450,6 +444,9 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                         tracing::warn!(
                             %peer,
                             previous_hop = sender.to_peerid_str(),
+                            %issuer,
+                            channel_epoch = ticket.channel_epoch,
+                            index = ticket.index,
                             "rejected packet with an already accepted ticket index"
                         );
                         if let Err(error) = ticket_events_reject
@@ -467,7 +464,7 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
 
                         #[cfg(all(feature = "telemetry", not(test)))]
                         {
-                            METRIC_PACKET_REJECTED_COUNT.increment(&[duplicate_index_rejection_metric_label()]);
+                            METRIC_PACKET_REJECTED_COUNT.increment(&["duplicate_ticket_index"]);
                             METRIC_TICKETS_COUNT.increment(&["rejected"]);
                         }
 
@@ -2413,12 +2410,6 @@ mod tests {
             );
             anyhow::Ok(())
         })?
-    }
-
-    /// The decoder's duplicate-index rejection keeps its own label, so a replayed index is alertable on its own.
-    #[test]
-    fn duplicate_ticket_index_gets_its_own_rejection_metric_label() {
-        assert_eq!(duplicate_index_rejection_metric_label(), "duplicate_ticket_index");
     }
 
     /// A replayed packet must be alertable on its own: it is dropped before the packet is authenticated, which is a
