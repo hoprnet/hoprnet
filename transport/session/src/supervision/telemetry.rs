@@ -342,7 +342,7 @@ pub struct PixSessionSnapshot {
     /// Packets this Session has been served against an unfunded front's predeposit allowance and
     /// which no deposit has yet converted into paid service.
     pub predeposit_exposure_packets: u64,
-    /// Packets this Session's funded front has been served beyond what its shares have earned.
+    /// Packets this Session's funded front has been served beyond what its shares and unproven packets have earned.
     ///
     /// Set by the worker from the gate, not by the supervisor. At most `max_served_without_progress`.
     pub share_debt_packets: u64,

@@ -350,7 +350,12 @@ impl ServiceGate {
         }
         let served = self.served.load(Ordering::Acquire);
         let base = self.base.load(Ordering::Acquire);
-        let earned = self.credit.load(Ordering::Acquire).saturating_sub(self.slack);
+        let credit = self.credit.load(Ordering::Acquire);
+        if credit == u64::MAX {
+            // Saturated by an enormous slack: the gate cannot block, and what was earned is no longer known.
+            return 0;
+        }
+        let earned = credit.saturating_sub(self.slack);
         // Capped, since a read across a window change can pair the old base with the new credit.
         served.saturating_sub(base).saturating_sub(earned).min(self.slack)
     }
@@ -1376,6 +1381,17 @@ mod tests {
         Ok(())
     }
 
+    /// A slack so large that the credit saturates reports no debt, rather than counting unproven packets.
+    #[tokio::test]
+    async fn a_saturated_credit_reports_no_share_debt() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(3, u64::MAX, 6);
+        gate.try_acquire_sync()?;
+        gate.try_acquire_sync()?;
+        gate.release_service(idx(1), 0, 0);
+        assert_eq!(0, gate.share_debt());
+        Ok(())
+    }
+
     /// Share debt starts from zero in a new window, and a strict-prepay front has none until it serves.
     #[tokio::test]
     async fn share_debt_restarts_with_each_window() -> anyhow::Result<()> {
@@ -1393,26 +1409,79 @@ mod tests {
         Ok(())
     }
 
-    /// Whatever a reader catches mid-update, the debt is never above the slack.
+    /// A read between `start_window`'s two stores pairs the new credit with the old base; the debt stays at the slack.
     #[tokio::test]
-    async fn a_concurrent_share_debt_never_exceeds_the_slack() {
-        const SLACK: u64 = 50;
-        let gate = ServiceGate::new(0, SLACK);
+    async fn a_read_inside_a_window_change_reports_at_most_the_slack() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(0, 4, 32);
+        gate.release_service(idx(1), 32, 0);
+        for _ in 0..30 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        }
+        // `start_window` lowers the credit first; the base has not moved yet.
+        gate.credit.store(gate.slack, Ordering::Release);
+        assert_eq!(4, gate.share_debt());
+        Ok(())
+    }
+
+    /// Carried packets count towards the quota, so after a handoff the debt reaches the slack once the quota is
+    /// spent, though every share of the cycle came back.
+    #[tokio::test]
+    async fn share_debt_reaches_the_slack_at_the_quota_after_a_handoff_with_carried_packets() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(16, 4, 32);
         gate.release_service(idx(1), 0, 0);
-        let writers: Vec<_> = (0..4)
+        gate.release_service(idx(2), 0, 11);
+        for _ in 0..11 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+            assert_eq!(0, gate.share_debt(), "carried packets are unproven, not debt");
+        }
+        gate.credit_progress(idx(2), 32);
+        for _ in 0..21 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        }
+        assert_eq!(0, gate.share_debt());
+        for expected in 1..=4 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+            assert_eq!(expected, gate.share_debt());
+        }
+        assert!(gate.quota_spent(idx(2)), "25 packets of its own and 11 carried");
+        assert_eq!(
+            GateVerdict::Blocked(GateBlockReason::ShareLag),
+            gate.try_acquire_sync()?
+        );
+        Ok(())
+    }
+
+    /// Whatever a reader catches while writers serve and the window changes, the debt is never above the slack.
+    #[tokio::test]
+    async fn a_concurrent_share_debt_never_exceeds_the_slack() -> anyhow::Result<()> {
+        const SLACK: u64 = 4;
+        const QUOTA: u64 = 1_000;
+        let gate = ServiceGate::with_quota(0, SLACK, QUOTA);
+        gate.release_service(idx(1), QUOTA, 0);
+        let mut writers: Vec<_> = (0..3)
             .map(|_| {
                 let gate = gate.clone();
                 tokio::task::spawn_blocking(move || {
-                    for _ in 0..200 {
+                    for _ in 0..20_000 {
                         let _ = gate.try_acquire_sync();
                     }
                 })
             })
             .collect();
+        let switcher = gate.clone();
+        writers.push(tokio::task::spawn_blocking(move || {
+            for front in 2..2_000 {
+                switcher.release_service(idx(front), QUOTA, 0);
+                std::thread::yield_now();
+            }
+        }));
         while !writers.iter().all(|w| w.is_finished()) {
             assert!(gate.share_debt() <= SLACK);
         }
-        assert_eq!(SLACK, gate.share_debt());
+        for writer in writers {
+            writer.await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

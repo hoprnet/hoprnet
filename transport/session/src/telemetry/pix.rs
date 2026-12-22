@@ -104,11 +104,13 @@
 //! avg_over_time(hopr_pix_predeposit_exposure_packets[15m]) > 1e6
 //! ```
 //!
-//! *Share debt.* Packets funded fronts have been served beyond what their returned shares have
-//! earned. Each funded Session contributes at most `max_served_without_progress`, so a value near
-//! that times the funded Sessions means egress is about to park on share lag.
-//! `hopr_pix_share_debt_max_packets` is the highest value seen at a supervisor turn since start,
-//! sampled once per turn and reset only on restart:
+//! *Share debt.* Packets funded fronts have been served beyond what their returned shares and
+//! unproven packets have earned. Each funded Session contributes at most `max_served_without_progress`, and its
+//! egress parks when it does. A full reading does not always mean the Entry is behind: a front that has spent its
+//! quota reads full too, and packets carried over from its predecessor count towards that quota.
+//! The value is sampled on supervisor turns, so with fill off a Session whose Entry has gone silent can keep its last
+//! value for up to `max_recovery_idle`. `hopr_pix_share_debt_max_packets` is the highest value seen at a supervisor
+//! turn since start, reset only on restart:
 //!
 //! ```promql
 //! hopr_pix_share_debt_packets
@@ -311,7 +313,7 @@ lazy_static::lazy_static! {
     ).unwrap();
     static ref METRIC_PIX_SHARE_DEBT: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
         "hopr_pix_share_debt_packets",
-        "Packets served by funded PIX fronts beyond what their returned shares have earned; each Session contributes at most max_served_without_progress"
+        "Packets served by funded PIX fronts beyond what their returned shares and unproven packets have earned; each Session contributes at most max_served_without_progress"
     ).unwrap();
     static ref METRIC_PIX_SHARE_DEBT_MAX: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
         "hopr_pix_share_debt_max_packets",
