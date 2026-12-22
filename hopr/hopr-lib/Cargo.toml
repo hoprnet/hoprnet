@@ -1,7 +1,7 @@
 [package]
 name = "hopr-lib"
 description = "HOPR library implementing the HOPR protocol"
-version = "5.0.0-rc.15"
+version = "5.0.0-rc.16"
 edition.workspace = true
 license.workspace = true
 readme = "README.md"
@@ -217,7 +217,7 @@ hopr-utils = { workspace = true, features = [
   "platform",
 ] }
 hopr-transport = { workspace = true }
-# `hopr-transport` already requires `FocusedLoopback` (the congestion-clear recovery trigger)
+# `hopr-transport` already requires `FocusedLoopback` (the SURB-collapse recovery triggers)
 # unconditionally, so this was never actually optional once that crate started depending on it.
 hopr-network-graph = { workspace = true, features = ["petgraph"] }
 

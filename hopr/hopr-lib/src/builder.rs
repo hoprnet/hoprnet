@@ -1307,7 +1307,7 @@ macro_rules! impl_node_builders {
     ([$($dump:tt)*], [$($dump_arg:tt)*]) => {
         // When session-server is ON: build methods only on HoprBuilderWithSession. Split from
         // `into_parts` below: only the build methods call into `run_relay`/`run_exit`/`run_entry`
-        // and need `FocusedLoopback` for the congestion-clear recovery trigger -- putting the
+        // and need `FocusedLoopback` for the SURB-collapse recovery triggers -- putting the
         // bound on a shared impl block would narrow `into_parts` (and any `Graph` a downstream
         // consumer supplies to it) for no reason.
         #[cfg(feature = "session-server")]
@@ -1318,7 +1318,7 @@ macro_rules! impl_node_builders {
             <Graph as hopr_api::graph::NetworkGraphTraverse>::Observed:
                 hopr_api::graph::traits::EdgeObservableRead + Send + 'static,
             <Graph as hopr_api::graph::NetworkGraphWrite>::Observed: hopr_api::graph::traits::EdgeObservableWrite + Send,
-            // Needed by `run_relay`/`run_exit`/`run_entry`'s congestion-clear recovery trigger.
+            // Needed by `run_relay`/`run_exit`/`run_entry`'s SURB-collapse recovery triggers.
             Graph: hopr_network_graph::FocusedLoopback,
             Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
             Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
@@ -1355,7 +1355,7 @@ macro_rules! impl_node_builders {
             <Graph as hopr_api::graph::NetworkGraphTraverse>::Observed:
                 hopr_api::graph::traits::EdgeObservableRead + Send + 'static,
             <Graph as hopr_api::graph::NetworkGraphWrite>::Observed: hopr_api::graph::traits::EdgeObservableWrite + Send,
-            // Needed by `run_relay`/`run_exit`/`run_entry`'s congestion-clear recovery trigger.
+            // Needed by `run_relay`/`run_exit`/`run_entry`'s SURB-collapse recovery triggers.
             Graph: hopr_network_graph::FocusedLoopback,
             Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
             Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
