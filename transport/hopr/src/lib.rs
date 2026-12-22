@@ -576,14 +576,16 @@ mod recovery_trigger_tests {
         /// returned the same order would make the cap's fairness argument pass for the wrong
         /// reason. A rotation, unlike a shuffle, keeps the assertions deterministic.
         ///
-        /// `Rc`-shared (not a bare `Cell`) so a test that clones the stub across more than one
+        /// `Arc`-shared (not a bare atomic) so a test that clones the stub across more than one
         /// `watch_recovery_triggers` call -- to inspect `attempted` in between -- keeps counting
         /// from where the previous call left off, instead of every clone restarting at offset 0.
-        rotate_calls: std::rc::Rc<std::cell::Cell<usize>>,
+        /// `Arc`, not `Rc`: a test that spawns the watcher (to measure inter-request timing
+        /// precisely) needs the stub to be `Send`.
+        rotate_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Every `exits` set `focused_loopback` was ever called with, flattened. Lets a test
         /// observe which peers the per-tick cap actually let through without needing a successful
         /// loopback injection (and the real rate-limit pacing that would come with one) for each.
-        attempted: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<OffchainPublicKey>>>,
+        attempted: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<OffchainPublicKey>>>,
     }
 
     impl FocusedLoopback for StubGraph {
@@ -593,7 +595,7 @@ mod recovery_trigger_tests {
             take_count: Option<usize>,
             exits: &std::collections::HashSet<OffchainPublicKey>,
         ) -> Vec<(Vec<OffchainPublicKey>, hopr_api::network::PathId, FocusRelevance)> {
-            self.attempted.borrow_mut().extend(exits.iter().copied());
+            self.attempted.lock().expect("not poisoned").extend(exits.iter().copied());
             let candidates = self.candidates.clone();
             match take_count {
                 Some(n) => candidates.into_iter().take(n).collect(),
@@ -606,8 +608,7 @@ mod recovery_trigger_tests {
             if peers.is_empty() {
                 return Vec::new();
             }
-            let offset = self.rotate_calls.get() % peers.len();
-            self.rotate_calls.set(self.rotate_calls.get() + 1);
+            let offset = self.rotate_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % peers.len();
             peers[offset..].iter().chain(peers[..offset].iter()).copied().collect()
         }
     }
@@ -1103,12 +1104,12 @@ mod recovery_trigger_tests {
             watch_recovery_triggers(me, graph.clone(), ping, recovered_rx, ticks(1)).await;
         }
         assert_eq!(
-            attempted.borrow().len(),
+            attempted.lock().expect("not poisoned").len(),
             MAX_ANOMALOUS_PEERS_PER_TICK,
             "a single tick must attempt exactly the cap's worth of peers, no more"
         );
 
-        // The remaining ticks, continuing the same (`Rc`-shared) rotation state: one tick per
+        // The remaining ticks, continuing the same (`Arc`-shared) rotation state: one tick per
         // peer in total guarantees every rotation offset occurs at least once, so every peer
         // excluded from the first tick's window falls inside one of these instead -- each is
         // excluded from only `anomalous_peers.len() - MAX_ANOMALOUS_PEERS_PER_TICK` of the
@@ -1121,7 +1122,7 @@ mod recovery_trigger_tests {
             watch_recovery_triggers(me, graph.clone(), ping, recovered_rx, ticks(anomalous_peers.len() - 1)).await;
         }
 
-        let attempted = attempted.borrow();
+        let attempted = attempted.lock().expect("not poisoned");
         for peer in &anomalous_peers {
             assert!(
                 attempted.contains(peer),
