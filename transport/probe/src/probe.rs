@@ -86,6 +86,32 @@ pub fn loopback_send_failed_drop_count() -> usize {
 type CacheNeighborKey = (HoprPseudonym, NeighborProbe);
 type CacheNeighborValue = (Box<NodeId>, std::time::Duration, Option<PingQueryReplier>);
 
+/// A registered loopback probe awaiting either a reply or expiry.
+///
+/// Registered before its send call resolves, so a reply racing that resolution still finds it (see
+/// `a_manual_loopback_registers_its_tag_before_the_send_call_resolves`). `confirmed` starts `false` and
+/// only flips once the send itself completes: while it is `false`, an expiry means the send was still
+/// pending (e.g. a full egress lane), not a real path timeout, and the eviction listener must not record
+/// one for it.
+#[derive(Clone)]
+struct PathProbeEntry {
+    telemetry: PathTelemetry,
+    // Never read: held only so the tag is released back to the pool on drop.
+    #[allow(dead_code)]
+    allocated_tag: Arc<AllocatedTag>,
+    confirmed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PathProbeEntry {
+    fn pending(telemetry: PathTelemetry, allocated_tag: Arc<AllocatedTag>) -> Self {
+        Self {
+            telemetry,
+            allocated_tag,
+            confirmed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
 /// Result of classifying one incoming message through the probe layer.
 pub enum ProbeDispatch {
     /// The message was a probe message and has been consumed internally.
@@ -102,7 +128,7 @@ pub enum ProbeDispatch {
 #[derive(Clone)]
 pub struct ProbeClassifierState<G> {
     active_neighbor_probes: moka::future::Cache<CacheNeighborKey, CacheNeighborValue>,
-    active_path_probes: moka::future::Cache<Tag, (PathTelemetry, Arc<AllocatedTag>)>,
+    active_path_probes: moka::future::Cache<Tag, PathProbeEntry>,
     network_graph: G,
     pending_pongs: Arc<tokio::sync::Semaphore>,
 }
@@ -165,13 +191,13 @@ where
     {
         let tag: Tag = in_data.data.application_tag;
 
-        if let Some((path_telemetry, _allocated_tag)) = self.active_path_probes.remove(&tag).await {
+        if let Some(entry) = self.active_path_probes.remove(&tag).await {
             let span = tracing::trace_span!("loopback_probe_reply", %pseudonym, %tag);
             let _entered = span.enter();
             tracing::trace!(%tag, "loopback probe successfully received");
             self.network_graph
                 .record_edge::<NeighborTelemetry, PathTelemetry>(hopr_api::graph::MeasurableEdge::Probe(Ok(
-                    EdgeTransportTelemetry::Loopback(path_telemetry),
+                    EdgeTransportTelemetry::Loopback(entry.telemetry),
                 )));
         } else if tag == ReservedTag::Ping.into() {
             let message: anyhow::Result<Message> = in_data
@@ -384,36 +410,33 @@ impl Probe {
                 )
                 .build();
 
-        let active_path_probes: moka::future::Cache<Tag, (PathTelemetry, Arc<AllocatedTag>)> =
-            moka::future::Cache::builder()
-                .time_to_live(timeout)
-                .max_capacity(100_000)
-                .async_eviction_listener(
-                    move |tag: Arc<Tag>,
-                          (path, _allocated_tag): (PathTelemetry, Arc<AllocatedTag>),
-                          cause|
-                          -> moka::notification::ListenerFuture {
-                        if matches!(cause, moka::notification::RemovalCause::Expired) {
-                            // If the eviction cause is expiration => record as a failed probe
-                            let span = tracing::trace_span!("loopback_probe_expiry", %tag);
-                            let _entered = span.enter();
-                            let store = network_graph_internal_path.clone();
+        let active_path_probes: moka::future::Cache<Tag, PathProbeEntry> = moka::future::Cache::builder()
+            .time_to_live(timeout)
+            .max_capacity(100_000)
+            .async_eviction_listener(
+                move |tag: Arc<Tag>, entry: PathProbeEntry, cause| -> moka::notification::ListenerFuture {
+                    if matches!(cause, moka::notification::RemovalCause::Expired)
+                        && entry.confirmed.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        // If the eviction cause is expiration and the send was confirmed => record as a failed probe.
+                        // An entry whose send never got confirmed is still pending (e.g. a full egress lane) or was
+                        // already cleaned up by the failed-send path; either way it must not count as a path timeout.
+                        let span = tracing::trace_span!("loopback_probe_expiry", %tag);
+                        let _entered = span.enter();
+                        let store = network_graph_internal_path.clone();
 
-                            tracing::trace!(%tag, reason = "timeout", "loopback probe failed");
+                        tracing::trace!(%tag, reason = "timeout", "loopback probe failed");
 
-                            store.record_edge::<NeighborTelemetry, PathTelemetry>(
-                                hopr_api::graph::MeasurableEdge::Probe(Err(NetworkGraphError::ProbeLoopbackTimeout(
-                                    path,
-                                ))),
-                            );
-                            futures::FutureExt::boxed(futures::future::ready(()))
-                        } else {
-                            // If the eviction cause is not expiration, nothing needs to be done
-                            futures::FutureExt::boxed(futures::future::ready(()))
-                        }
-                    },
-                )
-                .build();
+                        store.record_edge::<NeighborTelemetry, PathTelemetry>(hopr_api::graph::MeasurableEdge::Probe(
+                            Err(NetworkGraphError::ProbeLoopbackTimeout(entry.telemetry)),
+                        ));
+                        futures::FutureExt::boxed(futures::future::ready(()))
+                    } else {
+                        futures::FutureExt::boxed(futures::future::ready(()))
+                    }
+                },
+            )
+            .build();
 
         let push_to_network = api_out.clone();
 
@@ -575,9 +598,9 @@ impl Probe {
                                             // where a reply to a probe that genuinely went out finds no entry,
                                             // and the belated insert then sits until it times out and gets
                                             // wrongly recorded as `ProbeLoopbackTimeout`.
-                                            active_path_probes
-                                                .insert(tag, (telemetry, Arc::new(allocated_tag)))
-                                                .await;
+                                            let probe_entry =
+                                                PathProbeEntry::pending(telemetry, Arc::new(allocated_tag));
+                                            active_path_probes.insert(tag, probe_entry.clone()).await;
 
                                             // Loopback telemetry probes are self-routed and never replied to via
                                             // SURB, so no SURBs should be bundled. See hoprnet/hoprnet#7972.
@@ -602,6 +625,13 @@ impl Probe {
                                                 // otherwise it sits until its TTL expires and gets wrongly
                                                 // recorded as a timeout for a probe that was never sent.
                                                 active_path_probes.remove(&tag).await;
+                                            } else {
+                                                // The send is confirmed: re-insert to start the reply-timeout
+                                                // window from here, not from before the (possibly slow,
+                                                // lane-backpressured) send -- and to flip `confirmed` so an
+                                                // expiry from this point on counts as a real path timeout.
+                                                probe_entry.confirmed.store(true, std::sync::atomic::Ordering::Release);
+                                                active_path_probes.insert(tag, probe_entry).await;
                                             }
                                         } else {
                                             tracing::error!("failed to construct data for path telemetry")
@@ -741,6 +771,7 @@ mod tests {
         get_peers: Arc<RwLock<VecDeque<Vec<OffchainPublicKey>>>>,
         #[allow(clippy::type_complexity)]
         on_finished: Arc<RwLock<Vec<(OffchainPublicKey, crate::errors::Result<Duration>)>>>,
+        loopback_timeouts: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl NetworkGraphUpdate for PeerStore {
@@ -764,8 +795,11 @@ mod tests {
                         Err(ProbeError::TrafficError(NetworkGraphError::ProbeNeighborTimeout(peer))),
                     ));
                 }
-                MeasurableEdge::Probe(Ok(EdgeTransportTelemetry::Loopback(_)))
-                | MeasurableEdge::Probe(Err(NetworkGraphError::ProbeLoopbackTimeout(_))) => {}
+                MeasurableEdge::Probe(Err(NetworkGraphError::ProbeLoopbackTimeout(_))) => {
+                    self.loopback_timeouts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                MeasurableEdge::Probe(Ok(EdgeTransportTelemetry::Loopback(_))) => {}
                 _ => panic!("unexpected telemetry type, unimplemented"),
             }
         }
@@ -885,6 +919,7 @@ mod tests {
                         me: *OFFCHAIN_KEYPAIR.public(),
                         get_peers: Arc::new(RwLock::new(VecDeque::new())),
                         on_finished: Arc::new(RwLock::new(Vec::new())),
+                        loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     };
                     let classifier = ProbeClassifierState {
                         active_neighbor_probes: moka::future::Cache::new(1),
@@ -1082,6 +1117,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         test_with_probing(cfg, store, move |iface: TestInterface| async move {
@@ -1129,6 +1165,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         test_with_probing(cfg, store, move |iface: TestInterface| async move {
@@ -1184,6 +1221,7 @@ mod tests {
                 neighbors
             })),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         test_with_probing(cfg, store.clone(), move |iface: TestInterface| async move {
@@ -1242,6 +1280,7 @@ mod tests {
                 neighbors
             })),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         let timeout = cfg.timeout * 2;
@@ -1295,6 +1334,7 @@ mod tests {
                 neighbors
             })),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -1378,6 +1418,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         test_with_probing(cfg, store, move |iface: TestInterface| async move {
@@ -1448,6 +1489,7 @@ mod tests {
                 neighbors
             })),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         test_with_probing(cfg, store.clone(), move |iface: TestInterface| async move {
@@ -1568,6 +1610,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         let (jhs, _classifier) = Probe::new(cfg, probing_allocator)
@@ -1649,6 +1692,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         // Kick off the probing process before triggering — the strategy's stream drives
@@ -1761,6 +1805,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         test_with_probing(cfg, store, move |iface: TestInterface| async move {
@@ -1824,6 +1869,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         test_with_probing(cfg, store, move |iface: TestInterface| async move {
@@ -1888,6 +1934,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         test_with_probing(cfg, store, move |iface: TestInterface| async move {
@@ -2034,6 +2081,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         let (jhs, _classifier) = Probe::new(cfg, probing_allocator)
@@ -2096,6 +2144,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         let (jhs, _classifier) = Probe::new(cfg, probing_allocator)
@@ -2184,6 +2233,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         // Keeps the background generator alive only for this test's duration.
@@ -2341,6 +2391,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         let (jhs, classifier) = Probe::new(cfg, probing_allocator)
@@ -2368,6 +2419,90 @@ mod tests {
         anyhow::ensure!(
             classifier.active_path_probes.get(&tag).await.is_some(),
             "the loopback tag must be registered before the send call resolves, not merely eventually"
+        );
+
+        let _ = release_tx.send(());
+        jhs.abort_all();
+        Ok(())
+    }
+
+    /// A probe whose send is still pending when its entry's TTL fires (e.g. the egress lane stayed
+    /// full for the whole timeout window) must not be recorded as `ProbeLoopbackTimeout` -- it was
+    /// never actually given a chance to fail or succeed. Before the fix, the TTL clock started at
+    /// registration (ahead of `send`, by design -- see the previous test), so a slow send could
+    /// expire and record a false timeout for a probe that might still go on to succeed.
+    #[tokio::test]
+    async fn a_pending_loopback_send_is_not_recorded_as_a_path_timeout() -> anyhow::Result<()> {
+        use anyhow::Context;
+
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::from_millis(50),
+            interval: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+
+        let allocators = hopr_transport_tag_allocator::create_allocators(
+            ReservedTag::range().end..u16::MAX as u64 + 1,
+            [
+                (hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry, 4000),
+                (hopr_transport_tag_allocator::Usage::ProvingTelemetry, 10000),
+            ],
+        )?;
+        let probing_allocator = allocators
+            .into_iter()
+            .find_map(|(u, alloc)| matches!(u, hopr_transport_tag_allocator::Usage::ProvingTelemetry).then_some(alloc))
+            .ok_or_else(|| anyhow::anyhow!("probing allocator should exist"))?;
+
+        let (inner_tx, mut inner_rx) = futures::channel::mpsc::unbounded();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = futures::channel::oneshot::channel();
+        let sink = GatedLoopbackSink {
+            inner: inner_tx,
+            started: started.clone(),
+            gate: Arc::new(std::sync::Mutex::new(release_rx)),
+        };
+
+        let (mut manual_probe_tx, manual_probe_rx) = futures::channel::mpsc::channel::<ManualProbeRequest>(8);
+        let store = PeerStore {
+            me: *OFFCHAIN_KEYPAIR.public(),
+            get_peers: Arc::new(RwLock::new(VecDeque::new())),
+            on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+
+        let (jhs, classifier) = Probe::new(cfg, probing_allocator)
+            .continuously_scan(sink, manual_probe_rx, TestProbeStrategy::ManualNeighbor, store.clone())
+            .await;
+
+        manual_probe_tx
+            .send(ManualProbeRequest::Loopback(
+                loopback_routing_to_self(),
+                [5, 5, 5, 5, 5],
+            ))
+            .await?;
+
+        // The probe is on the wire and registered, but the Emit task's own `send(..).await` is
+        // held pending behind the gate for the rest of this test -- it never resolves.
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .context("the gated sink should observe the loopback packet")?;
+        let (_routing, data_out) = tokio::time::timeout(Duration::from_secs(1), inner_rx.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no probe observed on the wire"))?;
+        let tag = data_out.data.application_tag;
+
+        // Let the TTL fire while the send is still pending, then force the cache to process it.
+        tokio::time::sleep(cfg.timeout * 3).await;
+        classifier.active_path_probes.run_pending_tasks().await;
+
+        anyhow::ensure!(
+            classifier.active_path_probes.get(&tag).await.is_none(),
+            "the entry should have expired"
+        );
+        assert_eq!(
+            store.loopback_timeouts.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "an unconfirmed (still-pending) send must not be recorded as a path timeout"
         );
 
         let _ = release_tx.send(());
@@ -2410,6 +2545,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         let before = loopback_send_failed_drop_count();
@@ -2472,6 +2608,7 @@ mod tests {
             me: *OFFCHAIN_KEYPAIR.public(),
             get_peers: Arc::new(RwLock::new(VecDeque::new())),
             on_finished: Arc::new(RwLock::new(Vec::new())),
+            loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         test_with_probing(cfg, store.clone(), move |iface: TestInterface| async move {
             let mut manual = iface.manual_probe_tx;
@@ -2541,6 +2678,7 @@ mod tests {
                 me: *OFFCHAIN_KEYPAIR.public(),
                 get_peers: Arc::new(RwLock::new(VecDeque::new())),
                 on_finished: Arc::new(RwLock::new(Vec::new())),
+                loopback_timeouts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             },
             pending_pongs: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_PONGS)),
         }
