@@ -6798,14 +6798,13 @@ where
         live: Option<EntryPixLedger>,
     ) -> LedgerClaim {
         // `and_compute_with` sees an expired-but-unswept entry as `None`, so an expired ledger is treated as no
-        // ledger. A live one is removed as `Explicit`, which the eviction listener ignores.
+        // ledger, and is removed too: left in place, the next park would replace it as `Expired`, and the listener
+        // would forget the state of that park's Session. A live one is removed as `Explicit`, which the listener
+        // ignores.
         let mut parked = None;
-        self.pix_ledgers.entry(pseudonym).and_compute_with(|entry| match entry {
-            Some(entry) => {
-                parked = Some(entry.into_value());
-                moka::ops::compute::Op::Remove
-            }
-            None => moka::ops::compute::Op::Nop,
+        self.pix_ledgers.entry(pseudonym).and_compute_with(|entry| {
+            parked = entry.map(|entry| entry.into_value());
+            moka::ops::compute::Op::Remove
         });
         let ledger = match live.or(parked) {
             Some(ledger) if ledger.params() == Some(params) => ledger,
@@ -36396,6 +36395,37 @@ mod tests {
         rig.request(pseudonym, 1)
             .await
             .context("the first SSA of the new Session")?;
+        Ok(())
+    }
+
+    /// A claim removes an expired ledger that was not yet swept, so the next park does not replace it as
+    /// `Expired` and forget the generator state the new Session built.
+    #[test_log::test(tokio::test)]
+    async fn a_park_after_claiming_an_unswept_expired_ledger_keeps_the_new_state() -> anyhow::Result<()> {
+        let retention = Duration::from_millis(100);
+        let rig = reconnect_rig_retaining(small_pix_params(), Default::default(), retention).await?;
+        let pseudonym = HoprPseudonym::random();
+        rig.generator.new_ssa_commitment(&pseudonym, SsaIndex::MIN)?;
+        rig.mgr.pix_ledgers.insert(pseudonym, EntryPixLedger::new(rig.params));
+        rig.mgr.pix_ledgers.run_pending_tasks();
+
+        // Expired, but within moka's 300 ms between sweeps, and nothing sweeps or re-parks before the claim.
+        tokio::time::sleep(retention + retention / 2).await;
+        let claim = rig.mgr.claim_pix_ledger(pseudonym, rig.params, None);
+        assert!(
+            rig.generator.emission_progress(&pseudonym).is_none(),
+            "the stale state is forgotten"
+        );
+
+        // The new Session's state, then its ledger parked at teardown.
+        rig.generator.new_ssa_commitment(&pseudonym, SsaIndex::MIN)?;
+        drop(claim);
+
+        assert!(rig.mgr.pix_ledgers.contains_key(&pseudonym), "the new ledger is parked");
+        assert!(
+            rig.generator.emission_progress(&pseudonym).is_some(),
+            "the new Session's generator state is kept"
+        );
         Ok(())
     }
 
