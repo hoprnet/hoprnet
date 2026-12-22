@@ -357,7 +357,7 @@ const LOOPBACK_CANDIDATES: usize = 8;
 /// to beat. The window is not scaled by burst size; a future revision may need to.
 const MIN_INJECTION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Most peers drawn from a single `surb_anomalous_peers` recheck tick.
+/// The maximum number of peers drawn from a single `surb_anomalous_peers` recheck tick.
 ///
 /// The snapshot scans every edge in the graph, and most peers it flags are exactly the ones
 /// `focused_loopback`'s own connected/funded-edge requirements then reject -- so a tick with many
@@ -365,14 +365,11 @@ const MIN_INJECTION_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 /// next yields. Capping the batch bounds that work; a peer left over this tick is still anomalous
 /// and is reconsidered on the next one, since this is a live recheck, not a queue.
 ///
-/// That "left over this tick, reconsidered next tick" fairness argument relies on
-/// `surb_anomalous_peers`'s returned order being effectively random across calls, not on any
-/// documented guarantee: the production implementation collects into a fresh `HashSet` inside the
-/// method and returns `.into_iter().collect()`, so the order is whatever `RandomState`'s per-call
-/// hasher keys happen to produce -- unspecified, and not stable across ticks. If a future
-/// implementation instead iterated a long-lived, already-ordered collection, this cap would starve
-/// every peer past the first `MAX_ANOMALOUS_PEERS_PER_TICK` of that stable ordering indefinitely,
-/// which the fairness argument above does not hold for.
+/// `watch_recovery_triggers` rotates which window of the snapshot this cap selects by a batch's
+/// worth on every tick, so "left over this tick, reconsidered next tick" holds regardless of
+/// `surb_anomalous_peers`'s own iteration order -- including an implementation that returns the
+/// exact same order every call, which a cap with no rotation of its own would starve past the
+/// first `MAX_ANOMALOUS_PEERS_PER_TICK` indefinitely.
 const MAX_ANOMALOUS_PEERS_PER_TICK: usize = 16;
 
 /// Watches two sources of peers worth a forced confirming loopback and triggers one through each,
@@ -435,13 +432,24 @@ async fn watch_recovery_triggers<Graph, Ticks>(
             }
         })
     });
+    // Advances by a batch's worth on every tick, wrapping around the *current* snapshot's length --
+    // not carried over between snapshots, which can differ in size as peers become or stop being
+    // anomalous. This makes the per-tick cap's fairness independent of `surb_anomalous_peers`'s own
+    // iteration order: even an implementation that returns the exact same order every call still has
+    // every peer fall inside the window within `ceil(len / MAX_ANOMALOUS_PEERS_PER_TICK)` ticks,
+    // instead of a stable ordering starving everything past the first batch indefinitely.
+    let mut anomaly_cursor = 0usize;
     let anomalous = surb_anomaly_ticks.flat_map(|()| {
-        futures::stream::iter(
-            graph
-                .surb_anomalous_peers()
-                .into_iter()
-                .take(MAX_ANOMALOUS_PEERS_PER_TICK),
-        )
+        let peers = graph.surb_anomalous_peers();
+        let len = peers.len();
+        let window: Vec<_> = if len <= MAX_ANOMALOUS_PEERS_PER_TICK {
+            peers
+        } else {
+            let start = anomaly_cursor % len;
+            anomaly_cursor = anomaly_cursor.wrapping_add(MAX_ANOMALOUS_PEERS_PER_TICK);
+            peers.into_iter().cycle().skip(start).take(MAX_ANOMALOUS_PEERS_PER_TICK).collect()
+        };
+        futures::stream::iter(window)
     });
 
     let mut triggered = recovered.merge(anomalous);
