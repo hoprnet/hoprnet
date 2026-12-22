@@ -447,7 +447,7 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                             %issuer,
                             channel_epoch = ticket.channel_epoch,
                             index = ticket.index,
-                            "rejected packet with an already accepted ticket index"
+                            "rejected packet whose ticket index is already used, too old for the replay window or of a past epoch"
                         );
                         if let Err(error) = ticket_events_reject
                             .send(TicketEvent::RejectedTicket(ticket, Some(issuer)))
