@@ -542,6 +542,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_repeated_index_is_still_refused_after_the_ledger_ttl() -> anyhow::Result<()> {
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(100)));
+        let (_, decoder, packet, sender_id, issuer) = relay_setup(ledger.clone(), false).await?;
+        decoder.decode(sender_id, packet)?;
+
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+
+        // A fresh sender issues its first ticket on the same (issuer, epoch, index) again.
+        let (_, decoder2, packet2, sender_id2, _) = relay_setup(ledger.clone(), false).await?;
+        let result = decoder2.decode(sender_id2, packet2);
+        assert!(
+            matches!(result, Err(IncomingPacketError::DuplicateTicketIndex(..))),
+            "expected DuplicateTicketIndex, got {result:?}"
+        );
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_index_stays_used_when_the_decode_fails_behind_its_reservation() -> anyhow::Result<()> {
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        let (_, failing, packet, sender_id, issuer) = relay_setup(ledger.clone(), true).await?;
+        let result = failing.decode(sender_id, packet);
+        assert!(
+            matches!(
+                result,
+                Err(IncomingPacketError::ProcessingError(
+                    _,
+                    HoprProtocolError::ChannelNotFound(..)
+                ))
+            ),
+            "expected ChannelNotFound, got {result:?}"
+        );
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+
+        // A fresh sender issues its first ticket on the same (issuer, epoch, index) again.
+        let (_, decoder, packet2, sender_id2, _) = relay_setup(ledger.clone(), false).await?;
+        let result = decoder.decode(sender_id2, packet2);
+        assert!(
+            matches!(result, Err(IncomingPacketError::DuplicateTicketIndex(..))),
+            "expected DuplicateTicketIndex, got {result:?}"
+        );
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn encode_decode_packet_full_round_trip() -> anyhow::Result<()> {
         let f = PixTestFixture::new().await?;
         let data = b"some random message to encode and decode";

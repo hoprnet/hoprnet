@@ -206,7 +206,7 @@ fn hopr_decoder_bench(c: &mut Criterion) {
     };
 
     let encoder = create_encoder(&sender);
-    let relay_packet = encoder.encode_packet(data, routing, None, None).unwrap();
+    let relay_packet = encoder.encode_packet(data, routing.clone(), None, None).unwrap();
     let ack_packet = {
         let acks = (0..10)
             .map(|_| VerifiedAcknowledgement::random(&PEERS[0].1))
@@ -263,6 +263,25 @@ fn hopr_decoder_bench(c: &mut Criterion) {
     };
     group.bench_with_input("relay_replay", &replayed, |b, (decoder, data)| {
         b.iter(|| decoder.decode(relay_prev_hop, data.clone()))
+    });
+
+    // A fresh packet (new encoder, so a new packet tag) whose ticket carries an index the decoder has already
+    // accepted: it passes the replay filter and is refused by the ticket index check.
+    let repeated_index_decoder = create_decoder(&relay);
+    repeated_index_decoder
+        .decode(relay_prev_hop, relay_packet.data.clone())
+        .expect("the first decode must succeed");
+    group.bench_function("relay_repeated_index", |b| {
+        b.iter_batched(
+            || {
+                create_encoder(&sender)
+                    .encode_packet(data, routing.clone(), None, None)
+                    .unwrap()
+                    .data
+            },
+            |packet| repeated_index_decoder.decode(relay_prev_hop, packet),
+            BatchSize::PerIteration,
+        )
     });
 }
 
