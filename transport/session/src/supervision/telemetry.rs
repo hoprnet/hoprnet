@@ -922,6 +922,16 @@ pub(crate) fn emit_sessions_stalled(cause: PixStallCause, delta: i64) {
     let _ = (cause, delta);
 }
 
+/// The one emission point of the closure counter, so a test can assert why the supervisor closed a Session.
+pub(crate) fn emit_pix_closure(reason: super::SessionPixCloseReason) {
+    #[cfg(feature = "telemetry")]
+    crate::telemetry::pix::record_pix_closure(reason);
+    #[cfg(test)]
+    probe::add(&format!("closures/{reason}"), 1);
+    #[cfg(not(any(feature = "telemetry", test)))]
+    let _ = reason;
+}
+
 fn emit_cycle_phase_duration(phase: PixCyclePhase, seconds: f64) {
     #[cfg(feature = "telemetry")]
     crate::telemetry::pix::record_cycle_phase_duration(phase, seconds);

@@ -217,6 +217,21 @@ struct StoreSurbAdmission {
     round_trips: protocol::surb_telemetry::SurbRoundTripRegistry,
 }
 
+/// Forwards the share-less SURBs the `store` takes in to `note` on `target`, which it holds only weakly: the
+/// manager already owns the store through [`StoreSurbAdmission`], so a strong reference would be a cycle.
+fn forward_shareless_surbs<T: Send + Sync + 'static>(
+    store: &MemorySurbStore,
+    target: &Arc<T>,
+    note: impl Fn(&T, &HoprPseudonym, u64) + Send + Sync + 'static,
+) -> bool {
+    let target = Arc::downgrade(target);
+    store.set_shareless_observer(Arc::new(move |pseudonym, count| {
+        if let Some(target) = target.upgrade() {
+            note(&target, pseudonym, count);
+        }
+    }))
+}
+
 impl SurbAdmissionControl for StoreSurbAdmission {
     fn admit(&self, pseudonym: &SessionId, expected_surbs: usize) -> AdmissionToken {
         AdmissionToken::from_raw(self.store.admit(pseudonym, expected_surbs))
@@ -701,6 +716,12 @@ where
             store: path_planner.surb_store.clone(),
             round_trips: surb_round_trips.clone(),
         }));
+
+        // Every SURB is counted as the store takes it in, before it can be refused or evicted. The store is
+        // freshly constructed here, so nothing can have set its observer yet.
+        let _ = forward_shareless_surbs(&path_planner.surb_store, &smgr, |smgr, pseudonym, count| {
+            smgr.note_shareless_surbs(pseudonym, count)
+        });
 
         if let Some(forward) = surb_round_trips.forward() {
             let _ = smgr.set_forward_receipt_sink(forward.clone());
@@ -2415,6 +2436,45 @@ mod tests {
         #[case] expected: Option<Duration>,
     ) {
         assert_eq!(expected, surb_degraded_notify_period_override(raw, configured));
+    }
+
+    /// A share-less SURB inserted into the store reaches the target the observer was wired to, and the wiring does
+    /// not keep that target alive.
+    #[test]
+    fn shareless_surbs_inserted_into_the_store_reach_the_session_manager() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use anyhow::Context;
+        use hopr_api::types::{crypto::crypto_traits::Randomizable, internal::prelude::HoprPseudonym};
+        use hopr_crypto_packet::prelude::HoprSurb;
+
+        use super::{MemorySurbStore, SurbStore, forward_shareless_surbs};
+
+        #[derive(Default)]
+        struct Target(AtomicU64);
+
+        let store = MemorySurbStore::default();
+        let target = Arc::new(Target::default());
+        let pseudonym = HoprPseudonym::random();
+        let surb = HoprSurb::try_from(vec![0u8; HoprSurb::SIZE].as_slice()).context("fixture SURB")?;
+
+        assert!(forward_shareless_surbs(
+            &store,
+            &target,
+            move |target, observed, count| {
+                assert_eq!(*observed, pseudonym);
+                target.0.fetch_add(count, Ordering::Relaxed);
+            }
+        ));
+        assert_eq!(1, Arc::strong_count(&target), "the wiring holds the target weakly");
+
+        store.insert_surbs(pseudonym, vec![([1u8; 8], surb.clone()), ([2u8; 8], surb.clone())]);
+        assert_eq!(2, target.0.load(Ordering::Relaxed));
+
+        // Once the target is gone, inserting is still fine.
+        drop(target);
+        store.insert_surbs(pseudonym, vec![([3u8; 8], surb)]);
+        Ok(())
     }
 
     /// `advance_generation` starts a new SURB generation in the store, once per call.

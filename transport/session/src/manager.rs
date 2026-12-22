@@ -2122,9 +2122,29 @@ pub(crate) struct PixPlane {
     /// Set when the slot is removed or evicted, never by a mere change of instance. Lets a lingering
     /// driver check ownership without a cache lookup, which would refresh a successor's idle timer.
     torn_down: std::sync::atomic::AtomicBool,
+    /// Running total of share-less SURBs the Entry has supplied, counted as the SURB store takes them in,
+    /// and the total above which the supervisor closes the Session.
+    shareless_surbs: Arc<crate::supervision::SharelessTally>,
 }
 
 impl PixPlane {
+    /// Adds `count` share-less SURBs to the total and notifies the supervisor if it is now above the close threshold.
+    fn note_shareless_surbs(&self, count: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        if count == 0 {
+            return;
+        }
+        let tally = &self.shareless_surbs;
+        // SeqCst: this add-then-load pairs with the supervisor's store-then-load, so one side sees the other's write.
+        let total = tally.total.fetch_add(count, SeqCst).saturating_add(count);
+        if total > tally.threshold.load(SeqCst)
+            && let Some(supervisor) = self.supervisor.get()
+        {
+            supervisor.notify_shareless();
+        }
+    }
+
     fn mark_torn_down(&self) {
         self.torn_down.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -8399,8 +8419,7 @@ where
             #[cfg(feature = "telemetry")]
             crate::telemetry::pix::set_held_shares(share_processor.held_shares());
 
-            #[cfg(feature = "telemetry")]
-            crate::telemetry::pix::record_pix_closure(reason);
+            crate::supervision::telemetry::emit_pix_closure(reason);
 
             // Return this Session's share of the node-level aggregates now, rather than leaving it
             // to `close_session` below. The notification between here and there is a network send
@@ -9783,6 +9802,17 @@ where
             .is_some()
     }
 
+    /// Counts `count` share-less SURBs that arrived for `pseudonym`, if an Exit-side Session holds it.
+    ///
+    /// The SURB store reports them on insertion, so each one is counted once, whatever happens to its packet.
+    pub fn note_shareless_surbs(&self, pseudonym: &HoprPseudonym, count: u64) {
+        if let Some(slot) = self.sessions.get(pseudonym)
+            && matches!(slot.routing_opts, DestinationRouting::Return(_))
+        {
+            slot.pix_supervisor.note_shareless_surbs(count);
+        }
+    }
+
     /// The main method to be called whenever data are received.
     ///
     /// It tries to recognize the message and correctly dispatches either
@@ -10470,6 +10500,14 @@ where
                     .max(MIN_SURB_BUFFER_DURATION)
                     .as_secs()
         }
+    }
+
+    /// The SURB target the Entry announced, clamped to the node's maximum, with `0` kept for "none announced".
+    ///
+    /// Unlike [`resolved_surb_target`](Self::resolved_surb_target) there is no balancer-rate fallback: the share-less
+    /// allowance must not grow with the Exit's own egress rate.
+    fn announced_surb_target(&self, announced: u32) -> u64 {
+        (announced as u64).min(self.cfg.maximum_surb_buffer_size as u64)
     }
 
     /// A fresh ingress channel for the data plane of an Exit Session: the sender dispatch feeds, the
@@ -11449,8 +11487,16 @@ where
                 ssas_per_request,
                 ..self.cfg.pix_config.supervisor_config()
             };
-            let (handle, action_rx) =
-                spawn_supervisor_worker(supervisor_config, client_params, session_id, std::time::Instant::now());
+            let announced_surb_target =
+                self.announced_surb_target(initiation_options(session_req.additional_data) as u32);
+            let (handle, action_rx) = spawn_supervisor_worker(
+                supervisor_config,
+                client_params,
+                session_id,
+                std::time::Instant::now(),
+                slot.pix_supervisor.shareless_surbs.clone(),
+                announced_surb_target,
+            );
 
             let _ = slot.pix_egress_gate.set(handle.gate.clone());
             let _ = slot.pix_supervisor.set(handle);
@@ -11875,7 +11921,7 @@ where
     }
 
     /// Applies a SURB buffer target the Entry announced for an Exit-side Session: the balancer's
-    /// set-point, the SURB ring and the fill reserve.
+    /// set-point, the SURB ring, the fill reserve and the share-less SURB allowance.
     ///
     /// What a `BalancerTarget` keep-alive does with its figure, and what a takeover does with the
     /// figure its `StartSession` carries, since the successor's Entry may have changed its target
@@ -11903,6 +11949,11 @@ where
         // a raise. The fill reserve is re-derived separately, after it, from the same
         // clamped figure: it follows a lowered target too.
         let announced = announced_raw.min(self.cfg.maximum_surb_buffer_size as u64);
+        // Only ever raised, so a flagged zero or a lowered target leaves the allowance as it is.
+        session_slot
+            .pix_supervisor
+            .shareless_surbs
+            .raise_announced_target(announced);
         let balanced = !session_slot.surb_mgmt.is_disabled();
         // A flagged announcement of zero is "no target", not "a target of zero": the Exit
         // reads zero that way everywhere (`BalancerStateValues::is_disabled`, the ring's
@@ -17038,7 +17089,7 @@ mod tests {
             &pseudonym,
             SurbsStored {
                 saved: 0,
-                evicted: 10_000
+                evicted: 10_000,
             }
         ));
 
@@ -24908,6 +24959,152 @@ mod tests {
         Ok(())
     }
 
+    /// The share-less SURBs the store reports for an Exit-side Session add up in its total.
+    #[test_log::test(tokio::test)]
+    async fn noted_shareless_surbs_add_up_in_the_session_total() -> anyhow::Result<()> {
+        let (mgr, _msg_rx, _new_session_rx, pseudonym) =
+            exit_session_reporting_levels_with(Capabilities::empty(), 64, SessionManagerConfig::default()).await?;
+        let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+        let total = || slot.pix_supervisor.shareless_surbs.total.load(Ordering::Relaxed);
+
+        mgr.note_shareless_surbs(&pseudonym, 0);
+        assert_eq!(0, total());
+        mgr.note_shareless_surbs(&pseudonym, 7);
+        mgr.note_shareless_surbs(&pseudonym, 5);
+        assert_eq!(12, total());
+        Ok(())
+    }
+
+    /// A pseudonym no Session holds is ignored, and so is an Entry-side Session, whose own SURBs the Exit supplies.
+    #[test_log::test(tokio::test)]
+    async fn noted_shareless_surbs_are_ignored_for_an_unknown_pseudonym_and_an_entry_side_session() -> anyhow::Result<()>
+    {
+        let (mgr, _msg_rx, _new_session_rx, pseudonym) =
+            exit_session_reporting_levels_with(Capabilities::empty(), 64, SessionManagerConfig::default()).await?;
+        let total = || {
+            mgr.sessions
+                .get(&pseudonym)
+                .map(|slot| slot.pix_supervisor.shareless_surbs.total.load(Ordering::Relaxed))
+                .context("the session slot must exist")
+        };
+
+        mgr.note_shareless_surbs(&HoprPseudonym::random(), 9);
+        assert_eq!(0, total()?, "an unknown pseudonym");
+
+        make_session_outgoing(&mgr, &pseudonym, Address::from(&ChainKeypair::random()));
+        mgr.note_shareless_surbs(&pseudonym, 9);
+        assert_eq!(0, total()?, "an Entry-side Session");
+        Ok(())
+    }
+
+    /// An Entry that announced no SURB target is held to the configured allowance, whatever the Exit's own
+    /// balancer-rate fallback is.
+    #[test]
+    fn an_unannounced_surb_target_does_not_raise_the_shareless_allowance() {
+        let mgr =
+            SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(SessionManagerConfig {
+                initial_return_session_egress_rate: 100_000,
+                maximum_surb_buffer_size: 5_000,
+                ..Default::default()
+            });
+
+        assert!(mgr.resolved_surb_target(0) > 5_000, "the fallback is large");
+        assert_eq!(0, mgr.announced_surb_target(0));
+        assert_eq!(1_000, mgr.announced_surb_target(1_000));
+        assert_eq!(
+            5_000,
+            mgr.announced_surb_target(u32::MAX),
+            "clamped to the node's maximum"
+        );
+    }
+
+    /// A target the Entry raises during the Session reaches the share-less tally, clamped to the node's maximum; a
+    /// lowered one does not.
+    #[test_log::test(tokio::test)]
+    async fn a_raised_surb_target_raises_the_one_the_shareless_allowance_is_read_from() -> anyhow::Result<()> {
+        let (mgr, _msg_rx, _new_session_rx, pseudonym) = exit_session_reporting_levels_with(
+            Capabilities::empty(),
+            64,
+            SessionManagerConfig {
+                maximum_surb_buffer_size: 50_000,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        for (announced, expected) in [(40_000, 40_000), (100, 40_000), (0, 40_000), (u64::MAX, 50_000)] {
+            mgr.handle_keep_alive(pseudonym, keep_alive_announcing(pseudonym, announced))
+                .await?;
+            let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+            assert_eq!(
+                expected,
+                slot.pix_supervisor
+                    .shareless_surbs
+                    .announced_target
+                    .load(Ordering::Relaxed),
+                "after announcing {announced}"
+            );
+        }
+        Ok(())
+    }
+
+    /// An Entry feeding a funded Session share-less SURBs gets it closed, however fast it sends them.
+    #[test_log::test(tokio::test)]
+    async fn noted_shareless_surbs_close_a_funded_session() -> anyhow::Result<()> {
+        crate::supervision::telemetry::probe::reset();
+        let (mgr, _msg_rx, pseudonym) = recovering_exit_pix_session(
+            Capabilities::empty(),
+            None,
+            crate::supervision::PixFillConfig::default(),
+            None,
+        )
+        .await?;
+        assert!(
+            mgr.active_sessions().contains(&pseudonym),
+            "the funded session starts open"
+        );
+        // The fixture only queues the funding events; the front's clocks, which take the baseline, arm as they are
+        // handled.
+        let gate = mgr
+            .sessions
+            .get(&pseudonym)
+            .and_then(|slot| slot.pix_supervisor.get().map(|supervisor| supervisor.gate.clone()))
+            .context("the session must have a supervisor")?;
+        timeout(Duration::from_secs(5), async {
+            while !gate.funded() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the front cycle was never funded")?;
+
+        // Exactly the default allowance of 20 000: tolerated. The supervisor gets time to handle every notice sent
+        // on the way, so it cannot find the later total already over the allowance when it does.
+        let send = |shareless: u64| mgr.note_shareless_surbs(&pseudonym, shareless);
+        for _ in 0..20 {
+            send(1_000);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            mgr.active_sessions().contains(&pseudonym),
+            "the allowance itself is tolerated"
+        );
+
+        // One more, ending short of the next multiple of 1 024, and the Entry stops there.
+        send(1);
+
+        assert!(
+            wait_for_no_active_sessions(&mgr).await,
+            "the supervisor must close the session on share-less SURBs"
+        );
+        assert_eq!(
+            1,
+            crate::supervision::telemetry::probe::get("closures/shareless_surbs"),
+            "the close reason must be the share-less SURBs"
+        );
+        Ok(())
+    }
+
     /// A keep-alive from the Entry delivers SURBs to the Exit just as a data packet does, and the Entry's
     /// balancer mints about as many of them in keep-alives as in data. What the packet did to the store
     /// is booked from the packet: the SURBs it carried, and the ones the store lost to it. The second is
@@ -26745,6 +26942,7 @@ mod tests {
                         max_deposit_wait: Duration::MAX,
                         max_recovery_idle: Duration::MAX,
                         max_recovery_silence: Duration::MAX,
+                        max_shareless_surbs: 20_000,
                         max_recovery_time: Duration::MAX,
                         tombstone_retention_window: Duration::MAX,
                         ..Default::default()
@@ -26818,6 +27016,7 @@ mod tests {
                 supervision: SupervisorConfig {
                     max_recovery_idle: Duration::from_secs(600),
                     max_recovery_silence: Duration::from_secs(700),
+                    max_shareless_surbs: 20_000,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -26981,6 +27180,7 @@ mod tests {
                     supervision: SupervisorConfig {
                         max_recovery_idle: Duration::MAX,
                         max_recovery_silence: Duration::MAX,
+                        max_shareless_surbs: 20_000,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -39866,6 +40066,7 @@ mod tests {
             SessionPixCloseReason::RecoveryIdle,
             SessionPixCloseReason::RecoveryDeadline,
             SessionPixCloseReason::UnverifiableShares,
+            SessionPixCloseReason::SharelessSurbs,
             SessionPixCloseReason::SupervisorUnavailable,
         ] {
             assert_eq!(StartErrorReason::Unknown, StartErrorReason::from(reason), "{reason}");
