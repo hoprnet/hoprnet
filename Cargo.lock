@@ -4448,6 +4448,7 @@ dependencies = [
  "hopr-protocol-session",
  "hopr-protocol-start",
  "hopr-ticket-manager",
+ "hopr-tile",
  "hopr-transport-mixer",
  "hopr-transport-probe",
  "hopr-transport-session",

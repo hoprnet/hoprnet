@@ -1,6 +1,6 @@
 //! HOPR packet processing pipeline.
 
-mod ack_batcher;
+pub(crate) mod ack_batcher;
 mod builder;
 mod config;
 

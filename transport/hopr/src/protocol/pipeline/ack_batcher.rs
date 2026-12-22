@@ -21,7 +21,7 @@ use hopr_protocol_hopr::prelude::MAX_ACKNOWLEDGEMENTS_BATCH_SIZE;
 use crate::trace_context::WithContext;
 
 /// A flushed per-peer batch of at most [`MAX_ACKNOWLEDGEMENTS_BATCH_SIZE`] acknowledgements.
-pub(super) type AckBatch = (OffchainPublicKey, Vec<WithContext<VerifiedAcknowledgement>>);
+pub(crate) type AckBatch = (OffchainPublicKey, Vec<WithContext<VerifiedAcknowledgement>>);
 
 struct PeerBatch {
     generation: u64,
@@ -44,7 +44,7 @@ struct DeadlineEntry {
 /// Checking `generation` on pop prevents an ABA bug when a peer reaches
 /// [`MAX_ACKNOWLEDGEMENTS_BATCH_SIZE`], flushes early, and starts a fresh batch—even within the
 /// same [`Instant`] tick—before its superseded deadline entry reaches the front of the queue.
-pub(super) struct PeerAckBatcher {
+pub(crate) struct PeerAckBatcher {
     groups: halfbrown::HashMap<OffchainPublicKey, PeerBatch, ahash::RandomState>,
     deadlines: VecDeque<DeadlineEntry>,
     max_wait: Duration,
@@ -54,7 +54,7 @@ pub(super) struct PeerAckBatcher {
 impl PeerAckBatcher {
     /// Creates a batcher whose partial batches expire after `max_wait`, pre-sizing the per-peer
     /// map and the deadline queue for `grouping_capacity` concurrently buffered peers.
-    pub(super) fn new(max_wait: Duration, grouping_capacity: usize) -> Self {
+    pub(crate) fn new(max_wait: Duration, grouping_capacity: usize) -> Self {
         Self {
             groups: halfbrown::HashMap::with_capacity_and_hasher(grouping_capacity, ahash::RandomState::default()),
             deadlines: VecDeque::with_capacity(grouping_capacity),
@@ -66,7 +66,7 @@ impl PeerAckBatcher {
     /// Buffers an acknowledgement for `peer` at monotonic timestamp `now`.
     ///
     /// Returns `Some(batch)` immediately when `peer` reaches [`MAX_ACKNOWLEDGEMENTS_BATCH_SIZE`].
-    pub(super) fn push(
+    pub(crate) fn push(
         &mut self,
         peer: OffchainPublicKey,
         ack: WithContext<VerifiedAcknowledgement>,
@@ -105,7 +105,7 @@ impl PeerAckBatcher {
 
     /// Pops the oldest live batch whose deadline is at or before `now`, discarding any superseded
     /// deadline entries encountered at the front of the queue.
-    pub(super) fn pop_expired(&mut self, now: Instant) -> Option<AckBatch> {
+    pub(crate) fn pop_expired(&mut self, now: Instant) -> Option<AckBatch> {
         while let Some(front) = self.deadlines.front() {
             if front.deadline > now {
                 return None;
@@ -123,7 +123,7 @@ impl PeerAckBatcher {
     }
 
     /// Returns the earliest live deadline after pruning any stale entries at the front of the queue.
-    pub(super) fn next_deadline(&mut self) -> Option<Instant> {
+    pub(crate) fn next_deadline(&mut self) -> Option<Instant> {
         self.prune_stale_front();
         self.deadlines.front().map(|entry| entry.deadline)
     }

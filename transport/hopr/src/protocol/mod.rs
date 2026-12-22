@@ -31,6 +31,9 @@ pub mod forward_receipts;
 mod pipeline;
 /// Stream processing utilities
 pub mod stream;
+/// Experimental tile-based Data Plane pipeline (Phase 2).
+#[cfg(feature = "tile-pipeline")]
+pub mod tile_pipeline;
 
 /// A bounded map of minted SURBs that evicts a random record when full.
 #[cfg(feature = "testing")]

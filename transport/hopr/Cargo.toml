@@ -52,6 +52,7 @@ pix-bjj = ["hopr-crypto-packet/pix-bjj"]
 pix-secp256k1 = ["hopr-crypto-packet/pix-secp256k1"]
 all-benchmarks = []
 capture = ["dep:pcap-file"]
+tile-pipeline = ["dep:hopr-tile"]
 # Test utilities: emulated peer wiring, stub chain API, shared keypair/payload fixtures.
 # Exposes `hopr_transport::testing::{stubs, harness}` for use by benches and integration tests.
 testing = [
@@ -154,6 +155,7 @@ hopr-transport-mixer = { workspace = true, features = [
 hopr-transport-probe = { workspace = true }
 hopr-transport-session = { workspace = true }
 hopr-transport-tag-allocator = { workspace = true }
+hopr-tile = { workspace = true, optional = true }
 
 # Optional deps enabled by the `testing` feature.
 # NOTE: `futures-concurrency` is a non-optional dependency (see above) because
@@ -221,6 +223,11 @@ required-features = ["testing"]
 name = "routing_tracing_bench"
 harness = false
 required-features = ["testing"]
+
+[[bench]]
+name = "tile_dataplane_bench"
+harness = false
+required-features = ["testing", "tile-pipeline"]
 
 [[test]]
 name = "protocol_backpressure_flow_control"

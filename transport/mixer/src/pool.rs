@@ -32,7 +32,7 @@ use crate::config::{MixerConfig, PoissonConfig};
 
 /// Idle heartbeat when the pool is empty, so an engine periodically notices a dropped receiver
 /// and can shut down instead of parking forever. Both engines use it as the initial timer.
-pub(crate) const IDLE_HEARTBEAT: Duration = Duration::from_millis(200);
+pub const IDLE_HEARTBEAT: Duration = Duration::from_millis(200);
 /// Floor on the wake interval, so an engine never busy-spins even when the earliest pending
 /// entry's deadline is imminent. This is deliberately the *only* floor: [`next_wake`] computes an
 /// exact deadline from `v_release`, and a coarser, config-driven floor on top of that would delay
@@ -45,13 +45,13 @@ const MIN_WAKE: Duration = Duration::from_micros(100);
 /// The pool's release clock: a dimensionless virtual time `V` that advances from wall-clock time
 /// and, optionally, from arrivals. See the module docs for the update rule.
 #[derive(Clone, Copy)]
-pub(crate) struct VirtualClock {
+pub struct VirtualClock {
     v: f64,
     synced_at: Instant,
 }
 
 impl VirtualClock {
-    pub(crate) fn new(now: Instant) -> Self {
+    pub fn new(now: Instant) -> Self {
         Self { v: 0.0, synced_at: now }
     }
 
@@ -105,7 +105,7 @@ fn sample_g(z: f64) -> f64 {
 /// Timing-wheel tuning resolved from a [`MixerConfig`]/[`PoissonConfig`], holding everything
 /// [`enqueue`]/[`sweep`]/[`next_wake`] need without re-reading the public config each call.
 #[derive(Clone, Copy)]
-pub(crate) struct PoissonParams {
+pub struct PoissonParams {
     /// The configured hard bound. Zero selects passthrough (no delay, FIFO order). Read outside
     /// tests only by the engines' telemetry path, so it is dead in non-telemetry, non-test builds.
     #[allow(dead_code)]
@@ -149,7 +149,7 @@ impl PoissonParams {
 
     /// Resolve the params from a config, taking the [`PoissonConfig`] from its `mixer_type` (or
     /// defaults when a non-Poisson variant is passed to a Poisson engine directly).
-    pub(crate) fn from_mixer(cfg: &MixerConfig) -> Self {
+    pub fn from_mixer(cfg: &MixerConfig) -> Self {
         let poisson = match cfg.mixer_type {
             crate::config::MixerType::Poisson(poisson) => poisson,
             // `create` only routes the Poisson variant here, so this is unreachable in practice;
@@ -163,7 +163,7 @@ impl PoissonParams {
         Self::new(cfg, &poisson)
     }
 
-    pub(crate) fn capacity(&self) -> usize {
+    pub fn capacity(&self) -> usize {
         self.capacity
     }
 
@@ -193,7 +193,7 @@ impl PoissonParams {
 /// flat scan is `O(n)` with no such tax, and — measured — clearly faster on the reused-channel
 /// throughput benchmark. `sweep` still tracks the minimum `v_release` among kept entries in the
 /// same pass, so [`next_wake`] loses no precision from dropping the heap.
-pub(crate) struct Entry<T> {
+pub struct Entry<T> {
     /// Virtual-time release threshold, fixed at enqueue: the entry releases once the pool's
     /// [`VirtualClock`] reaches this value.
     pub v_release: f64,
@@ -215,7 +215,7 @@ pub(crate) struct Entry<T> {
 /// arrival is a complete no-op — it contributes no arrival term, consumes no randomness, and
 /// leaves the release timing of the entries already buffered untouched. The bound applies in
 /// passthrough mode too, where entries still live between a send and the next full-drain sweep.
-pub(crate) fn enqueue<T>(
+pub fn enqueue<T>(
     pool: &mut Vec<Entry<T>>,
     clock: &mut VirtualClock,
     params: &PoissonParams,
@@ -252,7 +252,7 @@ pub(crate) fn enqueue<T>(
 /// - Otherwise: advance the clock's time term (no arrival increment — a sweep is not an arrival), then scan once,
 ///   moving every entry with `v_release <= V` into `out` (`swap_remove` — pool order carries no meaning) and tracking
 ///   the minimum `v_release` among the rest, then shuffle the released batch.
-pub(crate) fn sweep<T>(
+pub fn sweep<T>(
     pool: &mut Vec<Entry<T>>,
     clock: &mut VirtualClock,
     params: &PoissonParams,
@@ -297,7 +297,7 @@ pub(crate) fn sweep<T>(
 /// no coarser, config-driven floor belongs here. An idle heartbeat when the pool is empty, or in
 /// passthrough mode (which drains fully on every sweep, so there is nothing to wait for beyond
 /// noticing a dropped receiver).
-pub(crate) fn next_wake(earliest_v_release: Option<f64>, clock: &VirtualClock, params: &PoissonParams) -> Duration {
+pub fn next_wake(earliest_v_release: Option<f64>, clock: &VirtualClock, params: &PoissonParams) -> Duration {
     if params.is_passthrough() {
         return IDLE_HEARTBEAT;
     }

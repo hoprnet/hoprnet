@@ -27,7 +27,8 @@ pub mod sink;
 #[cfg(feature = "poisson")]
 pub mod poisson;
 #[cfg(feature = "poisson")]
-mod pool;
+#[doc(hidden)]
+pub mod pool;
 
 #[cfg(feature = "uniform-channel")]
 pub use channel::channel;
