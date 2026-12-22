@@ -80,7 +80,36 @@ pub fn create_hopr_instance_config(
                     },
                     ..Default::default()
                 },
-                pipeline: pipeline.unwrap_or_default(),
+                pipeline: {
+                    #[cfg(feature = "tile-pipeline")]
+                    {
+                        let mut cfg = pipeline.unwrap_or_default();
+                        if cfg.engine == crate::exports::transport::protocol::PipelineEngine::Legacy {
+                            match std::env::var("HOPR_TEST_PIPELINE_ENGINE").ok().as_deref() {
+                                Some("tile") => {
+                                    cfg.engine = crate::exports::transport::protocol::PipelineEngine::Tile(
+                                        crate::exports::transport::protocol::TilePipelineConfig::default(),
+                                    );
+                                }
+                                Some("tile-edge") => {
+                                    cfg.engine = crate::exports::transport::protocol::PipelineEngine::Tile(
+                                        crate::exports::transport::protocol::TilePipelineConfig {
+                                            memory_profile:
+                                                crate::exports::transport::protocol::TileMemoryProfile::Edge,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        cfg
+                    }
+                    #[cfg(not(feature = "tile-pipeline"))]
+                    {
+                        pipeline.unwrap_or_default()
+                    }
+                },
                 ..Default::default()
             },
             mixer: Default::default(),

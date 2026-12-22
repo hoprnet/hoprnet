@@ -88,6 +88,7 @@ required-features = ["testing"]
 
 [features]
 capture = ["hopr-transport/capture"]
+tile-pipeline = ["hopr-transport/tile-pipeline"]
 # Opt-in reporter interfaces and public diagnostics for enabled concrete components.
 state-dump = [
   "dep:serde_json",
