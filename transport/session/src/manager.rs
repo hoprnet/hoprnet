@@ -1837,6 +1837,8 @@ struct LedgerClaim {
     cache: PixLedgerCache,
     pseudonym: HoprPseudonym,
     armed: bool,
+    /// Whether this claim made the ledger: no Session has carried it, so it holds no PIX state yet.
+    fresh: bool,
 }
 
 impl LedgerClaim {
@@ -6856,15 +6858,15 @@ where
         live: Option<EntryPixLedger>,
     ) -> LedgerClaim {
         let parked = self.pix_ledgers.remove(&pseudonym);
-        let ledger = match live.or(parked) {
-            Some(ledger) if ledger.params() == Some(params) && ledger.pool() == Some(pool) => ledger,
+        let (ledger, fresh) = match live.or(parked) {
+            Some(ledger) if ledger.params() == Some(params) && ledger.pool() == Some(pool) => (ledger, false),
             replaced => {
                 if replaced.is_some()
                     && let Some(toolbox) = self.pix_toolbox.get()
                 {
                     toolbox.share_generator.forget(&pseudonym);
                 }
-                EntryPixLedger::new(params, pool)
+                (EntryPixLedger::new(params, pool), true)
             }
         };
         LedgerClaim {
@@ -6872,6 +6874,7 @@ where
             cache: self.pix_ledgers.clone(),
             pseudonym,
             armed: true,
+            fresh,
         }
     }
 
@@ -7780,6 +7783,13 @@ where
                     && let Some(claim) = ledger_claim.as_mut()
                 {
                     self.forget_pix_state(pseudonym, claim).await;
+                }
+                // The Exit opened nothing for a refused attempt. A ledger this attempt made holds no PIX
+                // state then, and is not parked: it would fix the pool of the pseudonym for nothing.
+                if let Some(claim) = ledger_claim.as_mut()
+                    && claim.fresh
+                {
+                    claim.defuse();
                 }
                 // A rejected initiation can never become a Session, so nothing legitimate can name
                 // its pseudonym any more. `handle_session_error` removes the *challenge*, but only
@@ -36793,6 +36803,40 @@ mod tests {
             anyhow::bail!("the first PIX event of the batch must be ReadyToDeposit");
         };
         assert_eq!(PixPoolId::new(3), quota.deposit_data.pool);
+        Ok(())
+    }
+
+    /// An offer the Exit refuses leaves no PIX state behind, so it does not fix the pool of its
+    /// pseudonym: the caller may fall back to another pool under the same pseudonym.
+    #[test_log::test(tokio::test)]
+    async fn a_refused_first_offer_does_not_fix_the_pool_of_its_pseudonym() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+
+        rig.reply_with(StubReply::Refused(StartErrorReason::UnacceptablePixParams));
+        let err = rig
+            .connect(entry_cfg_in_pool(3, Some(pseudonym)))
+            .await
+            .err()
+            .context("the stub Exit refuses the offer")?;
+        assert!(
+            matches!(
+                err.downcast_ref::<TransportSessionError>(),
+                Some(TransportSessionError::Rejected(StartErrorReason::UnacceptablePixParams))
+            ),
+            "expected UnacceptablePixParams, got {err:?}"
+        );
+        assert!(
+            rig.parked_ledger(&pseudonym).is_none(),
+            "a refused first offer parks no ledger"
+        );
+
+        rig.reply_with(StubReply::Established);
+        let _fallback = rig.connect_pix(Some(pseudonym)).await?;
+        assert_eq!(
+            Some(PixPoolId::ORIGINAL),
+            rig.initiations.lock().last().copied().map(offered_pix_pool)
+        );
         Ok(())
     }
 
