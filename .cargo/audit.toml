@@ -2,31 +2,12 @@
 ignore = [
   "RUSTSEC-2024-0436", # 'paste' unmaintained, pulled by alloy-primitives/syn-solidity/ark-ff macros and netlink-packet-core (libp2p netlink); no patched release
   "RUSTSEC-2024-0388", # 'derivative' unmaintained, pulled by ark-ff 0.3.0/0.4.2; no patched release
-  "RUSTSEC-2026-0118", # `hickory-proto` 0.25.2 pulled by libp2p-mdns 0.48.0 and hickory-resolver 0.25.2 (libp2p 0.56.0 stack); only 0.26.x is unaffected, so this needs a libp2p bump
-  "RUSTSEC-2026-0119", # same root cause as 0118 (different advisory DB version); hickory-proto 0.26.x is fixed via hickory-proto 0.26.1
-  # libp2p-dns 0.44 and libp2p-mdns 0.48 require Hickory 0.25.x. Remove these
-  # ignores when the libp2p dependency chain supports the fixes in Hickory >=0.26.2.
-  "RUSTSEC-2026-0487", # hickory-proto: panic on malformed ALPN text in SVCB/HTTPS records
-  "RUSTSEC-2026-0489", # hickory-proto: panic on a single-quote SVCB/HTTPS parameter value
-  "RUSTSEC-2026-0490", # hickory-proto: zone-file lexer panics on tokens of 4096+ characters
-  "RUSTSEC-2026-0491", # hickory-proto: memory amplification from DNS header record counts
-  "RUSTSEC-2026-0504", # hickory-proto: inverted NSEC3 comparison in DNSSEC validation
-  "RUSTSEC-2026-0505", # hickory-proto: NSEC3 owner names not checked against the zone in DNSSEC validation
-  "RUSTSEC-2026-0511", # hickory-proto: NXDOMAIN accepted for a proven empty non-terminal
-  "RUSTSEC-2026-0512", # hickory-proto: DNSSEC validation accepted an unrelated signed RRset as the answer
-  "RUSTSEC-2026-0514", # hickory-resolver 0.25.2: lookup returned records that failed DNSSEC validation; fixed in 0.26.2
-  "RUSTSEC-2026-0530", # hickory-proto: parent-side NSEC at a zone cut accepted as proof of nonexistence
-  "RUSTSEC-2026-0531", # hickory-proto: child-side NSEC or NSEC3 record accepted as proof that a delegation has no DS record
-  "RUSTSEC-2026-0532", # hickory-proto: parent-side NSEC3 at a zone cut accepted as proof of nonexistence
-  "RUSTSEC-2026-0549", # hickory-proto: NSEC3 NODATA at a zone apex accepted without an NSEC3 record matching the query name
-  "RUSTSEC-2026-0550", # hickory-proto: unsigned NSEC or NSEC3 record used in a nonexistence proof
-  "RUSTSEC-2026-0551", # hickory-proto: records with a DNS class other than the query's marked secure without being validated
   "RUSTSEC-2026-0173", # `proc-macro-error2` unmaintained, pulled by alloy-sol-macro 1.6.0 and aquamarine 0.6.0; validator_derive uses proc-macro-error3, not this crate
   "RUSTSEC-2026-0194", # quick-xml 0.26.0 via pprof → inferno; pprof is dev-only (profiling feature); not reachable in production
   "RUSTSEC-2026-0195", # quick-xml 0.26.0 via pprof → inferno; same root cause as 0194 (different advisory DB entry); dev-only
   "RUSTSEC-2026-0542", # `humantime` unmaintained, pulled by humantime-serde 1.1.1 (via hopr-transport-session); no maintained replacement wired up yet
-  "RUSTSEC-2026-0620", # curve25519-dalek 4.1.3 (scalar multiplication arithmetic bug in the AVX-512 backend) is capped: x25519-dalek 2.0.1, pulled by libp2p-noise 0.46.1 and snow 0.9.6, requires the 4.x line; the fix exists only in 5.1.0. The 5.x instance is bumped to 5.1.0. Tracking: hoprnet#8786
-  "RUSTSEC-2026-0543", # `chrono` unmaintained, pulled by the alloy signer stack; migration is tracked separately
+  "RUSTSEC-2026-0620", # curve25519-dalek 4.1.3: blocked by blokli-client 0.38.2 -> hopr-types 5.0.0 -> multiaddr 0.18.2 -> libp2p-identity 0.2.14 -> ed25519-dalek 2.2.0; 5.1.0 is also present. Remove when hopr-types 5.0.0 leaves the lock.
+  "RUSTSEC-2026-0543", # `chrono` 0.4.45 unmaintained, pulled by blokli-client, hopr-api, hopr-types and serde_with; no patched release exists
   "RUSTSEC-2026-0387", # `crypto-bigint` 0.5.5 timing variability, pulled by elliptic-curve 0.13.8 -> k256 0.13.4 (alloy's signer stack); fix needs elliptic-curve 0.14.x / k256 0.14.x, needs an alloy bump
 ]
 informational_warnings = ["unmaintained"]

@@ -349,8 +349,17 @@ where
                     }),
                 };
 
+                // Genuine acknowledgement packets carry no SURBs, and the Session's share-less count is only
+                // reported for data packets, so SURBs on a packet without an ack key are dropped unstored.
+                if incoming.ack_key.is_none() && !incoming.surbs.is_empty() {
+                    tracing::debug!(
+                        num_surbs = incoming.surbs.len(),
+                        "dropping SURBs carried by a packet without an acknowledgement key"
+                    );
+                }
+
                 // Store all incoming SURBs if any
-                if !incoming.surbs.is_empty() {
+                if incoming.ack_key.is_some() && !incoming.surbs.is_empty() {
                     let outcome = self.surb_store.insert_surbs(incoming.sender, incoming.surbs);
                     // `num_surbs` above counts every SURB the packet carried, so everything that did
                     // not stay in the store has to be booked as gone, or the Exit's level estimate
