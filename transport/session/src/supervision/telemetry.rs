@@ -342,6 +342,10 @@ pub struct PixSessionSnapshot {
     /// Packets this Session has been served against an unfunded front's predeposit allowance and
     /// which no deposit has yet converted into paid service.
     pub predeposit_exposure_packets: u64,
+    /// Packets this Session's funded front has been served beyond what its shares have earned.
+    ///
+    /// Set by the worker from the gate, not by the supervisor. At most `max_served_without_progress`.
+    pub share_debt_packets: u64,
     /// Whether this Session's fill has fallen back because its cycle stopped advancing (0 or 1).
     ///
     /// A census field rather than an edge the worker latches, so that
@@ -736,6 +740,12 @@ fn apply_delta(from: Option<&PixSessionSnapshot>, to: Option<&PixSessionSnapshot
         emit_predeposit_exposure(exposure);
     }
 
+    let debt = i128::from(to.map(|s| s.share_debt_packets).unwrap_or(0))
+        - i128::from(from.map(|s| s.share_debt_packets).unwrap_or(0));
+    if debt != 0 {
+        emit_share_debt(debt);
+    }
+
     let stalled =
         i64::from(to.map(|s| s.stalled_share).unwrap_or(0)) - i64::from(from.map(|s| s.stalled_share).unwrap_or(0));
     if stalled != 0 {
@@ -848,6 +858,44 @@ fn emit_predeposit_exposure(delta: i128) {
     crate::telemetry::pix::add_predeposit_exposure(delta);
     #[cfg(test)]
     probe::add("predeposit_exposure", delta as i64);
+    #[cfg(not(any(feature = "telemetry", test)))]
+    let _ = delta;
+}
+
+/// The node's aggregate share debt and its high-water mark.
+///
+/// The peak is raised inside the lock that applies the delta, so the published gauge never goes
+/// backwards when two Sessions publish at once.
+#[cfg(any(feature = "telemetry", test))]
+#[derive(Default)]
+struct ShareDebtTracker {
+    state: parking_lot::Mutex<(i128, u64)>,
+}
+
+#[cfg(any(feature = "telemetry", test))]
+impl ShareDebtTracker {
+    /// Applies `delta` to the aggregate, raises the peak if it was exceeded, and hands `(delta, peak)`
+    /// to `publish` while still holding the lock. Returns the peak.
+    fn apply(&self, delta: i128, publish: impl FnOnce(i128, u64)) -> u64 {
+        let mut state = self.state.lock();
+        state.0 += delta;
+        state.1 = state.1.max(u64::try_from(state.0).unwrap_or(0));
+        publish(delta, state.1);
+        state.1
+    }
+}
+
+fn emit_share_debt(delta: i128) {
+    #[cfg(feature = "telemetry")]
+    {
+        static TRACKER: std::sync::LazyLock<ShareDebtTracker> = std::sync::LazyLock::new(Default::default);
+        TRACKER.apply(delta, |delta, peak| {
+            crate::telemetry::pix::add_share_debt(delta);
+            crate::telemetry::pix::set_share_debt_max(peak);
+        });
+    }
+    #[cfg(test)]
+    probe::add("share_debt", delta as i64);
     #[cfg(not(any(feature = "telemetry", test)))]
     let _ = delta;
 }
@@ -1406,6 +1454,7 @@ mod tests {
             recovering: 4,
             paid_tail: 1,
             predeposit_exposure_packets: 17,
+            share_debt_packets: 0,
             stalled_share: 0,
         };
         assert_eq!(9, snapshot.live_cycles());
@@ -1597,6 +1646,41 @@ mod tests {
         assert_eq!(0, probe::get("sessions_active/funded"));
     }
 
+    /// The share debt is an absolute census value, the aggregate sums Sessions, and `release` takes a
+    /// Session's part back out.
+    #[test]
+    fn share_debt_is_a_census_that_sums_across_sessions_and_drains() {
+        probe::reset();
+        let (a, b) = (handle(), handle());
+        let debt = |packets| PixSessionSnapshot {
+            share_debt_packets: packets,
+            ..Default::default()
+        };
+
+        a.publish(debt(10), PixTurnEvents::default());
+        b.publish(debt(5), PixTurnEvents::default());
+        assert_eq!(15, probe::get("share_debt"));
+        a.publish(debt(4), PixTurnEvents::default());
+        assert_eq!(9, probe::get("share_debt"), "absolute, not 10 + 4");
+
+        a.release();
+        assert_eq!(5, probe::get("share_debt"));
+        b.release();
+        assert_eq!(0, probe::get("share_debt"));
+    }
+
+    /// The peak follows the aggregate up and stays where it was when the aggregate falls, including on release.
+    #[test]
+    fn the_share_debt_peak_is_monotonic() {
+        let tracker = ShareDebtTracker::default();
+        let mut published = Vec::new();
+        for delta in [10, 5, -12, 4, -7] {
+            tracker.apply(delta, |_, peak| published.push(peak));
+        }
+        assert_eq!(vec![10, 15, 15, 15, 15], published);
+        assert_eq!(15, tracker.apply(-100, |_, _| {}), "draining never lowers the peak");
+    }
+
     /// `release` returns every gauge to zero and charges what was still live.
     #[test]
     fn release_zeroes_the_gauges_and_charges_the_live_cycles() {
@@ -1611,6 +1695,7 @@ mod tests {
                 recovering: 3,
                 paid_tail: 1,
                 predeposit_exposure_packets: 64,
+                share_debt_packets: 9,
                 stalled_share: 1,
             },
             PixTurnEvents {
