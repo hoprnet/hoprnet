@@ -5,12 +5,15 @@
 //! the stock 2048-packet window is outstanding. The transfer ends once the successor batch is funded. Asserts,
 //! from protocol events and counters only (no host-speed-dependent condition):
 //!
-//!  1. no false gate pressure: the gate never parks on `share_lag` once the funded front cycle has shown progress, nor
-//!     twice with nothing to reopen it in between (other blocks at a handoff, before that cycle's first useful share,
-//!     are legitimate and only reported);
-//!  2. every cycle sees a contiguous surplus-only run of at least 2048 shares;
-//!  3. rollover: cycles recover in order and the successor batch is requested before the batch's last SSA recovers;
-//!  4. integrity: every byte written is read back intact.
+//!  1. liveness under credit pacing: while a cycle is funded and the writer is writing, egress advances at least every
+//!     [`GAP`], and no stretch over [`FALSE_STALL`] has `share_lag` blocks and returned shares but no egress; nor does
+//!     the gate park twice on `share_lag` with nothing to reopen it in between;
+//!  2. per cycle, egress stays within `min(quota, earned) + slack` and within `quota + slack`, from the supervisor's
+//!     per-cycle histograms with strict prepay, and the echoed packets read back stay within the sum of those bounds
+//!     (guards: a healthy run ends each cycle below them);
+//!  3. every cycle sees a contiguous surplus-only run of at least 2048 shares;
+//!  4. rollover: cycles recover in order and the successor batch is requested before the batch's last SSA recovers;
+//!  5. integrity: every byte written is read back intact.
 
 use std::{
     sync::{
@@ -61,6 +64,15 @@ const TRANSFER_BUDGET: Duration = TEST_GLOBAL_TIMEOUT.saturating_mul(3);
 /// Smallest contiguous surplus-only run (stock gate window) every cycle must contain.
 const MIN_SURPLUS_RUN: f64 = 2048.0;
 
+/// Longest egress may stand still inside a funded cycle while the writer is writing.
+const GAP: Duration = Duration::from_secs(10);
+
+/// Longest a stretch with returned shares and `share_lag` blocks but no egress may last.
+const FALSE_STALL: Duration = Duration::from_secs(2);
+
+/// Packets of rounding allowed on the per-cycle bounds (the histograms carry the accepted shares as a fraction).
+const BOUND_TOL: u64 = 8;
+
 /// How often the PIX counters are sampled.
 const SAMPLE_EVERY: Duration = Duration::from_millis(100);
 
@@ -96,16 +108,35 @@ struct Sample {
     share_lag: f64,
     surplus: f64,
     useful: f64,
+    /// Packets admitted by the egress gates, all modes.
+    egress: f64,
+    /// Cycles finalized, and the sums of their egress packets and accepted-share fractions.
+    cycles: f64,
+    cycle_egress: f64,
+    cycle_accepted: f64,
+}
+
+/// Sum of every sample of `name`, whatever its labels.
+fn family(text: &str, name: &str) -> f64 {
+    text.lines()
+        .filter(|l| l.starts_with(name) && l[name.len()..].starts_with('{'))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum()
 }
 
 fn sample(text: &str, before: &str) -> Sample {
     let d =
         |name: &str, label: &str, value: &str| metric(text, name, label, value) - metric(before, name, label, value);
+    let f = |name: &str| family(text, name) - family(before, name);
     Sample {
         at: Instant::now(),
         share_lag: d("hopr_pix_gate_blocks_total", "reason", "share_lag"),
         surplus: d("hopr_pix_shares_total", "kind", "surplus"),
         useful: d("hopr_pix_shares_total", "kind", "useful"),
+        egress: f("hopr_pix_egress_packets_total"),
+        cycles: f("hopr_pix_cycle_egress_packets_count"),
+        cycle_egress: f("hopr_pix_cycle_egress_packets_sum"),
+        cycle_accepted: f("hopr_pix_cycle_accepted_share_fraction_sum"),
     }
 }
 
@@ -159,6 +190,27 @@ fn front_cycle(seen: &Milestones, t: Instant) -> u32 {
         .expect("unbounded range")
 }
 
+/// The useful-share count above which a share belongs to `front` alone: its funding or its predecessor's recovery,
+/// whichever came last. `None` if `front` was never funded.
+fn cycle_baseline(baselines: &Baselines, front: u32) -> anyhow::Result<Option<f64>> {
+    let Some(funded) = useful_at(
+        baselines,
+        |m| matches!(m, PixMilestone::Funded(id) if id.ssa_index().get() == front),
+    )?
+    else {
+        return Ok(None);
+    };
+    if front == 1 {
+        return Ok(Some(funded));
+    }
+    let recovered = useful_at(
+        baselines,
+        |m| matches!(m, PixMilestone::Recovered(id) if id.ssa_index().get() == front - 1),
+    )?
+    .with_context(|| format!("cycle {} recovered without a recorded milestone", front - 1))?;
+    Ok(Some(funded.max(recovered)))
+}
+
 /// The `share_lag` blocks seen between samples, as (time of the previous sample, count, front cycle, false stall).
 /// A block is a false stall only when the same front cycle's useful shares had grown past their count at its funding
 /// and its predecessor's recovery, at both ends of the sample interval and without spanning a recovery: under load
@@ -169,30 +221,12 @@ fn share_lag_blocks(
     seen: &Milestones,
     baselines: &Baselines,
 ) -> anyhow::Result<Vec<(Instant, f64, u32, bool)>> {
-    let boundary = |front: u32| -> anyhow::Result<Option<f64>> {
-        let Some(funded) = useful_at(
-            baselines,
-            |m| matches!(m, PixMilestone::Funded(id) if id.ssa_index().get() == front),
-        )?
-        else {
-            return Ok(None);
-        };
-        if front == 1 {
-            return Ok(Some(funded));
-        }
-        let recovered = useful_at(
-            baselines,
-            |m| matches!(m, PixMilestone::Recovered(id) if id.ssa_index().get() == front - 1),
-        )?
-        .with_context(|| format!("cycle {} recovered without a recorded milestone", front - 1))?;
-        Ok(Some(funded.max(recovered)))
-    };
     samples
         .windows(2)
         .filter(|w| w[1].share_lag > w[0].share_lag)
         .map(|w| {
             let front = front_cycle(seen, w[0].at);
-            let baseline = boundary(front)?;
+            let baseline = cycle_baseline(baselines, front)?;
             let in_cycle = front_cycle(seen, w[1].at) == front
                 && w.iter().all(|s| baseline.is_some_and(|baseline| s.useful > baseline));
             Ok((w[0].at, w[1].share_lag - w[0].share_lag, front, in_cycle))
@@ -218,6 +252,100 @@ fn repeated_blocks(samples: &[Sample], seen: &Milestones) -> Vec<(Instant, f64)>
             let blocks = w[1].share_lag - w[0].share_lag;
             since_reopened += blocks;
             (blocks > 0.0 && since_reopened > 1.0).then_some((w[0].at, blocks))
+        })
+        .collect()
+}
+
+/// A stretch of one funded cycle's span during which egress did not advance.
+#[derive(Debug, Clone, Copy)]
+struct Standstill {
+    cycle: u32,
+    length: Duration,
+    /// `share_lag` blocks and cycle-own shares (useful or surplus, after its first useful one) in the stretch.
+    blocks: f64,
+    shares: f64,
+}
+
+impl Standstill {
+    /// Returned shares and blocks but no egress for longer than [`FALSE_STALL`]: the gate is not using credit it holds.
+    fn false_stall(&self) -> bool {
+        self.length > FALSE_STALL && self.blocks > 0.0 && self.shares >= 2.0
+    }
+}
+
+/// The stretches without egress inside each cycle's funded span while the writer was writing, from its funding (or
+/// its predecessor's recovery, if later) to its recovery or the writer's stop. Spans are taken over the whole run, so a
+/// cycle funded after the writer stopped has none.
+fn standstills(
+    samples: &[Sample],
+    seen: &Milestones,
+    baselines: &Baselines,
+    stopped: Option<Instant>,
+) -> anyhow::Result<Vec<Standstill>> {
+    let mut out = Vec::new();
+    for cycle in 1..=SSA_BATCH as u32 + 1 {
+        let Some(funded) = funded_at(seen, cycle) else {
+            continue;
+        };
+        // A cycle funded behind a predecessor that never recovered was never the front.
+        let start = match cycle {
+            1 => funded,
+            n => match recovered_at(seen, n - 1) {
+                Some(recovered) => funded.max(recovered),
+                None => continue,
+            },
+        };
+        let end = [recovered_at(seen, cycle), stopped].into_iter().flatten().min();
+        let span: Vec<&Sample> = samples
+            .iter()
+            .filter(|s| s.at >= start && end.is_none_or(|end| s.at <= end))
+            .collect();
+        let baseline = cycle_baseline(baselines, cycle)?.unwrap_or(f64::MAX);
+        let Some(mut first) = span.first().copied() else {
+            continue;
+        };
+        let mut push = |from: &Sample, to: &Sample| {
+            // Shares count once the cycle's own first useful share is in, so a predecessor's tail cannot.
+            let shares = if from.useful > baseline {
+                (to.useful - from.useful) + (to.surplus - from.surplus)
+            } else {
+                0.0
+            };
+            out.push(Standstill {
+                cycle,
+                length: to.at.saturating_duration_since(from.at),
+                blocks: to.share_lag - from.share_lag,
+                shares,
+            });
+        };
+        let mut prev = first;
+        for s in span.iter().skip(1) {
+            if s.egress > prev.egress {
+                push(first, prev);
+                first = s;
+            }
+            prev = s;
+        }
+        push(first, prev);
+    }
+    Ok(out)
+}
+
+/// What one finalized cycle served and had accepted, from the supervisor's per-cycle histograms: (egress packets,
+/// accepted shares). Fails if two cycles finalized within one sample interval.
+fn finalized_cycles(samples: &[Sample], target_useful: u64) -> anyhow::Result<Vec<(u64, u64)>> {
+    samples
+        .windows(2)
+        .filter(|w| w[1].cycles > w[0].cycles)
+        .map(|w| {
+            anyhow::ensure!(
+                w[1].cycles - w[0].cycles == 1.0,
+                "two cycles finalized within one sample interval"
+            );
+            Ok((
+                (w[1].cycle_egress - w[0].cycle_egress).round() as u64,
+                ((w[1].cycle_accepted - w[0].cycle_accepted) * target_useful as f64).round() as u64,
+            ))
         })
         .collect()
 }
@@ -273,6 +401,8 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
             max_live_cycle_bytes: IncomingSessionPixConfig::default().max_live_cycle_bytes,
             supervision: SupervisorConfig {
                 ssas_per_request: SSA_BATCH,
+                // Production Exits run strict prepay: no unfunded service, so the credit bound has no allowance.
+                max_predeposit_packets: 0,
                 ..Default::default()
             },
         },
@@ -319,14 +449,17 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     let (stop_tx, stop_rx) = watch::channel(false);
     let seen: Arc<Mutex<Milestones>> = Arc::default();
     let baselines: Arc<Mutex<Baselines>> = Arc::default();
+    // When the transfer was told to stop: the writer is writing until then.
+    let stopped: Arc<Mutex<Option<Instant>>> = Arc::default();
     let observer = {
-        let (seen, baselines) = (seen.clone(), baselines.clone());
+        let (seen, baselines, stopped) = (seen.clone(), baselines.clone(), stopped.clone());
         tokio::spawn(async move {
             while let Some((m, at, useful)) = milestone_rx.next().await {
                 baselines.lock().unwrap().push((m, useful));
                 let mut seen = seen.lock().unwrap();
                 seen.push((m, at));
                 if funded_at(&seen, SSA_BATCH as u32 + 1).is_some() && recovered_at(&seen, SSA_BATCH as u32).is_some() {
+                    stopped.lock().unwrap().get_or_insert_with(Instant::now);
                     stop_tx.send_replace(true);
                 }
             }
@@ -444,13 +577,30 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     let samples: Vec<Sample> = samples.lock().unwrap().clone();
     let seen: Milestones = seen.lock().unwrap().clone();
     let baselines: Baselines = baselines.lock().unwrap().clone();
+    let stopped: Option<Instant> = *stopped.lock().unwrap();
     let at = |i: Option<Instant>| i.map(|i| format!("{:.1}s", i.saturating_duration_since(run_start).as_secs_f64()));
     let blocks = share_lag_blocks(&samples, &seen, &baselines)?;
+    let stills = standstills(&samples, &seen, &baselines, stopped)?;
+    let longest_gap = |cycle: u32| {
+        stills
+            .iter()
+            .filter(|s| s.cycle == cycle)
+            .map(|s| s.length)
+            .max()
+            .map(|d| d.as_secs_f64())
+    };
+    let gaps: Vec<_> = (1..=SSA_BATCH as u32 + 1).map(|n| (n, longest_gap(n))).collect();
+    let longest_false = stills
+        .iter()
+        .filter(|s| s.blocks > 0.0 && s.shares >= 2.0)
+        .map(|s| (s.cycle, s.length.as_secs_f64()))
+        .max_by(|a, b| a.1.total_cmp(&b.1));
     let runs = surplus_runs(&samples, &seen, SSA_BATCH as u32);
     let last = samples.last().copied();
     let diagnostics = format!(
         "after {elapsed:?}; this run: share_lag blocks (at, n, front cycle, false stall)={:?}, surplus={:?} \
-         useful={:?}, longest surplus run per cycle={runs:?}; per cycle (requested, funded, recovered)={:?}",
+         useful={:?}, longest surplus run per cycle={runs:?}, longest egress gap per cycle={gaps:?}, longest stretch \
+         with blocks and shares but no egress={longest_false:?}; per cycle (requested, funded, recovered)={:?}",
         blocks
             .iter()
             .map(|(t, n, f, bad)| (at(Some(*t)), *n, *f, *bad))
@@ -473,7 +623,7 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
     };
     tracing::info!(?stats, "transfer finished {diagnostics}");
 
-    // ── 4. Integrity ────────────────────────────────────────────────────────
+    // ── 5. Integrity ────────────────────────────────────────────────────────
     assert_eq!(stats.read, written_total, "reader did not read everything back");
     assert!(
         stats.longest_gap < MAX_READ_GAP,
@@ -481,7 +631,7 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
         stats.longest_gap
     );
 
-    // ── 3. Rollover, from the Exit's event order ────────────────────────────
+    // ── 4. Rollover, from the Exit's event order ────────────────────────────
     let recovered: Vec<u32> = seen
         .iter()
         .filter_map(|(m, _)| match m {
@@ -502,11 +652,12 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
         "the successor batch was requested only after the batch's last SSA recovered; {diagnostics}"
     );
 
-    // ── 1. No false gate pressure, from the gate counters attributed to cycles ─
-    let false_stalls: Vec<_> = blocks.iter().filter(|b| b.3).collect();
+    // ── 1. Liveness: credit pacing is fine, standing still is not ───────────
+    let stalled: Vec<_> = stills.iter().filter(|s| s.length >= GAP || s.false_stall()).collect();
     assert!(
-        false_stalls.is_empty(),
-        "the gate parked on share_lag inside a funded cycle: {false_stalls:?}; {diagnostics}"
+        stalled.is_empty(),
+        "egress stood still inside a funded cycle for {GAP:?}, or for {FALSE_STALL:?} with blocks and returned \
+         shares: {stalled:?}; {diagnostics}"
     );
     let repeated: Vec<_> = repeated_blocks(&samples, &seen)
         .into_iter()
@@ -520,7 +671,38 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
         - metric(&before, "hopr_pix_cycles_total", "event", "failed");
     assert_eq!(failed, 0.0, "{failed} PIX cycle(s) failed");
 
-    // ── 2. Every cycle crossed a surplus run at the stock window ────────────
+    // ── 2. Per-cycle bounds, from the supervisor's histograms ───────────────
+    let slack = SupervisorConfig::default().max_served_without_progress;
+    let finalized = finalized_cycles(&samples, params.target_useful_shares())?;
+    anyhow::ensure!(
+        finalized.len() >= SSA_BATCH,
+        "only {} cycles finalized: {diagnostics}",
+        finalized.len()
+    );
+    let mut total_bound = cycle_packets + slack;
+    let mut table = Vec::new();
+    for (i, (egress, accepted)) in finalized.iter().enumerate() {
+        let earned =
+            (accepted * params.emitted_shares_per_poly() as u64 / params.shares_per_poly() as u64).min(cycle_packets);
+        let bound = earned + slack + BOUND_TOL;
+        table.push((i + 1, *egress, *accepted, bound));
+        assert!(
+            *egress <= bound && *egress <= cycle_packets + slack + BOUND_TOL,
+            "cycle {} served {egress} packets for {accepted} accepted shares (bound {bound}, quota {cycle_packets} + \
+             slack {slack}): {table:?}; {diagnostics}",
+            i + 1
+        );
+        total_bound += bound;
+    }
+    tracing::info!(?table, "per-cycle (cycle, egress, accepted shares, bound)");
+    // Entry side: what the reader got back cannot exceed what every cycle that held the front could be served.
+    let read_packets = stats.read / CHUNK as u64;
+    assert!(
+        read_packets <= total_bound,
+        "the reader got {read_packets} packets back, more than the cycles' bounds allow ({total_bound}); {diagnostics}"
+    );
+
+    // ── 3. Every cycle crossed a surplus run at the stock window ────────────
     assert!(
         runs.iter().all(|r| *r >= MIN_SURPLUS_RUN),
         "a cycle had no contiguous surplus-only run of {MIN_SURPLUS_RUN} shares: {diagnostics}"
