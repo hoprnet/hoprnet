@@ -9,5 +9,5 @@ pub use bench_tiles::{
     AckBatchMsg, AckOutTile, DecodeTile, EncodeRequest, EncodeTile, MixTile, PeerTable, PerPeerEgressTile,
     SharedTileWaker, TicketTile,
 };
-pub(crate) use engine::run_tile_packet_pipeline;
+pub(crate) use engine::{FusedTileEgress, run_tile_packet_pipeline};
 pub use registry::PeerRegistry;

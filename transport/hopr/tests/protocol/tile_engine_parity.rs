@@ -34,6 +34,7 @@ fn tile_cfg(
             encode_tiles,
             memory_profile,
             pin_cores: false,
+            ..Default::default()
         }),
         ..Default::default()
     }
@@ -230,6 +231,7 @@ async fn tile_engine_handles_tiny_ack_buffers_on_single_cooperative_thread() -> 
             encode_tiles: None,
             memory_profile: TileMemoryProfile::Edge,
             pin_cores: false,
+            ..Default::default()
         }),
         ..Default::default()
     };

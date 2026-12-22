@@ -31,10 +31,11 @@ use hopr_protocol_app::prelude::*;
 use hopr_protocol_hopr::prelude::*;
 use hopr_protocol_pix::ExitAcknowledgementShareProcessor;
 use hopr_tile::{
-    CooperativeConfig, CooperativeRunner, FragDesc, FragKind, FreeTx, LinkPolicy, LinkRx, LinkTx, Placement, SLOT_SIZE,
-    SlabAccess, SlabOwner, SlabOwnerId, StopHandle, ThreadedConfig, ThreadedRunner, TickOutcome, Tile, TileError,
-    TileMetrics, TileWaker, TopologyBuilder,
+    CooperativeConfig, CooperativeRunner, FragDesc, FragKind, FreeTx, LinkPolicy, LinkRx, LinkTx, Placement, PushError,
+    SLOT_SIZE, SlabAccess, SlabOwner, SlabOwnerId, StopHandle, ThreadedConfig, ThreadedRunner, TickOutcome, Tile,
+    TileError, TileMetrics, TileWaker, TopologyBuilder,
 };
+use hopr_transport_mixer::{MixerConfig, MixerType, pool};
 use hopr_utils::{
     network_types::timeout::TimeoutSinkExt,
     runtime::{Abortable, AbortableList},
@@ -44,13 +45,23 @@ use tracing::{Instrument, instrument::WithSubscriber};
 use super::{SharedTileWaker, registry::PeerRegistry};
 use crate::{
     PeerProtocolCounterRegistry,
-    protocol::pipeline::{
-        NodeType, PacketPipelineConfig, PacketPipelineProcesses, QUEUE_SEND_TIMEOUT, TileMemoryProfile,
-        TilePipelineConfig,
-        ack_batcher::{AckBatch, PeerAckBatcher},
+    protocol::{
+        pipeline::{
+            NodeType, PacketPipelineConfig, PacketPipelineProcesses, QUEUE_SEND_TIMEOUT, TileMemoryProfile,
+            TilePipelineConfig,
+            ack_batcher::{AckBatch, PeerAckBatcher},
+        },
+        stream::{PeerSink, TilePeerEgress},
     },
     trace_context::{ContextSink, WithContext},
 };
+
+/// Fused Stage 3B egress configuration injected by `HoprTransport::run_inner` when Poisson mixing
+/// and per-peer stream egress run directly on tile threads instead of `MixerForwarder` + `stream.rs`.
+pub(crate) struct FusedTileEgress {
+    pub(crate) mixer_cfg: MixerConfig,
+    pub(crate) peer_egress: TilePeerEgress<Bytes>,
+}
 
 const MAX_BATCH: usize = 32;
 const BACKPRESSURE_YIELD_INTERVAL: Duration = Duration::from_micros(200);
@@ -238,7 +249,7 @@ impl TileRunnerHandle {
 struct TileSupervisorGuard {
     stop_flag: Arc<AtomicBool>,
     stop_handle: StopHandle,
-    egress_signal: Arc<AsyncSignal>,
+    egress_signal: Option<Arc<AsyncSignal>>,
     runner: parking_lot::Mutex<Option<TileRunnerHandle>>,
     stopped: AtomicBool,
 }
@@ -247,7 +258,9 @@ impl TileSupervisorGuard {
     fn shutdown(&self) {
         self.stop_flag.store(true, Ordering::Release);
         self.stop_handle.stop();
-        self.egress_signal.notify();
+        if let Some(ref signal) = self.egress_signal {
+            signal.notify();
+        }
         if let Some(runner) = self.runner.lock().take()
             && let Err(error) = runner.stop_and_join()
         {
@@ -321,6 +334,65 @@ fn try_push_half_key(
     }
 }
 
+#[inline]
+fn notify_egress_signal(signal: Option<&Arc<AsyncSignal>>) {
+    if let Some(sig) = signal {
+        sig.notify();
+    }
+}
+
+#[inline]
+fn record_egress_accepted(peers: &PeerRegistry, counters: &PeerProtocolCounterRegistry, desc: FragDesc) {
+    match desc.kind() {
+        Some(FragKind::Final) => {
+            // Exact `CountOnAccept` semantics: raise the silence judge's total once the mixer or
+            // wire sink actually accepts the encoded packet.
+            if let Some((peer_key, _)) = peers.get_key_and_peer(desc.peer_idx) {
+                counters.get_or_create(&peer_key).record_message_taken();
+            }
+        }
+        Some(FragKind::Forward) => {
+            if let Some((peer_key, _)) = peers.get_key_and_peer(desc.peer_idx) {
+                counters.get_or_create(&peer_key).record_message_sent();
+            }
+            #[cfg(all(feature = "telemetry", not(test)))]
+            crate::protocol::pipeline::METRIC_PACKET_COUNT.increment(&["forwarded"]);
+        }
+        Some(FragKind::AckBatch) => {
+            #[cfg(all(feature = "telemetry", not(test)))]
+            {
+                crate::protocol::pipeline::METRIC_SENT_ACKS.increment_by(u64::from(desc.shard_key));
+                crate::protocol::pipeline::METRIC_SENT_ACK_BATCHES.increment();
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(all(feature = "telemetry", not(test)))]
+#[inline]
+fn record_mixer_queue_metrics(len: usize) {
+    hopr_transport_mixer::metrics::METRIC_QUEUE_SIZE.set(len as f64);
+    hopr_transport_mixer::metrics::METRIC_MIXER_ANONYMITY_SET.set(std::f64::consts::E * len as f64);
+}
+
+#[cfg(all(feature = "telemetry", not(test)))]
+#[inline]
+fn record_mixer_release_metrics(delay: Duration, max_delay: Duration, metric_delay_window: u64) {
+    const WINDOW_MISS_EMA_PACKETS: f64 = 200.0;
+    let delay_ms = delay.as_millis() as f64;
+    hopr_transport_mixer::metrics::METRIC_MIXER_PACKET_DELAY.observe(delay_ms);
+    let weight = 1.0f64 / metric_delay_window.max(1) as f64;
+    let prev_avg = hopr_transport_mixer::metrics::METRIC_MIXER_AVERAGE_DELAY.get();
+    hopr_transport_mixer::metrics::METRIC_MIXER_AVERAGE_DELAY.set(weight * delay_ms + (1.0f64 - weight) * prev_avg);
+
+    let miss_weight = 1.0f64 / WINDOW_MISS_EMA_PACKETS;
+    let sample = if delay > max_delay { 1.0 } else { 0.0 };
+    let prev_miss = hopr_transport_mixer::metrics::METRIC_MIXER_WINDOW_MISS_RATIO.get();
+    hopr_transport_mixer::metrics::METRIC_MIXER_WINDOW_MISS_RATIO
+        .set(miss_weight * sample + (1.0f64 - miss_weight) * prev_miss);
+}
+
 struct StageDecodeTile<D, T> {
     name: String,
     decoder: Arc<D>,
@@ -330,7 +402,7 @@ struct StageDecodeTile<D, T> {
     rx_slab: SlabAccess,
     from_net: LinkRx<FragDesc>,
     to_egress: LinkTx<FragDesc>,
-    egress_signal: Arc<AsyncSignal>,
+    egress_signal: Option<Arc<AsyncSignal>>,
     to_ack_out: LinkTx<FragDesc>,
     free_rx: FreeTx,
     to_app_out: Option<AppOutTx>,
@@ -361,7 +433,8 @@ impl<D, T> StageDecodeTile<D, T> {
         }
         self.active_decodes.fetch_sub(1, Ordering::AcqRel);
         self.to_ack_out.notify_consumers();
-        self.egress_signal.notify();
+        self.to_egress.notify_consumers();
+        notify_egress_signal(self.egress_signal.as_ref());
     }
 
     fn flush_pending_ack_in(&mut self) -> bool {
@@ -426,7 +499,8 @@ where
             .min(8);
         if cap == 0 {
             metrics.credit_stalls.fetch_add(1, Ordering::Relaxed);
-            self.egress_signal.notify();
+            self.to_egress.notify_consumers();
+            notify_egress_signal(self.egress_signal.as_ref());
             self.to_ack_out.notify_consumers();
             return TickOutcome::Idle {
                 next_deadline_ns: Some(now_ns.saturating_add(STALL_POLL_DELAY_NS)),
@@ -768,7 +842,7 @@ where
 
         if egress_pushed > 0 {
             self.to_egress.notify_consumers();
-            self.egress_signal.notify();
+            notify_egress_signal(self.egress_signal.as_ref());
         }
         if ack_pushed > 0 {
             self.to_ack_out.notify_consumers();
@@ -803,7 +877,7 @@ struct StageEncodeTile<E, A> {
     from_app: EncodeReqRx,
     app_waker: SharedTileWaker,
     to_egress: LinkTx<FragDesc>,
-    egress_signal: Arc<AsyncSignal>,
+    egress_signal: Option<Arc<AsyncSignal>>,
     active_encodes: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     dispatch: tracing::Dispatch,
@@ -818,7 +892,8 @@ impl<E, A> StageEncodeTile<E, A> {
         self.finished = true;
         self.slab.reclaim();
         self.active_encodes.fetch_sub(1, Ordering::AcqRel);
-        self.egress_signal.notify();
+        self.to_egress.notify_consumers();
+        notify_egress_signal(self.egress_signal.as_ref());
     }
 }
 
@@ -962,7 +1037,7 @@ where
 
         if processed > 0 {
             self.to_egress.notify_consumers();
-            self.egress_signal.notify();
+            notify_egress_signal(self.egress_signal.as_ref());
             metrics.frags_in.fetch_add(u64::from(processed), Ordering::Relaxed);
             metrics.frags_out.fetch_add(u64::from(processed), Ordering::Relaxed);
             if disconnected {
@@ -975,7 +1050,8 @@ where
             TickOutcome::Shutdown
         } else if self.to_egress.available_credits() == 0 || self.slab.local_free() == 0 {
             metrics.credit_stalls.fetch_add(1, Ordering::Relaxed);
-            self.egress_signal.notify();
+            self.to_egress.notify_consumers();
+            notify_egress_signal(self.egress_signal.as_ref());
             TickOutcome::Idle {
                 next_deadline_ns: Some(now_ns.saturating_add(STALL_POLL_DELAY_NS)),
             }
@@ -997,7 +1073,7 @@ struct StageAckOutTile<E> {
     batcher: PeerAckBatcher,
     from_decodes: Vec<LinkRx<FragDesc>>,
     to_egress: LinkTx<FragDesc>,
-    egress_signal: Arc<AsyncSignal>,
+    egress_signal: Option<Arc<AsyncSignal>>,
     active_decodes: Arc<AtomicUsize>,
     active_ack_outs: Arc<AtomicUsize>,
     pending_batches: VecDeque<AckBatch>,
@@ -1017,7 +1093,8 @@ impl<E> StageAckOutTile<E> {
         self.finished = true;
         self.slab.reclaim();
         self.active_ack_outs.fetch_sub(1, Ordering::AcqRel);
-        self.egress_signal.notify();
+        self.to_egress.notify_consumers();
+        notify_egress_signal(self.egress_signal.as_ref());
     }
 }
 
@@ -1146,7 +1223,7 @@ where
 
         if flushed > 0 {
             self.to_egress.notify_consumers();
-            self.egress_signal.notify();
+            notify_egress_signal(self.egress_signal.as_ref());
             metrics.frags_out.fetch_add(flushed, Ordering::Relaxed);
         }
         if ingested > 0 {
@@ -1160,7 +1237,8 @@ where
 
         if !self.pending_batches.is_empty() {
             metrics.credit_stalls.fetch_add(1, Ordering::Relaxed);
-            self.egress_signal.notify();
+            self.to_egress.notify_consumers();
+            notify_egress_signal(self.egress_signal.as_ref());
             return TickOutcome::Idle {
                 next_deadline_ns: Some(now_ns.saturating_add(STALL_POLL_DELAY_NS)),
             };
@@ -1459,7 +1537,491 @@ where
     }
 }
 
-/// Runs the Stage 3A tile-based packet pipeline behind [`crate::protocol::PacketPipelineBuilder`].
+/// Stage 3B single-owner Poisson virtual-clock mixing tile running directly inside the tile
+/// topology with strict priority across separate SPSC input rings (acks > encode > decode).
+struct StageMixTile {
+    params: pool::PoissonParams,
+    #[cfg_attr(not(all(feature = "telemetry", not(test))), allow(dead_code))]
+    max_delay: Duration,
+    #[cfg_attr(not(all(feature = "telemetry", not(test))), allow(dead_code))]
+    metric_delay_window: u64,
+    vclock: pool::VirtualClock,
+    entries: Vec<pool::Entry<FragDesc>>,
+    released: Vec<(Duration, FragDesc)>,
+    pending_released: VecDeque<FragDesc>,
+    from_ack_out: LinkRx<FragDesc>,
+    from_encodes: Vec<LinkRx<FragDesc>>,
+    from_decodes: Vec<LinkRx<FragDesc>>,
+    to_peer_egress: LinkTx<FragDesc>,
+    peers: Arc<PeerRegistry>,
+    counters: PeerProtocolCounterRegistry,
+    active_decodes: Arc<AtomicUsize>,
+    active_encodes: Arc<AtomicUsize>,
+    active_ack_outs: Arc<AtomicUsize>,
+    mix_eof: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    dispatch: tracing::Dispatch,
+    origin: Instant,
+    finished: bool,
+    batch: [FragDesc; MAX_BATCH],
+}
+
+impl StageMixTile {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        mixer_cfg: &MixerConfig,
+        total_slab_slots: usize,
+        from_ack_out: LinkRx<FragDesc>,
+        from_encodes: Vec<LinkRx<FragDesc>>,
+        from_decodes: Vec<LinkRx<FragDesc>>,
+        to_peer_egress: LinkTx<FragDesc>,
+        peers: Arc<PeerRegistry>,
+        counters: PeerProtocolCounterRegistry,
+        active_decodes: Arc<AtomicUsize>,
+        active_encodes: Arc<AtomicUsize>,
+        active_ack_outs: Arc<AtomicUsize>,
+        mix_eof: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        dispatch: tracing::Dispatch,
+    ) -> Self {
+        let origin = Instant::now();
+        let params = pool::PoissonParams::from_mixer(mixer_cfg);
+        let max_delay = match mixer_cfg.mixer_type {
+            MixerType::Poisson(poisson) => poisson.max_delay,
+            #[allow(unreachable_patterns)]
+            _ => Duration::ZERO,
+        };
+        let prealloc = params.capacity().min(total_slab_slots.max(16));
+        Self {
+            params,
+            max_delay,
+            metric_delay_window: mixer_cfg.metric_delay_window(),
+            vclock: pool::VirtualClock::new(origin),
+            entries: Vec::with_capacity(prealloc),
+            released: Vec::with_capacity(prealloc.min(256)),
+            pending_released: VecDeque::new(),
+            from_ack_out,
+            from_encodes,
+            from_decodes,
+            to_peer_egress,
+            peers,
+            counters,
+            active_decodes,
+            active_encodes,
+            active_ack_outs,
+            mix_eof,
+            stop,
+            dispatch,
+            origin,
+            finished: false,
+            batch: [FragDesc::default(); MAX_BATCH],
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.mix_eof.store(true, Ordering::Release);
+        self.to_peer_egress.notify_consumers();
+    }
+
+    fn enqueue_batch(&mut self, count: usize, now_inst: Instant) -> (u64, u64) {
+        let mut accepted = 0u64;
+        let mut dropped = 0u64;
+        for i in 0..count {
+            let desc = self.batch[i];
+            if pool::enqueue(
+                &mut self.entries,
+                &mut self.vclock,
+                &self.params,
+                now_inst,
+                now_inst,
+                desc,
+            )
+            .is_ok()
+            {
+                record_egress_accepted(&self.peers, &self.counters, desc);
+                accepted += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+        (accepted, dropped)
+    }
+}
+
+impl Tile for StageMixTile {
+    fn name(&self) -> &str {
+        "mix"
+    }
+
+    fn attach_waker(&mut self, waker: &Arc<TileWaker>) {
+        self.from_ack_out.attach_waker(Arc::clone(waker));
+        for rx in &self.from_encodes {
+            rx.attach_waker(Arc::clone(waker));
+        }
+        for rx in &self.from_decodes {
+            rx.attach_waker(Arc::clone(waker));
+        }
+    }
+
+    fn poll(&mut self, now_ns: u64, metrics: &TileMetrics) -> TickOutcome {
+        if self.stop.load(Ordering::Acquire) {
+            self.finish();
+            return TickOutcome::Shutdown;
+        }
+
+        let now_inst = self.origin + Duration::from_nanos(now_ns);
+        let mut ingested = 0u64;
+        let mut sent = 0u64;
+        let mut dropped = 0u64;
+        let dispatch = self.dispatch.clone();
+
+        let earliest = tracing::dispatcher::with_default(&dispatch, || {
+            // Strict priority drain: 1) ack batches, 2) originated packets, 3) relayed packets.
+            let free_ack = self.params.capacity().saturating_sub(self.entries.len());
+            if free_ack > 0 {
+                let n = self
+                    .from_ack_out
+                    .drain_batch(&mut self.batch[..free_ack.min(MAX_BATCH)]);
+                let (a, d) = self.enqueue_batch(n, now_inst);
+                ingested += a;
+                dropped += d;
+            }
+
+            for idx in 0..self.from_encodes.len() {
+                let free = self.params.capacity().saturating_sub(self.entries.len());
+                if free == 0 {
+                    break;
+                }
+                let n = self.from_encodes[idx].drain_batch(&mut self.batch[..free.min(MAX_BATCH)]);
+                let (a, d) = self.enqueue_batch(n, now_inst);
+                ingested += a;
+                dropped += d;
+            }
+
+            for idx in 0..self.from_decodes.len() {
+                let free = self.params.capacity().saturating_sub(self.entries.len());
+                if free == 0 {
+                    break;
+                }
+                let n = self.from_decodes[idx].drain_batch(&mut self.batch[..free.min(MAX_BATCH)]);
+                let (a, d) = self.enqueue_batch(n, now_inst);
+                ingested += a;
+                dropped += d;
+            }
+
+            // Flush any previously released descriptors before sweeping new ones so backpressure
+            // never re-samples mixer delay.
+            while self.to_peer_egress.available_credits() > 0 {
+                let Some(desc) = self.pending_released.pop_front() else {
+                    break;
+                };
+                match self.to_peer_egress.try_push_no_wake(desc) {
+                    Ok(_) => sent += 1,
+                    Err(PushError::Full(item)) => {
+                        self.pending_released.push_front(item);
+                        break;
+                    }
+                    Err(PushError::Dropped) => dropped += 1,
+                }
+            }
+
+            if !self.pending_released.is_empty() {
+                return None;
+            }
+
+            let earliest = pool::sweep(
+                &mut self.entries,
+                &mut self.vclock,
+                &self.params,
+                now_inst,
+                &mut self.released,
+            );
+
+            #[cfg(all(feature = "telemetry", not(test)))]
+            record_mixer_queue_metrics(self.entries.len());
+
+            for (delay, desc) in self.released.drain(..) {
+                tracing::trace!(delay_ms = delay.as_millis() as u64, "tile mixer released packet");
+                #[cfg(all(feature = "telemetry", not(test)))]
+                record_mixer_release_metrics(delay, self.max_delay, self.metric_delay_window);
+
+                match self.to_peer_egress.try_push_no_wake(desc) {
+                    Ok(_) => sent += 1,
+                    Err(PushError::Full(item)) => self.pending_released.push_back(item),
+                    Err(PushError::Dropped) => dropped += 1,
+                }
+            }
+
+            earliest
+        });
+
+        if sent > 0 {
+            self.to_peer_egress.notify_consumers();
+            metrics.frags_out.fetch_add(sent, Ordering::Relaxed);
+        }
+        if ingested > 0 {
+            metrics.frags_in.fetch_add(ingested, Ordering::Relaxed);
+        }
+        if dropped > 0 {
+            metrics.drops_backpressure.fetch_add(dropped, Ordering::Relaxed);
+        }
+
+        let all_upstreams_done = self.active_decodes.load(Ordering::Acquire) == 0
+            && self.active_encodes.load(Ordering::Acquire) == 0
+            && self.active_ack_outs.load(Ordering::Acquire) == 0;
+        if all_upstreams_done
+            && self.entries.is_empty()
+            && self.pending_released.is_empty()
+            && self.from_ack_out.pending() == 0
+            && self.from_encodes.iter().all(|rx| rx.pending() == 0)
+            && self.from_decodes.iter().all(|rx| rx.pending() == 0)
+        {
+            self.finish();
+            return TickOutcome::Shutdown;
+        }
+
+        if !self.pending_released.is_empty() {
+            metrics.credit_stalls.fetch_add(1, Ordering::Relaxed);
+            self.to_peer_egress.notify_consumers();
+            return TickOutcome::Idle {
+                next_deadline_ns: Some(now_ns.saturating_add(STALL_POLL_DELAY_NS)),
+            };
+        }
+
+        if ingested > 0 || sent > 0 {
+            TickOutcome::DidWork((ingested + sent) as u32)
+        } else if self.entries.is_empty() {
+            TickOutcome::Idle { next_deadline_ns: None }
+        } else {
+            let wait = pool::next_wake(earliest, &self.vclock, &self.params);
+            let wake_ns = now_ns.saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX));
+            TickOutcome::Idle {
+                next_deadline_ns: Some(wake_ns),
+            }
+        }
+    }
+
+    fn shutdown(&mut self, _now_ns: u64) {
+        self.finish();
+    }
+}
+
+/// Stage 3B per-peer egress demux tile pushing directly into each peer's bounded `DropNewest`
+/// stream channel without a shared Tokio drain task and returning slab slots immediately.
+struct StagePerPeerEgressTile {
+    from_mix: LinkRx<FragDesc>,
+    slabs_by_owner: Vec<(u16, SlabAccess)>,
+    free_by_owner: Vec<(u16, FreeTx)>,
+    peers: Arc<PeerRegistry>,
+    peer_egress: Option<TilePeerEgress<Bytes>>,
+    peer_routes: Vec<Option<PeerSink<Bytes>>>,
+    last_inbound_epoch: u64,
+    mix_eof: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    dispatch: tracing::Dispatch,
+    finished: bool,
+    batch: [FragDesc; MAX_BATCH],
+}
+
+impl StagePerPeerEgressTile {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        from_mix: LinkRx<FragDesc>,
+        slabs_by_owner: Vec<(u16, SlabAccess)>,
+        free_by_owner: Vec<(u16, FreeTx)>,
+        peers: Arc<PeerRegistry>,
+        peer_egress: TilePeerEgress<Bytes>,
+        mix_eof: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        dispatch: tracing::Dispatch,
+    ) -> Self {
+        let last_inbound_epoch = peer_egress.inbound_epoch();
+        Self {
+            from_mix,
+            slabs_by_owner,
+            free_by_owner,
+            peers,
+            peer_egress: Some(peer_egress),
+            peer_routes: Vec::with_capacity(64),
+            last_inbound_epoch,
+            mix_eof,
+            stop,
+            dispatch,
+            finished: false,
+            batch: [FragDesc::default(); MAX_BATCH],
+        }
+    }
+
+    #[inline]
+    fn return_slot(&mut self, owner: u16, slot_idx: u32) {
+        if let Some((_, free_tx)) = self.free_by_owner.iter_mut().find(|(id, _)| *id == owner) {
+            let _ = free_tx.try_free(slot_idx);
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.peer_routes.clear();
+        self.peer_egress.take();
+    }
+}
+
+impl Tile for StagePerPeerEgressTile {
+    fn name(&self) -> &str {
+        "net_egress"
+    }
+
+    fn attach_waker(&mut self, waker: &Arc<TileWaker>) {
+        self.from_mix.attach_waker(Arc::clone(waker));
+    }
+
+    fn poll(&mut self, _now_ns: u64, metrics: &TileMetrics) -> TickOutcome {
+        if self.stop.load(Ordering::Acquire) {
+            self.finish();
+            return TickOutcome::Shutdown;
+        }
+
+        let n = self.from_mix.drain_batch(&mut self.batch);
+        if n == 0 {
+            if self.mix_eof.load(Ordering::Acquire) && self.from_mix.pending() == 0 {
+                self.finish();
+                return TickOutcome::Shutdown;
+            }
+            return TickOutcome::Idle { next_deadline_ns: None };
+        }
+
+        let mut sent = 0u64;
+        let mut dropped = 0u64;
+        let dispatch = self.dispatch.clone();
+
+        tracing::dispatcher::with_default(&dispatch, || {
+            let Some(hub) = self.peer_egress.clone() else {
+                for i in 0..n {
+                    let desc = self.batch[i];
+                    self.return_slot(desc.slab_owner, desc.slot_idx);
+                }
+                dropped += n as u64;
+                return;
+            };
+
+            let epoch = hub.inbound_epoch();
+            if epoch != self.last_inbound_epoch {
+                self.peer_routes.clear();
+                self.last_inbound_epoch = epoch;
+            }
+
+            for i in 0..n {
+                let desc = self.batch[i];
+                let Some((_, peer_id)) = self.peers.get(desc.peer_idx) else {
+                    self.return_slot(desc.slab_owner, desc.slot_idx);
+                    dropped += 1;
+                    continue;
+                };
+
+                let route_idx = desc.peer_idx as usize;
+                if route_idx >= self.peer_routes.len() {
+                    self.peer_routes.resize_with(route_idx + 1, || None);
+                }
+                // Re-resolve immediately when a cached sink disconnected (e.g., StallGuardSink
+                // evicted a stalled pump while its channel was still full, where `is_full()` alone
+                // remains true).
+                let sink = match self.peer_routes[route_idx] {
+                    Some(ref cached) if !cached.is_disconnected() => cached.clone(),
+                    Some(ref stale) => {
+                        hub.invalidate_if_same(&peer_id, stale.token());
+                        let resolved = hub.get_or_open_peer(peer_id);
+                        self.peer_routes[route_idx] = Some(resolved.clone());
+                        resolved
+                    }
+                    None => {
+                        let resolved = hub.get_or_open_peer(peer_id);
+                        self.peer_routes[route_idx] = Some(resolved.clone());
+                        resolved
+                    }
+                };
+
+                // Fast DropNewest check before allocating `Bytes` so a stalled peer triggers
+                // zero heap allocations and immediately frees its slab slot.
+                if sink.is_full() && !sink.is_disconnected() {
+                    self.return_slot(desc.slab_owner, desc.slot_idx);
+                    crate::protocol::stream::record_ring_buffer_dropped();
+                    tracing::debug!(%peer_id, "tile per-peer egress queue full; dropping newest packet");
+                    dropped += 1;
+                    continue;
+                }
+
+                let payload = self
+                    .slabs_by_owner
+                    .iter()
+                    .find(|(owner, _)| *owner == desc.slab_owner)
+                    .and_then(|(_, slab)| {
+                        let slot = slab.try_slot_ref(desc.slot_idx).ok()?;
+                        let len = usize::from(desc.len).min(SLOT_SIZE);
+                        Some(Bytes::copy_from_slice(&slot[..len]))
+                    });
+                self.return_slot(desc.slab_owner, desc.slot_idx);
+
+                let Some(bytes) = payload else {
+                    dropped += 1;
+                    continue;
+                };
+
+                match sink.try_send(bytes) {
+                    Ok(()) => sent += 1,
+                    Err(crossfire::TrySendError::Full(_)) => {
+                        crate::protocol::stream::record_ring_buffer_dropped();
+                        tracing::debug!(%peer_id, "tile per-peer egress queue full; dropping newest packet");
+                        dropped += 1;
+                    }
+                    Err(crossfire::TrySendError::Disconnected(bytes)) => {
+                        tracing::debug!(%peer_id, "tile per-peer sink disconnected; invalidating and reopening");
+                        hub.invalidate_if_same(&peer_id, sink.token());
+                        let fresh = hub.get_or_open_peer(peer_id);
+                        self.peer_routes[route_idx] = Some(fresh.clone());
+                        match fresh.try_send(bytes) {
+                            Ok(()) => sent += 1,
+                            Err(crossfire::TrySendError::Full(_)) => {
+                                crate::protocol::stream::record_ring_buffer_dropped();
+                                dropped += 1;
+                            }
+                            Err(crossfire::TrySendError::Disconnected(_)) => {
+                                hub.invalidate_if_same(&peer_id, fresh.token());
+                                self.peer_routes[route_idx] = None;
+                                dropped += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        metrics.frags_in.fetch_add(n as u64, Ordering::Relaxed);
+        if sent > 0 {
+            metrics.frags_out.fetch_add(sent, Ordering::Relaxed);
+        }
+        if dropped > 0 {
+            metrics.drops_backpressure.fetch_add(dropped, Ordering::Relaxed);
+        }
+        TickOutcome::DidWork(n as u32)
+    }
+
+    fn shutdown(&mut self, _now_ns: u64) {
+        self.finish();
+    }
+}
+
+/// Runs the tile-based packet pipeline behind [`crate::protocol::PacketPipelineBuilder`].
+///
+/// When `fused_egress` is `Some`, Stage 3B wires `StageMixTile` and `StagePerPeerEgressTile`
+/// directly into the tile topology, bypassing `egress_out_bridge`, `MixerForwarder`, and the
+/// shared Tokio egress drain task.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_tile_packet_pipeline<WIn, WOut, A, C, D, T, TEvt, SEvt, AppOut, AppIn>(
     node_type: NodeType,
@@ -1474,6 +2036,7 @@ pub(crate) fn run_tile_packet_pipeline<WIn, WOut, A, C, D, T, TEvt, SEvt, AppOut
     tile_cfg: TilePipelineConfig,
     api: (AppOut, AppIn),
     counters: PeerProtocolCounterRegistry,
+    fused_egress: Option<FusedTileEgress>,
 ) -> AbortableList<PacketPipelineProcesses>
 where
     WOut: futures::Sink<(PeerId, Bytes)> + Clone + Unpin + Send + 'static,
@@ -1507,7 +2070,7 @@ where
     let active_decodes = Arc::new(AtomicUsize::new(plan.decode_tiles));
     let active_encodes = Arc::new(AtomicUsize::new(plan.encode_tiles));
     let active_ack_outs = Arc::new(AtomicUsize::new(1));
-    let egress_signal = Arc::new(AsyncSignal::default());
+    let egress_signal = fused_egress.is_none().then(|| Arc::new(AsyncSignal::default()));
 
     let mut topo = TopologyBuilder::new(tile_cfg.memory_profile.into_tile_profile());
 
@@ -1588,7 +2151,7 @@ where
             rx_slab: net_rx_access.clone(),
             from_net: from_net_rx,
             to_egress: to_egress_tx,
-            egress_signal: Arc::clone(&egress_signal),
+            egress_signal: egress_signal.clone(),
             to_ack_out: to_ack_tx,
             free_rx,
             to_app_out: Some(app_out_tx.clone()),
@@ -1660,7 +2223,7 @@ where
             from_app: from_app_rx,
             app_waker: Arc::clone(&enc_waker),
             to_egress: to_egress_tx,
-            egress_signal: Arc::clone(&egress_signal),
+            egress_signal: egress_signal.clone(),
             active_encodes: Arc::clone(&active_encodes),
             stop: Arc::clone(&stop_flag),
             dispatch: dispatch.clone(),
@@ -1697,7 +2260,7 @@ where
         batcher: PeerAckBatcher::new(cfg.ack_config.ack_buffer_interval, cfg.ack_config.ack_grouping_capacity),
         from_decodes: decode_to_ack_rxs,
         to_egress: ack_to_egress_tx,
-        egress_signal: Arc::clone(&egress_signal),
+        egress_signal: egress_signal.clone(),
         active_decodes: Arc::clone(&active_decodes),
         active_ack_outs: Arc::clone(&active_ack_outs),
         pending_batches: VecDeque::new(),
@@ -1758,6 +2321,70 @@ where
         }
     }
 
+    // Stage 3B fused egress (when active): wire `StageMixTile` -> `StagePerPeerEgressTile` inside
+    // the tile topology instead of spawning an async `egress_out_bridge`.
+    let bridge_egress_state = if let Some(fused) = fused_egress {
+        let total_slab_slots = plan.net_slab_slots + plan.ack_slab_slots + plan.encode_tiles * plan.encode_slab_slots;
+        let mix_eof = Arc::new(AtomicBool::new(false));
+        let (mix_to_egress_tx, mix_to_egress_rx) = topo
+            .add_spsc_link::<FragDesc>("mix_to_peer_egress", plan.ring_depth, LinkPolicy::Reliable)
+            .expect("mix_to_peer_egress link");
+
+        let mix_tile = StageMixTile::new(
+            &fused.mixer_cfg,
+            total_slab_slots,
+            ack_to_egress_rx,
+            encode_to_egress_rxs,
+            decode_to_egress_rxs,
+            mix_to_egress_tx,
+            Arc::clone(&peers),
+            counters.clone(),
+            Arc::clone(&active_decodes),
+            Arc::clone(&active_encodes),
+            Arc::clone(&active_ack_outs),
+            Arc::clone(&mix_eof),
+            Arc::clone(&stop_flag),
+            dispatch.clone(),
+        );
+        let peer_egress_tile = StagePerPeerEgressTile::new(
+            mix_to_egress_rx,
+            slabs_by_owner,
+            free_by_owner,
+            Arc::clone(&peers),
+            fused.peer_egress,
+            mix_eof,
+            Arc::clone(&stop_flag),
+            dispatch,
+        );
+
+        let egress_placement = if plan.pin_cores {
+            Placement::Dedicated { core: None }
+        } else if plan.single_cooperative_group {
+            Placement::CooperativeGroup(0)
+        } else if available_parallelism >= 8 {
+            Placement::CooperativeGroup(plumbing_group_id.saturating_add(1))
+        } else {
+            plumbing_placement
+        };
+
+        topo.add_tile(mix_tile, egress_placement)
+            .expect("register stage mix tile");
+        topo.add_tile(peer_egress_tile, egress_placement)
+            .expect("register stage per-peer egress tile");
+        None
+    } else {
+        Some((
+            ack_to_egress_rx,
+            encode_to_egress_rxs,
+            decode_to_egress_rxs,
+            slabs_by_owner,
+            free_by_owner,
+            egress_signal
+                .clone()
+                .expect("egress_signal must exist when fused_egress is None"),
+        ))
+    };
+
     let topology = topo
         .build()
         .expect("tile packet pipeline topology must fit memory budget");
@@ -1774,7 +2401,7 @@ where
     let supervisor_guard = Arc::new(TileSupervisorGuard {
         stop_flag: Arc::clone(&stop_flag),
         stop_handle: runner_handle.stop_handle(),
-        egress_signal: Arc::clone(&egress_signal),
+        egress_signal,
         runner: parking_lot::Mutex::new(Some(runner_handle)),
         stopped: AtomicBool::new(false),
     });
@@ -1817,29 +2444,41 @@ where
         ),
     );
 
-    // 3) AckOut: egress_out_bridge (drains ack_out, encode[0..M], decode[0..D] into wire_out).
-    processes.insert(
-        PacketPipelineProcesses::AckOut,
-        hopr_utils::spawn_as_abortable!(
-            run_egress_out_bridge(
-                ack_to_egress_rx,
-                encode_to_egress_rxs,
-                decode_to_egress_rxs,
-                slabs_by_owner,
-                free_by_owner,
-                Arc::clone(&peers),
-                counters,
-                wire_out,
-                Arc::clone(&egress_signal),
-                Arc::clone(&active_decodes),
-                Arc::clone(&active_encodes),
-                Arc::clone(&active_ack_outs),
-                Arc::clone(&stop_flag),
-            )
-            .in_current_span()
-            .with_current_subscriber()
-        ),
-    );
+    // 3) AckOut: egress_out_bridge (non-fused Stage 3A mode only; Stage 3B runs Mix + PerPeerEgress on tiles).
+    if let Some((
+        ack_to_egress_rx,
+        encode_to_egress_rxs,
+        decode_to_egress_rxs,
+        slabs_by_owner,
+        free_by_owner,
+        bridge_signal,
+    )) = bridge_egress_state
+    {
+        processes.insert(
+            PacketPipelineProcesses::AckOut,
+            hopr_utils::spawn_as_abortable!(
+                run_egress_out_bridge(
+                    ack_to_egress_rx,
+                    encode_to_egress_rxs,
+                    decode_to_egress_rxs,
+                    slabs_by_owner,
+                    free_by_owner,
+                    Arc::clone(&peers),
+                    counters,
+                    wire_out,
+                    bridge_signal,
+                    Arc::clone(&active_decodes),
+                    Arc::clone(&active_encodes),
+                    Arc::clone(&active_ack_outs),
+                    Arc::clone(&stop_flag),
+                )
+                .in_current_span()
+                .with_current_subscriber()
+            ),
+        );
+    } else {
+        drop(wire_out);
+    }
 
     // 4) AckIn: events_out_bridge (pumps app_out, ticket_events, ssa_events concurrently).
     processes.insert(
@@ -2130,31 +2769,12 @@ async fn dispatch_egress_batch<WOut>(
         let Some(bytes) = payload else {
             continue;
         };
-        let Some((peer_key, peer_id)) = peers.get_key_and_peer(desc.peer_idx) else {
+        let Some((_, peer_id)) = peers.get_key_and_peer(desc.peer_idx) else {
             continue;
         };
 
         match wire_out.send((peer_id, bytes)).await {
-            Ok(()) => match desc.kind() {
-                Some(FragKind::Final) => {
-                    // Exact `CountOnAccept` semantics: only raise the silence judge's total once
-                    // `wire_out` actually accepted the encoded packet.
-                    counters.get_or_create(&peer_key).record_message_taken();
-                }
-                Some(FragKind::Forward) => {
-                    counters.get_or_create(&peer_key).record_message_sent();
-                    #[cfg(all(feature = "telemetry", not(test)))]
-                    crate::protocol::pipeline::METRIC_PACKET_COUNT.increment(&["forwarded"]);
-                }
-                Some(FragKind::AckBatch) => {
-                    #[cfg(all(feature = "telemetry", not(test)))]
-                    {
-                        crate::protocol::pipeline::METRIC_SENT_ACKS.increment_by(u64::from(desc.shard_key));
-                        crate::protocol::pipeline::METRIC_SENT_ACK_BATCHES.increment();
-                    }
-                }
-                _ => {}
-            },
+            Ok(()) => record_egress_accepted(peers, counters, desc),
             Err(error) => {
                 tracing::error!(%error, "failed to forward packet from tile egress bridge to transport layer");
             }
@@ -2252,6 +2872,7 @@ mod tests {
                 encode_tiles,
                 memory_profile: TileMemoryProfile::Edge,
                 pin_cores,
+                ..Default::default()
             }),
             ..Default::default()
         }
@@ -2622,6 +3243,7 @@ mod tests {
                 futures::stream::iter([(ResolvedTransportRouting::forward_only(path), outgoing)]),
             ),
             counters.clone(),
+            None,
         );
 
         for worker in [
@@ -2745,6 +3367,7 @@ mod tests {
                 futures::stream::empty::<(ResolvedTransportRouting<HoprSurb>, ApplicationDataOut)>(),
             ),
             PeerProtocolCounterRegistry::default(),
+            None,
         );
 
         let (app, wire, events) = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2824,6 +3447,7 @@ mod tests {
             tile_config(Some(1), Some(1), false),
             (app_tx, futures::stream::iter(input)),
             counters.clone(),
+            None,
         );
 
         // Wait past 2 * QUEUE_SEND_TIMEOUT (100 ms) so both packets encode and time out at wire_out.
@@ -2892,6 +3516,7 @@ mod tests {
             tile_config(Some(1), Some(3), false),
             (app_tx, futures::stream::iter(input)),
             PeerProtocolCounterRegistry::default(),
+            None,
         );
 
         let wire = tokio::time::timeout(Duration::from_secs(5), wire_rx.collect::<Vec<_>>())
@@ -2958,6 +3583,7 @@ mod tests {
                     futures::stream::pending::<(ResolvedTransportRouting<HoprSurb>, ApplicationDataOut)>(),
                 ),
                 PeerProtocolCounterRegistry::default(),
+                None,
             );
 
             // abort_all() must wake every parked tile and join its OS thread without blocking.
@@ -2970,6 +3596,463 @@ mod tests {
             );
             drop(processes);
         }
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct MultiPeerRouterEncoder {
+        /// Maps the first byte of the application payload (`0..N`) to the destination `OffchainPublicKey`.
+        destinations: Arc<Vec<OffchainPublicKey>>,
+    }
+
+    impl PacketEncoder for MultiPeerRouterEncoder {
+        type Error = std::io::Error;
+
+        fn encode_packet<T: AsRef<[u8]> + Send + 'static, S: Into<PacketSignals> + Send + 'static>(
+            &self,
+            data: T,
+            _routing: ResolvedTransportRouting<HoprSurb>,
+            _signals: S,
+            _generation: Option<u8>,
+        ) -> Result<OutgoingPacket, Self::Error> {
+            let bytes = data.as_ref();
+            let peer_idx = usize::from(*bytes.last().unwrap_or(&0)) % self.destinations.len();
+            let mut framed = vec![0u8; crate::protocol::HOPR_PACKET_SIZE];
+            let copy_len = bytes.len().min(framed.len());
+            framed[..copy_len].copy_from_slice(&bytes[..copy_len]);
+            Ok(OutgoingPacket {
+                next_hop: self.destinations[peer_idx],
+                ack_challenge: HalfKeyChallenge::default(),
+                data: Bytes::from(framed),
+                encrypted_pix_share: None,
+                forward_receipt_tag: None,
+                minted_surbs: Vec::new(),
+            })
+        }
+
+        fn encode_acknowledgements(
+            &self,
+            _acks: &[VerifiedAcknowledgement],
+            destination: &OffchainPublicKey,
+        ) -> Result<OutgoingPacket, Self::Error> {
+            Ok(OutgoingPacket {
+                next_hop: *destination,
+                ack_challenge: HalfKeyChallenge::default(),
+                data: Bytes::from(vec![0u8; crate::protocol::HOPR_PACKET_SIZE]),
+                encrypted_pix_share: None,
+                forward_receipt_tag: None,
+                minted_surbs: Vec::new(),
+            })
+        }
+    }
+
+    /// Per-peer mock `NetworkStreamControl` where `stalled_peer` never drains writes while every
+    /// healthy peer drains frames into a recording vector and supports injecting inbound streams.
+    struct MockPeerIo {
+        read: async_channel_io::ChannelReader,
+        write: async_channel_io::ChannelWriter,
+        stalled: bool,
+    }
+
+    impl futures::AsyncRead for MockPeerIo {
+        fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+            if self.stalled {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.get_mut().read).poll_read(cx, buf)
+        }
+    }
+
+    impl futures::AsyncWrite for MockPeerIo {
+        fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            if self.stalled {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.get_mut().write).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.stalled {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.get_mut().write).poll_flush(cx)
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.stalled {
+                return Poll::Ready(Ok(()));
+            }
+            Pin::new(&mut self.get_mut().write).poll_close(cx)
+        }
+    }
+
+    type MockIncomingStreamRx = futures::channel::mpsc::UnboundedReceiver<(PeerId, MockPeerIo)>;
+
+    #[derive(Clone, Debug)]
+    struct Stage3bMockControl {
+        stalled_peer: Option<PeerId>,
+        stalled_now: Arc<AtomicBool>,
+        delivered: Arc<parking_lot::Mutex<std::collections::HashMap<PeerId, Vec<Vec<u8>>>>>,
+        open_counts: Arc<parking_lot::Mutex<std::collections::HashMap<PeerId, usize>>>,
+        incoming: Arc<parking_lot::Mutex<Option<MockIncomingStreamRx>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl hopr_api::network::traits::NetworkStreamControl for Stage3bMockControl {
+        fn accept(
+            self,
+        ) -> Result<
+            impl futures::Stream<Item = (PeerId, impl futures::AsyncRead + futures::AsyncWrite + Send)> + Send,
+            impl std::error::Error,
+        > {
+            let rx = self.incoming.lock().take().expect("accept must be called once");
+            Ok::<_, std::io::Error>(rx)
+        }
+
+        async fn open(
+            self,
+            peer: PeerId,
+        ) -> Result<impl futures::AsyncRead + futures::AsyncWrite + Send, impl std::error::Error> {
+            *self.open_counts.lock().entry(peer).or_insert(0) += 1;
+            let is_stalled = self.stalled_peer == Some(peer) && self.stalled_now.load(Ordering::Acquire);
+            let (_remote_tx, local_rx) = async_channel_io::pipe();
+            let (local_tx, mut remote_rx) = async_channel_io::pipe();
+            if !is_stalled {
+                let delivered = Arc::clone(&self.delivered);
+                tokio::spawn(async move {
+                    use futures::AsyncReadExt as _;
+                    let mut buf = vec![0u8; crate::protocol::HOPR_PACKET_SIZE];
+                    while remote_rx.read_exact(&mut buf).await.is_ok() {
+                        delivered.lock().entry(peer).or_default().push(buf.clone());
+                    }
+                });
+            }
+            Ok::<_, std::io::Error>(MockPeerIo {
+                read: local_rx,
+                write: local_tx,
+                stalled: is_stalled,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stage_3b_fused_mix_and_per_peer_egress_isolates_stalled_peer_with_zero_healthy_drops() -> anyhow::Result<()>
+    {
+        let key = OffchainKeypair::random();
+        let peer_keys: Vec<OffchainPublicKey> = (0..4).map(|_| *OffchainKeypair::random().public()).collect();
+        let peer_ids: Vec<PeerId> = peer_keys.iter().copied().map(PeerId::from).collect();
+        let stalled_peer_idx = 3usize;
+        let stalled_peer_id = peer_ids[stalled_peer_idx];
+
+        let (_in_tx, in_rx) = futures::channel::mpsc::unbounded();
+        let delivered = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+        let open_counts = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+        let control = Stage3bMockControl {
+            stalled_peer: Some(stalled_peer_id),
+            stalled_now: Arc::new(AtomicBool::new(true)),
+            delivered: Arc::clone(&delivered),
+            open_counts: Arc::clone(&open_counts),
+            incoming: Arc::new(parking_lot::Mutex::new(Some(in_rx))),
+        };
+
+        let stream_cfg = crate::config::StreamProtocolConfig {
+            egress_coalesce_delay: Duration::ZERO,
+            egress_backpressure_timeout: Duration::from_secs(5),
+            per_peer_channel_capacity: 64,
+            ..Default::default()
+        };
+        let (peer_egress, wire_in_rx) = crate::protocol::stream::process_stream_protocol_tile(
+            crate::protocol::HoprBinaryCodec {},
+            control,
+            stream_cfg,
+            64,
+        )
+        .await?;
+
+        let (ticket, issuer) = signed_test_ticket(1)?;
+        let ssa_id = SsaId::new(HoprPseudonym::random(), 1.try_into()?);
+        let counters = PeerProtocolCounterRegistry::default();
+
+        // Send 200 packets/peer across 4 waves of 50 (800 total > 6x the 128-slot Edge encode slab
+        // and > 3x the 64-slot per-peer egress queue) through the real Poisson virtual-clock mixer.
+        // Each wave stays within the 64-slot queue for draining healthy peers while overflowing the
+        // stalled peer by 136 packets so any slab leak or HOL blocking deadlocks immediately.
+        const WAVES: usize = 4;
+        const PKTS_PER_WAVE: usize = 50;
+        const PKTS_PER_PEER: usize = WAVES * PKTS_PER_WAVE;
+        let path = ValidatedPath::direct(peer_keys[0], hopr_api::Address::default());
+        let (mut app_in_tx, app_in_rx) =
+            futures::channel::mpsc::unbounded::<(ResolvedTransportRouting<HoprSurb>, ApplicationDataOut)>();
+
+        let mixer_cfg = MixerConfig::new_poisson_constant_privacy(Duration::from_millis(10), 0.01, 16);
+        let mut cfg = tile_config(Some(1), Some(1), false);
+        if let PipelineEngine::Tile(ref mut tc) = cfg.engine {
+            tc.per_peer_egress_capacity = Some(64);
+        }
+
+        let processes = crate::protocol::pipeline::run_packet_pipeline_inner(
+            NodeType::Entry,
+            key,
+            (futures::sink::drain(), wire_in_rx),
+            (
+                MultiPeerRouterEncoder {
+                    destinations: Arc::new(peer_keys.clone()),
+                },
+                ScriptedDecoder {
+                    peer: peer_keys[0],
+                    next_hop: peer_keys[0],
+                    session: HoprPseudonym::random(),
+                    ticket,
+                    issuer,
+                },
+            ),
+            CountingTicketProc {
+                insert_should_fail: false,
+                ack_calls: Arc::new(AtomicUsize::new(0)),
+            },
+            CountingExitProc {
+                ssa_id,
+                insert_calls: Arc::new(AtomicUsize::new(0)),
+                ack_calls: Arc::new(AtomicUsize::new(0)),
+            },
+            futures::sink::drain(),
+            futures::sink::drain(),
+            cfg,
+            (futures::sink::drain(), app_in_rx),
+            counters.clone(),
+            Some(FusedTileEgress { mixer_cfg, peer_egress }),
+        );
+
+        for wave in 0..WAVES {
+            for i in 0..PKTS_PER_WAVE {
+                let seq = wave * PKTS_PER_WAVE + i;
+                for p in 0..4u8 {
+                    let data = ApplicationData::new(10 + u64::from(p), &[(seq & 0xFF) as u8, p])?;
+                    app_in_tx
+                        .send((
+                            ResolvedTransportRouting::forward_only(path.clone()),
+                            ApplicationDataOut::with_no_packet_info(data),
+                        ))
+                        .await?;
+                }
+            }
+            let target = (wave + 1) * PKTS_PER_WAVE;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let ready = peer_ids[..3]
+                        .iter()
+                        .all(|p| delivered.lock().get(p).map_or(0, Vec::len) >= target);
+                    if ready {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .with_context(|| {
+                let counts: Vec<usize> = peer_ids
+                    .iter()
+                    .map(|p| delivered.lock().get(p).map_or(0, Vec::len))
+                    .collect();
+                format!("timed out on wave {wave} (target={target}); counts={counts:?}")
+            })?;
+        }
+        drop(app_in_tx);
+
+        let expected_healthy = PKTS_PER_PEER * 3;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let total_healthy: usize = peer_ids[..3]
+                    .iter()
+                    .map(|p| delivered.lock().get(p).map_or(0, Vec::len))
+                    .sum();
+                if total_healthy >= expected_healthy {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            let counts: Vec<usize> = peer_ids
+                .iter()
+                .map(|p| delivered.lock().get(p).map_or(0, Vec::len))
+                .collect();
+            format!("timed out waiting for healthy packets through fused Stage 3B tiles; counts={counts:?}")
+        })?;
+
+        for (i, peer_id) in peer_ids[..3].iter().enumerate() {
+            let count = delivered.lock().get(peer_id).map_or(0, Vec::len);
+            assert_eq!(
+                count, PKTS_PER_PEER,
+                "healthy peer {i} must receive every packet with zero drops"
+            );
+            let peer_counter = counters.get_or_create(&peer_keys[i]);
+            assert_eq!(
+                peer_counter.totals().0,
+                PKTS_PER_PEER as u64,
+                "StageMixTile must record_message_taken for every accepted Final packet for peer {i}"
+            );
+            assert_eq!(
+                peer_counter.take_sent(),
+                PKTS_PER_PEER as u64,
+                "StageEncodeTile must record_message_encoded for every packet for peer {i}"
+            );
+        }
+        assert_eq!(
+            delivered.lock().get(&stalled_peer_id).map_or(0, Vec::len),
+            0,
+            "stalled peer never drains its stream"
+        );
+
+        processes.abort_all();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stage_3b_fused_inbound_stream_replaces_cached_route_and_reopens_after_stall_eviction() -> anyhow::Result<()>
+    {
+        let key = OffchainKeypair::random();
+        let peer_key = *OffchainKeypair::random().public();
+        let peer_id = PeerId::from(peer_key);
+
+        let (in_tx, in_rx) = futures::channel::mpsc::unbounded();
+        let delivered = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+        let open_counts = Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new()));
+        let stalled_now = Arc::new(AtomicBool::new(true));
+        let control = Stage3bMockControl {
+            stalled_peer: Some(peer_id),
+            stalled_now: Arc::clone(&stalled_now),
+            delivered: Arc::clone(&delivered),
+            open_counts: Arc::clone(&open_counts),
+            incoming: Arc::new(parking_lot::Mutex::new(Some(in_rx))),
+        };
+
+        let stream_cfg = crate::config::StreamProtocolConfig {
+            egress_coalesce_delay: Duration::ZERO,
+            egress_backpressure_timeout: Duration::from_millis(60),
+            frame_writer_backpressure_bytes: 1,
+            per_peer_channel_capacity: 4,
+            ..Default::default()
+        };
+        let (peer_egress, wire_in_rx) = crate::protocol::stream::process_stream_protocol_tile(
+            crate::protocol::HoprBinaryCodec {},
+            control,
+            stream_cfg,
+            4,
+        )
+        .await?;
+
+        let (mut app_in_tx, app_in_rx) =
+            futures::channel::mpsc::unbounded::<(ResolvedTransportRouting<HoprSurb>, ApplicationDataOut)>();
+        let (ticket, issuer) = signed_test_ticket(1)?;
+        let ssa_id = SsaId::new(HoprPseudonym::random(), 1.try_into()?);
+        let path = ValidatedPath::direct(peer_key, hopr_api::Address::default());
+
+        let mixer_cfg = MixerConfig::new_poisson(Duration::ZERO, 0.01);
+        let processes = crate::protocol::pipeline::run_packet_pipeline_inner(
+            NodeType::Entry,
+            key,
+            (futures::sink::drain(), wire_in_rx),
+            (
+                MultiPeerRouterEncoder {
+                    destinations: Arc::new(vec![peer_key]),
+                },
+                ScriptedDecoder {
+                    peer: peer_key,
+                    next_hop: peer_key,
+                    session: HoprPseudonym::random(),
+                    ticket,
+                    issuer,
+                },
+            ),
+            CountingTicketProc {
+                insert_should_fail: false,
+                ack_calls: Arc::new(AtomicUsize::new(0)),
+            },
+            CountingExitProc {
+                ssa_id,
+                insert_calls: Arc::new(AtomicUsize::new(0)),
+                ack_calls: Arc::new(AtomicUsize::new(0)),
+            },
+            futures::sink::drain(),
+            futures::sink::drain(),
+            tile_config(Some(1), Some(1), false),
+            (futures::sink::drain(), app_in_rx),
+            PeerProtocolCounterRegistry::default(),
+            Some(FusedTileEgress { mixer_cfg, peer_egress }),
+        );
+
+        // Phase 1: send packets while the peer is stalled so the first stream opens and stalls out.
+        for i in 0..8u8 {
+            let data = ApplicationData::new(42u64, &[i, 0])?;
+            app_in_tx
+                .send((
+                    ResolvedTransportRouting::forward_only(path.clone()),
+                    ApplicationDataOut::with_no_packet_info(data),
+                ))
+                .await?;
+        }
+
+        // Wait past `egress_backpressure_timeout` (60 ms) for StallGuardSink to evict the stalled sink.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(open_counts.lock().get(&peer_id).copied().unwrap_or(0), 1);
+
+        // Phase 2: peer recovers; sending a new packet must trigger reopen (1-shot retry) and deliver!
+        stalled_now.store(false, Ordering::Release);
+        let recovered = ApplicationData::new(42u64, &[0xAB, 0])?;
+        app_in_tx
+            .send((
+                ResolvedTransportRouting::forward_only(path.clone()),
+                ApplicationDataOut::with_no_packet_info(recovered),
+            ))
+            .await?;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while delivered.lock().get(&peer_id).map_or(0, Vec::len) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("recovered peer did not receive packet after stall eviction + reopen")?;
+        assert_eq!(open_counts.lock().get(&peer_id).copied().unwrap_or(0), 2);
+
+        // Phase 3: deliver an inbound stream for `peer_id`; `inbound_epoch` must invalidate the
+        // tile's cached route so the next packet flows over the new inbound stream.
+        let (_remote_in_tx, local_in_rx) = async_channel_io::pipe();
+        let (local_in_tx, mut remote_in_rx) = async_channel_io::pipe();
+        in_tx.unbounded_send((
+            peer_id,
+            MockPeerIo {
+                read: local_in_rx,
+                write: local_in_tx,
+                stalled: false,
+            },
+        ))?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let via_inbound = ApplicationData::new(42u64, &[0xCD, 0])?;
+        app_in_tx
+            .send((
+                ResolvedTransportRouting::forward_only(path),
+                ApplicationDataOut::with_no_packet_info(via_inbound),
+            ))
+            .await?;
+
+        let mut inbound_buf = vec![0u8; crate::protocol::HOPR_PACKET_SIZE];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            futures::AsyncReadExt::read_exact(&mut remote_in_rx, &mut inbound_buf),
+        )
+        .await
+        .context("packet after inbound stream arrival was not routed over the replacement inbound stream")??;
+        assert_eq!(
+            open_counts.lock().get(&peer_id).copied().unwrap_or(0),
+            2,
+            "inbound replacement must not trigger an extra outbound open()"
+        );
+
+        processes.abort_all();
         Ok(())
     }
 }

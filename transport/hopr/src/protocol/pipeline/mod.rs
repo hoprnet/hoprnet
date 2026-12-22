@@ -1206,6 +1206,7 @@ pub(super) fn run_packet_pipeline_inner<WIn, WOut, A, C, D, T, TEvt, SEvt, AppOu
     cfg: PacketPipelineConfig,
     api: (AppOut, AppIn),
     counters: PeerProtocolCounterRegistry,
+    #[cfg(feature = "tile-pipeline")] fused_egress: Option<crate::protocol::tile_pipeline::FusedTileEgress>,
 ) -> AbortableList<PacketPipelineProcesses>
 where
     WOut: futures::Sink<(PeerId, Bytes)> + Clone + Unpin + Send + 'static,
@@ -1250,6 +1251,7 @@ where
             tile_cfg,
             api,
             counters,
+            fused_egress,
         );
     }
 
@@ -1876,6 +1878,8 @@ mod tests {
                     futures::stream::iter([(ResolvedTransportRouting::forward_only(path), outgoing)]),
                 ),
                 PeerProtocolCounterRegistry::default(),
+                #[cfg(feature = "tile-pipeline")]
+                None,
             );
             for worker in [
                 PacketPipelineProcesses::MsgIn,

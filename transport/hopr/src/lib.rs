@@ -957,101 +957,57 @@ where
         let transport_layer_process = network_process;
 
         let msg_codec = crate::protocol::HoprBinaryCodec {};
-        let (wire_msg_tx, wire_msg_rx) =
-            protocol::stream::process_stream_protocol(msg_codec, transport_network.clone(), self.cfg.stream).await?;
-
-        // Shared mixing channel: all per-destination clones of `mixing_channel_tx` push into one
-        // heap, so cross-destination packets are mixed together rather than each destination
-        // getting its own independent delay queue. The single forwarder task owns the receiver
-        // (and therefore the heap timer) — no per-clone waker coordination is needed.
         let mixer_cfg = self.cfg.mixer;
-        // The mixer implementation is selected at runtime from `mixer_cfg.mixer_type`; every
-        // engine exposes the same `Sink`/`Stream` surface, so the pipeline and forwarder below
-        // are agnostic to which one runs.
-        let (mixing_channel_tx, mix_rx) = hopr_transport_mixer::create(mixer_cfg);
         let transit_latency_cfg = self.cfg.transit_latency;
-        processes.insert(
-            HoprTransportProcess::MixerForwarder,
-            hopr_utils::spawn_as_abortable!(async move {
-                let mut mix_rx = mix_rx;
-                let mut wire_sink = wire_msg_tx;
 
-                if let Some(lat) = transit_latency_cfg {
-                    // Concurrent transit-latency fan-out: spawn one short-lived task per
-                    // packet so each packet ages through its own ~mean delay independently.
-                    // A burst of N packets at mean=50 ms takes ~50 ms total, not N×50 ms.
-                    //
-                    // Without a tokio runtime the latency is silently skipped (pass-through).
-                    #[cfg(feature = "runtime-tokio")]
-                    {
-                        let (tx, rx) = futures::channel::mpsc::unbounded();
-                        let fan_out = async move {
-                            while let Some(item) = futures::StreamExt::next(&mut mix_rx).await {
-                                let mean_us = lat.mean.as_micros() as f64;
-                                let std_us = lat.std_dev.as_micros() as f64;
-                                let delay_us = if std_us > 0.0 {
-                                    use rand_distr::{Distribution, Normal};
-                                    Normal::new(mean_us, std_us)
-                                        .expect("transit latency Normal params are valid")
-                                        .sample(&mut rand::rng())
-                                        .max(0.0_f64)
-                                } else {
-                                    mean_us.max(0.0)
-                                };
-                                let delay = Duration::from_micros(delay_us as u64);
-                                let item_tx = tx.clone();
-                                hopr_utils::runtime::prelude::spawn(async move {
-                                    if !delay.is_zero() {
-                                        futures_timer::Delay::new(delay).await;
-                                    }
-                                    let _ = item_tx.unbounded_send(item);
-                                });
-                            }
-                            // `tx` drops here; the channel closes once all per-packet tasks send
-                        };
-                        let fan_in = async move {
-                            let mut rx = rx;
-                            while let Some(item) = futures::StreamExt::next(&mut rx).await {
-                                if wire_sink.send(item).await.is_err() {
-                                    tracing::error!(
-                                        task = %HoprTransportProcess::MixerForwarder,
-                                        "wire sink dropped — discarding transit-delayed packet"
-                                    );
-                                    break;
-                                }
-                            }
-                        };
-                        futures::join!(fan_out, fan_in);
-                    }
-                    #[cfg(not(feature = "runtime-tokio"))]
-                    {
-                        let _ = lat;
-                        while let Some(item) = futures::StreamExt::next(&mut mix_rx).await {
-                            if wire_sink.send(item).await.is_err() {
-                                tracing::error!(
-                                    task = %HoprTransportProcess::MixerForwarder,
-                                    "wire sink dropped — discarding mixed packet"
-                                );
-                            }
-                        }
-                    }
-                } else {
-                    while let Some(item) = futures::StreamExt::next(&mut mix_rx).await {
-                        if wire_sink.send(item).await.is_err() {
-                            tracing::error!(
-                                task = %HoprTransportProcess::MixerForwarder,
-                                "wire sink dropped — discarding mixed packet"
-                            );
-                        }
-                    }
-                }
+        #[cfg(feature = "tile-pipeline")]
+        let fused_tile_cfg = match self.cfg.packet.pipeline.engine {
+            protocol::PipelineEngine::Tile(tile_cfg)
+                if transit_latency_cfg.is_none()
+                    && matches!(mixer_cfg.mixer_type, hopr_transport_mixer::MixerType::Poisson(_)) =>
+            {
+                Some(tile_cfg)
+            }
+            _ => None,
+        };
 
-                tracing::warn!(
-                    task = %HoprTransportProcess::MixerForwarder,
-                    "long-running background task finished"
-                );
-            }),
-        );
+        #[cfg(feature = "tile-pipeline")]
+        let (mixing_channel_tx, wire_msg_rx, fused_tile_egress) = if let Some(tile_cfg) = fused_tile_cfg {
+            let per_peer_capacity =
+                tile_cfg.resolved_per_peer_egress_capacity(self.cfg.stream.per_peer_channel_capacity);
+            let (tile_peer_egress, wire_msg_rx) = protocol::stream::process_stream_protocol_tile(
+                msg_codec,
+                transport_network.clone(),
+                self.cfg.stream,
+                per_peer_capacity,
+            )
+            .await?;
+            (
+                TransportWireSink::FusedPlaceholder,
+                wire_msg_rx,
+                Some(protocol::tile_pipeline::FusedTileEgress {
+                    mixer_cfg,
+                    peer_egress: tile_peer_egress,
+                }),
+            )
+        } else {
+            let (wire_msg_tx, wire_msg_rx) =
+                protocol::stream::process_stream_protocol(msg_codec, transport_network.clone(), self.cfg.stream)
+                    .await?;
+            let (mixing_channel_tx, mix_rx) = hopr_transport_mixer::create(mixer_cfg);
+            spawn_mixer_forwarder(&mut processes, mix_rx, wire_msg_tx, transit_latency_cfg);
+            (TransportWireSink::Active(mixing_channel_tx), wire_msg_rx, None)
+        };
+
+        #[cfg(not(feature = "tile-pipeline"))]
+        let (mixing_channel_tx, wire_msg_rx) = {
+            let (wire_msg_tx, wire_msg_rx) =
+                protocol::stream::process_stream_protocol(msg_codec, transport_network.clone(), self.cfg.stream)
+                    .await?;
+            let (mixing_channel_tx, mix_rx) = hopr_transport_mixer::create(mixer_cfg);
+            spawn_mixer_forwarder(&mut processes, mix_rx, wire_msg_tx, transit_latency_cfg);
+            (TransportWireSink::Active(mixing_channel_tx), wire_msg_rx)
+        };
 
         // -- path cache background refresh (only when tokio runtime is available)
         #[cfg(feature = "runtime-tokio")]
@@ -1218,6 +1174,10 @@ where
             .with_config(self.cfg.packet);
         if let Some(ledger) = unacked_value_ledger {
             pipeline_builder = pipeline_builder.unacked_value_ledger(ledger);
+        }
+        #[cfg(feature = "tile-pipeline")]
+        {
+            pipeline_builder = pipeline_builder.with_fused_tile_egress(fused_tile_egress);
         }
 
         // ── PixToolbox for the SessionManager ────────────────────────────
@@ -1972,6 +1932,155 @@ fn commitment_resolution_stream(
                 .unwrap_or_default(),
         )
     })
+}
+
+/// Wrapper around the mixer's outgoing wire sink that becomes a zero-cost placeholder when Stage 3B
+/// fuses `MixTile` and `PerPeerEgressTile` directly into the tile Data Plane.
+#[derive(Clone)]
+enum TransportWireSink<S> {
+    Active(S),
+    #[cfg(feature = "tile-pipeline")]
+    FusedPlaceholder,
+}
+
+impl<S> futures::Sink<(PeerId, bytes::Bytes)> for TransportWireSink<S>
+where
+    S: futures::Sink<(PeerId, bytes::Bytes)> + Unpin,
+{
+    type Error = S::Error;
+
+    fn poll_ready(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        match self.get_mut() {
+            Self::Active(inner) => std::pin::Pin::new(inner).poll_ready(cx),
+            #[cfg(feature = "tile-pipeline")]
+            Self::FusedPlaceholder => std::task::Poll::Ready(Ok(())),
+        }
+    }
+
+    fn start_send(self: std::pin::Pin<&mut Self>, item: (PeerId, bytes::Bytes)) -> Result<(), Self::Error> {
+        match self.get_mut() {
+            Self::Active(inner) => std::pin::Pin::new(inner).start_send(item),
+            #[cfg(feature = "tile-pipeline")]
+            Self::FusedPlaceholder => Ok(()),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        match self.get_mut() {
+            Self::Active(inner) => std::pin::Pin::new(inner).poll_flush(cx),
+            #[cfg(feature = "tile-pipeline")]
+            Self::FusedPlaceholder => std::task::Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_close(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        match self.get_mut() {
+            Self::Active(inner) => std::pin::Pin::new(inner).poll_close(cx),
+            #[cfg(feature = "tile-pipeline")]
+            Self::FusedPlaceholder => std::task::Poll::Ready(Ok(())),
+        }
+    }
+}
+
+/// Spawns [`HoprTransportProcess::MixerForwarder`] connecting the async mixer receiver to the
+/// stream protocol egress sink (with optional synthetic `transit_latency` fan-out).
+fn spawn_mixer_forwarder(
+    processes: &mut AbortableList<HoprTransportProcess>,
+    mix_rx: hopr_transport_mixer::AnyReceiver<(PeerId, bytes::Bytes)>,
+    wire_msg_tx: futures::channel::mpsc::Sender<(PeerId, bytes::Bytes)>,
+    transit_latency_cfg: Option<config::TransitLatencyConfig>,
+) {
+    processes.insert(
+        HoprTransportProcess::MixerForwarder,
+        hopr_utils::spawn_as_abortable!(async move {
+            let mut mix_rx = mix_rx;
+            let mut wire_sink = wire_msg_tx;
+
+            if let Some(lat) = transit_latency_cfg {
+                // Concurrent transit-latency fan-out: spawn one short-lived task per
+                // packet so each packet ages through its own ~mean delay independently.
+                // A burst of N packets at mean=50 ms takes ~50 ms total, not N×50 ms.
+                //
+                // Without a tokio runtime the latency is silently skipped (pass-through).
+                #[cfg(feature = "runtime-tokio")]
+                {
+                    let (tx, rx) = futures::channel::mpsc::unbounded();
+                    let fan_out = async move {
+                        while let Some(item) = futures::StreamExt::next(&mut mix_rx).await {
+                            let mean_us = lat.mean.as_micros() as f64;
+                            let std_us = lat.std_dev.as_micros() as f64;
+                            let delay_us = if std_us > 0.0 {
+                                use rand_distr::{Distribution, Normal};
+                                Normal::new(mean_us, std_us)
+                                    .expect("transit latency Normal params are valid")
+                                    .sample(&mut rand::rng())
+                                    .max(0.0_f64)
+                            } else {
+                                mean_us.max(0.0)
+                            };
+                            let delay = Duration::from_micros(delay_us as u64);
+                            let item_tx = tx.clone();
+                            hopr_utils::runtime::prelude::spawn(async move {
+                                if !delay.is_zero() {
+                                    futures_timer::Delay::new(delay).await;
+                                }
+                                let _ = item_tx.unbounded_send(item);
+                            });
+                        }
+                        // `tx` drops here; the channel closes once all per-packet tasks send
+                    };
+                    let fan_in = async move {
+                        let mut rx = rx;
+                        while let Some(item) = futures::StreamExt::next(&mut rx).await {
+                            if wire_sink.send(item).await.is_err() {
+                                tracing::error!(
+                                    task = %HoprTransportProcess::MixerForwarder,
+                                    "wire sink dropped — discarding transit-delayed packet"
+                                );
+                                break;
+                            }
+                        }
+                    };
+                    futures::join!(fan_out, fan_in);
+                }
+                #[cfg(not(feature = "runtime-tokio"))]
+                {
+                    let _ = lat;
+                    while let Some(item) = futures::StreamExt::next(&mut mix_rx).await {
+                        if wire_sink.send(item).await.is_err() {
+                            tracing::error!(
+                                task = %HoprTransportProcess::MixerForwarder,
+                                "wire sink dropped — discarding mixed packet"
+                            );
+                        }
+                    }
+                }
+            } else {
+                while let Some(item) = futures::StreamExt::next(&mut mix_rx).await {
+                    if wire_sink.send(item).await.is_err() {
+                        tracing::error!(
+                            task = %HoprTransportProcess::MixerForwarder,
+                            "wire sink dropped — discarding mixed packet"
+                        );
+                    }
+                }
+            }
+
+            tracing::warn!(
+                task = %HoprTransportProcess::MixerForwarder,
+                "long-running background task finished"
+            );
+        }),
+    );
 }
 
 /// Wires the Exit-side PIX machinery: [`PixToolbox`], the recovered-share channel and the

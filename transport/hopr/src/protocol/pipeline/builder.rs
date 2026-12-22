@@ -54,6 +54,8 @@ pub struct PacketPipelineBuilder<WIn, WOut, C, D, T, TEvt, A, SEvt, AppOut, AppI
     ticket_events: Option<TEvt>,
     exit_ack_proc: A,
     ssa_events: SEvt,
+    #[cfg(feature = "tile-pipeline")]
+    fused_egress: Option<crate::protocol::tile_pipeline::FusedTileEgress>,
 }
 
 impl
@@ -100,6 +102,8 @@ impl
             ticket_events: None,
             exit_ack_proc: NopExitAcknowledgementShareProcessor,
             ssa_events: futures::sink::drain(),
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: None,
         }
     }
 }
@@ -121,6 +125,17 @@ impl<WIn, WOut, C, D, T, TEvt, A, SEvt, AppOut, AppIn>
         self
     }
 
+    /// Attaches Stage 3B fused Poisson mixer and per-peer tile stream egress.
+    #[cfg(feature = "tile-pipeline")]
+    #[must_use]
+    pub(crate) fn with_fused_tile_egress(
+        mut self,
+        fused_egress: Option<crate::protocol::tile_pipeline::FusedTileEgress>,
+    ) -> Self {
+        self.fused_egress = fused_egress;
+        self
+    }
+
     /// Sets the underlying wire-message transport (outgoing sink, incoming stream).
     #[must_use]
     pub fn transport<WIn2, WOut2>(
@@ -138,6 +153,8 @@ impl<WIn, WOut, C, D, T, TEvt, A, SEvt, AppOut, AppIn>
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -158,6 +175,8 @@ impl<WIn, WOut, C, D, T, TEvt, A, SEvt, AppOut, AppIn>
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -178,6 +197,8 @@ impl<WIn, WOut, C, D, T, TEvt, A, SEvt, AppOut, AppIn>
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -207,6 +228,8 @@ impl<WIn, WOut, C, D, T, TEvt, A, SEvt, AppOut, AppIn>
             ticket_events: Some(ticket_events),
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -237,6 +260,8 @@ impl<WIn, WOut, C, D, T, TEvt, A, SEvt, AppOut, AppIn>
             ticket_events: self.ticket_events,
             exit_ack_proc,
             ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 }
@@ -288,6 +313,8 @@ where
             self.cfg,
             self.api,
             self.counters,
+            #[cfg(feature = "tile-pipeline")]
+            self.fused_egress,
         )
     }
 }
@@ -327,6 +354,8 @@ where
             self.cfg,
             self.api,
             self.counters,
+            #[cfg(feature = "tile-pipeline")]
+            self.fused_egress,
         )
     }
 }
@@ -370,6 +399,8 @@ where
             self.cfg,
             self.api,
             self.counters,
+            #[cfg(feature = "tile-pipeline")]
+            self.fused_egress,
         )
     }
 }

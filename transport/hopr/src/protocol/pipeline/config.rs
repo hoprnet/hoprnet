@@ -207,6 +207,33 @@ pub struct TilePipelineConfig {
     /// Pins dedicated decode and encode tile workers to OS threads via [`hopr_tile::ThreadedRunner`].
     #[cfg_attr(feature = "serde", serde(default))]
     pub pin_cores: bool,
+    /// Optional per-peer egress queue capacity in packets when Stage 3B fused mixer and egress is active.
+    ///
+    /// When `None`, `StreamProtocolConfig::per_peer_channel_capacity` is capped by a profile default
+    /// (`256` for `Edge`, `1_024` for `Relay`, `2_048` for `HighThroughput`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub per_peer_egress_capacity: Option<usize>,
+}
+
+#[cfg(feature = "tile-pipeline")]
+impl TilePipelineConfig {
+    /// Resolves the per-peer egress queue capacity for fused Stage 3B egress.
+    #[must_use]
+    pub const fn resolved_per_peer_egress_capacity(&self, stream_capacity: usize) -> usize {
+        if let Some(cap) = self.per_peer_egress_capacity {
+            return if cap == 0 { 1 } else { cap };
+        }
+        let profile_cap = match self.memory_profile {
+            TileMemoryProfile::Edge => 256,
+            TileMemoryProfile::Relay => 1_024,
+            TileMemoryProfile::HighThroughput => 2_048,
+        };
+        if stream_capacity < profile_cap {
+            if stream_capacity == 0 { 1 } else { stream_capacity }
+        } else {
+            profile_cap
+        }
+    }
 }
 
 #[cfg(feature = "tile-pipeline")]
@@ -218,6 +245,12 @@ impl Validate for TilePipelineConfig {
         }
         if self.encode_tiles == Some(0) {
             errors.add("encode_tiles", ValidationError::new("must be greater than 0"));
+        }
+        if self.per_peer_egress_capacity == Some(0) {
+            errors.add(
+                "per_peer_egress_capacity",
+                ValidationError::new("must be greater than 0"),
+            );
         }
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
@@ -397,7 +430,7 @@ mod tests {
     #[test]
     fn tile_pipeline_config_round_trips_yaml_and_rejects_zero_tile_counts() {
         let doc = format!(
-            "{REQUIRED_FIELDS}engine:\n  tile:\n    decode_tiles: 2\n    encode_tiles: 1\n    memory_profile: edge\n    pin_cores: true\n"
+            "{REQUIRED_FIELDS}engine:\n  tile:\n    decode_tiles: 2\n    encode_tiles: 1\n    memory_profile: edge\n    pin_cores: true\n    per_peer_egress_capacity: 64\n"
         );
         let parsed: PacketPipelineConfig =
             serde_saphyr::from_str(&doc).unwrap_or_else(|e| panic!("tile config must parse:\n{doc}\n{e}"));
@@ -408,6 +441,7 @@ mod tests {
                 encode_tiles: Some(1),
                 memory_profile: TileMemoryProfile::Edge,
                 pin_cores: true,
+                per_peer_egress_capacity: Some(64),
             })
         );
         assert!(parsed.validate().is_ok());
@@ -423,5 +457,25 @@ mod tests {
             ..TilePipelineConfig::default()
         };
         assert!(zero_encode.validate().is_err());
+
+        let zero_egress = TilePipelineConfig {
+            per_peer_egress_capacity: Some(0),
+            ..TilePipelineConfig::default()
+        };
+        assert!(zero_egress.validate().is_err());
+
+        assert_eq!(
+            TilePipelineConfig::default().resolved_per_peer_egress_capacity(5_000),
+            1_024
+        );
+        assert_eq!(TilePipelineConfig::default().resolved_per_peer_egress_capacity(64), 64);
+        assert_eq!(
+            TilePipelineConfig {
+                per_peer_egress_capacity: Some(96),
+                ..TilePipelineConfig::default()
+            }
+            .resolved_per_peer_egress_capacity(5_000),
+            96
+        );
     }
 }

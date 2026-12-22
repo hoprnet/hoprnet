@@ -79,6 +79,8 @@ pub struct HoprPacketPipelineBuilder<
     ticket_events: Option<TEvt>,
     exit_ack_proc: A,
     ssa_events: SEvt,
+    #[cfg(feature = "tile-pipeline")]
+    fused_egress: Option<crate::protocol::tile_pipeline::FusedTileEgress>,
 }
 
 impl Default
@@ -136,6 +138,8 @@ impl
             ticket_events: None,
             exit_ack_proc: NopExitAcknowledgementShareProcessor,
             ssa_events: futures::sink::drain(),
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: None,
         }
     }
 }
@@ -154,6 +158,17 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
     #[must_use]
     pub fn with_counters(mut self, counters: PeerProtocolCounterRegistry) -> Self {
         self.counters = counters;
+        self
+    }
+
+    /// Attaches Stage 3B fused Poisson mixer and per-peer tile stream egress.
+    #[cfg(feature = "tile-pipeline")]
+    #[must_use]
+    pub(crate) fn with_fused_tile_egress(
+        mut self,
+        fused_egress: Option<crate::protocol::tile_pipeline::FusedTileEgress>,
+    ) -> Self {
+        self.fused_egress = fused_egress;
         self
     }
 
@@ -217,6 +232,8 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -243,6 +260,8 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -269,6 +288,8 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -295,6 +316,8 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -321,6 +344,8 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -347,6 +372,8 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             ticket_events: self.ticket_events,
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -374,6 +401,8 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             ticket_events: Some(ticket_events),
             exit_ack_proc: self.exit_ack_proc,
             ssa_events: self.ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 
@@ -407,6 +436,8 @@ impl<WIn, WOut, Chain, S, TFact, G, AppOut, AppIn, TEvt, A, SEvt>
             ticket_events: self.ticket_events,
             exit_ack_proc,
             ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+            fused_egress: self.fused_egress,
         }
     }
 }
@@ -471,6 +502,8 @@ where
             ticket_events,
             exit_ack_proc,
             ssa_events,
+            #[cfg(feature = "tile-pipeline")]
+                fused_egress: _,
         } = self;
 
         let packet_key = packet_key.expect("identity() must be called before building the pipeline");
@@ -622,6 +655,14 @@ where
     /// # Panics
     /// Panics if [`HoprPacketPipelineBuilder::with_ticket_events`] was not called.
     pub fn build_for_relay(self) -> AbortableList<HoprTransportProcess> {
+        #[cfg(feature = "tile-pipeline")]
+        let (this, fused_egress) = {
+            let mut this = self;
+            let fused = this.fused_egress.take();
+            (this, fused)
+        };
+        #[cfg(not(feature = "tile-pipeline"))]
+        let this = self;
         let (
             packet_key,
             wire_msg,
@@ -634,31 +675,39 @@ where
             _cfg,
             mut processes,
             codec,
-        ) = self.prepare();
+        ) = this.prepare();
 
         let ticket_events = ticket_events.expect("Relay node requires ticket events; call with_ticket_events() first");
 
         let inner = match codec {
             #[cfg(not(feature = "capture"))]
-            BuiltCodec::Plain(encoder, decoder) => PacketPipelineBuilder::new(packet_key.clone())
-                .transport(wire_msg)
-                .codec((encoder, decoder))
-                .api(api)
-                .with_counters(counters)
-                .with_config(_cfg.pipeline)
-                .with_ticket_processing(unack_ticket_proc, ticket_events)
-                .with_exit_ack_share_processing(exit_ack_proc, ssa_events)
-                .build_for_relay(),
+            BuiltCodec::Plain(encoder, decoder) => {
+                let builder = PacketPipelineBuilder::new(packet_key.clone())
+                    .transport(wire_msg)
+                    .codec((encoder, decoder))
+                    .api(api)
+                    .with_counters(counters)
+                    .with_config(_cfg.pipeline)
+                    .with_ticket_processing(unack_ticket_proc, ticket_events)
+                    .with_exit_ack_share_processing(exit_ack_proc, ssa_events);
+                #[cfg(feature = "tile-pipeline")]
+                let builder = builder.with_fused_tile_egress(fused_egress);
+                builder.build_for_relay()
+            }
             #[cfg(feature = "capture")]
-            BuiltCodec::Captured(encoder, decoder) => PacketPipelineBuilder::new(packet_key.clone())
-                .transport(wire_msg)
-                .codec((encoder, decoder))
-                .api(api)
-                .with_counters(counters)
-                .with_config(_cfg.pipeline)
-                .with_ticket_processing(unack_ticket_proc, ticket_events)
-                .with_exit_ack_share_processing(exit_ack_proc, ssa_events)
-                .build_for_relay(),
+            BuiltCodec::Captured(encoder, decoder) => {
+                let builder = PacketPipelineBuilder::new(packet_key.clone())
+                    .transport(wire_msg)
+                    .codec((encoder, decoder))
+                    .api(api)
+                    .with_counters(counters)
+                    .with_config(_cfg.pipeline)
+                    .with_ticket_processing(unack_ticket_proc, ticket_events)
+                    .with_exit_ack_share_processing(exit_ack_proc, ssa_events);
+                #[cfg(feature = "tile-pipeline")]
+                let builder = builder.with_fused_tile_egress(fused_egress);
+                builder.build_for_relay()
+            }
         };
 
         processes.flat_map_extend_from(inner, HoprTransportProcess::Pipeline);
@@ -696,6 +745,14 @@ where
     ///
     /// The incoming acknowledgement pipeline is not started; ticket events (if any) are ignored.
     pub fn build_for_entry(self) -> AbortableList<HoprTransportProcess> {
+        #[cfg(feature = "tile-pipeline")]
+        let (this, fused_egress) = {
+            let mut this = self;
+            let fused = this.fused_egress.take();
+            (this, fused)
+        };
+        #[cfg(not(feature = "tile-pipeline"))]
+        let this = self;
         let (
             packet_key,
             wire_msg,
@@ -708,25 +765,33 @@ where
             cfg,
             mut processes,
             codec,
-        ) = self.prepare();
+        ) = this.prepare();
 
         let inner = match codec {
             #[cfg(not(feature = "capture"))]
-            BuiltCodec::Plain(encoder, decoder) => PacketPipelineBuilder::new(packet_key.clone())
-                .transport(wire_msg)
-                .codec((encoder, decoder))
-                .api(api)
-                .with_counters(counters)
-                .with_config(cfg.pipeline)
-                .build_for_entry(),
+            BuiltCodec::Plain(encoder, decoder) => {
+                let builder = PacketPipelineBuilder::new(packet_key.clone())
+                    .transport(wire_msg)
+                    .codec((encoder, decoder))
+                    .api(api)
+                    .with_counters(counters)
+                    .with_config(cfg.pipeline);
+                #[cfg(feature = "tile-pipeline")]
+                let builder = builder.with_fused_tile_egress(fused_egress);
+                builder.build_for_entry()
+            }
             #[cfg(feature = "capture")]
-            BuiltCodec::Captured(encoder, decoder) => PacketPipelineBuilder::new(packet_key.clone())
-                .transport(wire_msg)
-                .codec((encoder, decoder))
-                .api(api)
-                .with_counters(counters)
-                .with_config(cfg.pipeline)
-                .build_for_entry(),
+            BuiltCodec::Captured(encoder, decoder) => {
+                let builder = PacketPipelineBuilder::new(packet_key.clone())
+                    .transport(wire_msg)
+                    .codec((encoder, decoder))
+                    .api(api)
+                    .with_counters(counters)
+                    .with_config(cfg.pipeline);
+                #[cfg(feature = "tile-pipeline")]
+                let builder = builder.with_fused_tile_egress(fused_egress);
+                builder.build_for_entry()
+            }
         };
 
         processes.flat_map_extend_from(inner, HoprTransportProcess::Pipeline);
@@ -738,6 +803,14 @@ where
     /// The incoming acknowledgement pipeline is started but its acknowledgements are drained
     /// (never forwarded to a ticket processor); ticket events (if any) are ignored.
     pub fn build_for_exit(self) -> AbortableList<HoprTransportProcess> {
+        #[cfg(feature = "tile-pipeline")]
+        let (this, fused_egress) = {
+            let mut this = self;
+            let fused = this.fused_egress.take();
+            (this, fused)
+        };
+        #[cfg(not(feature = "tile-pipeline"))]
+        let this = self;
         let (
             packet_key,
             wire_msg,
@@ -750,27 +823,35 @@ where
             cfg,
             mut processes,
             codec,
-        ) = self.prepare();
+        ) = this.prepare();
 
         let inner = match codec {
             #[cfg(not(feature = "capture"))]
-            BuiltCodec::Plain(encoder, decoder) => PacketPipelineBuilder::new(packet_key.clone())
-                .transport(wire_msg)
-                .codec((encoder, decoder))
-                .api(api)
-                .with_counters(counters)
-                .with_config(cfg.pipeline)
-                .with_exit_ack_share_processing(exit_ack_proc, ssa_events)
-                .build_for_exit(),
+            BuiltCodec::Plain(encoder, decoder) => {
+                let builder = PacketPipelineBuilder::new(packet_key.clone())
+                    .transport(wire_msg)
+                    .codec((encoder, decoder))
+                    .api(api)
+                    .with_counters(counters)
+                    .with_config(cfg.pipeline)
+                    .with_exit_ack_share_processing(exit_ack_proc, ssa_events);
+                #[cfg(feature = "tile-pipeline")]
+                let builder = builder.with_fused_tile_egress(fused_egress);
+                builder.build_for_exit()
+            }
             #[cfg(feature = "capture")]
-            BuiltCodec::Captured(encoder, decoder) => PacketPipelineBuilder::new(packet_key.clone())
-                .transport(wire_msg)
-                .codec((encoder, decoder))
-                .api(api)
-                .with_counters(counters)
-                .with_config(cfg.pipeline)
-                .with_exit_ack_share_processing(exit_ack_proc, ssa_events)
-                .build_for_exit(),
+            BuiltCodec::Captured(encoder, decoder) => {
+                let builder = PacketPipelineBuilder::new(packet_key.clone())
+                    .transport(wire_msg)
+                    .codec((encoder, decoder))
+                    .api(api)
+                    .with_counters(counters)
+                    .with_config(cfg.pipeline)
+                    .with_exit_ack_share_processing(exit_ack_proc, ssa_events);
+                #[cfg(feature = "tile-pipeline")]
+                let builder = builder.with_fused_tile_egress(fused_egress);
+                builder.build_for_exit()
+            }
         };
 
         processes.flat_map_extend_from(inner, HoprTransportProcess::Pipeline);

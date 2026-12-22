@@ -1,6 +1,8 @@
 //! Infrastructure supporting converting a collection of `PeerId` split `libp2p_stream` managed
 //! individual peer-to-peer `libp2p::swarm::Stream`s.
 
+#[cfg(feature = "tile-pipeline")]
+use std::sync::atomic::AtomicU64;
 use std::{
     pin::Pin,
     sync::{
@@ -34,6 +36,16 @@ lazy_static::lazy_static! {
         .unwrap();
 }
 
+/// Bounds the number of in-flight stream-open tasks across all distinct peers.
+const MAX_CONCURRENT_STREAM_OPENS: usize = 50;
+
+/// Records one packet dropped by a full per-peer egress queue (`DropNewest`).
+#[inline]
+pub(crate) fn record_ring_buffer_dropped() {
+    #[cfg(all(feature = "telemetry", not(test)))]
+    METRIC_RING_BUFFER_DROPPED.increment();
+}
+
 /// Per-peer egress buffer: a bounded MPSC crossfire channel.
 ///
 /// Only the sender is stored in the cache entry; the receiver is owned exclusively by
@@ -51,8 +63,7 @@ lazy_static::lazy_static! {
 /// `cache.invalidate`, so that a stale task finishing after the sink was replaced
 /// (e.g. by an inbound stream arriving during an outgoing open) does not wipe the
 /// newer entry.
-#[derive(Clone)]
-struct PeerSink<T: Send + 'static> {
+pub(crate) struct PeerSink<T: Send + 'static> {
     tx: crossfire::MAsyncTx<mpsc::Array<T>>,
     token: Arc<()>,
     /// `false` while the outgoing stream is still being opened, `true` once the write pump
@@ -62,6 +73,16 @@ struct PeerSink<T: Send + 'static> {
     ready: Arc<AtomicBool>,
 }
 
+impl<T: Send + 'static> Clone for PeerSink<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            token: Arc::clone(&self.token),
+            ready: Arc::clone(&self.ready),
+        }
+    }
+}
+
 impl<T: Send + 'static> PeerSink<T> {
     fn new(tx: crossfire::MAsyncTx<mpsc::Array<T>>) -> Self {
         Self {
@@ -69,6 +90,30 @@ impl<T: Send + 'static> PeerSink<T> {
             token: Arc::new(()),
             ready: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(feature = "tile-pipeline")]
+    #[inline]
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.tx.is_disconnected()
+    }
+
+    #[cfg(feature = "tile-pipeline")]
+    #[inline]
+    pub(crate) fn is_full(&self) -> bool {
+        self.tx.is_full()
+    }
+
+    #[cfg(feature = "tile-pipeline")]
+    #[inline]
+    pub(crate) fn try_send(&self, item: T) -> Result<(), crossfire::TrySendError<T>> {
+        self.tx.try_send(item)
+    }
+
+    #[cfg(feature = "tile-pipeline")]
+    #[inline]
+    pub(crate) fn token(&self) -> &Arc<()> {
+        &self.token
     }
 }
 
@@ -422,6 +467,64 @@ fn spawn_stream_pumps<S, C>(
     tracing::trace!(%peer, "created new io for peer");
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_peer_opener<C, V>(
+    peer: PeerId,
+    rx: crossfire::AsyncRx<mpsc::Array<<C as Decoder>::Item>>,
+    token: Arc<()>,
+    ready: Arc<AtomicBool>,
+    pump_ctx: Arc<StreamPumpContext<C>>,
+    control: V,
+    open_task_count: Arc<AtomicUsize>,
+    stream_cfg: crate::config::StreamProtocolConfig,
+) where
+    C: Encoder<<C as Decoder>::Item> + Decoder + Send + Sync + Clone + 'static,
+    <C as Encoder<<C as Decoder>::Item>>::Error: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static,
+    <C as Decoder>::Error: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static,
+    <C as Decoder>::Item: AsRef<[u8]> + Clone + Send + Unpin + 'static,
+    V: NetworkStreamControl + Clone + Send + Sync + 'static,
+{
+    if open_task_count.fetch_add(1, Ordering::Relaxed) < MAX_CONCURRENT_STREAM_OPENS {
+        hopr_utils::runtime::prelude::spawn(async move {
+            tracing::trace!(%peer, "peer is not in cache, opening new stream");
+            use futures_time::future::FutureExt as TimeExt;
+
+            let stream = control
+                .open(peer)
+                .timeout(futures_time::time::Duration::from(stream_cfg.stream_open_timeout))
+                .await
+                .map_err(|_| anyhow::anyhow!("timeout trying to open stream to {peer}"))
+                .and_then(|s| s.map_err(|e| anyhow::anyhow!("could not open outgoing peer-to-peer stream: {e}")));
+
+            open_task_count.fetch_sub(1, Ordering::Relaxed);
+
+            match stream {
+                Ok(stream) => {
+                    tracing::debug!(%peer, "opening outgoing peer-to-peer stream");
+                    spawn_stream_pumps(peer, stream, rx, token, ready, &pump_ctx, stream_cfg);
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        %peer, %error,
+                        "stream open failed/timed out; dropping buffered packets"
+                    );
+                    if pump_ctx.cache.get(&peer).is_some_and(|s| Arc::ptr_eq(&s.token, &token)) {
+                        pump_ctx.cache.invalidate(&peer);
+                    }
+                }
+            }
+        });
+    } else {
+        open_task_count.fetch_sub(1, Ordering::Relaxed);
+        tracing::debug!(%peer, "stream-open concurrency limit reached; dropping buffered packets");
+        hopr_utils::runtime::prelude::spawn(async move {
+            if pump_ctx.cache.get(&peer).is_some_and(|s| Arc::ptr_eq(&s.token, &token)) {
+                pump_ctx.cache.invalidate(&peer);
+            }
+        });
+    }
+}
+
 pub async fn process_stream_protocol<C, V>(
     codec: C,
     control: V,
@@ -448,8 +551,6 @@ where
         })
         .build();
 
-    // Bounds the number of in-flight stream-open tasks across all distinct peers.
-    const MAX_CONCURRENT_STREAM_OPENS: usize = 50;
     let open_task_count = Arc::new(AtomicUsize::new(0));
 
     let incoming = control
@@ -519,56 +620,7 @@ where
                     let token = sink.token.clone();
                     let ready = sink.ready.clone();
 
-                    if open_count2.fetch_add(1, Ordering::Relaxed) < MAX_CONCURRENT_STREAM_OPENS {
-                        hopr_utils::runtime::prelude::spawn(async move {
-                            tracing::trace!(%peer, "peer is not in cache, opening new stream");
-                            use futures_time::future::FutureExt as TimeExt;
-
-                            let stream = control2
-                                .open(peer)
-                                .timeout(futures_time::time::Duration::from(stream_cfg.stream_open_timeout))
-                                .await
-                                .map_err(|_| anyhow::anyhow!("timeout trying to open stream to {peer}"))
-                                .and_then(|s| {
-                                    s.map_err(|e| anyhow::anyhow!("could not open outgoing peer-to-peer stream: {e}"))
-                                });
-
-                            open_count2.fetch_sub(1, Ordering::Relaxed);
-
-                            match stream {
-                                Ok(stream) => {
-                                    tracing::debug!(%peer, "opening outgoing peer-to-peer stream");
-                                    spawn_stream_pumps(peer, stream, rx, token, ready, &pump_ctx2, stream_cfg);
-                                }
-                                Err(error) => {
-                                    tracing::debug!(
-                                        %peer, %error,
-                                        "stream open failed/timed out; dropping buffered packets"
-                                    );
-                                    if pump_ctx2
-                                        .cache
-                                        .get(&peer)
-                                        .is_some_and(|s| Arc::ptr_eq(&s.token, &token))
-                                    {
-                                        pump_ctx2.cache.invalidate(&peer);
-                                    }
-                                }
-                            }
-                        });
-                    } else {
-                        open_count2.fetch_sub(1, Ordering::Relaxed);
-                        tracing::debug!(%peer, "stream-open concurrency limit reached; dropping buffered packets");
-                        hopr_utils::runtime::prelude::spawn(async move {
-                            if pump_ctx2
-                                .cache
-                                .get(&peer)
-                                .is_some_and(|s| Arc::ptr_eq(&s.token, &token))
-                            {
-                                pump_ctx2.cache.invalidate(&peer);
-                            }
-                        });
-                    }
-
+                    spawn_peer_opener(peer, rx, token, ready, pump_ctx2, control2, open_count2, stream_cfg);
                     sink
                 })
             };
@@ -583,8 +635,7 @@ where
                     // protection. A full channel on an open stream is handled identically
                     // to a full channel during open: drop-newest, no blocking, so one
                     // congested peer never head-of-line-blocks the shared drain loop.
-                    #[cfg(all(feature = "telemetry", not(test)))]
-                    METRIC_RING_BUFFER_DROPPED.increment();
+                    record_ring_buffer_dropped();
                     tracing::debug!(%peer, "per-peer egress channel full; dropping newest packet");
                 }
                 Err(crossfire::TrySendError::Disconnected(_)) => {
@@ -607,6 +658,188 @@ where
     });
 
     Ok((tx_out, rx_in))
+}
+
+#[cfg(feature = "tile-pipeline")]
+struct OpenStreamRequest<T: Send + 'static> {
+    peer: PeerId,
+    rx: crossfire::AsyncRx<mpsc::Array<T>>,
+    token: Arc<()>,
+    ready: Arc<AtomicBool>,
+}
+
+/// Direct per-peer egress handle used by Stage 3B `PerPeerEgressTile`.
+///
+/// Replaces the shared 100,000-slot `futures::channel::mpsc` and single Tokio `_egress_process`
+/// drain task: the tile thread pushes directly into each peer's bounded `DropNewest` channel and
+/// only posts to the async opener supervisor on cache misses (first packet or after eviction).
+#[cfg(feature = "tile-pipeline")]
+#[derive(Clone)]
+pub(crate) struct TilePeerEgress<T: Send + 'static> {
+    cache_out: PeerStreamCache<T>,
+    opener_tx: crossfire::MAsyncTx<mpsc::Array<OpenStreamRequest<T>>>,
+    inbound_epoch: Arc<AtomicU64>,
+    per_peer_capacity: usize,
+}
+
+#[cfg(feature = "tile-pipeline")]
+impl<T: Send + 'static> TilePeerEgress<T> {
+    /// Monotonic counter incremented whenever an inbound stream replaces a cache entry.
+    #[inline]
+    pub(crate) fn inbound_epoch(&self) -> u64 {
+        self.inbound_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the cached [`PeerSink`] for `peer` or creates one and notifies the async opener task.
+    ///
+    /// Never blocks or requires an active async runtime context, so it is safe to call from a
+    /// synchronous tile OS thread.
+    pub(crate) fn get_or_open_peer(&self, peer: PeerId) -> PeerSink<T> {
+        if let Some(sink) = self.cache_out.get(&peer) {
+            return sink;
+        }
+
+        let mut created: Option<OpenStreamRequest<T>> = None;
+        let cap = self.per_peer_capacity;
+        let sink = self.cache_out.get_with(peer, || {
+            let (tx, rx) = mpsc::bounded_async::<T>(cap);
+            let sink = PeerSink::new(tx);
+            created = Some(OpenStreamRequest {
+                peer,
+                rx,
+                token: sink.token.clone(),
+                ready: sink.ready.clone(),
+            });
+            sink
+        });
+
+        if let Some(req) = created {
+            let token = req.token.clone();
+            if self.opener_tx.try_send(req).is_err() {
+                tracing::debug!(%peer, "tile stream-open request queue full; dropping buffered packets");
+                self.invalidate_if_same(&peer, &token);
+            }
+        }
+
+        sink
+    }
+
+    /// Invalidates `peer`'s cache entry only when its sink identity still matches `token`.
+    pub(crate) fn invalidate_if_same(&self, peer: &PeerId, token: &Arc<()>) {
+        if self.cache_out.get(peer).is_some_and(|s| Arc::ptr_eq(&s.token, token)) {
+            self.cache_out.invalidate(peer);
+        }
+    }
+}
+
+/// Starts the stream protocol layer in Stage 3B tile-egress mode (no shared egress drain task).
+///
+/// Preserves inbound stream acceptance, bidirectional stream reuse, `MAX_CONCURRENT_STREAM_OPENS`,
+/// [`StallGuardSink`] stall eviction, and [`pump_coalesced_writes`] burst coalescing while letting
+/// `StagePerPeerEgressTile` push directly into each peer's bounded channel.
+#[cfg(feature = "tile-pipeline")]
+pub(crate) async fn process_stream_protocol_tile<C, V>(
+    codec: C,
+    control: V,
+    stream_cfg: crate::config::StreamProtocolConfig,
+    per_peer_capacity: usize,
+) -> super::errors::Result<(
+    TilePeerEgress<<C as Decoder>::Item>,
+    Receiver<(PeerId, <C as Decoder>::Item)>,
+)>
+where
+    C: Encoder<<C as Decoder>::Item> + Decoder + Send + Sync + Clone + 'static,
+    <C as Encoder<<C as Decoder>::Item>>::Error: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static,
+    <C as Decoder>::Error: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static,
+    <C as Decoder>::Item: AsRef<[u8]> + Clone + Send + Unpin + 'static,
+    V: NetworkStreamControl + Clone + Send + Sync + 'static,
+{
+    const TILE_OPENER_QUEUE_CAPACITY: usize = 256;
+
+    let per_peer_capacity = per_peer_capacity.max(1);
+    let (tx_in, rx_in) = channel::<(PeerId, <C as Decoder>::Item)>(100_000);
+    let (opener_tx, opener_rx) =
+        mpsc::bounded_async::<OpenStreamRequest<<C as Decoder>::Item>>(TILE_OPENER_QUEUE_CAPACITY);
+
+    let cache_out: PeerStreamCache<<C as Decoder>::Item> = moka::sync::Cache::builder()
+        .max_capacity(2000)
+        .eviction_listener(|key: Arc<PeerId>, _, cause| {
+            tracing::trace!(peer = %key.as_ref(), ?cause, "evicting stream for peer");
+        })
+        .build();
+
+    let open_task_count = Arc::new(AtomicUsize::new(0));
+    let inbound_epoch = Arc::new(AtomicU64::new(0));
+
+    let incoming = control
+        .clone()
+        .accept()
+        .map_err(|e| super::errors::ProtocolError::Logic(format!("failed to listen on protocol: {e}")))?;
+
+    let pump_ctx = Arc::new(StreamPumpContext {
+        cache: cache_out.clone(),
+        codec,
+        ingress_from_peers: tx_in,
+    });
+
+    let pump_ctx_ingress = pump_ctx.clone();
+    let inbound_epoch_ingress = Arc::clone(&inbound_epoch);
+
+    let _ingress_process = hopr_utils::runtime::prelude::spawn(
+        incoming
+            .for_each(move |(peer, stream)| {
+                let pump_ctx = pump_ctx_ingress.clone();
+                let inbound_epoch = Arc::clone(&inbound_epoch_ingress);
+
+                tracing::debug!(%peer, "received incoming peer-to-peer stream (tile egress)");
+
+                let (tx, rx) = mpsc::bounded_async::<<C as Decoder>::Item>(per_peer_capacity);
+                let sink = PeerSink::new(tx);
+                let token = sink.token.clone();
+                let ready = sink.ready.clone();
+                spawn_stream_pumps(peer, stream, rx, token, ready, &pump_ctx, stream_cfg);
+                pump_ctx.cache.insert(peer, sink);
+                inbound_epoch.fetch_add(1, Ordering::Release);
+
+                futures::future::ready(())
+            })
+            .inspect(|_| {
+                tracing::info!(
+                    task = "ingress stream processing (tile)",
+                    "long-running background task finished"
+                )
+            }),
+    );
+
+    // Cold-path opener supervisor: only runs when `StagePerPeerEgressTile` encounters an uncached peer.
+    let _opener_process = hopr_utils::runtime::prelude::spawn(async move {
+        while let Ok(req) = opener_rx.recv().await {
+            spawn_peer_opener(
+                req.peer,
+                req.rx,
+                req.token,
+                req.ready,
+                pump_ctx.clone(),
+                control.clone(),
+                open_task_count.clone(),
+                stream_cfg,
+            );
+        }
+        tracing::info!(
+            task = "tile stream opener supervisor",
+            "long-running background task finished"
+        );
+    });
+
+    Ok((
+        TilePeerEgress {
+            cache_out,
+            opener_tx,
+            inbound_epoch,
+            per_peer_capacity,
+        },
+        rx_in,
+    ))
 }
 
 #[cfg(test)]
@@ -2125,6 +2358,152 @@ mod tests {
             batches.iter().sum::<usize>(),
             "all 4 packets must reach the sink"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "tile-pipeline")]
+    #[tokio::test]
+    async fn tile_stream_protocol_reuses_inbound_streams_and_bumps_inbound_epoch() -> anyhow::Result<()> {
+        let (in_tx, in_rx) = futures::channel::mpsc::unbounded::<(PeerId, AsyncBinaryStreamChannel)>();
+        let open_calls = Arc::new(AtomicUsize::new(0));
+
+        type IncomingStreamRx = futures::channel::mpsc::UnboundedReceiver<(PeerId, AsyncBinaryStreamChannel)>;
+
+        #[derive(Clone, Debug)]
+        struct InboundFirstControl {
+            incoming: Arc<Mutex<Option<IncomingStreamRx>>>,
+            open_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl hopr_api::network::traits::NetworkStreamControl for InboundFirstControl {
+            fn accept(
+                self,
+            ) -> Result<impl Stream<Item = (PeerId, impl AsyncRead + AsyncWrite + Send)> + Send, impl std::error::Error>
+            {
+                let rx = self.incoming.lock().take().expect("accept called once");
+                Ok::<_, std::io::Error>(rx)
+            }
+
+            async fn open(self, _peer: PeerId) -> Result<impl AsyncRead + AsyncWrite + Send, impl std::error::Error> {
+                self.open_calls.fetch_add(1, Ordering::Relaxed);
+                Ok::<_, std::io::Error>(AsyncBinaryStreamChannel::new())
+            }
+        }
+
+        let control = InboundFirstControl {
+            incoming: Arc::new(Mutex::new(Some(in_rx))),
+            open_calls: Arc::clone(&open_calls),
+        };
+        let (egress, _rx_in) = process_stream_protocol_tile(
+            BytesCodec::new(),
+            control,
+            crate::config::StreamProtocolConfig {
+                egress_coalesce_delay: Duration::ZERO,
+                ..Default::default()
+            },
+            16,
+        )
+        .await?;
+
+        let peer = PeerId::random();
+        let initial_epoch = egress.inbound_epoch();
+
+        // Deliver an inbound stream for `peer` before any outbound send.
+        let (remote_write, local_read) = async_channel_io::pipe();
+        let (local_write, mut remote_read) = async_channel_io::pipe();
+        let _keep_remote_write = remote_write;
+        in_tx.unbounded_send((
+            peer,
+            AsyncBinaryStreamChannel {
+                read: local_read,
+                write: local_write,
+            },
+        ))?;
+
+        // Wait until `_ingress_process` registers the inbound stream and increments `inbound_epoch`.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while egress.inbound_epoch() == initial_epoch {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("inbound stream must bump inbound_epoch")?;
+
+        let sink = egress.get_or_open_peer(peer);
+        sink.try_send(BytesMut::from(&b"hello-tile-inbound"[..]))
+            .map_err(|_| anyhow::anyhow!("inbound peer sink unexpectedly rejected message"))?;
+
+        let mut buf = [0u8; 18];
+        tokio::time::timeout(Duration::from_secs(2), remote_read.read_exact(&mut buf))
+            .await
+            .context("timed out reading bytes from reused inbound stream")??;
+        assert_eq!(&buf, b"hello-tile-inbound");
+        assert_eq!(
+            open_calls.load(Ordering::Relaxed),
+            0,
+            "outbound send must reuse the already-open inbound stream without calling open()"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "tile-pipeline")]
+    #[tokio::test]
+    async fn tile_stream_protocol_evicts_stalled_peer_via_stall_guard_and_reopens() -> anyhow::Result<()> {
+        let control = CountingControl::default();
+        let stream_cfg = crate::config::StreamProtocolConfig {
+            egress_backpressure_timeout: Duration::from_millis(50),
+            egress_coalesce_delay: Duration::ZERO,
+            frame_writer_backpressure_bytes: 1,
+            ..Default::default()
+        };
+        let (egress, _rx_in) = process_stream_protocol_tile(BytesCodec::new(), control.clone(), stream_cfg, 4).await?;
+
+        let peer = PeerId::random();
+        let sink = egress.get_or_open_peer(peer);
+
+        // Wait for the first open to happen and start the stalled write pump.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while control.open_calls() < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("initial stream open did not fire")?;
+
+        // Fill the channel past capacity so `is_full()` triggers DropNewest and the write pump parks
+        // inside `StalledWriteIo` until `StallGuardSink` fires at 50 ms.
+        for _ in 0..8 {
+            let _ = sink.try_send(BytesMut::from(&b"stalled-frame"[..]));
+        }
+
+        // Wait for StallGuardSink to fail the pump and drop the receiver.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match sink.try_send(BytesMut::from(&b"probe"[..])) {
+                    Err(crossfire::TrySendError::Disconnected(_)) => break,
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .context("stalled peer write pump was not evicted by StallGuardSink")?;
+
+        egress.invalidate_if_same(&peer, sink.token());
+        let fresh = egress.get_or_open_peer(peer);
+        fresh
+            .try_send(BytesMut::from(&b"after-reopen"[..]))
+            .map_err(|_| anyhow::anyhow!("fresh reopened sink rejected message"))?;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while control.open_calls() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("second stream open did not fire after stall eviction")?;
+
+        assert_eq!(control.open_calls(), 2);
         Ok(())
     }
 }
