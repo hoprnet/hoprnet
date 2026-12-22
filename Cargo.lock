@@ -4410,6 +4410,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hopr-tile"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "tokio",
+]
+
+[[package]]
 name = "hopr-transport"
 version = "0.63.0"
 dependencies = [
