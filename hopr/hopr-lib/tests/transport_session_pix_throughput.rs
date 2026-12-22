@@ -261,7 +261,8 @@ fn repeated_blocks(samples: &[Sample], seen: &Milestones) -> Vec<(Instant, f64)>
 struct Standstill {
     cycle: u32,
     length: Duration,
-    /// `share_lag` blocks and cycle-own shares (useful or surplus, after its first useful one) in the stretch.
+    /// `share_lag` blocks and cycle-own shares (useful ones above its baseline, surplus after the first of them) in
+    /// the stretch.
     blocks: f64,
     shares: f64,
 }
@@ -301,32 +302,33 @@ fn standstills(
             .filter(|s| s.at >= start && end.is_none_or(|end| s.at <= end))
             .collect();
         let baseline = cycle_baseline(baselines, cycle)?.unwrap_or(f64::MAX);
-        let Some(mut first) = span.first().copied() else {
+        if span.is_empty() {
             continue;
-        };
-        let mut push = |from: &Sample, to: &Sample| {
-            // Shares count once the cycle's own first useful share is in, so a predecessor's tail cannot.
-            let shares = if from.useful > baseline {
-                (to.useful - from.useful) + (to.surplus - from.surplus)
-            } else {
-                0.0
-            };
+        }
+        let mut push = |stretch: &[&Sample]| {
+            let (from, to) = (stretch[0], stretch[stretch.len() - 1]);
+            // Useful shares above the baseline are the cycle's own wherever the stretch starts; surplus counts once
+            // the first of them is in, so a predecessor's tail cannot.
+            let useful = (to.useful - from.useful.max(baseline)).max(0.0);
+            let surplus = stretch
+                .iter()
+                .find(|s| s.useful > baseline)
+                .map_or(0.0, |s| to.surplus - s.surplus);
             out.push(Standstill {
                 cycle,
                 length: to.at.saturating_duration_since(from.at),
                 blocks: to.share_lag - from.share_lag,
-                shares,
+                shares: useful + surplus,
             });
         };
-        let mut prev = first;
-        for s in span.iter().skip(1) {
-            if s.egress > prev.egress {
-                push(first, prev);
-                first = s;
+        let mut first = 0;
+        for (i, w) in span.windows(2).enumerate() {
+            if w[1].egress > w[0].egress {
+                push(&span[first..=i]);
+                first = i + 1;
             }
-            prev = s;
         }
-        push(first, prev);
+        push(&span[first..]);
     }
     Ok(out)
 }
