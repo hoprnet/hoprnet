@@ -11,7 +11,7 @@ use hopr_types::{
             elliptic_curve::{Curve, PrimeField},
         },
         prelude::HalfKey,
-        primitives::Blake3,
+        primitives::{Blake3, PixPoolId},
     },
     primitive::{
         hybrid_array::{
@@ -772,6 +772,8 @@ pub struct RecoveredSsa<P, A> {
     pub ssa_id: SsaId<P>,
     /// Recovered secret scalar (private key corresponding to the SSA deposit address).
     pub ssa: A,
+    /// The deposit pool the SSA was registered for, and in which its deposit exists.
+    pub pool: PixPoolId,
 }
 
 impl<P: std::fmt::Debug, A> std::fmt::Debug for RecoveredSsa<P, A> {
@@ -920,7 +922,11 @@ mod tests {
         let pseudonym = SimplePseudonym::random();
         let ssa_id = SsaId::new(pseudonym, 1.try_into().unwrap());
         let dummy_key = ChainKeypair::random();
-        let recovered = RecoveredSsa { ssa_id, ssa: dummy_key };
+        let recovered = RecoveredSsa {
+            ssa_id,
+            ssa: dummy_key,
+            pool: Default::default(),
+        };
         let debug = format!("{:?}", recovered);
 
         // Must include the public ssa_id field
@@ -955,14 +961,17 @@ mod tests {
         let a = RecoveredSsa {
             ssa_id,
             ssa: ChainKeypair::random(),
+            pool: Default::default(),
         };
         let b = RecoveredSsa {
             ssa_id,
             ssa: ChainKeypair::random(),
+            pool: Default::default(),
         };
         let c = RecoveredSsa {
             ssa_id: other_id,
             ssa: ChainKeypair::random(),
+            pool: Default::default(),
         };
 
         assert_eq!(a, b, "two different keys for the same SSA must compare equal");
