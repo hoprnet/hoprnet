@@ -147,7 +147,9 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> TryFrom<PacketParts<'_
         }
 
         // The total size of the packet message must not exceed the maximum packet size.
-        if Self::HEADER_LEN + value.surbs.len() * SURB::<S, H>::SIZE + value.payload.len() > P {
+        if Self::HEADER_LEN + value.surbs.len() * SURB::<S, H>::SIZE + value.payload.len()
+            > PaddedPayload::<P>::MAX_DATA_LEN
+        {
             return Err(GeneralError::ParseError("HoprPacketMessage.size not valid".into()).into());
         }
 
