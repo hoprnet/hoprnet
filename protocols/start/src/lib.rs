@@ -471,7 +471,7 @@ impl<I, G, D> SsaServerCommitmentMessage<I, G, D> {
     }
 }
 
-/// Keep-alive message for a Session with the identifier `T`.
+/// Keep-alive message for a Session with the identifier `I`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeepAliveMessage<I> {
     /// Session ID.

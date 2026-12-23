@@ -1470,7 +1470,7 @@ impl MemorySurbStore {
     /// Whether a stored SURB can still be used to reply: its first relayer must still be payable.
     ///
     /// A direct return path is exempt — its "first relayer" is the final recipient, which needs no
-    /// channel (RFC-0003 §3.2, RFC-0006 §6.1). Without that exemption, closing an unrelated channel
+    /// channel (RFC-0005 §5.3, zero-hop ticket). Without that exemption, closing an unrelated channel
     /// to a session's originator would discard perfectly good SURBs.
     fn is_surb_usable(&self, surb: &HoprSurb) -> bool {
         match surb.additional_data_receiver.proof_of_relay_values().chain_length() {
