@@ -1,7 +1,7 @@
-//! This crate defines the Application layer protocol as in [RFC-0014](https://github.com/hoprnet/rfc/blob/main/rfcs/RFC-0003-application-protocol/0014-application-protocol.md).
+//! This crate defines the Application layer protocol as in [RFC-0011](https://github.com/hoprnet/rfc/tree/main/rfcs/RFC-0011-application-protocol).
 //!
 //! This typically runs on top of the HOPR packet protocol (as described in
-//! [RFC-0003](https://github.com/hoprnet/rfc/blob/main/rfcs/RFC-0003-hopr-packet-protocol/0003-hopr-packet-protocol.md))
+//! [RFC-0004](https://github.com/hoprnet/rfc/tree/main/rfcs/RFC-0004-hopr-packet-protocol))
 
 /// Errors that can occur during the application layer protocol.
 pub mod errors;
