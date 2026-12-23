@@ -14,8 +14,8 @@ use futures_time::future::FutureExt as TimeExt;
 use hopr_api::{
     HoprBalance,
     node::{
-        OfferedIncentivization, PixAddressId, PixDepositData, PixDepositDataRequest, SessionAdmissionDecision,
-        SessionAdmissionRequest,
+        OfferedIncentivization, PixAddressId, PixDepositData, PixDepositDataRequest, PixPoolId,
+        SessionAdmissionDecision, SessionAdmissionRequest,
     },
     types::{
         crypto_random::Randomizable,
@@ -1360,6 +1360,8 @@ where
 struct SessionSsaState {
     /// The dimensions this Session negotiated, as they went on the wire.
     params: PixParams,
+    /// The deposit pool this Session settles in, as the Entry offered it.
+    pool: PixPoolId,
     /// Highest SSA index this Session has had the generator commit to, `0` before the first batch.
     ///
     /// A deliberate second copy of a fact the generator already holds, and the only one of the three
@@ -1551,9 +1553,10 @@ impl SsaRefusal {
 }
 
 impl SessionSsaState {
-    pub fn new(params: PixParams) -> Self {
+    pub fn new(params: PixParams, pool: PixPoolId) -> Self {
         Self {
             params,
+            pool,
             committed_ssa_watermark: std::sync::atomic::AtomicU32::new(0),
             returned_at_first_commit: std::sync::atomic::AtomicU64::new(0),
             last_committed_first: std::sync::atomic::AtomicU32::new(0),
@@ -1575,15 +1578,21 @@ impl SessionSsaState {
 
     /// Removes and returns what this Exit sent for `ssa_index`, or empty data if it sent none.
     pub fn take_sent_deposit_data(&self, session_id: &SessionId, ssa_index: SsaIndex) -> PixDepositData {
-        PixDepositData {
-            id: PixAddressId::new(session_id, ssa_index),
-            data: self
-                .sent_deposit_data
+        PixDepositData::new(
+            self.pool,
+            PixAddressId::new(session_id, ssa_index),
+            self.sent_deposit_data
                 .lock()
                 .remove(&ssa_index)
                 .map(|payload| payload.0)
                 .unwrap_or_default(),
-        }
+        )
+    }
+
+    /// The deposit pool this Session settles in.
+    #[inline]
+    pub fn pool(&self) -> PixPoolId {
+        self.pool
     }
 
     /// Highest SSA index committed for this Session, `None` before the first batch.
@@ -1758,9 +1767,9 @@ struct EntryPixLedger {
 }
 
 impl EntryPixLedger {
-    fn new(params: PixParams) -> Self {
+    fn new(params: PixParams, pool: PixPoolId) -> Self {
         let ssa_state = Arc::new(OnceLock::new());
-        let _ = ssa_state.set(SessionSsaState::new(params));
+        let _ = ssa_state.set(SessionSsaState::new(params, pool));
         Self {
             ssa_state,
             returned_packets: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1769,6 +1778,10 @@ impl EntryPixLedger {
 
     fn params(&self) -> Option<PixParams> {
         self.ssa_state.get().map(|state| state.params)
+    }
+
+    fn pool(&self) -> Option<PixPoolId> {
+        self.ssa_state.get().map(|state| state.pool)
     }
 
     /// Whether the ledger remembers a committed cycle.
@@ -1824,6 +1837,8 @@ struct LedgerClaim {
     cache: PixLedgerCache,
     pseudonym: HoprPseudonym,
     armed: bool,
+    /// Whether this claim made the ledger: no Session has carried it, so it holds no PIX state yet.
+    fresh: bool,
 }
 
 impl LedgerClaim {
@@ -2524,6 +2539,15 @@ impl SessionSlot {
     /// The part of [`takeover_refusal`](Self::takeover_refusal) that needs nothing admission decides, so that it can
     /// run before the session server is asked. Only the batch size depends on the admission result. The PIX
     /// parameters are compared when the request offered any.
+    /// The deposit pool of an Exit-side PIX Session, from the terms it was opened on.
+    fn exit_pix_pool(&self) -> Option<PixPoolId> {
+        self.exit_resume
+            .terms
+            .get()
+            .filter(|terms| terms.capabilities.contains(Capability::UsePIX))
+            .map(|terms| offered_pix_pool(terms.behaviour_bits))
+    }
+
     fn takeover_refusal_before_admission(
         &self,
         challenge: StartChallenge,
@@ -3789,6 +3813,37 @@ pub enum DispatchResult {
     Dropped(DropReason),
 }
 
+/// The terms on which an Exit serves one PIX deposit pool.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncomingPixPoolConfig {
+    /// The pool's id in the PIX pool registry.
+    pub id: PixPoolId,
+    /// Quota range for Sessions of this pool. It must lie inside
+    /// [`IncomingSessionPixConfig::quota_range`].
+    ///
+    /// Default `None`, the node-wide range.
+    #[serde(default)]
+    pub quota_range: Option<std::ops::RangeInclusive<u64>>,
+    /// Largest SSA batch for Sessions of this pool, from 1 to the node-wide
+    /// [`SupervisorConfig::ssas_per_request`]. A pool with larger deposit data needs a smaller one.
+    ///
+    /// Default `None`, the node-wide value.
+    #[serde(default)]
+    pub ssas_per_request: Option<usize>,
+}
+
+impl IncomingPixPoolConfig {
+    /// Serves the pool `id` on the node-wide terms.
+    pub fn new(id: PixPoolId) -> Self {
+        Self {
+            id,
+            quota_range: None,
+            ssas_per_request: None,
+        }
+    }
+}
+
 /// Configuration of the PIX protocol for incoming Sessions on Exit nodes.
 #[derive(Clone, Debug, PartialEq, smart_default::SmartDefault, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -3845,6 +3900,14 @@ pub struct IncomingSessionPixConfig {
     /// (≈ 157 MiB to ≈ 630 MiB, inclusive).
     #[default(_code = "DEFAULT_PIX_SSA_QUOTA / DEFAULT_PIX_QUOTA_RANGE_SPAN..=DEFAULT_PIX_SSA_QUOTA")]
     pub quota_range: std::ops::RangeInclusive<u64>,
+    /// The deposit pools this Exit serves. A PIX Session offering any other pool is refused with
+    /// `UnacceptablePixParams`.
+    ///
+    /// Every pool listed needs a deposit pool running on this node; this setting does not check that.
+    ///
+    /// Default is the original pool on the node-wide terms.
+    #[default(_code = "vec![IncomingPixPoolConfig::new(PixPoolId::ORIGINAL)]")]
+    pub pools: Vec<IncomingPixPoolConfig>,
     /// Ceiling on the live Exit-side reconstructor state this node will commit to, in bytes.
     ///
     /// **This, not [`SessionManagerConfig::maximum_sessions`], is what bounds reconstructor
@@ -3954,6 +4017,11 @@ impl IncomingSessionPixConfig {
     pub fn supervisor_config(&self) -> SupervisorConfig {
         self.supervision.clone()
     }
+
+    /// The terms of the deposit pool `id`, or `None` if this Exit does not serve it.
+    pub fn pool(&self, id: PixPoolId) -> Option<&IncomingPixPoolConfig> {
+        self.pools.iter().find(|pool| pool.id == id)
+    }
 }
 
 /// The PIX terms a single incoming Session is admitted on.
@@ -3975,6 +4043,20 @@ pub(crate) struct EffectivePixAdmission {
 }
 
 impl EffectivePixAdmission {
+    /// These terms as the Session's deposit pool narrows them: its quota range is intersected with
+    /// this one, and its batch cap lowers this one. `None` is a Session without PIX.
+    fn narrowed_to(mut self, pool: Option<&IncomingPixPoolConfig>) -> Self {
+        let Some(pool) = pool else { return self };
+        if let Some(narrowed) = &pool.quota_range {
+            self.quota_range =
+                *self.quota_range.start().max(narrowed.start())..=*self.quota_range.end().min(narrowed.end());
+        }
+        if let Some(cap) = pool.ssas_per_request {
+            self.ssas_per_request = cap.clamp(1, self.ssas_per_request.max(1));
+        }
+        self
+    }
+
     /// Selects the batch size with which an Entry's per-SSA quota is acceptable.
     ///
     /// Dynamic mode walks from one upwards so it asks for no more Entry work, deposits or Exit
@@ -4013,8 +4095,8 @@ const FORWARD_RECEIPTS_REQUESTED: u128 = 1 << 32;
 const INITIATION_RESUME_ATTEMPT: u128 = 1 << 33;
 
 /// The bits of `StartInitiation::additional_data` that change a Session's behaviour, and that a takeover must carry
-/// unchanged: the forward receipts request.
-const INITIATION_BEHAVIOUR_BITS: u128 = FORWARD_RECEIPTS_REQUESTED;
+/// unchanged: the forward receipts request and the PIX deposit pool.
+const INITIATION_BEHAVIOUR_BITS: u128 = FORWARD_RECEIPTS_REQUESTED | INITIATION_PIX_POOL_MASK;
 
 /// Whether `additional_data` marks a resume attempt; see [`INITIATION_RESUME_ATTEMPT`].
 #[inline]
@@ -4025,13 +4107,19 @@ pub(crate) const fn announced_resume_attempt(additional_data: u128) -> bool {
 /// Bit position of the PIX deposit pool id in `StartInitiation::additional_data`, which is 8 bits wide.
 const INITIATION_PIX_POOL_SHIFT: u32 = 34;
 
-/// Id of the network's original PIX deposit pool, which an Entry that names no pool offers.
-const ORIGINAL_PIX_POOL: u8 = 0;
+/// The bits of `StartInitiation::additional_data` that carry the PIX deposit pool id.
+const INITIATION_PIX_POOL_MASK: u128 = (u8::MAX as u128) << INITIATION_PIX_POOL_SHIFT;
 
-/// The PIX deposit pool id the Entry offered in `additional_data` (hoprnet#8872).
+/// The PIX deposit pool the Entry offered in `additional_data` (hoprnet#8872). No bits set is the original pool.
 #[inline]
-const fn offered_pix_pool(additional_data: u128) -> u8 {
-    (additional_data >> INITIATION_PIX_POOL_SHIFT) as u8
+const fn offered_pix_pool(additional_data: u128) -> PixPoolId {
+    PixPoolId::new((additional_data >> INITIATION_PIX_POOL_SHIFT) as u8)
+}
+
+/// `additional_data` with the PIX deposit pool `pool` an Entry offers.
+#[inline]
+const fn with_offered_pix_pool(additional_data: u128, pool: PixPoolId) -> u128 {
+    (additional_data & !INITIATION_PIX_POOL_MASK) | ((pool.get() as u128) << INITIATION_PIX_POOL_SHIFT)
 }
 
 /// Packs the 64-bit options word into the most significant half of `StartInitiation::additional_data`, and
@@ -4081,10 +4169,10 @@ fn session_idle_notify_cap(configured: Option<Duration>, entry_idle_timeout: Opt
 
 /// Decodes the incentivization the Entry offered, before anyone is asked what to do about it.
 ///
-/// `Ok(None)` is a peer that offered none. `Err` is one whose offer this node cannot read, cannot
-/// share a curve with or cannot settle in the offered deposit pool, which is refused on its own — no
-/// policy could rescue it, and these questions are cheaper than the round trip to the session server
-/// that follows.
+/// `Ok(None)` is a peer that offered none. `Err` is one whose offer this node cannot read or cannot
+/// share a curve with, which is refused on its own — no policy could rescue it, and these questions
+/// are cheaper than the round trip to the session server that follows. The offered deposit pool is
+/// read by [`offered_pix_pool`] and judged against [`IncomingSessionPixConfig::pools`].
 ///
 /// Split out from `SessionManager::check_pix_params` so the session server can be
 /// told what was offered: it decides the terms, and terms relative to an offer need the offer.
@@ -4123,18 +4211,6 @@ fn decode_pix_offer(
         return Err(StartErrorReason::UnacceptablePixParams);
     }
 
-    // This node settles in the original pool only. Refused, because the Entry reads the `SsaRequest`
-    // that would otherwise follow as agreement to the pool it offered.
-    let pool = offered_pix_pool(req.additional_data);
-    if pool != ORIGINAL_PIX_POOL {
-        tracing::debug!(
-            challenge = req.challenge,
-            pool,
-            "refusing a client offering a PIX deposit pool this node does not serve"
-        );
-        return Err(StartErrorReason::UnacceptablePixParams);
-    }
-
     Ok(Some(params))
 }
 
@@ -4150,6 +4226,36 @@ pub fn validate_incoming_session_pix_config(
         return Err(TransportSessionError::InvalidConfig(
             "PIX quota_range must be non-empty (start must not exceed end)".into(),
         ));
+    }
+    if cfg.pools.is_empty() {
+        return Err(TransportSessionError::InvalidConfig(
+            "PIX pools must name at least one deposit pool".into(),
+        ));
+    }
+    for (position, pool) in cfg.pools.iter().enumerate() {
+        if cfg.pools[..position].iter().any(|earlier| earlier.id == pool.id) {
+            return Err(TransportSessionError::InvalidConfig(format!(
+                "PIX pools names the deposit pool {} more than once",
+                pool.id
+            )));
+        }
+        // A pool only narrows the node-wide terms, which are what the checks below judge.
+        if let Some(range) = &pool.quota_range
+            && (range.is_empty() || range.start() < cfg.quota_range.start() || range.end() > cfg.quota_range.end())
+        {
+            return Err(TransportSessionError::InvalidConfig(format!(
+                "PIX quota_range {range:?} of the deposit pool {} must be non-empty and inside the node-wide {:?}",
+                pool.id, cfg.quota_range
+            )));
+        }
+        if let Some(cap) = pool.ssas_per_request
+            && !(1..=cfg.supervision.ssas_per_request).contains(&cap)
+        {
+            return Err(TransportSessionError::InvalidConfig(format!(
+                "PIX ssas_per_request {cap} of the deposit pool {} must be between 1 and the node-wide {}",
+                pool.id, cfg.supervision.ssas_per_request
+            )));
+        }
     }
     if max_session_packet_rate == 0 {
         return Err(TransportSessionError::InvalidConfig(
@@ -6721,6 +6827,17 @@ where
             .map(|slot| slot.instance.clone())
     }
 
+    /// The deposit pool of the PIX state this Entry holds for `pseudonym`: that of its live outgoing
+    /// Session, else of the ledger parked for it.
+    fn held_entry_pix_pool(&self, pseudonym: &HoprPseudonym) -> Option<PixPoolId> {
+        self.sessions
+            .get(pseudonym)
+            .filter(|live| matches!(live.routing_opts, DestinationRouting::Forward { .. }))
+            .and_then(|live| live.instance.ledger())
+            .or_else(|| self.pix_ledgers.get(pseudonym))
+            .and_then(|ledger| ledger.pool())
+    }
+
     /// Takes the PIX ledger of `pseudonym` for a new initiation: the one `live` (the superseded local
     /// Session's own) carries, else the one parked in the retention cache, else a new one.
     ///
@@ -6729,24 +6846,27 @@ where
     /// (the same ledger the parked copy is, which this takes out). The cache entry is taken out, so a
     /// Session that is live holds its ledger alone; the claim parks it
     /// again if the initiation fails before a slot carries it. A ledger whose dimensions differ from the
-    /// generator's current ones is replaced, and the generator's state for the pseudonym forgotten with
-    /// it: neither describes the other any more.
+    /// generator's current ones, or whose deposit pool differs from `pool`, is replaced, and the
+    /// generator's state for the pseudonym forgotten with it: neither describes the other any more.
+    /// [`new_session`](Self::new_session) refuses a differing pool before it claims, so only the
+    /// dimensions replace a ledger in practice.
     fn claim_pix_ledger(
         &self,
         pseudonym: HoprPseudonym,
         params: PixParams,
+        pool: PixPoolId,
         live: Option<EntryPixLedger>,
     ) -> LedgerClaim {
         let parked = self.pix_ledgers.remove(&pseudonym);
-        let ledger = match live.or(parked) {
-            Some(ledger) if ledger.params() == Some(params) => ledger,
+        let (ledger, fresh) = match live.or(parked) {
+            Some(ledger) if ledger.params() == Some(params) && ledger.pool() == Some(pool) => (ledger, false),
             replaced => {
                 if replaced.is_some()
                     && let Some(toolbox) = self.pix_toolbox.get()
                 {
                     toolbox.share_generator.forget(&pseudonym);
                 }
-                EntryPixLedger::new(params)
+                (EntryPixLedger::new(params, pool), true)
             }
         };
         LedgerClaim {
@@ -6754,6 +6874,7 @@ where
             cache: self.pix_ledgers.clone(),
             pseudonym,
             armed: true,
+            fresh,
         }
     }
 
@@ -6959,6 +7080,19 @@ where
             token,
         };
 
+        // The pool is fixed for a pseudonym while this node holds PIX state for it. An `SsaRequest` names
+        // its Session by pseudonym alone, so a late one from the predecessor's Exit would be answered with
+        // a deposit in the new pool. Refused as an Exit holding the Session refuses it: the caller
+        // continues under a fresh pseudonym, and the held state stays for a return to its pool.
+        if pix_params.is_some()
+            && let Some(held) = self.held_entry_pix_pool(&pseudonym)
+            && held != cfg.pix_pool
+        {
+            debug!(%pseudonym, %held, offered = %cfg.pix_pool, "refusing a PIX session: the pseudonym holds PIX state of another deposit pool");
+            self.session_initiations.remove(&challenge);
+            return Err(TransportSessionError::Rejected(StartErrorReason::NotResumable));
+        }
+
         // A live outgoing Session under this pseudonym is the predecessor of this one: a client
         // reconnecting under the pseudonym it chose. It is closed here, scoped to its own instance, so
         // that a close racing in from anywhere else cannot be mistaken for this Session's. Its PIX
@@ -6987,7 +7121,8 @@ where
 
         // Taken only once this initiation is certain to be sent: it may replace a ledger, and with it
         // the generator's state.
-        let mut ledger_claim = pix_params.map(|params| self.claim_pix_ledger(pseudonym, params, live_ledger));
+        let mut ledger_claim =
+            pix_params.map(|params| self.claim_pix_ledger(pseudonym, params, cfg.pix_pool, live_ledger));
         let (current_ssa_state, returned_packets) = match &ledger_claim {
             Some(claim) => (claim.ledger.ssa_state.clone(), claim.ledger.returned_packets.clone()),
             None => Default::default(),
@@ -7009,6 +7144,10 @@ where
         }
         if wants_forward_receipts {
             additional_data |= FORWARD_RECEIPTS_REQUESTED;
+        }
+        // Only a PIX Session settles anywhere. An Exit that does not serve the pool refuses the Session.
+        if cfg.capabilities.contains(Capability::UsePIX) {
+            additional_data = with_offered_pix_pool(additional_data, cfg.pix_pool);
         }
         let start_session_msg = HoprStartProtocol::StartSession(StartInitiation {
             challenge,
@@ -7645,6 +7784,13 @@ where
                 {
                     self.forget_pix_state(pseudonym, claim).await;
                 }
+                // The Exit opened nothing for a refused attempt. A ledger this attempt made holds no PIX
+                // state then, and is not parked: it would fix the pool of the pseudonym for nothing.
+                if let Some(claim) = ledger_claim.as_mut()
+                    && claim.fresh
+                {
+                    claim.defuse();
+                }
                 // A rejected initiation can never become a Session, so nothing legitimate can name
                 // its pseudonym any more. `handle_session_error` removes the *challenge*, but only
                 // this call knows the pseudonym the rejection was made under — which the guard
@@ -7855,12 +8001,16 @@ where
     /// listener, a reply channel the pool closed before it had answered everything, and answers for other
     /// SSAs are [`MissingDepositData`](SessionManagerError::MissingDepositData): faults of this node that a
     /// retry will meet again.
+    ///
+    /// The request names `pool`, the Session's deposit pool. An answer naming another pool is not used.
     async fn request_deposit_data(
         pix_toolbox: &PixToolbox,
         session_id: SessionId,
+        pool: PixPoolId,
         ssa_indices: &[SsaIndex],
     ) -> errors::Result<HoprPixDepositData> {
-        Self::request_deposit_data_within(pix_toolbox, session_id, ssa_indices, DEPOSIT_DATA_REQUEST_TIMEOUT).await
+        Self::request_deposit_data_within(pix_toolbox, session_id, pool, ssa_indices, DEPOSIT_DATA_REQUEST_TIMEOUT)
+            .await
     }
 
     /// [`request_deposit_data`](Self::request_deposit_data) with the deadline as a parameter, so that tests
@@ -7868,6 +8018,7 @@ where
     async fn request_deposit_data_within(
         pix_toolbox: &PixToolbox,
         session_id: SessionId,
+        pool: PixPoolId,
         ssa_indices: &[SsaIndex],
         deadline: Duration,
     ) -> errors::Result<HoprPixDepositData> {
@@ -7880,10 +8031,11 @@ where
 
         if let Err(error) = pix_toolbox
             .pix_events
-            .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest {
+            .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest::new(
+                pool,
                 deposit_ids,
                 deposit_data_created,
-            }))
+            )))
         {
             return Err(if matches!(error, crossfire::TrySendError::Full(_)) {
                 SessionManagerError::DepositPoolTooSlow(format!(
@@ -7912,6 +8064,11 @@ where
                 .take_until(futures_time::task::sleep(futures_time::time::Duration::from(deadline)));
             futures::pin_mut!(replies);
             while let Some(entry) = replies.next().await {
+                // Another pool's data cannot pay for this Session's deposits.
+                if entry.pool != pool {
+                    foreign += 1;
+                    continue;
+                }
                 if !asked.contains(&entry.id) {
                     foreign += 1;
                 }
@@ -7931,12 +8088,12 @@ where
         if !outstanding.is_empty() {
             let detail = format!(
                 "session {session_id} got {} of {requested} requested deposit data entries ({} replies read in total, \
-                 {foreign} for other SSAs)",
+                 {foreign} for other SSAs or pools)",
                 requested - outstanding.len(),
                 deposit_data.len(),
             );
             return Err(if foreign > 0 {
-                SessionManagerError::MissingDepositData(format!("{detail}: the pool answered for other SSAs"))
+                SessionManagerError::MissingDepositData(format!("{detail}: the pool answered for other SSAs or pools"))
             } else if timed_out {
                 SessionManagerError::DepositPoolTooSlow(format!("{detail}: not within {deadline:?}"))
             } else {
@@ -8882,6 +9039,13 @@ where
             return Err(SessionManagerError::Other(anyhow!("ssa request with no indices")).into());
         };
 
+        // Fixed at establishment, with the dimensions.
+        let pool = slot
+            .current_ssa_state
+            .get()
+            .map(SessionSsaState::pool)
+            .ok_or_else(|| SessionManagerError::Other(anyhow!("ssa request for a session without PIX state")))?;
+
         let pix_toolbox = self.pix_toolbox.get().cloned().ok_or(SessionManagerError::NotStarted)?;
         // Clone kept on this task: `pix_toolbox` itself is moved into the blocking commitment task,
         // while the deposit-data request below needs it here.
@@ -8898,7 +9062,7 @@ where
                 for ssa_id in ids {
                     let (commitment, guard) = pix_toolbox
                         .share_processor
-                        .new_guarded_exit_commitment(ssa_id, params)?;
+                        .new_guarded_exit_commitment(ssa_id, params, pool)?;
                     commitments.push((ssa_id.ssa_index(), HoprPixGroupElement(commitment.to_bytes())));
                     guards.push(guard);
                 }
@@ -8925,7 +9089,7 @@ where
         // this message or not at all, so a batch sent without it buys service the Entry can never
         // pay for.
         let ssa_indices = ssa_ids.iter().map(|ssa_id| ssa_id.ssa_index()).collect::<Vec<_>>();
-        let deposit_data = Self::request_deposit_data(&pix_toolbox_local, session_id, &ssa_indices).await?;
+        let deposit_data = Self::request_deposit_data(&pix_toolbox_local, session_id, pool, &ssa_indices).await?;
 
         if !self.sessions.contains_key(&session_id) {
             return Err(SessionManagerError::NonExistingSession.into());
@@ -11056,6 +11220,29 @@ where
             }
         };
 
+        // The Entry chooses the deposit pool, and reads the `SsaRequest` that follows an accepted Session as
+        // agreement to it. A pool this node does not serve is therefore refused, resume attempts included.
+        let offered_pool = offered_pix_pool(session_req.additional_data);
+        let pool_terms = match offered.map(|_| self.cfg.pix_config.pool(offered_pool)) {
+            Some(None) => {
+                debug!(
+                    challenge = session_req.challenge,
+                    pool = %offered_pool,
+                    "refusing a client offering a PIX deposit pool this node does not serve"
+                );
+                return self
+                    .refuse_session_start(
+                        reply_routing,
+                        &session_req,
+                        PixAdmissionRejection::UnsupportedPool,
+                        StartErrorReason::UnacceptablePixParams,
+                        "session error message due to an unserved PIX deposit pool",
+                    )
+                    .await;
+            }
+            served => served.flatten(),
+        };
+
         // A resume request is only for a held PIX Session, with takeover enabled: anything else is refused
         // before anything is reserved, and the Entry continues under a fresh pseudonym.
         let held = if resume_requested {
@@ -11117,6 +11304,33 @@ where
             }
         }
 
+        // A fresh request under a held pseudonym is refused as an occupied one further down, which an Entry retries.
+        // One that offers another pool than the held PIX Session's cannot succeed while that Session is held, so it
+        // is told `NotResumable` and the Entry continues under a fresh pseudonym.
+        if held.is_none()
+            && offered.is_some()
+            && self
+                .sessions
+                .get(&pseudonym)
+                .is_some_and(|slot| slot.exit_pix_pool().is_some_and(|pool| pool != offered_pool))
+        {
+            debug!(
+                challenge = session_req.challenge,
+                %session_id,
+                pool = %offered_pool,
+                "refusing a fresh PIX session: the pseudonym holds a session in another deposit pool"
+            );
+            return self
+                .refuse_session_start(
+                    reply_routing,
+                    &session_req,
+                    PixAdmissionRejection::TakeoverIneligible,
+                    StartErrorReason::NotResumable,
+                    "session error due to a held session in another PIX deposit pool",
+                )
+                .await;
+        }
+
         // A new Session this node would refuse anyway is refused before the session server is asked. These reads are
         // not atomic and a takeover reuses its slot and budget; the reservations below still decide races.
         if held.is_none() {
@@ -11138,9 +11352,13 @@ where
                     )
                     .await;
             }
-            // Admission only narrows the node's `quota_range`, so its own policy gives the least batch this offer
-            // reserves. An offer outside the range has none and is left to the permanent parameter check below.
-            let node_policy = self.cfg.pix_config.effective_for(&SessionAdmissionDecision::default());
+            // Admission only narrows the pool's quota range, so the pool's own policy gives the least batch this
+            // offer reserves. An offer outside the range has none and is left to the permanent parameter check below.
+            let node_policy = self
+                .cfg
+                .pix_config
+                .effective_for(&SessionAdmissionDecision::default())
+                .narrowed_to(pool_terms);
             if let Some(params) = &offered
                 && let Some(min_batch) = node_policy.ssa_batch_size_for_quota(pix_params_to_quota(params))
                 && let requested = cycle_budget_for(params, min_batch)
@@ -11186,7 +11404,7 @@ where
                     .await;
             }
         };
-        let pix_policy = self.cfg.pix_config.effective_for(&admission);
+        let pix_policy = self.cfg.pix_config.effective_for(&admission).narrowed_to(pool_terms);
 
         // Verify the offer against the terms this Session was admitted on.
         let Some((client_params, ssas_per_request)) =
@@ -11355,7 +11573,7 @@ where
         {
             // We use the same dimensions the client offered.
             slot.current_ssa_state
-                .set(SessionSsaState::new(client_params))
+                .set(SessionSsaState::new(client_params, offered_pool))
                 .map_err(|_| SessionManagerError::other(anyhow::anyhow!("session pix state must be uninitialized")))?;
 
             let supervisor_config = SupervisorConfig {
@@ -12906,14 +13124,16 @@ where
                     deposit_address,
                     quota_per_ssa,
                     // Rebuilt rather than carried: the `id` is not on the wire, because this message
-                    // already says which Session and which SSA these bytes belong to.
-                    deposit_data: PixDepositData {
-                        id: PixAddressId::new(&pseudonym, ssa_index),
-                        data: deposit_payloads
+                    // already says which Session and which SSA these bytes belong to. Nor is the pool:
+                    // it is the one this Session offered.
+                    deposit_data: PixDepositData::new(
+                        ssa_state.pool(),
+                        PixAddressId::new(&pseudonym, ssa_index),
+                        deposit_payloads
                             .remove(&ssa_index)
                             .map(|payload| payload.0)
                             .unwrap_or_default(),
-                    },
+                    ),
                 };
                 staged.push((quota, commitment_msgs));
             }
@@ -21448,6 +21668,258 @@ mod tests {
         transport.await??;
         handler.abort();
         Ok(())
+    }
+
+    /// [`pix_offer`] naming the deposit pool `pool`.
+    fn pix_offer_for_pool(pool: u8) -> StartInitiation<SessionTarget, HoprSessionCapabilities> {
+        StartInitiation {
+            additional_data: with_offered_pix_pool(small_pix_additional_data(), PixPoolId::new(pool)),
+            ..pix_offer()
+        }
+    }
+
+    /// An Exit serving the original pool and pool 5, the latter on `terms`.
+    fn two_pool_config(terms: IncomingPixPoolConfig) -> SessionManagerConfig {
+        SessionManagerConfig {
+            pix_config: IncomingSessionPixConfig {
+                quota_range: 1..=small_params_quota(),
+                pools: vec![IncomingPixPoolConfig::new(PixPoolId::ORIGINAL), terms],
+                ..Default::default()
+            },
+            session_admission_timeout: Duration::from_millis(200),
+            ..Default::default()
+        }
+    }
+
+    /// The Entry reads an `SsaRequest` as agreement to the pool it offered, so an Exit that does not
+    /// serve that pool refuses the Session, and does so before the session server is asked (hoprnet#8872).
+    #[test_log::test(tokio::test)]
+    async fn a_pix_offer_for_an_unserved_pool_is_refused_without_asking_the_session_server() -> anyhow::Result<()> {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked_by_handler = asked.clone();
+        let (admission, handler) = spawn_admission_handler(move |_| {
+            asked_by_handler.fetch_add(1, Ordering::Relaxed);
+            Ok(SessionAdmissionDecision::default())
+        });
+        // The default configuration serves the original pool only.
+        let (mgr, sender, transport, err_rx, _incoming) =
+            started_manager_admitting_small_params(1..=small_params_quota(), false, Some(admission))?;
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer_for_pool(1))
+            .await?;
+
+        let err = err_rx.await.context("send_message was never called")?;
+        assert_eq!(StartErrorReason::UnacceptablePixParams, err.reason);
+        assert_eq!(
+            0,
+            asked.load(Ordering::Relaxed),
+            "an unserved pool must not cost a round trip"
+        );
+        assert_eq!(0, mgr.num_active_sessions());
+
+        sender.close_channel();
+        transport.await??;
+        handler.abort();
+        Ok(())
+    }
+
+    /// A Session offering a pool the Exit serves is established in that pool, and one without PIX is
+    /// established whatever the pool bits say.
+    #[test_log::test(tokio::test)]
+    async fn a_pix_offer_for_a_served_pool_is_established_in_that_pool() -> anyhow::Result<()> {
+        let (mgr, sender, transport, _err_rx, mut incoming) =
+            started_manager_admitting_with(two_pool_config(IncomingPixPoolConfig::new(PixPoolId::new(5))), None)?;
+
+        // The session server takes each Session as it is established.
+        let mut established = Vec::new();
+        for pool in [0, 5] {
+            let pseudonym = HoprPseudonym::random();
+            mgr.handle_incoming_session_initiation(pseudonym, pix_offer_for_pool(pool))
+                .await?;
+            established.push(incoming.next().await.context("the session must be handed on")?);
+            let slot = mgr
+                .sessions
+                .get(&pseudonym)
+                .context("the session must be established")?;
+            assert_eq!(
+                Some(PixPoolId::new(pool)),
+                slot.current_ssa_state.get().map(SessionSsaState::pool),
+                "the Session settles in the pool it offered"
+            );
+        }
+
+        let plain = HoprPseudonym::random();
+        let no_pix = StartInitiation {
+            additional_data: with_offered_pix_pool(0, PixPoolId::new(9)),
+            ..no_pix_offer()
+        };
+        mgr.handle_incoming_session_initiation(plain, no_pix).await?;
+        established.push(incoming.next().await.context("the session must be handed on")?);
+        assert!(mgr.sessions.get(&plain).is_some(), "without PIX the bits name no pool");
+        assert_eq!(3, mgr.num_active_sessions());
+
+        sender.close_channel();
+        transport.await??;
+        Ok(())
+    }
+
+    /// A pool's own quota range decides for its Sessions: an offer the node-wide range accepts is
+    /// refused in a pool that narrows the range past it.
+    #[test_log::test(tokio::test)]
+    async fn a_pools_quota_range_narrows_the_node_wide_one_for_its_sessions() -> anyhow::Result<()> {
+        let quota = small_params_quota();
+        let (mgr, sender, transport, err_rx, _incoming) = started_manager_admitting_with(
+            two_pool_config(IncomingPixPoolConfig {
+                quota_range: Some(1..=quota - 1),
+                ..IncomingPixPoolConfig::new(PixPoolId::new(5))
+            }),
+            None,
+        )?;
+
+        let original = HoprPseudonym::random();
+        mgr.handle_incoming_session_initiation(original, pix_offer_for_pool(0))
+            .await?;
+        assert!(
+            mgr.sessions.get(&original).is_some(),
+            "the original pool keeps the node-wide range"
+        );
+
+        let narrowed = HoprPseudonym::random();
+        mgr.handle_incoming_session_initiation(narrowed, pix_offer_for_pool(5))
+            .await?;
+        let err = err_rx.await.context("send_message was never called")?;
+        assert_eq!(StartErrorReason::UnacceptablePixParams, err.reason);
+        assert!(mgr.sessions.get(&narrowed).is_none());
+
+        sender.close_channel();
+        transport.await??;
+        Ok(())
+    }
+
+    /// A pool narrows the terms of its Sessions and never widens them.
+    #[test]
+    fn a_pool_narrows_the_admitted_quota_range_and_the_batch_cap() {
+        let cfg = IncomingSessionPixConfig {
+            quota_range: 100..=200,
+            supervision: SupervisorConfig {
+                ssas_per_request: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let node = cfg.effective_for(&SessionAdmissionDecision::default());
+        assert_eq!(
+            node,
+            node.clone().narrowed_to(None),
+            "a Session without PIX has no pool"
+        );
+
+        let unchanged = IncomingPixPoolConfig::new(PixPoolId::new(5));
+        assert_eq!(node, node.clone().narrowed_to(Some(&unchanged)));
+
+        let narrower = IncomingPixPoolConfig {
+            quota_range: Some(150..=180),
+            ssas_per_request: Some(2),
+            ..unchanged.clone()
+        };
+        let narrowed = node.clone().narrowed_to(Some(&narrower));
+        assert_eq!(150..=180, narrowed.quota_range);
+        assert_eq!(2, narrowed.ssas_per_request);
+
+        // The session server's range and the pool's are both intersected with the node's.
+        let decided = cfg
+            .effective_for(&SessionAdmissionDecision::default().with_pix_quota_range(120..=160))
+            .narrowed_to(Some(&narrower));
+        assert_eq!(150..=160, decided.quota_range);
+
+        // Validation refuses wider terms; if they got here anyway, they still could not widen anything.
+        let wider = IncomingPixPoolConfig {
+            quota_range: Some(1..=1000),
+            ssas_per_request: Some(9),
+            ..unchanged
+        };
+        let widened = node.clone().narrowed_to(Some(&wider));
+        assert_eq!(100..=200, widened.quota_range);
+        assert_eq!(4, widened.ssas_per_request);
+    }
+
+    /// The pools an Exit serves must be distinct, and each inside the node-wide terms that the rest
+    /// of the validation judges.
+    #[test]
+    fn the_served_pools_must_be_distinct_and_inside_the_node_wide_terms() {
+        let default = IncomingSessionPixConfig::default();
+        assert_eq!(vec![IncomingPixPoolConfig::new(PixPoolId::ORIGINAL)], default.pools);
+        assert!(default.pool(PixPoolId::ORIGINAL).is_some());
+        assert!(default.pool(PixPoolId::new(1)).is_none());
+
+        let with_pools = |pools: Vec<IncomingPixPoolConfig>| IncomingSessionPixConfig {
+            pools,
+            ..IncomingSessionPixConfig::default()
+        };
+        let pool = |id: u8| IncomingPixPoolConfig::new(PixPoolId::new(id));
+        let node_range = default.quota_range.clone();
+        let node_batch = default.supervision.ssas_per_request;
+
+        let valid = with_pools(vec![
+            pool(0),
+            IncomingPixPoolConfig {
+                quota_range: Some(*node_range.start() + 1..=*node_range.end() - 1),
+                ssas_per_request: Some(1),
+                ..pool(7)
+            },
+        ]);
+        validate_incoming_session_pix_config(&valid, MAX_ASSUMED_SESSION_PACKET_RATE)
+            .expect("a second pool inside the node-wide terms must validate");
+
+        let refused = [
+            ("no pool", with_pools(Vec::new())),
+            ("a pool named twice", with_pools(vec![pool(0), pool(7), pool(7)])),
+            (
+                "a quota range reaching past the node-wide one",
+                with_pools(vec![IncomingPixPoolConfig {
+                    quota_range: Some(*node_range.start()..=*node_range.end() + 1),
+                    ..pool(0)
+                }]),
+            ),
+            (
+                "a quota range starting below the node-wide one",
+                with_pools(vec![IncomingPixPoolConfig {
+                    quota_range: Some(*node_range.start() - 1..=*node_range.end()),
+                    ..pool(0)
+                }]),
+            ),
+            (
+                "an empty quota range",
+                with_pools(vec![IncomingPixPoolConfig {
+                    #[allow(clippy::reversed_empty_ranges)]
+                    quota_range: Some(*node_range.end()..=*node_range.start()),
+                    ..pool(0)
+                }]),
+            ),
+            (
+                "a batch cap of zero",
+                with_pools(vec![IncomingPixPoolConfig {
+                    ssas_per_request: Some(0),
+                    ..pool(0)
+                }]),
+            ),
+            (
+                "a batch cap above the node-wide one",
+                with_pools(vec![IncomingPixPoolConfig {
+                    ssas_per_request: Some(node_batch + 1),
+                    ..pool(0)
+                }]),
+            ),
+        ];
+        for (what, cfg) in refused {
+            assert!(
+                matches!(
+                    validate_incoming_session_pix_config(&cfg, MAX_ASSUMED_SESSION_PACKET_RATE),
+                    Err(TransportSessionError::InvalidConfig(_))
+                ),
+                "{what} must be refused"
+            );
+        }
     }
 
     /// The feature itself: one Exit, one Entry offering the same thing, two targets, two answers.
@@ -30284,7 +30756,7 @@ mod tests {
             generator,
             SsaReconstructor::new(SsaReconstructorConfig::default()).into(),
         );
-        let state = SessionSsaState::new(params);
+        let state = SessionSsaState::new(params, PixPoolId::ORIGINAL);
         state.stage_unpublished([owed_quota(pseudonym, 1)?, owed_quota(pseudonym, 2)?]);
 
         let (mut sender, mut sent) = futures::channel::mpsc::unbounded::<(DestinationRouting, ApplicationDataOut)>();
@@ -30464,10 +30936,11 @@ mod tests {
             ssa_id: SsaId::new(pseudonym, ssa_index),
             deposit_address,
             quota_per_ssa: 1,
-            deposit_data: PixDepositData {
-                id: PixAddressId::new(&pseudonym, ssa_index),
-                data: Box::default(),
-            },
+            deposit_data: PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&pseudonym, ssa_index),
+                Box::<[u8]>::default(),
+            ),
         })
     }
 
@@ -30486,7 +30959,7 @@ mod tests {
     /// The owed set is claimed once, handed back whole, and replaced by a newer batch.
     #[test]
     fn owed_members_are_claimed_once_and_replaced_by_a_newer_batch() -> anyhow::Result<()> {
-        let state = SessionSsaState::new(small_pix_params());
+        let state = SessionSsaState::new(small_pix_params(), PixPoolId::ORIGINAL);
         let pseudonym = HoprPseudonym::random();
         let owed = |index: u32| owed_quota(pseudonym, index);
         let index = |index: u32| SsaIndex::new(index).context("non-zero");
@@ -30527,7 +31000,7 @@ mod tests {
     /// a whole grace, and a re-send starts the grace over.
     #[test]
     fn a_late_repeat_resends_only_announced_members_once_per_grace() -> anyhow::Result<()> {
-        let state = SessionSsaState::new(small_pix_params());
+        let state = SessionSsaState::new(small_pix_params(), PixPoolId::ORIGINAL);
         let pseudonym = HoprPseudonym::random();
         let owed = |index: u32| owed_quota(pseudonym, index);
         let index = |index: u32| SsaIndex::new(index).context("non-zero");
@@ -30640,7 +31113,7 @@ mod tests {
     /// different reason for the same index, or the same reason for a different one, is news again.
     #[test]
     fn only_the_first_of_a_repeated_refusal_is_news() {
-        let state = SessionSsaState::new(small_pix_params());
+        let state = SessionSsaState::new(small_pix_params(), PixPoolId::ORIGINAL);
         let two = SsaIndex::new(2);
         let three = SsaIndex::new(3);
 
@@ -32372,44 +32845,61 @@ mod tests {
         Ok(())
     }
 
-    /// The Exit refuses a PIX offer for any deposit pool but the original one (hoprnet#8872).
+    /// The pool id is bits 34 to 41 of the initiation's additional data and nothing else (hoprnet#8872).
     #[test]
-    fn decode_pix_offer_must_refuse_a_foreign_deposit_pool() -> anyhow::Result<()> {
+    fn the_offered_pix_pool_is_read_from_its_own_bits_only() {
+        let base = into_initiation_additional_data(DEFAULT_PIX_PARAMS.into_additional_data(0), Duration::from_secs(30));
+
+        assert_eq!(
+            PixPoolId::ORIGINAL,
+            offered_pix_pool(base),
+            "no pool bits is the original pool"
+        );
+        // The resume bit below the id and the reserved bit above it are no pool.
+        assert_eq!(
+            PixPoolId::ORIGINAL,
+            offered_pix_pool(base | INITIATION_RESUME_ATTEMPT | FORWARD_RECEIPTS_REQUESTED | 1 << 42)
+        );
+
+        for id in [1, 0x80, u8::MAX] {
+            let pool = PixPoolId::new(id);
+            let offered = with_offered_pix_pool(base | INITIATION_RESUME_ATTEMPT, pool);
+            assert_eq!(pool, offered_pix_pool(offered), "pool {id} must round-trip");
+            assert_eq!(
+                base | INITIATION_RESUME_ATTEMPT,
+                offered & !INITIATION_PIX_POOL_MASK,
+                "naming pool {id} must leave every other bit alone"
+            );
+            // A second choice replaces the first.
+            assert_eq!(
+                PixPoolId::ORIGINAL,
+                offered_pix_pool(with_offered_pix_pool(offered, PixPoolId::ORIGINAL))
+            );
+        }
+    }
+
+    /// Reading the offer does not judge the pool: that is the configuration's question.
+    #[test]
+    fn decode_pix_offer_leaves_the_deposit_pool_to_the_configuration() -> anyhow::Result<()> {
         let target = SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?));
-        let offer = |capabilities: Capabilities, low_bits: u128| StartInitiation {
+        let offer = |capabilities: Capabilities, pool: u8| StartInitiation {
             challenge: 0,
             target: target.clone(),
             capabilities: HoprSessionCapabilities(capabilities),
-            additional_data: into_initiation_additional_data(
-                DEFAULT_PIX_PARAMS.into_additional_data(0),
-                Duration::ZERO,
-            ) | low_bits,
+            additional_data: with_offered_pix_pool(
+                into_initiation_additional_data(DEFAULT_PIX_PARAMS.into_additional_data(0), Duration::ZERO),
+                PixPoolId::new(pool),
+            ),
         };
-        let pool = |id: u8| u128::from(id) << INITIATION_PIX_POOL_SHIFT;
 
-        assert_eq!(
-            Ok(Some(DEFAULT_PIX_PARAMS)),
-            decode_pix_offer(&offer(Capability::UsePIX.into(), pool(ORIGINAL_PIX_POOL)))
-        );
-        for id in [1, 0x80, u8::MAX] {
+        for pool in [0, 1, u8::MAX] {
             assert_eq!(
-                Err(StartErrorReason::UnacceptablePixParams),
-                decode_pix_offer(&offer(Capability::UsePIX.into(), pool(id))),
-                "pool {id} must be refused"
+                Ok(Some(DEFAULT_PIX_PARAMS)),
+                decode_pix_offer(&offer(Capability::UsePIX.into(), pool))
             );
         }
-
-        // The pool id is bits 34 to 41 only: the resume bit below it and the reserved bit above it are no pool.
-        assert_eq!(
-            Ok(Some(DEFAULT_PIX_PARAMS)),
-            decode_pix_offer(&offer(Capability::UsePIX.into(), INITIATION_RESUME_ATTEMPT | 1 << 42))
-        );
-
         // Without PIX there is no deposit, so the bits name nothing.
-        assert_eq!(
-            Ok(None),
-            decode_pix_offer(&offer(Capability::Segmentation.into(), pool(1)))
-        );
+        assert_eq!(Ok(None), decode_pix_offer(&offer(Capability::Segmentation.into(), 1)));
 
         Ok(())
     }
@@ -32984,18 +33474,23 @@ mod tests {
         drop(pix_events);
         let _ = pix_toolbox;
 
-        let ssa_state = SessionSsaState::new(PixParams::try_new(2, 2, TEST_SURPLUS_SHARES, LOCAL_PIX_SUITE)?);
+        let ssa_state = SessionSsaState::new(
+            PixParams::try_new(2, 2, TEST_SURPLUS_SHARES, LOCAL_PIX_SUITE)?,
+            PixPoolId::ORIGINAL,
+        );
 
         // What the pool sent: the right entry, then a same-index entry belonging to another Session.
         let replies = vec![
-            PixDepositData {
-                id: PixAddressId::new(&session_id, SsaIndex::MIN),
-                data: b"mine".as_slice().into(),
-            },
-            PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            },
+            PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&session_id, SsaIndex::MIN),
+                b"mine".as_slice(),
+            ),
+            PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            ),
         ];
 
         // Only the validated map is remembered, which is the whole point.
@@ -33081,10 +33576,98 @@ mod tests {
         SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::request_deposit_data_within(
             &pix_toolbox,
             session_id,
+            PixPoolId::ORIGINAL,
             batch,
             deadline,
         )
         .await
+    }
+
+    /// The request names the Session's deposit pool, and only that pool's answers are used: every
+    /// pool on the node hears the request, and another pool's data cannot pay for this Session.
+    #[test_log::test(tokio::test)]
+    async fn the_deposit_data_request_names_the_pool_and_ignores_answers_of_another() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
+        let pool = PixPoolId::new(5);
+        let (pix_toolbox, pix_events) = PixToolbox::new(
+            SsaShareGenerator::new(SsaGeneratorConfig {
+                polynomials_per_ssa: 2,
+                threshold: 2,
+                surplus_shares: 1,
+            })
+            .into(),
+            Arc::new(SsaReconstructor::new(SsaReconstructorConfig::default())),
+        );
+
+        let (asked_tx, asked_rx) = oneshot::channel();
+        tokio::task::spawn(async move {
+            let mut events = Box::pin(pix_events);
+            if let Some(HoprSessionOutPixEvent::DepositDataRequest(request)) = events.next().await {
+                let _ = asked_tx.send(request.pool);
+                let mut created = request.deposit_data_created;
+                // Another pool answers every id first, then the Session's own pool does.
+                for answering in [PixPoolId::ORIGINAL, request.pool] {
+                    for id in &request.deposit_ids {
+                        let data = if answering == request.pool {
+                            b"mine".as_slice()
+                        } else {
+                            b"another pool's".as_slice()
+                        };
+                        if created.send(PixDepositData::new(answering, *id, data)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let collected =
+            SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::request_deposit_data_within(
+                &pix_toolbox,
+                session_id,
+                pool,
+                &batch,
+                DEPOSIT_DATA_REQUEST_TIMEOUT,
+            )
+            .await
+            .context("the Session's own pool answered every SSA")?;
+
+        assert_eq!(pool, asked_rx.await?, "the request must name the Session's pool");
+        assert_eq!(batch.len(), collected.len());
+        for entry in &collected {
+            assert_eq!(pool, entry.pool);
+            assert_eq!(b"mine".as_slice(), &*entry.data);
+        }
+        Ok(())
+    }
+
+    /// A node whose only answers come from another pool has no deposit data for the Session, which is
+    /// a fault of the node and not a slow pool.
+    #[test_log::test(tokio::test)]
+    async fn answers_of_another_pool_alone_are_missing_deposit_data() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN];
+
+        // The helper asks for the original pool; the pool that answers is another one.
+        let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(200), false, |ids| {
+            ids.into_iter()
+                .map(|id| PixDepositData::new(PixPoolId::new(5), id, b"another pool's".as_slice()))
+                .collect()
+        })
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::MissingDepositData(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
     }
 
     /// A reply the batch has no place for must not cost a reply that was asked for.
@@ -33103,14 +33686,15 @@ mod tests {
         let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
 
         let collected = request_deposit_data_answered_with(session_id, &batch, move |ids| {
-            std::iter::once(PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            })
-            .chain(ids.into_iter().map(|id| PixDepositData {
-                id,
-                data: b"mine".as_slice().into(),
-            }))
+            std::iter::once(PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            ))
+            .chain(
+                ids.into_iter()
+                    .map(|id| PixDepositData::new(PixPoolId::ORIGINAL, id, b"mine".as_slice())),
+            )
             .collect()
         })
         .await
@@ -33146,9 +33730,12 @@ mod tests {
         let collected = request_deposit_data_answered_with(session_id, &batch, |ids| {
             let mut replies = ids
                 .iter()
-                .map(|id| PixDepositData {
-                    id: *id,
-                    data: vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                .map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        *id,
+                        vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                    )
                 })
                 .collect::<Vec<_>>();
             // The repeat of the first answer is inserted before the last one, so counting items
@@ -33192,10 +33779,11 @@ mod tests {
             ids.iter()
                 .flat_map(|id| {
                     std::iter::repeat_n(
-                        PixDepositData {
-                            id: PixAddressId::new(&other_session, id.ssa_index()),
-                            data: b"someone else's".as_slice().into(),
-                        },
+                        PixDepositData::new(
+                            PixPoolId::ORIGINAL,
+                            PixAddressId::new(&other_session, id.ssa_index()),
+                            b"someone else's".as_slice(),
+                        ),
                         2,
                     )
                 })
@@ -33238,13 +33826,19 @@ mod tests {
             // One unusable reply per requested id, then the answers themselves — `2 * requested`
             // replies in total, with the one that closes the gap sitting on the boundary.
             ids.iter()
-                .map(|id| PixDepositData {
-                    id: PixAddressId::new(&other_session, id.ssa_index()),
-                    data: b"someone else's".as_slice().into(),
+                .map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        PixAddressId::new(&other_session, id.ssa_index()),
+                        b"someone else's".as_slice(),
+                    )
                 })
-                .chain(ids.iter().map(|id| PixDepositData {
-                    id: *id,
-                    data: vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                .chain(ids.iter().map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        *id,
+                        vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                    )
                 }))
                 .collect()
         })
@@ -33274,10 +33868,7 @@ mod tests {
 
         // The pool answers one SSA and holds the channel open, so only the deadline can end the read.
         let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(100), false, |ids| {
-            vec![PixDepositData {
-                id: ids[0],
-                data: b"mine".as_slice().into(),
-            }]
+            vec![PixDepositData::new(PixPoolId::ORIGINAL, ids[0], b"mine".as_slice())]
         })
         .await;
 
@@ -33302,10 +33893,7 @@ mod tests {
         let result = timeout(
             Duration::from_secs(1),
             request_deposit_data_pool(session_id, &batch, DEPOSIT_DATA_REQUEST_TIMEOUT, true, |ids| {
-                vec![PixDepositData {
-                    id: ids[0],
-                    data: b"mine".as_slice().into(),
-                }]
+                vec![PixDepositData::new(PixPoolId::ORIGINAL, ids[0], b"mine".as_slice())]
             }),
         )
         .await
@@ -33331,10 +33919,11 @@ mod tests {
         let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
 
         let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(100), false, move |_| {
-            vec![PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            }]
+            vec![PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            )]
         })
         .await;
 
@@ -33374,16 +33963,17 @@ mod tests {
             let (deposit_data_created, _rx) = futures::channel::mpsc::channel(1);
             if full
                 .pix_events
-                .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest {
-                    deposit_ids: Vec::new(),
+                .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest::new(
+                    PixPoolId::ORIGINAL,
+                    Vec::new(),
                     deposit_data_created,
-                }))
+                )))
                 .is_err()
             {
                 break;
             }
         }
-        let result = Mgr::request_deposit_data(&full, session_id, &batch).await;
+        let result = Mgr::request_deposit_data(&full, session_id, PixPoolId::ORIGINAL, &batch).await;
         assert!(
             matches!(
                 result,
@@ -33396,7 +33986,7 @@ mod tests {
 
         let (closed, events) = new_toolbox();
         drop(events);
-        let result = Mgr::request_deposit_data(&closed, session_id, &batch).await;
+        let result = Mgr::request_deposit_data(&closed, session_id, PixPoolId::ORIGINAL, &batch).await;
         assert!(
             matches!(
                 result,
@@ -36072,7 +36662,9 @@ mod tests {
         let _first = rig.connect_pix(Some(pseudonym)).await?;
         let slot = remove_slot_if(&rig.mgr.sessions, &pseudonym, |_| true).context("the slot is removed")?;
 
-        let claim = rig.mgr.claim_pix_ledger(pseudonym, rig.params, None);
+        let claim = rig
+            .mgr
+            .claim_pix_ledger(pseudonym, rig.params, PixPoolId::ORIGINAL, None);
         assert!(rig.parked_ledger(&pseudonym).is_none(), "the claim took it out");
 
         slot.instance.park_records(pseudonym);
@@ -36104,7 +36696,9 @@ mod tests {
 
         let slot = remove_slot_if(&rig.mgr.sessions, &pseudonym, |_| true).context("the slot is removed")?;
         // The close has not got to `release_session_slot` yet.
-        let claim = rig.mgr.claim_pix_ledger(pseudonym, rig.params, None);
+        let claim = rig
+            .mgr
+            .claim_pix_ledger(pseudonym, rig.params, PixPoolId::ORIGINAL, None);
         assert!(claim.ledger.has_watermark(), "the ledger continues");
         assert!(
             rig.generator.emission_progress(&pseudonym).is_some(),
@@ -36157,6 +36751,167 @@ mod tests {
         Ok(())
     }
 
+    /// [`entry_cfg`] for a PIX Session that settles in the deposit pool `pool`.
+    fn entry_cfg_in_pool(pool: u8, pseudonym: Option<HoprPseudonym>) -> SessionClientConfig {
+        SessionClientConfig {
+            pix_pool: PixPoolId::new(pool),
+            ..entry_cfg(Capability::UsePIX | Capability::Segmentation, pseudonym)
+        }
+    }
+
+    /// A PIX `StartSession` names the deposit pool of the client's configuration, and one without PIX
+    /// names none (hoprnet#8872).
+    #[test_log::test(tokio::test)]
+    async fn a_pix_initiation_names_the_configured_deposit_pool() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let _original = rig.connect_pix(None).await?;
+        let _other = rig.connect(entry_cfg_in_pool(3, None)).await?;
+        let _plain = rig
+            .connect(SessionClientConfig {
+                pix_pool: PixPoolId::new(3),
+                ..entry_cfg(Capabilities::empty(), None)
+            })
+            .await?;
+
+        let offered = rig
+            .initiations
+            .lock()
+            .iter()
+            .copied()
+            .map(offered_pix_pool)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vec![PixPoolId::ORIGINAL, PixPoolId::new(3), PixPoolId::ORIGINAL],
+            offered
+        );
+        Ok(())
+    }
+
+    /// The deposit data the Entry hands on names the pool of the Session. The Exit does not send it.
+    #[test_log::test(tokio::test)]
+    async fn the_deposit_announced_to_the_entry_names_the_pool_of_its_session() -> anyhow::Result<()> {
+        let mut rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let session = rig.connect(entry_cfg_in_pool(3, None)).await?;
+        let pseudonym = *session.id();
+        rig.request(pseudonym, 1).await.context("the opening batch")?;
+
+        let event = tokio::time::timeout(Duration::from_secs(5), rig.events.next())
+            .await
+            .context("no PIX event followed the batch")?
+            .context("the PIX event stream ended")?;
+        let HoprSessionOutPixEvent::ReadyToDeposit(quota) = event else {
+            anyhow::bail!("the first PIX event of the batch must be ReadyToDeposit");
+        };
+        assert_eq!(PixPoolId::new(3), quota.deposit_data.pool);
+        Ok(())
+    }
+
+    /// An offer the Exit refuses leaves no PIX state behind, so it does not fix the pool of its
+    /// pseudonym: the caller may fall back to another pool under the same pseudonym.
+    #[test_log::test(tokio::test)]
+    async fn a_refused_first_offer_does_not_fix_the_pool_of_its_pseudonym() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+
+        rig.reply_with(StubReply::Refused(StartErrorReason::UnacceptablePixParams));
+        let err = rig
+            .connect(entry_cfg_in_pool(3, Some(pseudonym)))
+            .await
+            .err()
+            .context("the stub Exit refuses the offer")?;
+        assert!(
+            matches!(
+                err.downcast_ref::<TransportSessionError>(),
+                Some(TransportSessionError::Rejected(StartErrorReason::UnacceptablePixParams))
+            ),
+            "expected UnacceptablePixParams, got {err:?}"
+        );
+        assert!(
+            rig.parked_ledger(&pseudonym).is_none(),
+            "a refused first offer parks no ledger"
+        );
+
+        rig.reply_with(StubReply::Established);
+        let _fallback = rig.connect_pix(Some(pseudonym)).await?;
+        assert_eq!(
+            Some(PixPoolId::ORIGINAL),
+            rig.initiations.lock().last().copied().map(offered_pix_pool)
+        );
+        Ok(())
+    }
+
+    /// The pool is fixed for a pseudonym while the Entry holds PIX state for it, live or parked: a
+    /// reconnect naming another pool is refused as an Exit holding the Session refuses it, nothing is
+    /// sent, and the held state stays for a return to its pool.
+    #[rstest]
+    #[case::the_predecessor_is_live(false)]
+    #[case::the_ledger_is_parked(true)]
+    #[test_log::test(tokio::test)]
+    async fn a_reconnect_naming_another_pool_is_refused_and_keeps_the_held_state(
+        #[case] parked: bool,
+    ) -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let _first = rig.hold_state(pseudonym).await?;
+        assert!(rig.watermark(&pseudonym).is_some());
+        if parked {
+            remove_slot_if(&rig.mgr.sessions, &pseudonym, |_| true).context("the slot is removed")?;
+            assert!(rig.parked_ledger(&pseudonym).is_some());
+        }
+        let sent = rig.initiations.lock().len();
+
+        let err = rig
+            .connect(entry_cfg_in_pool(3, Some(pseudonym)))
+            .await
+            .err()
+            .context("another pool under the pseudonym must be refused")?;
+        assert!(
+            matches!(
+                err.downcast_ref::<TransportSessionError>(),
+                Some(TransportSessionError::Rejected(StartErrorReason::NotResumable))
+            ),
+            "expected NotResumable, got {err:?}"
+        );
+        assert_eq!(sent, rig.initiations.lock().len(), "no StartSession is sent");
+        assert!(rig.generator.emission_progress(&pseudonym).is_some());
+        if parked {
+            assert!(rig.parked_ledger(&pseudonym).is_some(), "the ledger stays parked");
+        } else {
+            assert!(rig.watermark(&pseudonym).is_some(), "the live Session is untouched");
+        }
+
+        // The held pool again continues what the first Session holds.
+        rig.reply_with(StubReply::Resumed(TEST_STREAM_BASE));
+        let _second = rig.connect_pix(Some(pseudonym)).await?;
+        assert!(rig.last_attempt()?, "the held pool resumes");
+        Ok(())
+    }
+
+    /// A ledger of another deposit pool is replaced, and the generator forgets the pseudonym with it.
+    #[test_log::test(tokio::test)]
+    async fn a_ledger_of_another_pool_is_replaced_and_the_generator_forgets() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let _first = rig.connect_pix(Some(pseudonym)).await?;
+        rig.request(pseudonym, 1).await?;
+        assert!(rig.generator.emission_progress(&pseudonym).is_some());
+        assert!(rig.mgr.close_session(&pseudonym));
+        assert!(rig.parked_ledger(&pseudonym).is_some());
+
+        let other = PixPoolId::new(3);
+        let claim = rig.mgr.claim_pix_ledger(pseudonym, rig.params, other, None);
+        assert_eq!(Some(other), claim.ledger.pool());
+        assert!(!claim.ledger.has_watermark());
+        assert!(rig.generator.emission_progress(&pseudonym).is_none());
+        let ssa_state = claim.ledger.ssa_state.clone();
+        drop(claim);
+
+        // Dropped unattached, the claim parks the ledger again, and the same pool reuses it.
+        let same = rig.mgr.claim_pix_ledger(pseudonym, rig.params, other, None);
+        assert!(Arc::ptr_eq(&ssa_state, &same.ledger.ssa_state));
+        Ok(())
+    }
+
     /// A ledger whose dimensions are not the generator's current ones is replaced, and the generator
     /// forgets the pseudonym with it.
     #[test_log::test(tokio::test)]
@@ -36170,7 +36925,7 @@ mod tests {
         assert!(rig.parked_ledger(&pseudonym).is_some());
 
         let other = PixParams::try_new(3, 2, TEST_SURPLUS_SHARES, LOCAL_PIX_SUITE)?;
-        let claim = rig.mgr.claim_pix_ledger(pseudonym, other, None);
+        let claim = rig.mgr.claim_pix_ledger(pseudonym, other, PixPoolId::ORIGINAL, None);
         assert_eq!(Some(other), claim.ledger.params());
         assert_eq!(
             None,
@@ -36185,7 +36940,7 @@ mod tests {
         drop(claim);
 
         // Dropped unattached, the claim parks the ledger again, and matching dimensions reuse it.
-        let same = rig.mgr.claim_pix_ledger(pseudonym, other, None);
+        let same = rig.mgr.claim_pix_ledger(pseudonym, other, PixPoolId::ORIGINAL, None);
         assert!(
             Arc::ptr_eq(&ssa_state, &same.ledger.ssa_state),
             "matching dimensions reuse the ledger"
@@ -36447,7 +37202,7 @@ mod tests {
         rig.request(generator_only, 1).await?;
         rig.emit_cycle(&generator_only)?;
         rig.mgr.close_session(&generator_only);
-        let fresh = EntryPixLedger::new(rig.params);
+        let fresh = EntryPixLedger::new(rig.params, PixPoolId::ORIGINAL);
         rig.mgr.pix_ledgers.insert(generator_only, fresh);
         assert!(rig.generator.emission_progress(&generator_only).is_some());
         rig.reply_with(StubReply::Resumed(TEST_STREAM_BASE));
@@ -36464,7 +37219,9 @@ mod tests {
             rig.params.surplus_shares(),
             LOCAL_PIX_SUITE,
         )?;
-        rig.mgr.pix_ledgers.insert(replaced, EntryPixLedger::new(other));
+        rig.mgr
+            .pix_ledgers
+            .insert(replaced, EntryPixLedger::new(other, PixPoolId::ORIGINAL));
         rig.reply_with(StubReply::Established);
         let _fresh = rig.connect_pix(Some(replaced)).await?;
         assert!(!rig.last_attempt()?, "a replaced ledger starts over");
@@ -37313,6 +38070,8 @@ mod tests {
         additional_bits: u128,
         /// The node's `maximum_sessions`, if the test narrows it.
         maximum_sessions: Option<usize>,
+        /// The deposit pools the Exit serves.
+        pools: Vec<IncomingPixPoolConfig>,
     }
 
     impl Default for PaidExitOptions {
@@ -37334,6 +38093,7 @@ mod tests {
                 resume_capable: true,
                 session_admission: None,
                 additional_bits: 0,
+                pools: IncomingSessionPixConfig::default().pools,
                 maximum_sessions: None,
             }
         }
@@ -37422,6 +38182,7 @@ mod tests {
                 .unwrap_or_else(|| SessionManagerConfig::default().idle_timeout),
             pix_config: IncomingSessionPixConfig {
                 quota_range: 0..=pix_params_to_quota(&params),
+                pools: options.pools,
                 resume_window: options.resume_window,
                 supervision: SupervisorConfig {
                     max_recovery_idle: Duration::from_secs(31),
@@ -40442,7 +41203,7 @@ mod tests {
                 true,
             )?,
             _ => {
-                exit.additional_bits = INITIATION_BEHAVIOUR_BITS;
+                exit.additional_bits = FORWARD_RECEIPTS_REQUESTED;
                 exit.request(MIN_CHALLENGE + 6)?
             }
         };
@@ -40461,11 +41222,20 @@ mod tests {
         Ok(())
     }
 
-    /// Behaviour bits of the initiation are part of the terms a takeover must match.
+    /// `additional_data` bits naming the deposit pool `id`.
+    const fn pool_bits(id: u8) -> u128 {
+        with_offered_pix_pool(0, PixPoolId::new(id))
+    }
+
+    /// Behaviour bits of the initiation are part of the terms a takeover must match: the forward
+    /// receipts request and the deposit pool. The Exit serves the pools 0 and 1.
     #[rstest]
-    #[case::equal_bits_are_taken_over(INITIATION_BEHAVIOUR_BITS, INITIATION_BEHAVIOUR_BITS, true)]
-    #[case::bits_added_are_refused(0, INITIATION_BEHAVIOUR_BITS, false)]
-    #[case::bits_dropped_are_refused(INITIATION_BEHAVIOUR_BITS, 0, false)]
+    #[case::equal_bits_are_taken_over(FORWARD_RECEIPTS_REQUESTED, FORWARD_RECEIPTS_REQUESTED, true)]
+    #[case::bits_added_are_refused(0, FORWARD_RECEIPTS_REQUESTED, false)]
+    #[case::bits_dropped_are_refused(FORWARD_RECEIPTS_REQUESTED, 0, false)]
+    #[case::the_same_pool_is_taken_over(pool_bits(1), pool_bits(1), true)]
+    #[case::another_served_pool_is_refused(pool_bits(1), pool_bits(0), false)]
+    #[case::a_pool_added_is_refused(pool_bits(0), pool_bits(1), false)]
     #[test_log::test(tokio::test)]
     async fn a_takeover_must_carry_the_behaviour_bits_of_the_establishment(
         #[case] established_with: u128,
@@ -40474,6 +41244,10 @@ mod tests {
     ) -> anyhow::Result<()> {
         let (mut exit, _first) = paid_exit(PaidExitOptions {
             additional_bits: established_with,
+            pools: vec![
+                IncomingPixPoolConfig::new(PixPoolId::ORIGINAL),
+                IncomingPixPoolConfig::new(PixPoolId::new(1)),
+            ],
             ..Default::default()
         })
         .await?;
@@ -40490,6 +41264,58 @@ mod tests {
             assert_eq!(vec![StartErrorReason::NotResumable], seen.errors, "{seen:?}");
             assert!(Arc::ptr_eq(&before, &after), "the held slot is untouched");
         }
+        Ok(())
+    }
+
+    /// A fresh request under a held pseudonym that offers another served pool cannot succeed while the
+    /// Session is held: it is told `NotResumable` rather than to retry, and the held Session is left alone.
+    #[test_log::test(tokio::test)]
+    async fn a_fresh_request_offering_another_pool_under_a_held_pseudonym_is_not_resumable() -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions {
+            pools: vec![
+                IncomingPixPoolConfig::new(PixPoolId::ORIGINAL),
+                IncomingPixPoolConfig::new(PixPoolId::new(1)),
+            ],
+            ..Default::default()
+        })
+        .await?;
+        let before = exit.instance()?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+
+        exit.additional_bits = pool_bits(1);
+        exit.start_fresh(MIN_CHALLENGE + 1).await?;
+
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(vec![StartErrorReason::NotResumable], seen.errors, "{seen:?}");
+        assert_eq!(0, seen.established + seen.resumed.len(), "{seen:?}");
+        assert!(
+            exit.incoming.try_recv().is_err(),
+            "nothing is handed to the application"
+        );
+        assert!(Arc::ptr_eq(&before, &exit.instance()?), "the held slot is untouched");
+        assert_eq!(
+            Some(PixPoolId::ORIGINAL),
+            exit.slot()?.current_ssa_state.get().map(SessionSsaState::pool)
+        );
+        Ok(())
+    }
+
+    /// A resume attempt naming a pool the Exit does not serve is refused as any Session offering that
+    /// pool is, and leaves the held Session alone.
+    #[test_log::test(tokio::test)]
+    async fn a_resume_attempt_naming_an_unserved_pool_is_refused_as_unacceptable() -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions::default()).await?;
+        let before = exit.instance()?;
+        exit.additional_bits = pool_bits(1);
+        exit.reconnect(MIN_CHALLENGE + 1).await?;
+
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(vec![StartErrorReason::UnacceptablePixParams], seen.errors, "{seen:?}");
+        assert!(Arc::ptr_eq(&before, &exit.instance()?), "the held slot is untouched");
+        assert_eq!(
+            Some(PixPoolId::ORIGINAL),
+            exit.slot()?.current_ssa_state.get().map(SessionSsaState::pool)
+        );
         Ok(())
     }
 

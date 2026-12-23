@@ -4046,9 +4046,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-api"
-version = "7.0.0"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8974e40209ac56db6b73ccf7deb82e8d30175e5f1b0e7ab3c47cf9bacbfa5e02"
+checksum = "8525d28774c9372a6ccb592068b1ffc75472e0713ca93cfc6d51811fdee5dca0"
 dependencies = [
  "async-trait",
  "atomic_enum",
@@ -4056,7 +4056,7 @@ dependencies = [
  "chrono",
  "futures",
  "futures-concurrency",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "libp2p-identity 0.3.1",
  "num_enum",
  "serde",
@@ -4086,9 +4086,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-chain-connector"
-version = "0.38.0"
+version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3acc14c70ef05d3c4adb8fbb3197d6789836d6505e29b1582efd39dd11cbc3bd"
+checksum = "006876c50b8cf801f379bdbed65a3cf5a0bab09ad8841a8f9efa6e99e43edf01"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4128,7 +4128,7 @@ dependencies = [
  "flagset",
  "hex-literal",
  "hopr-protocol-pix",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "hopr-utilities",
  "lazy_static",
  "mimalloc",
@@ -4146,9 +4146,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-ct-full-network"
-version = "0.13.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b2da1489517d6f094404968d7186d67e898b7c94b13579b160976716d26228a"
+checksum = "363a31f2e87e1bf21c6b5931cfcb9e07c1395536dbdddb609d7be3c3faacebaf"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -4165,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-lib"
-version = "5.0.0-rc.14"
+version = "5.0.0-rc.16"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -4215,11 +4215,12 @@ dependencies = [
 
 [[package]]
 name = "hopr-network-graph"
-version = "0.14.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7da363e1b2358c2ab81c3e5767135f8aec2c0d95f0d479485f32d249da9ff258"
+checksum = "7ae6c38720278ee5c540ce65c4efdc1dbfa8bb0c65dfcb2e740dc97ce6c29cf4"
 dependencies = [
  "anyhow",
+ "auto_impl",
  "bimap",
  "futures",
  "futures-time",
@@ -4255,7 +4256,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "hopr-crypto-packet",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "serde",
  "strum",
  "thiserror 2.0.21",
@@ -4300,7 +4301,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-pix"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4308,7 +4309,7 @@ dependencies = [
  "const-hex",
  "criterion",
  "elliptic-curve-tools",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "hopr-utilities",
  "moka",
  "parking_lot 0.12.5",
@@ -4343,7 +4344,7 @@ dependencies = [
  "hex-literal",
  "hopr-crypto-packet",
  "hopr-protocol-app",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "hopr-utilities",
  "indexmap 2.14.2",
  "insta",
@@ -4378,7 +4379,7 @@ dependencies = [
  "hopr-crypto-packet",
  "hopr-protocol-app",
  "hopr-protocol-pix",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "rstest",
  "serde",
  "serde_cbor_2",
@@ -4388,9 +4389,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-ticket-manager"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57d3305e1b6eaeb28d8f54d8bba6376271ca1d20b6bce120440dd5211fea8c03"
+checksum = "78623cf3d62657e839f9e59a276cf558399b4080d6bb1b2fd5365dc521958d1a"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4411,7 +4412,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport"
-version = "0.65.0"
+version = "0.68.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4484,7 +4485,7 @@ dependencies = [
  "criterion",
  "futures",
  "futures-timer",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "humantime-serde",
  "insta",
  "lazy_static",
@@ -4502,9 +4503,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-p2p"
-version = "0.16.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "781a6996402b9a5d4a5da0ea81e692c3184350925e1fba6977c6c0e839d9f8b1"
+checksum = "207c483f7c4e15d6aa8d3c1ac569b590365db55dff05f17ff2f7d7fea991ea18"
 dependencies = [
  "async-broadcast",
  "async-trait",
@@ -4528,7 +4529,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-probe"
-version = "0.9.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4669,9 +4670,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-types"
-version = "7.0.0"
+version = "7.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1af7391c930f7f0ec6255d0824f77f158cc2e26e7da315189dc4290a2d63eeb"
+checksum = "c1b51bdf74a8cd46e27beb5c11f1ca7ef9ec6f3316a78c9489b0e85b24aed5ad"
 dependencies = [
  "aes",
  "anyhow",
@@ -4733,9 +4734,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-utilities"
-version = "0.23.0"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a8276c5885ec6930e94e15e39f276e216f5907357aebf91b4f38590b1a9fff2"
+checksum = "0bb60cb6495d501b718595549c965aa08f65e6f4d4707e629363a58e26e11445"
 dependencies = [
  "anyhow",
  "arrayvec",
@@ -4752,7 +4753,7 @@ dependencies = [
  "futures-time",
  "hickory-resolver",
  "hopr-api",
- "hopr-types 7.0.0",
+ "hopr-types 7.1.0",
  "indexmap 2.14.2",
  "lazy_static",
  "libc",

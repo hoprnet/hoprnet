@@ -164,6 +164,7 @@ async fn capture_direct_session() -> anyhow::Result<()> {
                 return_path: 0.try_into()?,
                 capabilities: SessionCapability::Segmentation | SessionCapability::NoRateControl,
                 pseudonym: None,
+                pix_pool: Default::default(),
                 surb_management: None,
                 max_surbs_per_data_packet: usize::MAX,
                 flow_control: None,
@@ -220,6 +221,7 @@ async fn capture_one_hop_session() -> anyhow::Result<()> {
                 return_path: 1.try_into()?,
                 capabilities: SessionCapability::Segmentation | SessionCapability::NoRateControl,
                 pseudonym: None,
+                pix_pool: Default::default(),
                 surb_management: None,
                 max_surbs_per_data_packet: usize::MAX,
                 flow_control: None,
@@ -334,6 +336,7 @@ fn surb_report_session_config(
         return_path: hopr_lib::HopRouting::try_from(0usize)?,
         capabilities,
         pseudonym: None,
+        pix_pool: Default::default(),
         surb_management: surb_target.map(|target_surb_buffer_size| hopr_lib::SurbBalancerConfig {
             target_surb_buffer_size,
             ..Default::default()

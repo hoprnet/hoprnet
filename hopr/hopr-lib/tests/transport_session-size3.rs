@@ -38,6 +38,7 @@ async fn test_keep_alive_session(cluster: &ClusterGuard) -> anyhow::Result<()> {
                 return_path: HopRouting::try_from(0_usize)?,
                 capabilities: SessionCapabilities::empty(),
                 pseudonym: None,
+                pix_pool: Default::default(),
                 surb_management: None,
                 max_surbs_per_data_packet: 1,
                 flow_control: None,

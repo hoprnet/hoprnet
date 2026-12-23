@@ -276,6 +276,9 @@ pub enum PixAdmissionRejection {
     NoPixSupport,
     /// The offer could not be decoded, or fell outside the accepted quota range.
     UnacceptableParams,
+    /// The offer named a deposit pool this node does not serve. `UnacceptablePixParams` on the wire,
+    /// like [`UnacceptableParams`](Self::UnacceptableParams).
+    UnsupportedPool,
     /// The session server refused this target, or refused it on the offered terms.
     TargetPolicy,
     /// The node's `max_live_cycle_bytes` budget could not cover this Session's reconstructor state.
@@ -285,7 +288,8 @@ pub enum PixAdmissionRejection {
     NoSessionSlot,
     /// This pseudonym holds a PIX Session slot that a resume request may not take over: it is not
     /// established, is an older attempt, is draining or poisoned, was never paid for, or was
-    /// negotiated on other terms. Answered `NotResumable`, unlike [`NoSessionSlot`](Self::NoSessionSlot).
+    /// negotiated on other terms. Also a fresh request that offers another deposit pool than the held
+    /// Session's. Answered `NotResumable`, unlike [`NoSessionSlot`](Self::NoSessionSlot).
     TakeoverIneligible,
     /// This node could not decide right now — the session server did not answer in time, or its
     /// request channel was full.
@@ -1484,6 +1488,7 @@ mod tests {
             PixAdmissionRejection::DirectReturnPath.to_string()
         );
         assert_eq!("not_resumable", PixAdmissionRejection::NotResumable.to_string());
+        assert_eq!("unsupported_pool", PixAdmissionRejection::UnsupportedPool.to_string());
     }
 
     /// A refusal is only a PIX admission refusal if the peer was asking for PIX.
@@ -1500,6 +1505,7 @@ mod tests {
         for reason in [
             PixAdmissionRejection::NoPixSupport,
             PixAdmissionRejection::UnacceptableParams,
+            PixAdmissionRejection::UnsupportedPool,
             PixAdmissionRejection::TargetPolicy,
             PixAdmissionRejection::LiveCycleCapacity,
             PixAdmissionRejection::NoSessionSlot,

@@ -51,8 +51,8 @@ pub enum StartErrorReason {
     /// will not be served by this recipient however the request is phrased. Distinct from
     /// [`Busy`](Self::Busy) because that one is transient and worth retrying.
     TargetNotAdmitted = 4,
-    /// The recipient cannot resume the Session under this pseudonym; open a new one under a fresh
-    /// pseudonym.
+    /// The recipient cannot resume the Session under this pseudonym, or holds one under it in another
+    /// PIX deposit pool; open a new one under a fresh pseudonym.
     NotResumable = 5,
     /// The Session was closed because a deposit the Entry owed for a PIX cycle was not received in time.
     DepositNotReceived = 6,
