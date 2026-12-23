@@ -268,7 +268,8 @@ struct Standstill {
     /// Measured between samples, so the real standstill can be up to two [`SAMPLE_EVERY`] longer.
     length: Duration,
     /// `share_lag` episodes begun in the stretch or still open at its start, and cycle-own shares (useful ones above
-    /// its baseline, surplus after the first of them) in the stretch.
+    /// its baseline, surplus after the first of them) in the stretch. Shares that arrive in the sample interval in
+    /// which egress advances count for neither stretch, so a false stall can be missed but not invented.
     blocks: f64,
     shares: f64,
 }
@@ -682,7 +683,9 @@ async fn saturated_pix_exit_rolls_over_ssas_without_gate_pressure(#[case] hops: 
 
     // ── 2. Per-cycle bounds, from the supervisor's histograms ───────────────
     let slack = SupervisorConfig::default().max_served_without_progress;
-    let finalized = finalized_cycles(&samples, params.target_useful_shares())?;
+    // A final sample, so that a cycle finalized after the sampler's last wake is counted.
+    let last = sample(&metrics_text()?, &before);
+    let finalized = finalized_cycles(&[samples.as_slice(), &[last]].concat(), params.target_useful_shares())?;
     anyhow::ensure!(
         finalized.len() >= SSA_BATCH,
         "only {} cycles finalized: {diagnostics}",
