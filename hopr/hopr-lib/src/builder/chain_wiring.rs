@@ -80,15 +80,18 @@ pub(super) async fn process_chain_events<C, G, S>(
                 );
                 graph_updater.record_node(account.public_key);
                 if let Some(ref mut tx) = peer_discovery_tx {
-                    let peer_id: PeerId = account.public_key.into();
-                    let multiaddrs = account.get_multiaddrs();
-                    let span = tracing::info_span!(
-                        "peer_announcement",
-                        peer = %peer_id,
-                        multiaddresses = ?multiaddrs,
-                    );
-                    if let Err(e) = tx.send((peer_id, multiaddrs.to_vec())).instrument(span.clone()).await {
-                        tracing::error!(parent: &span, %e, "peer-discovery channel closed; announcement dropped");
+                    if let Some(peer_id) = hopr_transport::peer_id_mapper().map_key_to_id(&account.public_key) {
+                        let multiaddrs = account.get_multiaddrs();
+                        let span = tracing::info_span!(
+                            "peer_announcement",
+                            peer = %peer_id,
+                            multiaddresses = ?multiaddrs,
+                        );
+                        if let Err(e) = tx.send((peer_id, multiaddrs.to_vec())).instrument(span.clone()).await {
+                            tracing::error!(parent: &span, %e, "peer-discovery channel closed; announcement dropped");
+                        }
+                    } else {
+                        tracing::error!(account = %account.public_key, "no peer id for the announced packet key, cannot dial it");
                     }
                 }
             }

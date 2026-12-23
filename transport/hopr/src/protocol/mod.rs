@@ -12,6 +12,8 @@
 /// Coder and decoder for the transport binary protocol layer
 mod codec;
 
+pub mod ack_silence;
+
 /// Per-peer protocol conformance counters.
 pub mod counters;
 
@@ -21,6 +23,9 @@ pub mod errors;
 // protocols
 /// `heartbeat` p2p protocol
 pub mod heartbeat;
+
+/// Judges forward relayers from the Exit's receipts.
+pub mod forward_receipts;
 
 /// Packet pipeline for the HOPR protocol.
 mod pipeline;

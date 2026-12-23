@@ -82,6 +82,7 @@ mod tests {
         crypto::prelude::*,
         crypto_random::Randomizable,
         internal::{prelude::*, routing::ResolvedTransportRouting},
+        primitive::prelude::HoprBalance,
     };
     use hopr_chain_connector::{
         HoprBlockchainSafeConnector,
@@ -92,8 +93,9 @@ mod tests {
     use hopr_ticket_manager::{HoprTicketFactory, MemoryStore};
 
     use crate::{
-        AuxiliaryPacketInfo, HoprCodecConfig, HoprDecoder, HoprEncoder, MemorySurbStore, OutgoingPacket, PacketDecoder,
-        PacketEncoder, SurbStore, SurbStoreConfig, codec::encoder::MAX_ACKNOWLEDGEMENTS_BATCH_SIZE, utils::*,
+        AuxiliaryPacketInfo, HoprCodecConfig, HoprDecoder, HoprEncoder, HoprProtocolError, IncomingPacketError,
+        MemorySurbStore, OutgoingPacket, PacketDecoder, PacketEncoder, SurbStore, SurbStoreConfig,
+        codec::encoder::MAX_ACKNOWLEDGEMENTS_BATCH_SIZE, utils::*,
     };
 
     type TestEncoder = HoprEncoder<
@@ -108,6 +110,8 @@ mod tests {
         Arc<MemorySurbStore>,
         HoprTicketFactory<MemoryStore>,
     >;
+
+    const MAX_PACKETS: usize = 2_000;
 
     pub fn create_encoder(sender: &Node) -> TestEncoder {
         HoprEncoder::new(
@@ -143,6 +147,8 @@ mod tests {
             HoprTicketFactory::new(MemoryStore::default()),
             Hash::default(),
             test_codec_config(),
+            // These decoders are driven without acknowledgements, so reservations must lapse at once.
+            Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(1))),
         )
     }
 
@@ -344,6 +350,242 @@ mod tests {
         let in_packet = in_packet.try_as_final().ok_or(anyhow::anyhow!("packet is not final"))?;
 
         assert_eq!(data, in_packet.plain_text.as_ref());
+        Ok(())
+    }
+
+    /// A relay must stop accepting tickets of an issuer whose accepted-but-unacknowledged tickets already use up
+    /// the channel stake, until a reservation is released or expires.
+    #[tokio::test]
+    async fn relay_should_reject_tickets_once_unacknowledged_value_exhausts_the_stake() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let sender = create_node(0, &blokli_client).await?;
+        let relay = create_node(1, &blokli_client).await?;
+        let receiver = create_node(2, &blokli_client).await?;
+
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        let relay_decoder = HoprDecoder::new(
+            (relay.offchain_key.clone(), relay.chain_key.clone()),
+            relay.chain_api.clone(),
+            relay.surb_store.clone(),
+            HoprTicketFactory::new(MemoryStore::default()),
+            Hash::default(),
+            test_codec_config(),
+            ledger.clone(),
+        );
+        let sender_encoder = create_encoder(&sender);
+        let forward_path = ValidatedPath::new(
+            sender.chain_key.public().to_address(),
+            vec![
+                relay.chain_key.public().to_address(),
+                receiver.chain_key.public().to_address(),
+            ],
+            &sender.chain_api.as_path_resolver(),
+        )
+        .await?;
+
+        let encode = || -> anyhow::Result<bytes::Bytes> {
+            Ok(sender_encoder
+                .encode_packet(
+                    b"unacknowledged",
+                    ResolvedTransportRouting::Forward {
+                        pseudonym: HoprPseudonym::random(),
+                        forward_path: forward_path.clone(),
+                        return_paths: vec![],
+                    },
+                    None,
+                    None,
+                )?
+                .data)
+        };
+        let sender_id: PeerId = sender.offchain_key.public().into();
+        let issuer = sender.chain_key.public().to_address();
+
+        let mut accepted = 0;
+        let mut rejection = None;
+        for _ in 0..MAX_PACKETS {
+            match relay_decoder.decode(sender_id, encode()?) {
+                Ok(_) => accepted += 1,
+                Err(error) => {
+                    rejection = Some(error);
+                    break;
+                }
+            }
+        }
+        assert!(accepted > 0, "the first ticket must be accepted");
+        assert!(
+            matches!(
+                &rejection,
+                Some(IncomingPacketError::InvalidTicket(
+                    _,
+                    hopr_crypto_packet::errors::TicketValidationError {
+                        kind: hopr_crypto_packet::errors::ValidationErrorKind::InsufficientFunds(..),
+                        ..
+                    }
+                ))
+            ),
+            "tickets must be rejected with InsufficientFunds once the stake is reserved, got {rejection:?}"
+        );
+        assert!(ledger.reserved(&issuer) > HoprBalance::zero());
+
+        Ok(())
+    }
+
+    /// Builds a sender -> relay -> `PEERS[2]` -> `PEERS[3]` setup (so the relay needs an outgoing channel) where the
+    /// relay decoder shares `ledger`; the relay's chain view lacks the relay -> receiver channel iff
+    /// `relay_without_outgoing_channel`.
+    async fn relay_setup(
+        ledger: Arc<crate::UnackedValueLedger>,
+        relay_without_outgoing_channel: bool,
+    ) -> anyhow::Result<(
+        TestEncoder,
+        TestDecoder,
+        bytes::Bytes,
+        PeerId,
+        hopr_api::types::primitive::prelude::Address,
+    )> {
+        let full = create_blokli_client()?;
+        let sender = create_node(0, &full).await?;
+        let relay = if relay_without_outgoing_channel {
+            create_node(1, &create_blokli_client_without_channel(Some((1, 2)))?).await?
+        } else {
+            create_node(1, &full).await?
+        };
+
+        let decoder = HoprDecoder::new(
+            (relay.offchain_key.clone(), relay.chain_key.clone()),
+            relay.chain_api.clone(),
+            relay.surb_store.clone(),
+            HoprTicketFactory::new(MemoryStore::default()),
+            Hash::default(),
+            test_codec_config(),
+            ledger,
+        );
+        let encoder = create_encoder(&sender);
+        let packet = encoder
+            .encode_packet(
+                b"unacknowledged",
+                ResolvedTransportRouting::Forward {
+                    pseudonym: HoprPseudonym::random(),
+                    forward_path: ValidatedPath::new(
+                        sender.chain_key.public().to_address(),
+                        vec![
+                            relay.chain_key.public().to_address(),
+                            PEERS[2].0.public().to_address(),
+                            PEERS[3].0.public().to_address(),
+                        ],
+                        &sender.chain_api.as_path_resolver(),
+                    )
+                    .await?,
+                    return_paths: vec![],
+                },
+                None,
+                None,
+            )?
+            .data;
+        Ok((
+            encoder,
+            decoder,
+            packet,
+            sender.offchain_key.public().into(),
+            sender.chain_key.public().to_address(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_decode_failing_after_the_reservation_leaves_nothing_reserved() -> anyhow::Result<()> {
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        let (_, decoder, packet, sender_id, issuer) = relay_setup(ledger.clone(), true).await?;
+
+        let result = decoder.decode(sender_id, packet);
+        assert!(
+            matches!(
+                result,
+                Err(IncomingPacketError::ProcessingError(
+                    _,
+                    HoprProtocolError::ChannelNotFound(..)
+                ))
+            ),
+            "expected ChannelNotFound, got {result:?}"
+        );
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_already_reserved_key_is_rejected_without_an_outgoing_ticket() -> anyhow::Result<()> {
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        let (_, decoder, packet, sender_id, issuer) = relay_setup(ledger.clone(), false).await?;
+
+        let first = decoder.decode(sender_id, packet)?;
+        let received = first
+            .try_as_forwarded()
+            .ok_or(anyhow::anyhow!("packet is not forwarded"))?
+            .received_ticket;
+        assert!(ledger.reserved(&issuer) > HoprBalance::zero());
+        let reserved_after_first = ledger.reserved(&issuer);
+
+        // A fresh sender issues its first ticket on the same (issuer, epoch, index) again.
+        let (_, decoder2, packet2, sender_id2, _) = relay_setup(ledger.clone(), false).await?;
+        assert_eq!(
+            0,
+            received.verified_ticket().index,
+            "test assumes a fresh sender starts at index 0"
+        );
+
+        let result = decoder2.decode(sender_id2, packet2);
+        assert!(
+            matches!(result, Err(IncomingPacketError::DuplicateTicketIndex(..))),
+            "expected DuplicateTicketIndex, got {result:?}"
+        );
+        assert_eq!(reserved_after_first, ledger.reserved(&issuer));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_repeated_index_is_still_refused_after_the_ledger_ttl() -> anyhow::Result<()> {
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(100)));
+        let (_, decoder, packet, sender_id, issuer) = relay_setup(ledger.clone(), false).await?;
+        decoder.decode(sender_id, packet)?;
+
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+
+        // A fresh sender issues its first ticket on the same (issuer, epoch, index) again.
+        let (_, decoder2, packet2, sender_id2, _) = relay_setup(ledger.clone(), false).await?;
+        let result = decoder2.decode(sender_id2, packet2);
+        assert!(
+            matches!(result, Err(IncomingPacketError::DuplicateTicketIndex(..))),
+            "expected DuplicateTicketIndex, got {result:?}"
+        );
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_index_stays_used_when_the_decode_fails_behind_its_reservation() -> anyhow::Result<()> {
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        let (_, failing, packet, sender_id, issuer) = relay_setup(ledger.clone(), true).await?;
+        let result = failing.decode(sender_id, packet);
+        assert!(
+            matches!(
+                result,
+                Err(IncomingPacketError::ProcessingError(
+                    _,
+                    HoprProtocolError::ChannelNotFound(..)
+                ))
+            ),
+            "expected ChannelNotFound, got {result:?}"
+        );
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+
+        // A fresh sender issues its first ticket on the same (issuer, epoch, index) again.
+        let (_, decoder, packet2, sender_id2, _) = relay_setup(ledger.clone(), false).await?;
+        let result = decoder.decode(sender_id2, packet2);
+        assert!(
+            matches!(result, Err(IncomingPacketError::DuplicateTicketIndex(..))),
+            "expected DuplicateTicketIndex, got {result:?}"
+        );
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
         Ok(())
     }
 
@@ -644,6 +886,53 @@ mod tests {
         Ok(())
     }
 
+    /// The Exit reads the same tag the Entry computed at the encoder, and a SURB reply carries none.
+    #[tokio::test]
+    async fn the_encoder_tag_should_equal_the_decoder_tag_and_replies_should_carry_none() -> anyhow::Result<()> {
+        let f = PixTestFixture::new().await?;
+        let pseudonym = HoprPseudonym::random();
+        let out_packet = f.sender_encoder.encode_packet(
+            b"some random message to encode and decode",
+            ResolvedTransportRouting::Forward {
+                pseudonym,
+                forward_path: f.forward_path.clone(),
+                return_paths: vec![f.return_path.clone()],
+            },
+            None,
+            None,
+        )?;
+        let sent_tag = out_packet.forward_receipt_tag;
+        assert!(sent_tag.is_some());
+
+        let fwd_packet = f
+            .relay_decoder
+            .decode(f.sender.offchain_key.public().into(), out_packet.data)?;
+        let fwd_packet = fwd_packet
+            .try_as_forwarded()
+            .ok_or(anyhow::anyhow!("packet is not forwarded"))?;
+        let in_packet = f
+            .receiver_decoder
+            .decode(f.relay.offchain_key.public().into(), fwd_packet.data)?;
+        let in_packet = in_packet.try_as_final().ok_or(anyhow::anyhow!("packet is not final"))?;
+        assert_eq!(sent_tag, in_packet.info.forward_receipt_tag);
+
+        let reply = f.surb_reply(pseudonym, b"reply")?;
+        assert_eq!(None, reply.forward_receipt_tag);
+        let fwd_packet = f
+            .relay_decoder
+            .decode(f.receiver.offchain_key.public().into(), reply.data)?;
+        let fwd_packet = fwd_packet
+            .try_as_forwarded()
+            .ok_or(anyhow::anyhow!("packet is not forwarded"))?;
+        let in_packet = f
+            .sender_decoder
+            .decode(f.relay.offchain_key.public().into(), fwd_packet.data)?;
+        let in_packet = in_packet.try_as_final().ok_or(anyhow::anyhow!("packet is not final"))?;
+        assert_eq!(None, in_packet.info.forward_receipt_tag);
+
+        Ok(())
+    }
+
     /// Counts the events by level. `enabled` is always true, so the logging macros' bodies actually run.
     #[derive(Default)]
     struct LevelCounter {
@@ -753,6 +1042,92 @@ mod tests {
             "the overflow is still reported, at debug level"
         );
 
+        Ok(())
+    }
+
+    /// The SURB store behind the decoder reports how many of a packet's SURBs carry no PIX share: all of them before
+    /// the sender has committed, none once it has.
+    #[test_log::test(tokio::test)]
+    async fn decode_should_report_the_surbs_that_carry_no_share() -> anyhow::Result<()> {
+        let f = PixTestFixture::new().await?;
+        let pseudonym = HoprPseudonym::random();
+        let ssa_id = SsaId::new(pseudonym, 1.try_into()?);
+
+        let reported = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let counter = reported.clone();
+        assert!(
+            f.receiver
+                .surb_store
+                .set_shareless_observer(Arc::new(move |observed, count| {
+                    assert_eq!(pseudonym, *observed);
+                    counter.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                }))
+        );
+
+        // Returns the number of SURBs the packet carried and how many of them were reported as share-less.
+        let receive_with = |paths: usize, message: &'static [u8]| -> anyhow::Result<(usize, u64)> {
+            let out_packet = f.sender_encoder.encode_packet(
+                message,
+                ResolvedTransportRouting::Forward {
+                    pseudonym,
+                    forward_path: f.forward_path.clone(),
+                    return_paths: vec![f.return_path.clone(); paths],
+                },
+                None,
+                None,
+            )?;
+            let fwd_packet = f
+                .relay_decoder
+                .decode(f.sender.offchain_key.public().into(), out_packet.data)?;
+            let fwd_packet = fwd_packet
+                .try_as_forwarded()
+                .ok_or(anyhow::anyhow!("packet is not forwarded"))?;
+            let before = reported.load(std::sync::atomic::Ordering::Relaxed);
+            let in_packet = f
+                .receiver_decoder
+                .decode(f.relay.offchain_key.public().into(), fwd_packet.data)?;
+            let num_surbs = in_packet
+                .try_as_final()
+                .ok_or(anyhow::anyhow!("packet is not final"))?
+                .info
+                .num_surbs;
+            Ok((num_surbs, reported.load(std::sync::atomic::Ordering::Relaxed) - before))
+        };
+        let message = b"some random message to encode and decode";
+        let receive = || receive_with(1, message);
+
+        let (num_surbs, shareless) = receive()?;
+        assert!(num_surbs > 0, "the packet must carry a return path");
+        assert_eq!(num_surbs as u64, shareless, "no commitment yet");
+
+        // A payload too short to be an application message still reports its SURBs.
+        let (num_surbs, shareless) = receive_with(1, b"abc")?;
+        assert!(num_surbs > 0, "the packet must carry a return path");
+        assert_eq!(num_surbs as u64, shareless, "the payload is not looked at");
+
+        let _ = f.receiver.ssa_rcn.new_exit_commitment(
+            ssa_id,
+            hopr_protocol_pix::PixParams::try_from_config::<HoprPixSpec>(f.sender.ssa_gen.config())?,
+        )?;
+        f.sender
+            .ssa_gen
+            .new_ssa_commitment(&pseudonym, ssa_id.ssa_index())?
+            .process_into_reconstructor(&f.receiver.ssa_rcn)?;
+
+        let (num_surbs, shareless) = receive()?;
+        assert!(num_surbs > 0, "the packet must carry a return path");
+        assert_eq!(0, shareless, "every SURB carries a share once committed");
+
+        // Spend all but one of the committed shares, so the next packet's two SURBs split.
+        let config = f.sender.ssa_gen.config();
+        let total_shares =
+            config.polynomials_per_ssa as usize * (config.threshold as usize + config.surplus_shares as usize);
+        for _ in 0..total_shares - 2 {
+            assert_eq!(0, receive()?.1);
+        }
+        let (num_surbs, shareless) = receive_with(2, message)?;
+        assert_eq!(2, num_surbs);
+        assert_eq!(1, shareless, "one SURB carries the last share, the other none");
         Ok(())
     }
 

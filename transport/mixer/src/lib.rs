@@ -12,6 +12,8 @@ pub mod config;
 mod dispatch;
 pub mod error;
 pub mod metrics;
+#[cfg(any(feature = "uniform-channel", feature = "poisson"))]
+mod parked;
 
 #[cfg(any(feature = "uniform-channel", feature = "uniform-adapter"))]
 pub mod data;

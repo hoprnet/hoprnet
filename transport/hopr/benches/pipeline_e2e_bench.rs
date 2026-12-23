@@ -266,6 +266,7 @@ fn pipeline_e2e_forward(c: &mut Criterion) {
                             ticket_mgr.clone(),
                             Default::default(),
                             codec_config,
+                            ticket_proc.unacked_value_ledger(),
                         );
 
                         let processes = hopr_transport::protocol::PacketPipelineBuilder::new(PEERS[SENDER_IDX].clone())

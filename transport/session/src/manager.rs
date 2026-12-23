@@ -9,13 +9,13 @@ use std::{
 };
 
 use anyhow::anyhow;
-use futures::{Sink, SinkExt, StreamExt, TryStreamExt, channel::oneshot, future::AbortHandle};
+use futures::{Sink, SinkExt, StreamExt, channel::oneshot, future::AbortHandle};
 use futures_time::future::FutureExt as TimeExt;
 use hopr_api::{
     HoprBalance,
     node::{
-        OfferedIncentivization, PixAddressId, PixDepositData, PixDepositDataRequest, SessionAdmissionDecision,
-        SessionAdmissionRequest,
+        OfferedIncentivization, PixAddressId, PixDepositData, PixDepositDataRequest, PixPoolId,
+        SessionAdmissionDecision, SessionAdmissionRequest,
     },
     types::{
         crypto_random::Randomizable,
@@ -37,8 +37,9 @@ use hopr_protocol_pix::{
 };
 use hopr_protocol_session::{FrameLossSignal, MAX_STREAM_BASE, StreamProgress};
 use hopr_protocol_start::{
-    ErrorIdentifier, KeepAliveFlag, KeepAliveMessage, SsaClientCommitmentMessage, SsaServerCommitmentMessage,
-    StartChallenge, StartErrorReason, StartErrorType, StartEstablished, StartInitiation, StartResumed,
+    ErrorIdentifier, ForwardReceiptsMessage, KeepAliveFlag, KeepAliveMessage, SsaClientCommitmentMessage,
+    SsaServerCommitmentMessage, StartChallenge, StartErrorReason, StartErrorType, StartEstablished, StartInitiation,
+    StartResumed,
 };
 use hopr_utils::runtime::{Abortable, AbortableList};
 use tracing::{Instrument, debug, error, info, instrument::WithSubscriber, trace, warn};
@@ -49,20 +50,22 @@ use crate::telemetry::{
     set_session_state,
 };
 use crate::{
-    AdmissionToken, AgreedSsaQuota, Capabilities, Capability, HoprSession, HoprSessionOutPixEvent, IncomingSession,
-    SESSION_MTU, SessionClientConfig, SessionId, SessionTarget, SurbAdmissionControl, SurbBalancerConfig,
+    AdmissionToken, AgreedSsaQuota, Capabilities, Capability, ForwardReceiptSink, HoprSession, HoprSessionOutPixEvent,
+    IncomingSession, SESSION_MTU, SessionClientConfig, SessionId, SessionTarget, SurbAdmissionControl,
+    SurbBalancerConfig,
     balancer::{
         AtomicSurbFlowEstimator, BalancerStateValues, MAX_WAIT_CHUNK, RateController, RateLimitSinkExt, SurbBalancer,
         SurbControllerWithCorrection, SurbFlowEstimator,
         pid::{PidBalancerController, PidControllerGains},
         simple::SimpleBalancerController,
     },
-    counters::{START_REFUSAL_REPLY_DROPS, START_REFUSALS},
+    counters::{FORWARD_RECEIPTS_RECEIVED, FORWARD_RECEIPTS_SENT, START_REFUSAL_REPLY_DROPS, START_REFUSALS},
     errors::{self, SessionManagerError, TransportSessionError},
     exit_control::{
         ExitControlKind, ExitControlOutcome, ExitSessionKind, MIN_REFUSAL_REPLY_REFILL_PERIOD, RefusalReplyBucket,
         RefusalReplyBudget, record_exit_control,
     },
+    exit_receipts::{BURST_POLL, ExitReceipts, Receipt},
     supervision::{
         ActionRx, FillRate, GateVerdict, ServiceGate, SessionPixAction, SessionPixCloseReason, SessionPixEvent,
         SessionPixSupervisorHandle, SupervisorConfig, spawn_supervisor_worker,
@@ -101,6 +104,10 @@ lazy_static::lazy_static! {
         "hopr_session_dispatched_messages",
         "Number dispatched HOPR session messages and their classification",
         &["kind"]
+    ).unwrap();
+    static ref METRIC_START_SESSION_RESENT: hopr_api::types::telemetry::SimpleCounter = hopr_api::types::telemetry::SimpleCounter::new(
+        "hopr_session_start_session_resent_total",
+        "Number of times an Entry repeated a StartSession the Exit had not answered"
     ).unwrap();
     static ref METRIC_SENT_SESSION_ERRS: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
         "hopr_session_sent_error_count",
@@ -207,9 +214,9 @@ fn acquire_egress_permit(
 /// One cost is left, and accepted as bounded: a writer parked on the gate that the gate then admits
 /// has been counted as served by the gate (its served counter, and its predeposit allowance while
 /// unfunded), though its packet is cut and no progress follows. Across a takeover the gate is kept,
-/// so the old plane's parked writer costs the new one a single unit of its served-without-progress
-/// ceiling. A sink drives one send at a time, so a plane has at most one such writer, once per
-/// takeover, against a ceiling of thousands of packets (`max_served_without_progress`). A gate
+/// so the old plane's parked writer costs the new one a single unit of its egress credit. A sink drives
+/// one send at a time, so a plane has at most one such writer, once per takeover, against a slack
+/// of thousands of packets (`max_served_without_progress`). A gate
 /// operation that undid the count would have to do so across a mode change and a progress snapshot
 /// without ever being able to over-credit, which is a worse trade than one packet.
 fn acquire_egress_permit_for(
@@ -341,6 +348,9 @@ fn defer_admission_retire(
 /// How often a data packet held back for the keep-alive reserve looks at the SURB estimate again.
 const SURB_RESERVE_POLL: Duration = Duration::from_millis(50);
 
+/// How often an Exit checks whether a forward receipt is due.
+const FORWARD_RECEIPT_POLL: Duration = Duration::from_millis(250);
+
 /// SURBs the Exit keeps back from its data, so that its keep-alives can still be sent.
 ///
 /// The Exit's SURB-level reports and its distress signals each need a SURB, and nothing else the Exit
@@ -364,13 +374,15 @@ fn keep_alive_surb_reserve(target: u64) -> u64 {
 /// wake up to find the stream not yet listening.
 const SURB_DEGRADED_POLL: Duration = MAX_WAIT_CHUNK;
 
-/// How long a frame loss keeps the Exit's notification at its degraded period.
+/// How many degraded periods a frame loss or stall keeps the Exit's notification at its degraded period.
 ///
-/// Longer than one degraded period and shorter than the normal one: the point is to keep reporting at
-/// the fast cadence through a burst of loss (a lost frame is detected when its reassembly times out,
-/// which arrives in gaps) without staying fast once the forward path is whole again. Three seconds at
-/// one report per second is three reports, which is what a dead-relayer verdict needs.
-const SURB_DEGRADED_HOLD: Duration = Duration::from_secs(3);
+/// Three reports, which is what a dead-relayer verdict needs; the hold is not capped by the normal period.
+const SURB_DEGRADED_HOLD_PERIODS: u32 = 3;
+
+/// How long a loss or stall keeps the notification degraded when it reports every `degraded_period`.
+fn surb_degraded_hold(degraded_period: Duration) -> Duration {
+    degraded_period.saturating_mul(SURB_DEGRADED_HOLD_PERIODS)
+}
 
 /// How long the Exit's frames have to stall before the forward path counts as degraded without a loss yet.
 ///
@@ -414,8 +426,8 @@ fn has_announced_surb_target(balancer: &BalancerStateValues) -> bool {
 ///   relayer's overdue races. While frames do not reassemble, no reply goes out, and the Entry's only remaining
 ///   evidence is this report. Without loss there is nothing to report faster about. A loss is known only once a frame
 ///   times out, so frames that stalled for [`SURB_DEGRADED_STALL`] count as well (`recently_stalled`, which the driver
-///   holds for [`SURB_DEGRADED_HOLD`] like a loss): that is the same dark forward path, seconds before its first frame
-///   times out.
+///   holds for the degraded hold like a loss): that is the same dark forward path, seconds before its first frame times
+///   out.
 /// * **The Entry reads the reports.** As [`PixFillControl::admit`] decides anyway, but also here: a report to an Entry
 ///   with no balancer spends a SURB to say nothing, and reporting one per second to it would do so fifteen times as
 ///   often.
@@ -428,9 +440,10 @@ fn exit_forward_path_is_degraded(
     estimator: &AtomicSurbFlowEstimator,
     balancer: &BalancerStateValues,
     recently_stalled: bool,
+    hold: Duration,
 ) -> bool {
     has_announced_surb_target(balancer)
-        && (loss_signal.lost_within(SURB_DEGRADED_HOLD) || recently_stalled)
+        && (loss_signal.lost_within(hold) || recently_stalled)
         && balancer.counterparty_refills()
         && estimator.saturating_diff() > current_keep_alive_surb_reserve(balancer)
 }
@@ -443,22 +456,32 @@ fn exit_forward_path_is_degraded(
 ///
 /// It also holds when frames were last seen stalled. A stall ends at the first frame that completes, and
 /// a forward path that delivers a frame now and then is still a dark one, so a stall counts for
-/// [`SURB_DEGRADED_HOLD`] after it was last seen, as a loss does.
-#[derive(Debug, Default)]
+/// the hold after it was last seen, as a loss does.
+#[derive(Debug)]
 struct DegradedSwitch {
     degraded: bool,
     dark: bool,
     last_stall: Option<Instant>,
+    hold: Duration,
 }
 
 impl DegradedSwitch {
-    /// Notes whether frames are stalled now, and returns whether they were within [`SURB_DEGRADED_HOLD`].
+    fn new(hold: Duration) -> Self {
+        Self {
+            degraded: false,
+            dark: false,
+            last_stall: None,
+            hold,
+        }
+    }
+
+    /// Notes whether frames are stalled now, and returns whether they were within the hold.
     fn note_stall(&mut self, stalled: bool, now: Instant) -> bool {
         if stalled {
             self.last_stall = Some(now);
         }
         self.last_stall
-            .is_some_and(|at| now.saturating_duration_since(at) <= SURB_DEGRADED_HOLD)
+            .is_some_and(|at| now.saturating_duration_since(at) <= self.hold)
     }
 
     /// Returns `Some(next)` when `next` differs from what was last applied, and records it; `None` otherwise.
@@ -770,6 +793,31 @@ fn answer_while_draining(reason: ClosureReason) -> Option<bool> {
     matches!(reason, ClosureReason::WriteClosed | ClosureReason::EmptyRead).then_some(true)
 }
 
+/// Lossy mapping used when the Exit reports a failure on an established Session: only an unpaid deposit is named.
+impl From<SessionPixCloseReason> for StartErrorReason {
+    fn from(reason: SessionPixCloseReason) -> Self {
+        if matches!(
+            reason,
+            SessionPixCloseReason::DepositTimeout | SessionPixCloseReason::DepositObserverClosed
+        ) {
+            StartErrorReason::DepositNotReceived
+        } else {
+            StartErrorReason::Unknown
+        }
+    }
+}
+
+/// Lossy mapping used when the Exit reports a failure on an established Session: only an unpaid deposit is named.
+impl From<StartErrorReason> for ClosureReason {
+    fn from(reason: StartErrorReason) -> Self {
+        if matches!(reason, StartErrorReason::DepositNotReceived) {
+            ClosureReason::UnrealizedDeposit
+        } else {
+            ClosureReason::Eviction
+        }
+    }
+}
+
 fn initiation_timeout_max_one_way(base: Duration, hops: usize) -> Duration {
     base * (hops as u32)
 }
@@ -843,13 +891,14 @@ const MAX_CONCURRENT_START_SESSIONS: usize = 256;
 /// transport stops waiting, not when `admit` returns, so the server needs its own bound.
 pub const START_SESSION_ADMISSION_CONCURRENCY: usize = 64;
 
-/// Capacity of the control Start protocol lane (every variant but `StartSession`).
+/// Capacity of the commitment Start protocol lane (`SsaCommit`) and of the control lane (every other variant but
+/// `StartSession`).
 ///
 /// Fed by [`SessionManager::dispatch_message`] with `try_send`, and an overflow **drops** the
 /// message. For most Start messages that is recoverable, but a dropped `SsaCommit` is not: there is
 /// no NACK or retransmission, so the coefficient cell stays empty forever, the commitment never
 /// completes, and the cycle dies on the supervisor's `max_deposit_wait` deadline. It therefore keeps
-/// the whole PIX commitment term.
+/// the whole PIX commitment term. The control lane kept this capacity when `SsaCommit` moved off it.
 ///
 /// PIX load is the *entire* commitment set of an SSA cycle, chunked into packet-sized messages.
 /// Batching multiplies it: an Exit may ask for up to
@@ -1032,7 +1081,7 @@ const MIN_FRAME_TIMEOUT: Duration = Duration::from_millis(10);
 ///
 /// The current maximum value of 9 is based on the current available pool limitations.
 ///
-/// Deliberately far below the wire limit (`StartProtocol::MAX_SSAS_PER_REQUEST`, 27), which only
+/// Deliberately far below the wire limit (`StartProtocol::MAX_RECEIVED_SSAS_PER_REQUEST`), which only
 /// bounds what can be *decoded*. The real cost is paid on both sides of the exchange and neither is
 /// small at the profiled dimensions:
 ///
@@ -1135,6 +1184,17 @@ pub const DEFAULT_MAX_SSAS_PER_SSA_REQUEST: usize = 2;
 /// same supervisor deadlines, same Start protocol channel capacity.
 pub const DEFAULT_SSAS_PER_SSA_REQUEST: usize = 1;
 
+/// Default for [`SessionManagerConfig::exit_egress_buffer_cap`].
+pub const DEFAULT_EXIT_EGRESS_BUFFER_CAP: usize = 1_024;
+
+/// Capacity of an Exit's egress buffer: twice the Entry's announced SURB target, but at most `cap` and at least 1.
+fn exit_egress_buffer_size(announced_surb_target: u64, cap: usize) -> usize {
+    usize::try_from(announced_surb_target.saturating_mul(2))
+        .unwrap_or(usize::MAX)
+        .min(cap)
+        .max(1)
+}
+
 /// Timeout when sending Start protocol messages to the sink
 const EXTERNAL_SEND_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -1210,6 +1270,8 @@ enum SessionHandles {
     /// Carries the inner `SsaIndex` value so that each cycle's observer is independent — pipelining
     /// must not cancel an earlier cycle's.
     PixDepositObserver(u32),
+    /// Handle to the task that sends forward receipts to the Entry.
+    ForwardReceipts,
     /// Handle to the timer that ends a detached Exit PIX Session's resume window.
     ///
     /// Registered under one key, so arming a new window aborts any earlier one; the takeover aborts
@@ -1227,6 +1289,7 @@ impl std::fmt::Display for SessionHandles {
             Self::Balancer => write!(f, "Balancer"),
             Self::PixActionDriver => write!(f, "PixActionDriver"),
             Self::PixDepositObserver(idx) => write!(f, "PixDepositObserver({idx})"),
+            Self::ForwardReceipts => write!(f, "ForwardReceipts"),
             Self::ResumeWindow => write!(f, "ResumeWindow"),
         }
     }
@@ -1297,6 +1360,8 @@ where
 struct SessionSsaState {
     /// The dimensions this Session negotiated, as they went on the wire.
     params: PixParams,
+    /// The deposit pool this Session settles in, as the Entry offered it.
+    pool: PixPoolId,
     /// Highest SSA index this Session has had the generator commit to, `0` before the first batch.
     ///
     /// A deliberate second copy of a fact the generator already holds, and the only one of the three
@@ -1367,14 +1432,15 @@ struct SessionSsaState {
     /// publishes every member still owed, not only the one named. A member with *no message of it out*
     /// has nothing to re-request, and only a repeat can reach it. The Exit repeats a successor batch,
     /// whole, for as long as any member of it has reported nothing, **but only while the batch is behind
-    /// the front**: a batch at the front is never re-sent (the opening batch is at the front from the
-    /// start, and a successor admitted just before the front moved joins it). So, per member, nothing
+    /// the front**: a batch at the front is never re-sent (a successor admitted just before the front
+    /// moved joins it). The opening batch is the exception, as it has no front to reach: it is repeated a
+    /// bounded number of times, whatever the front. So, per member, nothing
     /// prompts a resumption in two cases, and a third is given up on:
     ///
-    /// * a member with no message of it out whose batch holds the front: the opening batch always, or any member after
-    ///   a cut that lands exactly on a member boundary there, when no earlier member of the batch is itself still owed
-    ///   (its own burst cut part-way), whose re-request would resume it too. The member times out on its commitment
-    ///   deadline;
+    /// * a member with no message of it out that nothing will repeat for: any member of the opening batch once its
+    ///   re-sends are spent, or, in a successor batch at the front, a member after a cut that lands exactly on a
+    ///   member boundary there, when no earlier member of the batch is itself still owed (its own burst cut part-way),
+    ///   whose re-request would resume it too. The member times out on its commitment deadline;
     /// * a burst that went out whole whose `ReadyToDeposit` could not be queued because the PIX event channel was
     ///   full. The Exit then holds a complete commitment and never asks again. The member is kept owed, in case
     ///   something does;
@@ -1386,9 +1452,9 @@ struct SessionSsaState {
     /// lost. The Exit then has no part it could re-request, so only a repeat reaches the member. A
     /// repeat that arrives more than [`SSA_REPEAT_RESEND_GRACE`] after the batch last went out has the
     /// whole burst of every announced member sent again, and nothing announced (see
-    /// [`OwedPublications::announced`]). The limits are the same as for a resumption: a batch at the
-    /// front is never repeated, so a lost opening burst is not recovered, and each re-send spends one
-    /// of the cycle's retransmissions.
+    /// [`OwedPublications::announced`]). The limits are the same as for a resumption: a successor batch
+    /// at the front is never repeated, an opening batch is repeated only as often as its cap allows, and each re-send
+    /// spends one of the cycle's retransmissions.
     ///
     /// None of these strands a deposit, because nothing was announced for the member concerned: the
     /// Exit's own deadline ends the cycle. The opposite hazard exists, though. A resumed burst answers a
@@ -1487,9 +1553,10 @@ impl SsaRefusal {
 }
 
 impl SessionSsaState {
-    pub fn new(params: PixParams) -> Self {
+    pub fn new(params: PixParams, pool: PixPoolId) -> Self {
         Self {
             params,
+            pool,
             committed_ssa_watermark: std::sync::atomic::AtomicU32::new(0),
             returned_at_first_commit: std::sync::atomic::AtomicU64::new(0),
             last_committed_first: std::sync::atomic::AtomicU32::new(0),
@@ -1511,15 +1578,21 @@ impl SessionSsaState {
 
     /// Removes and returns what this Exit sent for `ssa_index`, or empty data if it sent none.
     pub fn take_sent_deposit_data(&self, session_id: &SessionId, ssa_index: SsaIndex) -> PixDepositData {
-        PixDepositData {
-            id: PixAddressId::new(session_id, ssa_index),
-            data: self
-                .sent_deposit_data
+        PixDepositData::new(
+            self.pool,
+            PixAddressId::new(session_id, ssa_index),
+            self.sent_deposit_data
                 .lock()
                 .remove(&ssa_index)
                 .map(|payload| payload.0)
                 .unwrap_or_default(),
-        }
+        )
+    }
+
+    /// The deposit pool this Session settles in.
+    #[inline]
+    pub fn pool(&self) -> PixPoolId {
+        self.pool
     }
 
     /// Highest SSA index committed for this Session, `None` before the first batch.
@@ -1694,9 +1767,9 @@ struct EntryPixLedger {
 }
 
 impl EntryPixLedger {
-    fn new(params: PixParams) -> Self {
+    fn new(params: PixParams, pool: PixPoolId) -> Self {
         let ssa_state = Arc::new(OnceLock::new());
-        let _ = ssa_state.set(SessionSsaState::new(params));
+        let _ = ssa_state.set(SessionSsaState::new(params, pool));
         Self {
             ssa_state,
             returned_packets: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1705,6 +1778,10 @@ impl EntryPixLedger {
 
     fn params(&self) -> Option<PixParams> {
         self.ssa_state.get().map(|state| state.params)
+    }
+
+    fn pool(&self) -> Option<PixPoolId> {
+        self.ssa_state.get().map(|state| state.pool)
     }
 
     /// Whether the ledger remembers a committed cycle.
@@ -1760,6 +1837,8 @@ struct LedgerClaim {
     cache: PixLedgerCache,
     pseudonym: HoprPseudonym,
     armed: bool,
+    /// Whether this claim made the ledger: no Session has carried it, so it holds no PIX state yet.
+    fresh: bool,
 }
 
 impl LedgerClaim {
@@ -1807,8 +1886,11 @@ pub(crate) struct SlotInstance {
     ledger_home: OnceLock<LedgerHome>,
     /// Set by the first [`park_records`](Self::park_records): what the slot parks leaves it once.
     parked: std::sync::atomic::AtomicBool,
-    /// The reason the Exit gave for closing this Session while the Entry was still setting it up.
-    refusal: OnceLock<StartErrorReason>,
+    /// The reason the Exit gave for closing this Session, during its setup or after it.
+    ///
+    /// Shared with the [`HoprSession`] built for this instance, which reads it once the Session is in the
+    /// app's hands, see [`HoprSession::refusal`].
+    refusal: Arc<OnceLock<StartErrorReason>>,
     /// Where an Entry slot's challenge goes when the slot is torn down, see [`ChallengeHome`].
     challenge_home: OnceLock<ChallengeHome>,
     /// Whether the Entry that established this instance announced `Capability::Resumable` (Exit only).
@@ -1825,6 +1907,10 @@ pub(crate) struct SlotInstance {
     /// instance is the slot's current one (a takeover delivers the new Session to the session server before
     /// it swaps the slot) is not lost: the report is dropped as stale, the mark is not.
     ended: OnceLock<ClosureReason>,
+    /// The sink to tell when this Entry instance ends, if it asked for forward receipts.
+    receipts: OnceLock<Arc<dyn ForwardReceiptSink>>,
+    /// Set by the first [`park_records`](Self::park_records), which also tells the `receipts` sink.
+    receipts_ended: std::sync::atomic::AtomicBool,
 }
 
 impl SlotInstance {
@@ -1844,11 +1930,13 @@ impl SlotInstance {
             last_refresh_ms: std::sync::atomic::AtomicU64::new(0),
             ledger_home: OnceLock::new(),
             parked: std::sync::atomic::AtomicBool::new(false),
-            refusal: OnceLock::new(),
+            refusal: Arc::new(OnceLock::new()),
             challenge_home: OnceLock::new(),
             resume_capable,
             stream_progress: OnceLock::new(),
             ended: OnceLock::new(),
+            receipts: OnceLock::new(),
+            receipts_ended: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1857,18 +1945,24 @@ impl SlotInstance {
         let _ = self.refusal.set(reason);
     }
 
-    /// The Exit's reason for closing this Session during setup, if it did.
+    /// The Exit's reason for closing this Session, during its setup or after it, if it gave one.
     fn refusal(&self) -> Option<StartErrorReason> {
         self.refusal.get().copied()
     }
 
     /// The error a setup in progress fails with: the Exit's refusal, or `Closed` if this instance was
-    /// replaced or torn down meanwhile. The refusal is checked first, as it also supersedes the instance.
+    /// replaced or torn down meanwhile. The refusal wins when both are set, as it also supersedes the instance.
+    ///
+    /// Supersession is read first. A refusal is recorded before the close that supersedes the instance, and
+    /// the `Acquire` load here pairs with the `Release` store in [`supersede`](Self::supersede), so a setup
+    /// that sees the instance superseded also sees the refusal. Read the other way round, a close landing
+    /// between the two reads would turn the Exit's reason into `Closed`.
     fn setup_failure(&self) -> Option<TransportSessionError> {
+        let superseded = self.is_superseded();
         if let Some(reason) = self.refusal() {
             return Some(TransportSessionError::Rejected(reason));
         }
-        self.is_superseded().then_some(TransportSessionError::Closed)
+        superseded.then_some(TransportSessionError::Closed)
     }
 
     /// Counts an Entry data write as activity: reads the slot (which resets its `time_to_idle`), at
@@ -1940,6 +2034,13 @@ impl SlotInstance {
     fn park_records(&self, pseudonym: HoprPseudonym) {
         if self.parked.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
+        }
+        // Every teardown path parks, so this is where the Session's receipt recording ends. The sink ends only this
+        // instance's registration: a successor under the pseudonym keeps its own.
+        if let Some(sink) = self.receipts.get()
+            && !self.receipts_ended.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            sink.session_ended(pseudonym, self.id);
         }
         if let Some(home) = self.ledger_home.get() {
             home.cache.insert(pseudonym, home.ledger.clone());
@@ -2023,9 +2124,29 @@ pub(crate) struct PixPlane {
     /// Set when the slot is removed or evicted, never by a mere change of instance. Lets a lingering
     /// driver check ownership without a cache lookup, which would refresh a successor's idle timer.
     torn_down: std::sync::atomic::AtomicBool,
+    /// Running total of share-less SURBs the Entry has supplied, counted as the SURB store takes them in,
+    /// and the total above which the supervisor closes the Session.
+    shareless_surbs: Arc<crate::supervision::SharelessTally>,
 }
 
 impl PixPlane {
+    /// Adds `count` share-less SURBs to the total and notifies the supervisor if it is now above the close threshold.
+    fn note_shareless_surbs(&self, count: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        if count == 0 {
+            return;
+        }
+        let tally = &self.shareless_surbs;
+        // SeqCst: this add-then-load pairs with the supervisor's store-then-load, so one side sees the other's write.
+        let total = tally.total.fetch_add(count, SeqCst).saturating_add(count);
+        if total > tally.threshold.load(SeqCst)
+            && let Some(supervisor) = self.supervisor.get()
+        {
+            supervisor.notify_shareless();
+        }
+    }
+
     fn mark_torn_down(&self) {
         self.torn_down.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -2277,10 +2398,16 @@ pub(crate) struct SessionSlot {
     /// Entry announced it again. The commit applies this figure too, and every later raise widens the
     /// ring on the spot (see [`SurbAdmissionControl::raise_target`]).
     raised_surb_target: Arc<std::sync::atomic::AtomicUsize>,
+    /// Tags of the Session packets received, where the Entry asked for forward receipts.
+    ///
+    /// Exit-side only.
+    forward_receipts: Option<Arc<ExitReceipts>>,
     /// Which establishment of this pseudonym the slot is. See [`SlotInstance`].
     instance: Arc<SlotInstance>,
     /// What an Exit PIX slot keeps for a successor data plane; see [`ExitResume`].
     exit_resume: Arc<ExitResume>,
+    /// The `StartSession` an Exit admitted this Session for; `None` on the Entry side.
+    opening: Option<Arc<ExitOpening>>,
 }
 
 /// What the control plane of an Exit PIX slot carries beyond the supervisor, for detaching the slot
@@ -2412,6 +2539,15 @@ impl SessionSlot {
     /// The part of [`takeover_refusal`](Self::takeover_refusal) that needs nothing admission decides, so that it can
     /// run before the session server is asked. Only the batch size depends on the admission result. The PIX
     /// parameters are compared when the request offered any.
+    /// The deposit pool of an Exit-side PIX Session, from the terms it was opened on.
+    fn exit_pix_pool(&self) -> Option<PixPoolId> {
+        self.exit_resume
+            .terms
+            .get()
+            .filter(|terms| terms.capabilities.contains(Capability::UsePIX))
+            .map(|terms| offered_pix_pool(terms.behaviour_bits))
+    }
+
     fn takeover_refusal_before_admission(
         &self,
         challenge: StartChallenge,
@@ -2461,6 +2597,15 @@ impl SessionSlot {
             None => Some("established without terms"),
         }
     }
+}
+
+/// The challenge an Exit slot was opened under, which marks a repeated `StartSession` as a repeat.
+pub(crate) struct ExitOpening {
+    challenge: StartChallenge,
+    /// How many repeats of the opening have been answered so far.
+    answered_repeats: std::sync::atomic::AtomicU32,
+    /// The stream base the opening was answered with, if it was a resume attempt a takeover satisfied.
+    resumed_stream_base: Option<u32>,
 }
 
 impl SessionSlot {
@@ -2519,7 +2664,7 @@ impl SessionSlot {
 }
 
 /// Counts the SURB a return packet will take as consumed in `estimator`, and attaches the refund that
-/// gives it back.
+/// gives it back and books the SURBs discarded while resolution looks for it as evicted.
 ///
 /// The Exit counts as it hands a packet on, because its reserve and admission decisions need the count
 /// at once. The packet can still be dropped before it takes a SURB: the PIX egress gate may never admit
@@ -2528,13 +2673,21 @@ impl SessionSlot {
 /// estimator itself, so it reaches the Session that counted the packet whatever has happened to the
 /// Session's slot since, and it never touches the slot.
 ///
+/// Not only Session data and keep-alives: the Exit's own Start-protocol sends on a Session
+/// (`SessionEstablished`, the SSA requests and their re-sends, the commitment re-requests) are return
+/// packets that take a SURB too, and are counted through [`send_counted_via_msg_sender`]. Left
+/// uncounted they would leave the estimate showing SURBs the handshake has already spent.
+///
 /// The refund restores the held count the fill reserve and the drain budget read, and nothing else:
 /// the balancer's level, which the egress rate and the level reports follow, saturates at zero and
 /// has already absorbed a count made while it was empty (see
 /// [`SurbFlowEstimator::estimate_surbs_refunded`]).
+///
+/// The handle also books the SURBs a pop discards (first relayer no longer payable) as `evicted`, like insert
+/// evictions, so the level the Exit reports does not stay above what the store holds.
 fn count_return_packet_surb(estimator: &AtomicSurbFlowEstimator, mut data: ApplicationDataOut) -> ApplicationDataOut {
     estimator.consumed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    data.surb_refund = SurbRefund::to(estimator.refunded.clone());
+    data.surb_refund = SurbRefund::to(estimator.refunded.clone()).and_book_evictions_to(estimator.evicted.clone());
     data
 }
 
@@ -3660,11 +3813,63 @@ pub enum DispatchResult {
     Dropped(DropReason),
 }
 
+/// The terms on which an Exit serves one PIX deposit pool.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncomingPixPoolConfig {
+    /// The pool's id in the PIX pool registry.
+    pub id: PixPoolId,
+    /// Quota range for Sessions of this pool. It must lie inside
+    /// [`IncomingSessionPixConfig::quota_range`].
+    ///
+    /// Default `None`, the node-wide range.
+    #[serde(default)]
+    pub quota_range: Option<std::ops::RangeInclusive<u64>>,
+    /// Largest SSA batch for Sessions of this pool, from 1 to the node-wide
+    /// [`SupervisorConfig::ssas_per_request`]. A pool with larger deposit data needs a smaller one.
+    ///
+    /// Default `None`, the node-wide value.
+    #[serde(default)]
+    pub ssas_per_request: Option<usize>,
+}
+
+impl IncomingPixPoolConfig {
+    /// Serves the pool `id` on the node-wide terms.
+    pub fn new(id: PixPoolId) -> Self {
+        Self {
+            id,
+            quota_range: None,
+            ssas_per_request: None,
+        }
+    }
+}
+
 /// Configuration of the PIX protocol for incoming Sessions on Exit nodes.
 #[derive(Clone, Debug, PartialEq, smart_default::SmartDefault, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IncomingSessionPixConfig {
     /// If set to true, incoming Session without the [`Capability::UsePIX`] will be rejected.
+    ///
+    /// Off by default, so a production Exit must enable it: without it, a Session opened without PIX is served
+    /// unpaid for as long as it likes.
+    ///
+    /// Enabling it refuses every client without PIX. That includes every client with a 0-hop return path, since
+    /// PIX over a direct return path is refused. The session server can override it per target in either
+    /// direction, so `SessionAdmissionDecision::with_enforce_pix(false)` exempts one.
+    ///
+    /// A Session for which it is enforced is PIX-supervised, but its first payment can still take up to
+    /// [`SupervisorConfig::max_ssa_delivery_time`] plus [`SupervisorConfig::max_deposit_wait`], each multiplied
+    /// by the batch size and counted from the opening request being sent. At the defaults that is about 80 s.
+    /// Per unfunded cycle, the Entry is sent at most [`SupervisorConfig::max_predeposit_packets`] packets of the
+    /// Session protocol before its deposit arrives. The Exit's SSA requests and keep-alives are not gated, and neither
+    /// is Entry-to-Exit data.
+    ///
+    /// All three can be lowered, at a price:
+    /// - A smaller `max_predeposit_packets` makes the application wait for the deposit, down to strict prepay of the
+    ///   return path at zero.
+    /// - A shorter `max_ssa_delivery_time` or `max_deposit_wait` adds no latency, but closes honest Sessions whose
+    ///   commitment or deposit arrives late. `max_ssa_delivery_time` must stay above `commitment_recommit_interval`
+    ///   and `ssa_request_resend_interval` (3 s each by default).
     ///
     /// Default `false`.
     #[default(false)]
@@ -3695,6 +3900,14 @@ pub struct IncomingSessionPixConfig {
     /// (≈ 157 MiB to ≈ 630 MiB, inclusive).
     #[default(_code = "DEFAULT_PIX_SSA_QUOTA / DEFAULT_PIX_QUOTA_RANGE_SPAN..=DEFAULT_PIX_SSA_QUOTA")]
     pub quota_range: std::ops::RangeInclusive<u64>,
+    /// The deposit pools this Exit serves. A PIX Session offering any other pool is refused with
+    /// `UnacceptablePixParams`.
+    ///
+    /// Every pool listed needs a deposit pool running on this node; this setting does not check that.
+    ///
+    /// Default is the original pool on the node-wide terms.
+    #[default(_code = "vec![IncomingPixPoolConfig::new(PixPoolId::ORIGINAL)]")]
+    pub pools: Vec<IncomingPixPoolConfig>,
     /// Ceiling on the live Exit-side reconstructor state this node will commit to, in bytes.
     ///
     /// **This, not [`SessionManagerConfig::maximum_sessions`], is what bounds reconstructor
@@ -3713,11 +3926,10 @@ pub struct IncomingSessionPixConfig {
     ///
     /// Default is 3 GiB. At the default dimensions a Session reserves ≈30.7 MiB — two overlapping
     /// batches of one cycle's peak each — so this admits 100 concurrent PIX Sessions with ≈1.7 MiB to
-    /// spare, comfortably covering the 10–30 clients per Exit the calibration profile models. That
-    /// is exactly the 100 Sessions a node manages by default (`maximum_managed_sessions`), which at
-    /// these dimensions reserve ≈2.998 GiB — so with every default in place the two limits meet and
-    /// this budget is what binds as soon as peers offer a costlier split of the same quota or that
-    /// limit is raised. The margin is pinned by
+    /// spare, comfortably covering the 10–30 clients per Exit the calibration profile models. With the
+    /// default outgoing reserve an Exit takes at most 90 incoming Sessions (≈2.70 GiB), so the Session
+    /// limit is reached about 10 Sessions before this budget, which binds first only when peers offer a
+    /// costlier split of the same quota or the limit is raised. The 100-Session capacity is pinned by
     /// `default_live_cycle_budget_admits_the_default_managed_session_count`.
     ///
     /// A ceiling on *reservations*, not an allocation: nothing is claimed up front, and because the
@@ -3805,6 +4017,11 @@ impl IncomingSessionPixConfig {
     pub fn supervisor_config(&self) -> SupervisorConfig {
         self.supervision.clone()
     }
+
+    /// The terms of the deposit pool `id`, or `None` if this Exit does not serve it.
+    pub fn pool(&self, id: PixPoolId) -> Option<&IncomingPixPoolConfig> {
+        self.pools.iter().find(|pool| pool.id == id)
+    }
 }
 
 /// The PIX terms a single incoming Session is admitted on.
@@ -3826,6 +4043,20 @@ pub(crate) struct EffectivePixAdmission {
 }
 
 impl EffectivePixAdmission {
+    /// These terms as the Session's deposit pool narrows them: its quota range is intersected with
+    /// this one, and its batch cap lowers this one. `None` is a Session without PIX.
+    fn narrowed_to(mut self, pool: Option<&IncomingPixPoolConfig>) -> Self {
+        let Some(pool) = pool else { return self };
+        if let Some(narrowed) = &pool.quota_range {
+            self.quota_range =
+                *self.quota_range.start().max(narrowed.start())..=*self.quota_range.end().min(narrowed.end());
+        }
+        if let Some(cap) = pool.ssas_per_request {
+            self.ssas_per_request = cap.clamp(1, self.ssas_per_request.max(1));
+        }
+        self
+    }
+
     /// Selects the batch size with which an Entry's per-SSA quota is acceptable.
     ///
     /// Dynamic mode walks from one upwards so it asks for no more Entry work, deposits or Exit
@@ -3849,23 +4080,46 @@ impl EffectivePixAdmission {
 /// Bit position of the 64-bit options word within `StartInitiation::additional_data`.
 ///
 /// The layout is: the low 32 bits carry the Entry's idle timeout (see [`into_initiation_additional_data`]),
-/// bit 32 is reserved for forward receipts (hoprnet#8702), bit 33 marks a resume attempt
-/// ([`INITIATION_RESUME_ATTEMPT`]), bits 34 to 63 are reserved for the resume secret (hoprnet#8723), and the
-/// high 64 bits are the options word.
+/// bit 32 asks for forward receipts ([`FORWARD_RECEIPTS_REQUESTED`]), bit 33 marks a resume attempt
+/// ([`INITIATION_RESUME_ATTEMPT`]), bits 34 to 41 carry the PIX deposit pool id ([`offered_pix_pool`]), bits 42 to
+/// 63 are reserved, and the high 64 bits are the options word.
 const INITIATION_OPTIONS_SHIFT: u32 = u64::BITS;
+
+/// Set in `StartInitiation::additional_data` by an Entry that wants forward receipts.
+///
+/// An Exit that predates it ignores the bit.
+const FORWARD_RECEIPTS_REQUESTED: u128 = 1 << 32;
 
 /// Bit of `StartInitiation::additional_data` marking an attempt to resume a Session the Entry still holds PIX
 /// state for. It is set only by the session manager, and an Exit that predates it ignores it.
 const INITIATION_RESUME_ATTEMPT: u128 = 1 << 33;
 
 /// The bits of `StartInitiation::additional_data` that change a Session's behaviour, and that a takeover must carry
-/// unchanged. Bit 32 is reserved for forward receipts (hoprnet#8702).
-const INITIATION_BEHAVIOUR_BITS: u128 = 1 << 32;
+/// unchanged: the forward receipts request and the PIX deposit pool.
+const INITIATION_BEHAVIOUR_BITS: u128 = FORWARD_RECEIPTS_REQUESTED | INITIATION_PIX_POOL_MASK;
 
 /// Whether `additional_data` marks a resume attempt; see [`INITIATION_RESUME_ATTEMPT`].
 #[inline]
 pub(crate) const fn announced_resume_attempt(additional_data: u128) -> bool {
     additional_data & INITIATION_RESUME_ATTEMPT != 0
+}
+
+/// Bit position of the PIX deposit pool id in `StartInitiation::additional_data`, which is 8 bits wide.
+const INITIATION_PIX_POOL_SHIFT: u32 = 34;
+
+/// The bits of `StartInitiation::additional_data` that carry the PIX deposit pool id.
+const INITIATION_PIX_POOL_MASK: u128 = (u8::MAX as u128) << INITIATION_PIX_POOL_SHIFT;
+
+/// The PIX deposit pool the Entry offered in `additional_data` (hoprnet#8872). No bits set is the original pool.
+#[inline]
+const fn offered_pix_pool(additional_data: u128) -> PixPoolId {
+    PixPoolId::new((additional_data >> INITIATION_PIX_POOL_SHIFT) as u8)
+}
+
+/// `additional_data` with the PIX deposit pool `pool` an Entry offers.
+#[inline]
+const fn with_offered_pix_pool(additional_data: u128, pool: PixPoolId) -> u128 {
+    (additional_data & !INITIATION_PIX_POOL_MASK) | ((pool.get() as u128) << INITIATION_PIX_POOL_SHIFT)
 }
 
 /// Packs the 64-bit options word into the most significant half of `StartInitiation::additional_data`, and
@@ -3915,9 +4169,10 @@ fn session_idle_notify_cap(configured: Option<Duration>, entry_idle_timeout: Opt
 
 /// Decodes the incentivization the Entry offered, before anyone is asked what to do about it.
 ///
-/// `Ok(None)` is a peer that offered none. `Err` is one whose offer this node cannot read or
-/// cannot share a curve with, which is refused on its own — no policy could rescue it, and both
-/// questions are cheaper than the round trip to the session server that follows.
+/// `Ok(None)` is a peer that offered none. `Err` is one whose offer this node cannot read or cannot
+/// share a curve with, which is refused on its own — no policy could rescue it, and these questions
+/// are cheaper than the round trip to the session server that follows. The offered deposit pool is
+/// read by [`offered_pix_pool`] and judged against [`IncomingSessionPixConfig::pools`].
 ///
 /// Split out from `SessionManager::check_pix_params` so the session server can be
 /// told what was offered: it decides the terms, and terms relative to an offer need the offer.
@@ -3971,6 +4226,36 @@ pub fn validate_incoming_session_pix_config(
         return Err(TransportSessionError::InvalidConfig(
             "PIX quota_range must be non-empty (start must not exceed end)".into(),
         ));
+    }
+    if cfg.pools.is_empty() {
+        return Err(TransportSessionError::InvalidConfig(
+            "PIX pools must name at least one deposit pool".into(),
+        ));
+    }
+    for (position, pool) in cfg.pools.iter().enumerate() {
+        if cfg.pools[..position].iter().any(|earlier| earlier.id == pool.id) {
+            return Err(TransportSessionError::InvalidConfig(format!(
+                "PIX pools names the deposit pool {} more than once",
+                pool.id
+            )));
+        }
+        // A pool only narrows the node-wide terms, which are what the checks below judge.
+        if let Some(range) = &pool.quota_range
+            && (range.is_empty() || range.start() < cfg.quota_range.start() || range.end() > cfg.quota_range.end())
+        {
+            return Err(TransportSessionError::InvalidConfig(format!(
+                "PIX quota_range {range:?} of the deposit pool {} must be non-empty and inside the node-wide {:?}",
+                pool.id, cfg.quota_range
+            )));
+        }
+        if let Some(cap) = pool.ssas_per_request
+            && !(1..=cfg.supervision.ssas_per_request).contains(&cap)
+        {
+            return Err(TransportSessionError::InvalidConfig(format!(
+                "PIX ssas_per_request {cap} of the deposit pool {} must be between 1 and the node-wide {}",
+                pool.id, cfg.supervision.ssas_per_request
+            )));
+        }
     }
     if max_session_packet_rate == 0 {
         return Err(TransportSessionError::InvalidConfig(
@@ -4129,6 +4414,18 @@ pub struct SessionManagerConfig {
     #[default(Duration::from_millis(500))]
     pub initiation_timeout_base: Duration,
 
+    /// The first gap before the Entry repeats an unanswered `StartSession`; each further gap doubles.
+    ///
+    /// A repeat is sent only before the initiation deadline, which does not move. Default is 1 second.
+    #[default(Duration::from_secs(1))]
+    pub initiation_resend_interval: Duration,
+
+    /// How many times the Entry repeats an unanswered `StartSession`.
+    ///
+    /// Default is 3; 0 sends the request once, as before.
+    #[default(3)]
+    pub max_initiation_resends: u32,
+
     /// Timeout for Session to be closed due to inactivity.
     ///
     /// Default is 180 seconds.
@@ -4226,10 +4523,10 @@ pub struct SessionManagerConfig {
     /// after the kill instead of the ~+11 s an intact forward path gives.
     ///
     /// This is that period for the duration of the degradation: while the Session has lost a frame
-    /// within the last three seconds, its Entry has shown it reads the reports, and its SURB stock is
+    /// within the last three degraded periods, its Entry has shown it reads the reports, and its SURB stock is
     /// above the keep-alive reserve, the Exit reports this often instead. The cost is bounded by
     /// both the hold and the reserve: at most one SURB per report, never into the reserve, and the
-    /// normal period resumes within three seconds and one poll of the last loss.
+    /// normal period resumes within three degraded periods and one poll of the last loss.
     ///
     /// `None` disables it. A value at or above [`surb_balance_notify_period`](Self::surb_balance_notify_period)
     /// is treated as disabled, since it would report no faster; so is a value on a Session with no
@@ -4267,6 +4564,13 @@ pub struct SessionManagerConfig {
     #[default(10_000)]
     pub maximum_sessions: usize,
 
+    /// How many of the `maximum_sessions` slots only outgoing Sessions may take.
+    ///
+    /// Incoming Sessions are accepted only while fewer than `maximum_sessions` minus this value are active.
+    /// Clamped to `maximum_sessions - 1`. Default (`None`) is `max(1, maximum_sessions / 10)`.
+    #[default(None)]
+    pub reserved_outgoing_sessions: Option<usize>,
+
     /// How many packets can be buffered if the [`HoprSession`] input socket is not fast enough.
     ///
     /// Controls the capacity of the internal `crossfire` channel used for each session slot.
@@ -4274,6 +4578,15 @@ pub struct SessionManagerConfig {
     /// Default is 10 000.
     #[default(10000)]
     pub session_forward_capacity: usize,
+
+    /// Capacity of the egress buffer an Exit holds for each incoming Session's replies.
+    ///
+    /// Sized from the Entry's announced SURB target, but never above this value, so the Entry cannot
+    /// make the Exit pre-allocate more than this per Session. At least 1.
+    ///
+    /// Defaults to [`DEFAULT_EXIT_EGRESS_BUFFER_CAP`].
+    #[default(DEFAULT_EXIT_EGRESS_BUFFER_CAP)]
+    pub exit_egress_buffer_cap: usize,
 
     /// Configuration of the PIX protocol for the Exit nodes.
     pub pix_config: IncomingSessionPixConfig,
@@ -4333,6 +4646,12 @@ pub struct SessionManagerConfig {
     /// Default is [`RefusalReplyBudget::default`].
     #[default(Some(RefusalReplyBudget::default()))]
     pub refusal_reply_budget: Option<RefusalReplyBudget>,
+
+    /// Whether an Entry asks for forward receipts and an Exit sends them.
+    ///
+    /// Default is true.
+    #[default(true)]
+    pub forward_receipts: bool,
 }
 
 // Type-erased sink used by the `SessionManager` to notify about newly incoming sessions.
@@ -4638,7 +4957,10 @@ impl PixToolbox {
 /// size, because a batch asks the Entry for that many commitment sets and that many deposits before
 /// any of them can fairly be called late.
 ///
-/// The opening request is sent once. A *successor* request is not: the Entry's successor gate drops
+/// The opening request is re-sent too, but on its own rule: it has no predecessor, and so a bounded number of
+/// times (`max_opening_ssa_request_resends`) with gaps that double and never at or after its deadline, which
+/// it leaves alone, since only a loss on the return path can keep it unanswered. A *successor* request is
+/// re-sent without a count: the Entry's successor gate drops
 /// one that comes before its predecessor's returned packets have earned it, and says nothing, and a
 /// request can equally be lost on the return path. So while a successor batch is unanswered — none
 /// of its commitment has arrived — and an earlier generation is still being served, the supervisor
@@ -4709,7 +5031,7 @@ impl PixToolbox {
 /// reaches the front, and its deposit releases the egress gate only while it is there. When a paid
 /// front leaves—whether recovered or retired after a tolerated failure—an unfunded successor
 /// restores its own bounded predeposit allowance; an already funded successor stays open but starts
-/// a fresh served-without-progress ceiling.
+/// a fresh credit window.
 ///
 /// ### 5. SSA Collection, Recovery and Pipelining
 ///
@@ -4759,8 +5081,10 @@ pub struct SessionManager<S> {
     session_notifiers: Arc<OnceLock<SessionNotifiers>>,
     /// `StartSession` only: the lane that may park on admission.
     start_session_tx: StartProtocolMsgSink,
-    /// Every other Start variant: the lane a session flood must never delay.
+    /// Every other Start variant except `SsaCommit`: the lane a session flood must never delay.
     start_control_tx: StartProtocolMsgSink,
+    /// `SsaCommit` only: ingest queues on the PIX pool, so it must not hold up the control lane.
+    start_commit_tx: StartProtocolMsgSink,
     /// Authoritative session count for admission control.
     /// Incremented atomically inside `allocate_session_slot` before the cache insertion,
     /// and decremented at every removal path (explicit close, eviction, guard rollback).
@@ -4792,6 +5116,8 @@ pub struct SessionManager<S> {
     /// per-claim token, which lets [`PendingOutgoingGuard`] tell its own claim from a newer one
     /// that reused the name after the TTL backstop expired the older marker.
     pending_outgoing: moka::sync::Cache<HoprPseudonym, PendingOutgoingToken>,
+    /// Challenges of incoming `StartSession`s being admitted, by pseudonym, so a repeat is not admitted twice.
+    incoming_openings: moka::sync::Cache<HoprPseudonym, Arc<InFlightOpening>>,
     /// Serialises `handle_ssa_request` per pseudonym.
     ///
     /// Start messages are processed under `for_each_concurrent`, so without this several
@@ -4851,6 +5177,8 @@ pub struct SessionManager<S> {
     /// [`set_surb_admission`](Self::set_surb_admission) exists and why a missed call is observable
     /// in the store's own admission metrics rather than silent here.
     surb_admission: Arc<OnceLock<Arc<dyn SurbAdmissionControl>>>,
+    /// Where the Entry hands the forward receipts of its Sessions, set once by the composition root.
+    forward_receipt_sink: Arc<OnceLock<Arc<dyn ForwardReceiptSink>>>,
     /// Permits for concurrent session-server admission waits, so a slow server refuses with `Busy`
     /// instead of parking every `StartSession` handler.
     admission_permits: Arc<hopr_utils::runtime::prelude::Semaphore>,
@@ -4865,6 +5193,7 @@ impl<S> Clone for SessionManager<S> {
             session_notifiers: self.session_notifiers.clone(),
             start_session_tx: self.start_session_tx.clone(),
             start_control_tx: self.start_control_tx.clone(),
+            start_commit_tx: self.start_commit_tx.clone(),
             active_sessions: self.active_sessions.clone(),
             live_cycle_bytes: self.live_cycle_bytes.clone(),
             sessions: self.sessions.clone(),
@@ -4873,11 +5202,13 @@ impl<S> Clone for SessionManager<S> {
             pix_toolbox: self.pix_toolbox.clone(),
             slot_allocated: Arc::clone(&self.slot_allocated),
             pending_outgoing: self.pending_outgoing.clone(),
+            incoming_openings: self.incoming_openings.clone(),
             ssa_request_locks: self.ssa_request_locks.clone(),
             pix_ledgers: self.pix_ledgers.clone(),
             last_challenges: self.last_challenges.clone(),
             admission_tx: self.admission_tx.clone(),
             surb_admission: self.surb_admission.clone(),
+            forward_receipt_sink: self.forward_receipt_sink.clone(),
             admission_permits: self.admission_permits.clone(),
             refusal_replies: self.refusal_replies.clone(),
         }
@@ -4885,20 +5216,23 @@ impl<S> Clone for SessionManager<S> {
 }
 
 fn session_config(cfg: &SessionManagerConfig, capabilities: Capabilities) -> HoprSessionConfig {
-    session_config_with(cfg, capabilities, None)
+    session_config_with(cfg, capabilities, None, None)
 }
 
-/// As [`session_config`], with the initiating session's own head-of-line bound.
+/// As [`session_config`], with the initiating session's own staleness and head-of-line bounds.
 ///
-/// `None` inherits the node default; `Some(0)` disables the bound for this session; `Some(n)` sets
-/// it. The zero-disables convention matches the node setting, so the per-session
-/// and node-wide knobs cannot mean opposite things by the same value.
+/// For `max_frames_behind_gap`: `None` inherits the node default; `Some(0)` disables the bound for
+/// this session; `Some(n)` sets it. The zero-disables convention matches the node setting, so the
+/// per-session and node-wide knobs cannot mean opposite things by the same value.
 ///
-/// Sessions accepted from a peer pass `None`: the bound governs how *we* reassemble what arrives,
-/// so it is ours to choose, not the initiator's to impose on us.
+/// For `max_frame_age`: `None` or `Some(Duration::ZERO)` disables the bound.
+///
+/// Sessions accepted from a peer pass `None` for both: both bounds govern how *we* handle frames,
+/// so they are ours to choose, not the initiator's to impose on us.
 fn session_config_with(
     cfg: &SessionManagerConfig,
     capabilities: Capabilities,
+    max_frame_age: Option<Duration>,
     max_frames_behind_gap: Option<usize>,
 ) -> HoprSessionConfig {
     // Only a session that cannot recover the missing frame should abandon it early. With
@@ -4921,6 +5255,7 @@ fn session_config_with(
         frame_mtu: cfg.frame_mtu,
         frame_timeout: cfg.max_frame_timeout,
         max_buffered_segments: cfg.max_buffered_segments,
+        max_frame_age: max_frame_age.filter(|age| !age.is_zero()),
         max_frames_behind_gap: (!can_retransmit).then_some(bound).flatten(),
         stream_base: None,
     }
@@ -5174,6 +5509,57 @@ impl PendingOutgoingToken {
     }
 }
 
+/// How many repeats of one `StartSession` an Exit answers with a `SessionEstablished`.
+const MAX_ANSWERED_START_REPEATS: u32 = 4;
+
+/// An opening being admitted, with what its repeats did to the SURB store meanwhile (no slot exists to book it to).
+struct InFlightOpening {
+    challenge: StartChallenge,
+    /// `Some` while the original is in flight; the original takes it, and later repeats book directly.
+    pending: parking_lot::Mutex<Option<SurbsStored>>,
+}
+
+/// Books to `slot` what dispatch left of a replayed repeat plus what repeats carried onto its claim meanwhile.
+fn book_replay_surbs(opening: &InFlightOpening, slot: &SessionSlot, pseudonym: &SessionId, stored: SurbsStored) {
+    // Taken, so later repeats on this claim book to the slot directly.
+    let carried = opening.pending.lock().take().unwrap_or_default();
+    let total = SurbsStored {
+        saved: stored.saved + carried.saved,
+        evicted: stored.evicted + carried.evicted,
+    };
+    if total != SurbsStored::default() {
+        let _ = book_start_message_surbs(slot, pseudonym, total);
+    }
+}
+
+/// Releases an Exit's claim on a pseudonym's opening in `incoming_openings` when the handler is done.
+struct IncomingOpeningGuard {
+    openings: moka::sync::Cache<HoprPseudonym, Arc<InFlightOpening>>,
+    pseudonym: HoprPseudonym,
+    opening: Arc<InFlightOpening>,
+}
+
+impl Drop for IncomingOpeningGuard {
+    fn drop(&mut self) {
+        self.openings.entry(self.pseudonym).and_compute_with(
+            |entry: Option<moka::Entry<HoprPseudonym, Arc<InFlightOpening>>>| match entry {
+                Some(entry) if entry.value().challenge == self.opening.challenge => moka::ops::compute::Op::Remove,
+                _ => moka::ops::compute::Op::Nop,
+            },
+        );
+    }
+}
+
+/// What an Exit made of an incoming `StartSession`, before any admission work.
+enum OpeningClaim {
+    /// The same opening is being admitted right now; its handler will answer.
+    InFlightRepeat(Arc<InFlightOpening>),
+    /// The Session for this opening exists already; the slot is the one to answer through.
+    EstablishedRepeat(Box<SessionSlot>, IncomingOpeningGuard),
+    /// Not a repeat; the guard, if any, holds the claim until the handler returns.
+    New(Option<IncomingOpeningGuard>),
+}
+
 async fn send_via_msg_sender<S, D>(
     msg_sender: &mut S,
     routing: DestinationRouting,
@@ -5195,6 +5581,87 @@ where
             error!("timeout sending {error_context}");
             TransportSessionError::Timeout
         })?
+        .map_err(|error| {
+            error!(%error, "failed to send {error_context}");
+            SessionManagerError::other(error)
+        })?;
+    Ok(())
+}
+
+/// Refreshes the pending registration of every member of a batch, and says whether all of them still exist.
+///
+/// A read of a registration postpones its expiry (see `SsaReconstructor::missing_commitment_runs`), which
+/// is what keeps one alive while the Entry is silent. Every member is read, not only up to the first one
+/// that is gone.
+fn refresh_registrations(reconstructor: &SsaReconstructor<HoprPixSpec>, ssa_ids: &[SsaId<HoprPseudonym>]) -> bool {
+    // Collected first, so that no short-circuit leaves a later member unread.
+    let present: Vec<bool> = ssa_ids
+        .iter()
+        .map(|ssa_id| reconstructor.missing_commitment_runs(ssa_id, 1).is_some())
+        .collect();
+    present.into_iter().all(|present| present)
+}
+
+/// As [`send_via_msg_sender`], for an Exit's Start-protocol send over a Session's return path: the packet
+/// takes a SURB, so it is counted in the Session's `estimator` (see [`count_return_packet_surb`]) and
+/// the resolver gives the count back if it drops the packet for want of a SURB.
+///
+/// `routing` must be the Session's return routing; a forward-routed send takes no SURB and must go
+/// through [`send_via_msg_sender`].
+async fn send_counted_via_msg_sender<S, D>(
+    msg_sender: &mut S,
+    routing: DestinationRouting,
+    data: D,
+    estimator: &AtomicSurbFlowEstimator,
+    session_id: &SessionId,
+    error_context: &'static str,
+) -> errors::Result<()>
+where
+    S: futures::Sink<(DestinationRouting, ApplicationDataOut)> + Unpin,
+    S::Error: std::error::Error + Send + Sync + Clone + 'static,
+    D: TryInto<ApplicationData>,
+    D::Error: std::error::Error + Send + Sync + 'static,
+{
+    let app_data: ApplicationData = data.try_into().map_err(SessionManagerError::other)?;
+    let data = count_return_packet_surb(estimator, ApplicationDataOut::with_no_packet_info(app_data));
+    let refund = data.surb_refund.clone();
+    let started = std::time::Instant::now();
+    let timed_out = |_| {
+        error!("timeout sending {error_context}");
+        TransportSessionError::Timeout
+    };
+
+    // The SURB is given back only while the sink has not taken the packet: once it has, the packet may
+    // already be on its way and the debit stands. The one timeout covers readiness and the flush, so a
+    // sink that stays pending drops a packet it never accepted, and must not leave the estimate down.
+    futures::future::poll_fn(|cx| msg_sender.poll_ready_unpin(cx))
+        .timeout(futures_time::time::Duration::from(EXTERNAL_SEND_TIMEOUT))
+        .await
+        .map_err(|error| {
+            refund.give_back();
+            timed_out(error)
+        })?
+        .map_err(|error| {
+            refund.give_back();
+            error!(%error, "failed to send {error_context}");
+            SessionManagerError::other(error)
+        })?;
+    msg_sender.start_send_unpin((routing, data)).map_err(|error| {
+        refund.give_back();
+        error!(%error, "failed to send {error_context}");
+        SessionManagerError::other(error)
+    })?;
+    #[cfg(feature = "telemetry")]
+    telemetry::record_session_surb_consumed(session_id, 1);
+    #[cfg(not(feature = "telemetry"))]
+    let _ = session_id;
+
+    futures::future::poll_fn(|cx| msg_sender.poll_flush_unpin(cx))
+        .timeout(futures_time::time::Duration::from(
+            EXTERNAL_SEND_TIMEOUT.saturating_sub(started.elapsed()),
+        ))
+        .await
+        .map_err(timed_out)?
         .map_err(|error| {
             error!(%error, "failed to send {error_context}");
             SessionManagerError::other(error)
@@ -5675,11 +6142,25 @@ where
             // saturating subtraction keeps a pathologically short lifetime from wrapping. The lower
             // bound is not clamped: raising a too-small value would be inventing a policy rather than
             // bounding one, and it is what `validate_pix_supervision` reports.
-            let idle_cap = SsaReconstructorConfig::default()
-                .unused_verifier_lifetime
-                .saturating_sub(Duration::from_secs(1))
-                .min(cap);
+            let lifetime = SsaReconstructorConfig::default().unused_verifier_lifetime;
+            let idle_cap = lifetime.saturating_sub(Duration::from_secs(1)).min(cap);
+            // The silence bound only has to stay strictly below the lifetime.
+            let silence_cap = lifetime.saturating_sub(Duration::from_nanos(1)).min(cap);
             sup.max_recovery_idle = sup.max_recovery_idle.min(idle_cap);
+            // A config that predates the silence bound keeps its idle/heartbeat, so lift silence past them only when it
+            // does not already clear them.
+            let floor = sup
+                .fill
+                .enabled
+                .then_some(sup.fill.heartbeat)
+                .into_iter()
+                .chain([sup.max_recovery_idle])
+                .max()
+                .unwrap_or_default();
+            if sup.max_recovery_silence <= floor {
+                sup.max_recovery_silence = floor.saturating_add(Duration::from_secs(1));
+            }
+            sup.max_recovery_silence = sup.max_recovery_silence.min(silence_cap);
 
             // The fill heartbeat is armed as a deadline like the rest, so it takes the same cap. The
             // rate ceiling is clamped for a different reason: `RateController::MIN_DELAY` makes
@@ -5788,11 +6269,16 @@ where
             session_notifiers: Arc::new(OnceLock::new()),
             start_session_tx: Arc::new(OnceLock::new()),
             start_control_tx: Arc::new(OnceLock::new()),
+            start_commit_tx: Arc::new(OnceLock::new()),
             active_sessions,
             live_cycle_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cfg,
             slot_allocated: Arc::new(Mutex::new(HashMap::new())),
             pending_outgoing: moka::sync::Cache::builder()
+                .max_capacity(maximum_sessions as u64)
+                .time_to_live(initiation_timeout)
+                .build(),
+            incoming_openings: moka::sync::Cache::builder()
                 .max_capacity(maximum_sessions as u64)
                 .time_to_live(initiation_timeout)
                 .build(),
@@ -5812,6 +6298,7 @@ where
                 .build(),
             admission_tx: Arc::new(OnceLock::new()),
             surb_admission: surb_admission_in_struct,
+            forward_receipt_sink: Arc::new(OnceLock::new()),
             admission_permits: Arc::new(hopr_utils::runtime::prelude::Semaphore::new(
                 START_SESSION_ADMISSION_CONCURRENCY,
             )),
@@ -5905,6 +6392,10 @@ where
         let (start_control_tx, start_control_rx) =
             crossfire::mpsc::bounded_blocking_async(start_control_channel_capacity(&self.cfg));
         let _ = self.start_control_tx.set(start_control_tx);
+
+        let (start_commit_tx, start_commit_rx) =
+            crossfire::mpsc::bounded_blocking_async(start_control_channel_capacity(&self.cfg));
+        let _ = self.start_commit_tx.set(start_commit_tx);
 
         let myself = self.clone();
         let closure_diag = hopr_utils::runtime::diagnostics::ConcurrentDiagnostics::new(
@@ -6005,6 +6496,29 @@ where
                                     let HoprStartProtocol::StartSession(session_req) = protocol_msg else {
                                         unreachable!("only StartSession is routed to the session lane")
                                     };
+                                    // Before any refusal or admission work: a repeat must not be admitted again.
+                                    let _opening_guard = match myself.claim_opening(pseudonym, session_req.challenge) {
+                                        OpeningClaim::InFlightRepeat(opening) => {
+                                            myself.carry_or_book_repeat_surbs(&opening, &pseudonym, stored);
+                                            crate::counters::START_SESSION_REPEATS_RECEIVED
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            debug!(
+                                                challenge = session_req.challenge,
+                                                "dropping a repeated session request: the original is still being \
+                                                 admitted"
+                                            );
+                                            return;
+                                        }
+                                        OpeningClaim::EstablishedRepeat(slot, guard) => {
+                                            book_replay_surbs(&guard.opening, &slot, &pseudonym, stored);
+                                            let result =
+                                                myself.answer_repeated_opening(pseudonym, &session_req, &slot).await;
+                                            drop(guard);
+                                            report_start_result(result);
+                                            return;
+                                        }
+                                        OpeningClaim::New(guard) => guard,
+                                    };
                                     let result = match myself
                                         .refuse_pix_over_direct_return_path(
                                             pseudonym,
@@ -6024,13 +6538,20 @@ where
                                             // estimate never counted that stock, which a newer generation
                                             // superseded from an earlier Session under the pseudonym, and an
                                             // opening's few SURBs do not overflow a ring on their own.
+                                            let carried = _opening_guard
+                                                .as_ref()
+                                                .and_then(|guard| guard.opening.pending.lock().take())
+                                                .unwrap_or_default();
                                             if opened.is_ok()
                                                 && let Some(slot) = myself.sessions.get(&pseudonym)
                                             {
                                                 let _ = book_start_message_surbs(
                                                     &slot,
                                                     &pseudonym,
-                                                    SurbsStored { evicted: 0, ..stored },
+                                                    SurbsStored {
+                                                        saved: stored.saved + carried.saved,
+                                                        evicted: carried.evicted,
+                                                    },
                                                 );
                                             }
                                             opened
@@ -6082,16 +6603,55 @@ where
                                         HoprStartProtocol::KeepAlive(msg) => {
                                             myself.handle_keep_alive(pseudonym, msg).await
                                         }
-                                        HoprStartProtocol::SsaCommit(client_commit_msg) => {
-                                            myself.handle_ssa_commit(pseudonym, client_commit_msg).await
-                                        }
                                         HoprStartProtocol::SsaRequest(server_commit_msg) => {
                                             myself.handle_ssa_request(pseudonym, server_commit_msg).await
                                         }
+                                        // Handled in `dispatch_message`.
+                                        HoprStartProtocol::ForwardReceipts(_) => Ok(()),
                                         // Routing puts `StartSession` on the session lane.
                                         HoprStartProtocol::StartSession(_) => {
                                             unreachable!("StartSession is never routed to the control lane")
                                         }
+                                        // Routing puts `SsaCommit` on the commitment lane.
+                                        HoprStartProtocol::SsaCommit(_) => {
+                                            unreachable!("SsaCommit is never routed to the control lane")
+                                        }
+                                    };
+
+                                    report_start_result(result);
+                                }
+                            })
+                            .instrument(tracing::debug_span!(parent: &span, "session.start_protocol"))
+                    }
+                )
+                .with_current_subscriber()
+        );
+
+        let myself = self.clone();
+        let commit_diag = hopr_utils::runtime::diagnostics::ConcurrentDiagnostics::new(
+            "session_start_commit_for_each_concurrent",
+            module_path!(),
+            file!(),
+            line!(),
+        );
+        let ah_start_commit = hopr_utils::spawn_as_abortable_named!(
+            "session_start_commit_processor",
+            start_commit_rx
+                .into_stream()
+                .for_each_concurrent(
+                    Some(self.cfg.maximum_sessions + 10),
+                    move |(pseudonym, protocol_msg, _packet_info, _stored, span)| {
+                        let myself = myself.clone();
+                        let commit_diag = commit_diag.clone();
+                        commit_diag
+                            .wrap(|| {
+                                let myself = myself.clone();
+                                async move {
+                                    let result = match protocol_msg {
+                                        HoprStartProtocol::SsaCommit(client_commit_msg) => {
+                                            myself.handle_ssa_commit(pseudonym, client_commit_msg).await
+                                        }
+                                        _ => unreachable!("only SsaCommit is routed to the commitment lane"),
                                     };
 
                                     report_start_result(result);
@@ -6108,6 +6668,7 @@ where
             ah_session_expiration,
             ah_start_session,
             ah_start_control,
+            ah_start_commit,
         ])
     }
 
@@ -6131,6 +6692,13 @@ where
     /// controller that would hide the absence.
     pub fn set_surb_admission(&self, ctl: Arc<dyn SurbAdmissionControl>) -> bool {
         self.surb_admission.set(ctl).is_ok()
+    }
+
+    /// Installs the sink for the forward receipts of outgoing Sessions; `false` if one was installed already.
+    ///
+    /// Without one, no Session asks its Exit for receipts.
+    pub fn set_forward_receipt_sink(&self, sink: Arc<dyn ForwardReceiptSink>) -> bool {
+        self.forward_receipt_sink.set(sink).is_ok()
     }
 
     /// Atomically allocates a new [`SessionSlot`] for `session_id` and returns an RAII
@@ -6157,15 +6725,32 @@ where
     /// making it impossible for two concurrent callers (with different session IDs) to both
     /// succeed when the cache is already at `maximum_sessions`.
     fn allocate_session_slot(&self, session_id: SessionId, slot: SessionSlot) -> Option<SessionSlotGuard<'_>> {
+        self.allocate_session_slot_within(self.cfg.maximum_sessions, session_id, slot)
+    }
+
+    /// The number of active Sessions below which an incoming Session is accepted.
+    ///
+    /// This is `maximum_sessions` less the outgoing reserve, which is at most `maximum_sessions - 1`.
+    fn incoming_session_limit(&self) -> usize {
+        let max = self.cfg.maximum_sessions;
+        let reserve = self.cfg.reserved_outgoing_sessions.unwrap_or_else(|| (max / 10).max(1));
+        max - reserve.min(max.saturating_sub(1))
+    }
+
+    /// Same as [`allocate_session_slot`](Self::allocate_session_slot), but fails once `limit` Sessions are active.
+    fn allocate_session_slot_within(
+        &self,
+        limit: usize,
+        session_id: SessionId,
+        slot: SessionSlot,
+    ) -> Option<SessionSlotGuard<'_>> {
         // Try to claim a session slot before touching the cache. `fetch_update` atomically
         // increments only if the value is strictly below the limit, preventing two concurrent
         // callers from both succeeding when already at capacity.
         let counter = &self.active_sessions;
         #[allow(clippy::incompatible_msrv)]
         let did_reserve = counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < self.cfg.maximum_sessions).then_some(n + 1)
-            })
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1))
             .is_ok();
 
         if !did_reserve {
@@ -6242,6 +6827,17 @@ where
             .map(|slot| slot.instance.clone())
     }
 
+    /// The deposit pool of the PIX state this Entry holds for `pseudonym`: that of its live outgoing
+    /// Session, else of the ledger parked for it.
+    fn held_entry_pix_pool(&self, pseudonym: &HoprPseudonym) -> Option<PixPoolId> {
+        self.sessions
+            .get(pseudonym)
+            .filter(|live| matches!(live.routing_opts, DestinationRouting::Forward { .. }))
+            .and_then(|live| live.instance.ledger())
+            .or_else(|| self.pix_ledgers.get(pseudonym))
+            .and_then(|ledger| ledger.pool())
+    }
+
     /// Takes the PIX ledger of `pseudonym` for a new initiation: the one `live` (the superseded local
     /// Session's own) carries, else the one parked in the retention cache, else a new one.
     ///
@@ -6250,24 +6846,27 @@ where
     /// (the same ledger the parked copy is, which this takes out). The cache entry is taken out, so a
     /// Session that is live holds its ledger alone; the claim parks it
     /// again if the initiation fails before a slot carries it. A ledger whose dimensions differ from the
-    /// generator's current ones is replaced, and the generator's state for the pseudonym forgotten with
-    /// it: neither describes the other any more.
+    /// generator's current ones, or whose deposit pool differs from `pool`, is replaced, and the
+    /// generator's state for the pseudonym forgotten with it: neither describes the other any more.
+    /// [`new_session`](Self::new_session) refuses a differing pool before it claims, so only the
+    /// dimensions replace a ledger in practice.
     fn claim_pix_ledger(
         &self,
         pseudonym: HoprPseudonym,
         params: PixParams,
+        pool: PixPoolId,
         live: Option<EntryPixLedger>,
     ) -> LedgerClaim {
         let parked = self.pix_ledgers.remove(&pseudonym);
-        let ledger = match live.or(parked) {
-            Some(ledger) if ledger.params() == Some(params) => ledger,
+        let (ledger, fresh) = match live.or(parked) {
+            Some(ledger) if ledger.params() == Some(params) && ledger.pool() == Some(pool) => (ledger, false),
             replaced => {
                 if replaced.is_some()
                     && let Some(toolbox) = self.pix_toolbox.get()
                 {
                     toolbox.share_generator.forget(&pseudonym);
                 }
-                EntryPixLedger::new(params)
+                (EntryPixLedger::new(params, pool), true)
             }
         };
         LedgerClaim {
@@ -6275,6 +6874,7 @@ where
             cache: self.pix_ledgers.clone(),
             pseudonym,
             armed: true,
+            fresh,
         }
     }
 
@@ -6291,6 +6891,10 @@ where
         if let Some(toolbox) = self.pix_toolbox.get() {
             toolbox.share_generator.forget(&pseudonym);
         }
+        // So a later use of the pseudonym also clears the refused attempt's SURBs from the Exit's quarantine.
+        if let Some(admission) = self.surb_admission.get() {
+            admission.advance_generation(&pseudonym);
+        }
         claim.defuse();
     }
 
@@ -6298,7 +6902,8 @@ where
     ///
     /// If the Session's counterparty does not respond within
     /// the [configured](SessionManagerConfig) period,
-    /// this method returns [`TransportSessionError::Timeout`].
+    /// this method returns [`TransportSessionError::Timeout`]. Until then it repeats an unanswered
+    /// request, see [`initiation_resend_interval`](SessionManagerConfig::initiation_resend_interval).
     ///
     /// It will also fail if the instance has not been [started](SessionManager::start).
     pub async fn new_session(
@@ -6307,6 +6912,9 @@ where
         target: SessionTarget,
         mut cfg: SessionClientConfig,
     ) -> errors::Result<HoprSession> {
+        // Validate session options before initiating a handshake over the network.
+        crate::types::validate_session_options(cfg.capabilities, cfg.max_frame_age, cfg.flow_control.as_ref())?;
+
         // Every PIX Session is resumable and no other is, whatever the caller passed.
         if cfg.capabilities.contains(Capability::UsePIX) {
             cfg.capabilities |= Capability::Resumable;
@@ -6394,6 +7002,13 @@ where
             additional_data = params.into_additional_data(additional_data as u32);
         }
 
+        // Only an Entry with a SURB balancer refills the SURBs that the receipts take
+        let wants_forward_receipts = self.cfg.forward_receipts
+            && self.forward_receipt_sink.get().is_some()
+            && !cfg.capabilities.contains(Capability::NoRateControl)
+            && cfg.surb_management.is_some()
+            && matches!(cfg.forward_path_options, RoutingOptions::Hops(hops) if u32::from(hops) > 0);
+
         // The pseudonym first, since the challenge is chosen per pseudonym (see
         // `SessionManager::next_challenge_after`).
         let pseudonym = cfg.pseudonym.unwrap_or(HoprPseudonym::random());
@@ -6424,7 +7039,6 @@ where
         self.note_challenge(pseudonym, challenge);
 
         trace!(challenge, ?cfg, "initiating session with config");
-
         // Atomically claim the pseudonym in `pending_outgoing` before the initiation is sent so
         // that a fast Exit's `SsaRequest` — which names the Session by this pseudonym, not by the
         // challenge — finds it at dispatch. The guard removes it on every path below that does not
@@ -6466,6 +7080,19 @@ where
             token,
         };
 
+        // The pool is fixed for a pseudonym while this node holds PIX state for it. An `SsaRequest` names
+        // its Session by pseudonym alone, so a late one from the predecessor's Exit would be answered with
+        // a deposit in the new pool. Refused as an Exit holding the Session refuses it: the caller
+        // continues under a fresh pseudonym, and the held state stays for a return to its pool.
+        if pix_params.is_some()
+            && let Some(held) = self.held_entry_pix_pool(&pseudonym)
+            && held != cfg.pix_pool
+        {
+            debug!(%pseudonym, %held, offered = %cfg.pix_pool, "refusing a PIX session: the pseudonym holds PIX state of another deposit pool");
+            self.session_initiations.remove(&challenge);
+            return Err(TransportSessionError::Rejected(StartErrorReason::NotResumable));
+        }
+
         // A live outgoing Session under this pseudonym is the predecessor of this one: a client
         // reconnecting under the pseudonym it chose. It is closed here, scoped to its own instance, so
         // that a close racing in from anywhere else cannot be mistaken for this Session's. Its PIX
@@ -6494,7 +7121,8 @@ where
 
         // Taken only once this initiation is certain to be sent: it may replace a ledger, and with it
         // the generator's state.
-        let mut ledger_claim = pix_params.map(|params| self.claim_pix_ledger(pseudonym, params, live_ledger));
+        let mut ledger_claim =
+            pix_params.map(|params| self.claim_pix_ledger(pseudonym, params, cfg.pix_pool, live_ledger));
         let (current_ssa_state, returned_packets) = match &ledger_claim {
             Some(claim) => (claim.ledger.ssa_state.clone(), claim.ledger.returned_packets.clone()),
             None => Default::default(),
@@ -6513,6 +7141,13 @@ where
         let mut additional_data = into_initiation_additional_data(additional_data, self.cfg.idle_timeout);
         if resuming {
             additional_data |= INITIATION_RESUME_ATTEMPT;
+        }
+        if wants_forward_receipts {
+            additional_data |= FORWARD_RECEIPTS_REQUESTED;
+        }
+        // Only a PIX Session settles anywhere. An Exit that does not serve the pool refuses the Session.
+        if cfg.capabilities.contains(Capability::UsePIX) {
+            additional_data = with_offered_pix_pool(additional_data, cfg.pix_pool);
         }
         let start_session_msg = HoprStartProtocol::StartSession(StartInitiation {
             challenge,
@@ -6533,7 +7168,7 @@ where
         send_via_msg_sender(
             &mut msg_sender,
             forward_routing.clone(),
-            start_session_msg,
+            start_session_msg.clone(),
             "session request message",
         )
         .await
@@ -6542,23 +7177,67 @@ where
             TransportSessionError::packet_sending(error)
         })?;
 
-        // The timeout is given by the number of hops requested
-        let initiation_timeout: futures_time::time::Duration = initiation_wait(
-            self.cfg.initiation_timeout_base,
-            cfg.forward_path_options.count_hops(),
-            cfg.return_path_options.count_hops(),
-        )
-        .into();
+        // The deadline is given by the number of hops requested, and is fixed once the request is out
+        let started = Instant::now();
+        let deadline = started
+            + initiation_wait(
+                self.cfg.initiation_timeout_base,
+                cfg.forward_path_options.count_hops(),
+                cfg.return_path_options.count_hops(),
+            );
 
-        // Await session establishment response from the Exit node or timeout
-
+        // Await session establishment response from the Exit node or timeout, repeating the request meanwhile
         trace!(challenge, "awaiting session establishment");
-        match rx_initiation_done
-            .into_stream()
-            .try_next()
-            .timeout(initiation_timeout)
-            .await
-        {
+        let mut resends = 0_u32;
+        let mut next_resend = self.next_initiation_resend(started, resends, deadline);
+        let outcome = loop {
+            let wake = next_resend.unwrap_or(deadline);
+            let wait = hopr_utils::runtime::prelude::sleep(wake.saturating_duration_since(Instant::now()));
+            futures::pin_mut!(wait);
+            // `recv` is cancel-safe, so losing the race to the timer drops no answer.
+            match futures::future::select(rx_initiation_done.recv(), wait).await {
+                futures::future::Either::Left((Ok(Ok(est)), _)) => break Ok(Ok(Some(est))),
+                futures::future::Either::Left((Ok(Err(error)), _)) => break Ok(Err(error)),
+                futures::future::Either::Left((Err(_), _)) => break Ok(Ok(None)),
+                futures::future::Either::Right(_) if next_resend.is_none() => break Err(()),
+                futures::future::Either::Right(_) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break Err(());
+                    }
+                    resends += 1;
+                    info!(
+                        challenge,
+                        resend = resends,
+                        of = self.cfg.max_initiation_resends,
+                        "the Exit has not answered the session request — repeating it"
+                    );
+                    crate::counters::START_SESSION_RESENDS.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(all(feature = "telemetry", not(test)))]
+                    METRIC_START_SESSION_RESENT.increment();
+                    // A new generation makes the Exit drop the stale SURBs, so its answer comes over this repeat's.
+                    if let Some(admission) = self.surb_admission.get() {
+                        admission.advance_generation(&pseudonym);
+                    }
+                    // Bounded by the remaining budget, so a slow repeat cannot push the attempt past the deadline.
+                    match send_via_msg_sender(
+                        &mut msg_sender,
+                        forward_routing.clone(),
+                        start_session_msg.clone(),
+                        "repeated session request message",
+                    )
+                    .timeout(futures_time::time::Duration::from(deadline - now))
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => debug!(challenge, %error, "failed to repeat the session request"),
+                        Err(_) => debug!(challenge, "repeating the session request ran into the deadline"),
+                    }
+                    next_resend = self.next_initiation_resend(started, resends, deadline);
+                }
+            }
+        };
+        match outcome {
             Ok(Ok(Some(est))) => {
                 // Session has been established, construct it
                 let session_id = est.session_id();
@@ -6804,8 +7483,10 @@ where
                                 cycle_budget: None,
                                 admission_token: Default::default(),
                                 raised_surb_target: Default::default(),
+                                forward_receipts: None,
                                 exit_resume: Default::default(),
                                 instance: instance.clone(),
+                                opening: None,
                             },
                         )
                         .ok_or_else(|| {
@@ -6821,6 +7502,11 @@ where
                     // From here the slot's teardown parks the ledger.
                     if let Some(claim) = ledger_claim.as_mut() {
                         claim.defuse();
+                    }
+                    // Its packets are recorded from now on, and those of a Session it replaces are forgotten
+                    if wants_forward_receipts && let Some(sink) = self.forward_receipt_sink.get() {
+                        let _ = instance.receipts.set(sink.clone());
+                        sink.session_started(pseudonym, instance.id());
                     }
 
                     // The slot now exists, so inbound traffic for this Session passes the dispatch
@@ -6882,7 +7568,12 @@ where
                         forward_routing,
                         HoprSessionConfig {
                             stream_base,
-                            ..session_config_with(&self.cfg, cfg.capabilities, cfg.max_frames_behind_gap)
+                            ..session_config_with(
+                                &self.cfg,
+                                cfg.capabilities,
+                                cfg.max_frame_age,
+                                cfg.max_frames_behind_gap,
+                            )
                         },
                         (
                             reduced_surb_scoring_sender,
@@ -6909,7 +7600,7 @@ where
                         cfg.flow_control,
                         None,
                     )?
-                    .with_slot_instance(instance.id());
+                    .with_slot_instance(instance.id(), instance.refusal.clone());
 
                     #[cfg(feature = "telemetry")]
                     initialize_session_telemetry(
@@ -6974,8 +7665,10 @@ where
                                 cycle_budget: None,
                                 admission_token: Default::default(),
                                 raised_surb_target: Default::default(),
+                                forward_receipts: None,
                                 exit_resume: Default::default(),
                                 instance: instance.clone(),
+                                opening: None,
                             },
                         )
                         .ok_or_else(|| {
@@ -7019,12 +7712,17 @@ where
                         },
                     );
 
-                    let session = HoprSession::new(
+                    let session = HoprSession::new_with_surb_state(
                         session_id,
                         forward_routing,
                         HoprSessionConfig {
                             stream_base,
-                            ..session_config_with(&self.cfg, cfg.capabilities, cfg.max_frames_behind_gap)
+                            ..session_config_with(
+                                &self.cfg,
+                                cfg.capabilities,
+                                cfg.max_frame_age,
+                                cfg.max_frames_behind_gap,
+                            )
                         },
                         (
                             reduced_surb_sender,
@@ -7033,8 +7731,11 @@ where
                             }),
                         ),
                         Some(notifier),
+                        None,
+                        cfg.flow_control,
+                        None,
                     )?
-                    .with_slot_instance(instance.id());
+                    .with_slot_instance(instance.id(), instance.refusal.clone());
 
                     #[cfg(feature = "telemetry")]
                     initialize_session_telemetry(session_id, &self.cfg, cfg.capabilities, None, None, instance.id());
@@ -7083,6 +7784,13 @@ where
                 {
                     self.forget_pix_state(pseudonym, claim).await;
                 }
+                // The Exit opened nothing for a refused attempt. A ledger this attempt made holds no PIX
+                // state then, and is not parked: it would fix the pool of the pseudonym for nothing.
+                if let Some(claim) = ledger_claim.as_mut()
+                    && claim.fresh
+                {
+                    claim.defuse();
+                }
                 // A rejected initiation can never become a Session, so nothing legitimate can name
                 // its pseudonym any more. `handle_session_error` removes the *challenge*, but only
                 // this call knows the pseudonym the rejection was made under — which the guard
@@ -7100,6 +7808,141 @@ where
                 Err(TransportSessionError::Timeout)
             }
         }
+    }
+
+    /// Classifies an incoming `StartSession` as a repeat of an opening in flight, of an established Session, or new.
+    ///
+    /// The claim is put-if-absent and made before the slot is looked up, so an original finishing in between
+    /// is still seen as established. A different challenge under a used pseudonym is not a repeat.
+    fn claim_opening(&self, pseudonym: HoprPseudonym, challenge: StartChallenge) -> OpeningClaim {
+        use moka::ops::compute::{CompResult, Op};
+
+        let opening = Arc::new(InFlightOpening {
+            challenge,
+            pending: parking_lot::Mutex::new(Some(SurbsStored::default())),
+        });
+        let claim = self.incoming_openings.entry(pseudonym).and_compute_with(
+            |entry: Option<moka::Entry<HoprPseudonym, Arc<InFlightOpening>>>| {
+                if entry.is_none() {
+                    Op::Put(opening.clone())
+                } else {
+                    Op::Nop
+                }
+            },
+        );
+        match claim {
+            CompResult::Inserted(_) => {
+                let guard = IncomingOpeningGuard {
+                    openings: self.incoming_openings.clone(),
+                    pseudonym,
+                    opening,
+                };
+                match self.sessions.get(&pseudonym) {
+                    // A detached or superseded instance has no data plane to confirm, so its repeat takes the
+                    // ordinary path (a resume attempt is refused there as a duplicate, which the Entry retries).
+                    Some(slot)
+                        if slot
+                            .opening
+                            .as_ref()
+                            .is_some_and(|opening| opening.challenge == challenge)
+                            && !slot.is_detached()
+                            && !slot.instance.is_superseded() =>
+                    {
+                        OpeningClaim::EstablishedRepeat(Box::new(slot), guard)
+                    }
+                    _ => OpeningClaim::New(Some(guard)),
+                }
+            }
+            CompResult::Unchanged(entry) if entry.value().challenge == challenge => {
+                OpeningClaim::InFlightRepeat(entry.into_value())
+            }
+            _ => OpeningClaim::New(None),
+        }
+    }
+
+    /// Adds a repeat's unbooked SURBs to the original's claim, or books them to the slot once the original has.
+    fn carry_or_book_repeat_surbs(&self, opening: &InFlightOpening, pseudonym: &SessionId, stored: SurbsStored) {
+        match &mut *opening.pending.lock() {
+            Some(carried) => {
+                carried.saved += stored.saved;
+                carried.evicted += stored.evicted;
+            }
+            None => {
+                if let Some(slot) = self.sessions.get(pseudonym) {
+                    let _ = book_start_message_surbs(&slot, pseudonym, stored);
+                }
+            }
+        }
+    }
+
+    /// Answers a repeated `StartSession` for an established Session with `SessionEstablished` alone, up to a cap.
+    async fn answer_repeated_opening(
+        &self,
+        pseudonym: HoprPseudonym,
+        session_req: &StartInitiation<SessionTarget, HoprSessionCapabilities>,
+        slot: &SessionSlot,
+    ) -> errors::Result<()> {
+        crate::counters::START_SESSION_REPEATS_RECEIVED.fetch_add(1, Ordering::Relaxed);
+        // As for the SSA re-send: a return packet that finds no SURB stalls everything this node originates.
+        if slot.surb_estimator.saturating_diff() == 0 {
+            debug!(
+                challenge = session_req.challenge,
+                "not answering a repeated session request: no SURB held"
+            );
+            return Ok(());
+        }
+        let answered = slot.opening.as_ref().map_or(MAX_ANSWERED_START_REPEATS, |opening| {
+            opening.answered_repeats.fetch_add(1, Ordering::Relaxed)
+        });
+        if answered >= MAX_ANSWERED_START_REPEATS {
+            debug!(
+                challenge = session_req.challenge,
+                "dropping a repeated session request past the cap"
+            );
+            return Ok(());
+        }
+
+        info!(challenge = session_req.challenge, %pseudonym, "repeated session request — answering it again");
+        let mut msg_sender = self.msg_sender.get().cloned().ok_or(SessionManagerError::NotStarted)?;
+        // The repeat started a new SURB generation, so the oldest SURB left is its own. A resume attempt
+        // is answered as it was the first time: a plain `SessionEstablished` would make the Entry refuse it.
+        let answer = match slot.opening.as_ref().and_then(|opening| opening.resumed_stream_base) {
+            Some(stream_base) => HoprStartProtocol::SessionResumed(StartResumed {
+                orig_challenge: session_req.challenge,
+                session_id: pseudonym,
+                stream_base,
+            }),
+            None => HoprStartProtocol::SessionEstablished(StartEstablished {
+                orig_challenge: session_req.challenge,
+                session_id: pseudonym,
+            }),
+        };
+        count_exit_control_send(
+            ExitControlKind::SessionEstablishedReplay,
+            ExitSessionKind::of(session_req.capabilities.0),
+            send_counted_via_msg_sender(
+                &mut msg_sender,
+                slot.routing_opts.clone(),
+                answer,
+                &slot.surb_estimator,
+                &pseudonym,
+                "repeated session establishment message",
+            )
+            .await,
+        )
+    }
+
+    /// When the next `StartSession` repeat is due, if one still is.
+    ///
+    /// Repeat `k` (from 0) goes out `interval * (2^(k+1) - 1)` after the first send, and only before `deadline`.
+    fn next_initiation_resend(&self, started: Instant, resends: u32, deadline: Instant) -> Option<Instant> {
+        if resends >= self.cfg.max_initiation_resends {
+            return None;
+        }
+        let factor = 2_u32.saturating_pow(resends + 1) - 1;
+        started
+            .checked_add(self.cfg.initiation_resend_interval.saturating_mul(factor))
+            .filter(|at| *at < deadline)
     }
 
     /// Sends a keep-alive packet with the given [`SessionId`].
@@ -7151,10 +7994,33 @@ where
     }
 
     /// Asks the deposit pool for the data to attach to a batch of SSAs, and collects its answers.
+    ///
+    /// A shortfall is told apart by its cause, because the causes call for different answers to the Entry.
+    /// A request queue that is full or an answer that misses the deadline is the pool being too slow, a
+    /// [`DepositPoolTooSlow`](SessionManagerError::DepositPoolTooSlow) that a retry may well get past. No
+    /// listener, a reply channel the pool closed before it had answered everything, and answers for other
+    /// SSAs are [`MissingDepositData`](SessionManagerError::MissingDepositData): faults of this node that a
+    /// retry will meet again.
+    ///
+    /// The request names `pool`, the Session's deposit pool. An answer naming another pool is not used.
     async fn request_deposit_data(
         pix_toolbox: &PixToolbox,
         session_id: SessionId,
+        pool: PixPoolId,
         ssa_indices: &[SsaIndex],
+    ) -> errors::Result<HoprPixDepositData> {
+        Self::request_deposit_data_within(pix_toolbox, session_id, pool, ssa_indices, DEPOSIT_DATA_REQUEST_TIMEOUT)
+            .await
+    }
+
+    /// [`request_deposit_data`](Self::request_deposit_data) with the deadline as a parameter, so that tests
+    /// need not wait out the real one.
+    async fn request_deposit_data_within(
+        pix_toolbox: &PixToolbox,
+        session_id: SessionId,
+        pool: PixPoolId,
+        ssa_indices: &[SsaIndex],
+        deadline: Duration,
     ) -> errors::Result<HoprPixDepositData> {
         let deposit_ids = ssa_indices
             .iter()
@@ -7163,53 +8029,78 @@ where
 
         let (deposit_data_created, deposit_data_rx) = futures::channel::mpsc::channel(ssa_indices.len().max(1));
 
-        if pix_toolbox
+        if let Err(error) = pix_toolbox
             .pix_events
-            .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest {
+            .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest::new(
+                pool,
                 deposit_ids,
                 deposit_data_created,
-            }))
-            .is_err()
+            )))
         {
-            return Err(SessionManagerError::MissingDepositData(format!(
-                "session {session_id} has no listener for the deposit data request"
-            ))
+            return Err(if matches!(error, crossfire::TrySendError::Full(_)) {
+                SessionManagerError::DepositPoolTooSlow(format!(
+                    "session {session_id} found the deposit data request queue full"
+                ))
+            } else {
+                SessionManagerError::MissingDepositData(format!(
+                    "session {session_id} has no listener for the deposit data request"
+                ))
+            }
             .into());
         }
 
-        let mut outstanding = ssa_indices
+        let asked = ssa_indices
             .iter()
             .map(|&ssa_index| PixAddressId::new(&session_id, ssa_index))
             .collect::<std::collections::HashSet<_>>();
+        let mut outstanding = asked.clone();
         let requested = outstanding.len();
 
         let mut deposit_data = HoprPixDepositData::with_capacity(requested);
-        {
+        let mut foreign = 0usize;
+        let timed_out = {
             let replies = deposit_data_rx
                 .take(2 * requested)
-                .take_until(futures_time::task::sleep(futures_time::time::Duration::from(
-                    DEPOSIT_DATA_REQUEST_TIMEOUT,
-                )));
+                .take_until(futures_time::task::sleep(futures_time::time::Duration::from(deadline)));
             futures::pin_mut!(replies);
             while let Some(entry) = replies.next().await {
+                // Another pool's data cannot pay for this Session's deposits.
+                if entry.pool != pool {
+                    foreign += 1;
+                    continue;
+                }
+                if !asked.contains(&entry.id) {
+                    foreign += 1;
+                }
                 outstanding.remove(&entry.id);
                 deposit_data.push(entry);
                 if outstanding.is_empty() {
                     break;
                 }
             }
-        }
+            // Set only when the deadline resolved; `is_stopped` is also true once the stream itself ended.
+            replies.take_result().is_some()
+        };
 
         // Counted here rather than left to `deposit_data_for_batch`, which sees the same shortfall
-        // but cannot tell a pool that went quiet from one that answered about the wrong SSAs. Both
-        // are fatal; only one of them is fixed by making the pool faster.
+        // but cannot tell a pool that went quiet from one that answered about the wrong SSAs. Only
+        // the first is fixed by making the pool faster.
         if !outstanding.is_empty() {
-            return Err(SessionManagerError::MissingDepositData(format!(
-                "session {session_id} got {} of {requested} requested deposit data entries within \
-                 {DEPOSIT_DATA_REQUEST_TIMEOUT:?} ({} replies read in total)",
+            let detail = format!(
+                "session {session_id} got {} of {requested} requested deposit data entries ({} replies read in total, \
+                 {foreign} for other SSAs or pools)",
                 requested - outstanding.len(),
                 deposit_data.len(),
-            ))
+            );
+            return Err(if foreign > 0 {
+                SessionManagerError::MissingDepositData(format!("{detail}: the pool answered for other SSAs or pools"))
+            } else if timed_out {
+                SessionManagerError::DepositPoolTooSlow(format!("{detail}: not within {deadline:?}"))
+            } else {
+                SessionManagerError::MissingDepositData(format!(
+                    "{detail}: the pool stopped answering before it had answered them all"
+                ))
+            }
             .into());
         }
 
@@ -7253,6 +8144,9 @@ where
         // it carries it, so a driver outliving its Session cannot touch a fresh one under the same
         // pseudonym.
         let control_plane = slot.pix_supervisor.clone();
+        // Shares its counters with the slot's, so reading it needs no lookup either. The re-send arm
+        // asks it whether the Session holds a SURB to send over at all.
+        let surb_estimator = slot.surb_estimator.clone();
 
         hopr_utils::spawn_as_abortable!(async move {
             let _retirement_scope = retirement_scope;
@@ -7295,6 +8189,9 @@ where
                             Ok((guards, request)) => {
                                 owned_ssas.extend(guards);
                                 last_request = Some((ssa_ids.clone(), request));
+                                // The deadline starts when the supervisor sees the event below, and the
+                                // send took time: refresh again so the answer has the whole lifetime.
+                                refresh_registrations(&share_processor, &ssa_ids);
                                 // One confirmation per index: the supervisor arms each cycle's
                                 // commitment deadline on its own `SsaRequestSent`, and they were all
                                 // put on the wire by the one send that just succeeded.
@@ -7325,13 +8222,40 @@ where
                                 // transient or already self-correcting, and the supervisor is the
                                 // right judge of them; this one is neither. The data only ever
                                 // travels in the `SsaRequest` that carries the commitments, so it
-                                // cannot be supplied later, and the pool will not answer a retry it
-                                // did not answer the first time.
+                                // cannot be supplied later, and this Session cannot go on without it.
+                                //
+                                // A pool that missed the deadline, had a full request queue, or
+                                // answered after the registrations lapsed is too slow for now. That is
+                                // local and transient: the Entry is told the Exit is busy and may
+                                // retry, and nothing blames the supervisor.
+                                if matches!(
+                                    error,
+                                    TransportSessionError::Manager(SessionManagerError::DepositPoolTooSlow(_))
+                                ) {
+                                    myself.stop_pix_fill(&session_id, &control_plane);
+                                    gate.poison();
+                                    owned_ssas.clear();
+                                    myself
+                                        .close_session_scoped_and_notify(
+                                            &session_id,
+                                            ClosureReason::DepositPoolTooSlow,
+                                            &control_plane,
+                                            reply_routing.clone(),
+                                            StartErrorReason::Busy,
+                                            "session error due to a deposit pool too slow for the registrations",
+                                        )
+                                        .await;
+                                    return;
+                                }
+
+                                // No listener, a pool that failed to generate some entries, or answers
+                                // for other SSAs are faults of this Exit that a retry would meet again,
+                                // so the Entry is told with a permanent reason and does not retry.
                                 //
                                 // Named rather than folded into the supervisor's `PixFailure`,
                                 // because it points at this node's own pool while every reason the
-                                // supervisor has points at the peer — and the Entry is told with a
-                                // reason it can act on rather than the generic one.
+                                // supervisor has points at the peer. Locally the closure keeps its own
+                                // reason, so the metrics tell it from a pool that was too slow.
                                 if matches!(
                                     error,
                                     TransportSessionError::Manager(SessionManagerError::MissingDepositData(_))
@@ -7422,6 +8346,26 @@ where
                             }
                         };
 
+                        // A re-send is best-effort, and a return packet that finds no SURB is retried
+                        // for up to `surb_resolution_wait` while everything else this node originates
+                        // queues behind it, so one is not sent while the Session holds none. The
+                        // estimate is trustworthy for this because the Exit counts its control sends
+                        // (`SessionEstablished`, the SSA requests) as consumed, like its data. The
+                        // registration was refreshed above all the same. Nothing is reported back: the
+                        // attempt counts against the supervisor's cap and the next one tries again.
+                        if surb_estimator.saturating_diff() == 0 {
+                            tracing::debug!(
+                                %session_id, batch_size = ssa_ids.len(),
+                                "skipping the SSA request re-send — the Session holds no SURB to send it over"
+                            );
+                            record_exit_control(
+                                ExitControlKind::SsaRequestResend,
+                                ExitSessionKind::Pix,
+                                ExitControlOutcome::SkippedNoSurb,
+                            );
+                            continue;
+                        }
+
                         // Failure is logged and dropped, as for the re-request above, and nothing is
                         // reported back: the supervisor pushed the batch's deadline when it emitted
                         // this and will emit another on its next tick. `SsaRequestSent` is not sent
@@ -7431,10 +8375,12 @@ where
                                 if let Err(error) = count_exit_control_send(
                                     ExitControlKind::SsaRequestResend,
                                     ExitSessionKind::Pix,
-                                    send_via_msg_sender(
+                                    send_counted_via_msg_sender(
                                         &mut msg_sender,
                                         reply_routing.clone(),
                                         message.clone(),
+                                        &surb_estimator,
+                                        &session_id,
                                         "re-sent session SSA commitment request message",
                                     )
                                     .await,
@@ -7447,11 +8393,11 @@ where
                             }
                         }
                     }
-                    SessionPixAction::ReleaseService => {
+                    SessionPixAction::ReleaseService { .. } => {
                         #[cfg(feature = "telemetry")]
                         crate::telemetry::set_pix_gate_mode(&session_id, true);
                     }
-                    SessionPixAction::WithholdService => {
+                    SessionPixAction::WithholdService { .. } => {
                         #[cfg(feature = "telemetry")]
                         crate::telemetry::set_pix_gate_mode(&session_id, false);
                     }
@@ -7462,7 +8408,7 @@ where
                     // notifications come per acknowledgement batch per Session, so it runs at most once
                     // a second node-wide (`HELD_SHARES_REFRESH_PERIOD`), not on every notification.
                     // Progress behind the front asks for the same refresh, with nothing for the gate.
-                    SessionPixAction::ProgressNotification | SessionPixAction::RefreshHeldShares =>
+                    SessionPixAction::ProgressNotification { .. } | SessionPixAction::RefreshHeldShares =>
                     {
                         #[cfg(feature = "telemetry")]
                         if crate::telemetry::pix::held_shares_refresh_due() {
@@ -7539,8 +8485,7 @@ where
             #[cfg(feature = "telemetry")]
             crate::telemetry::pix::set_held_shares(share_processor.held_shares());
 
-            #[cfg(feature = "telemetry")]
-            crate::telemetry::pix::record_pix_closure(reason);
+            crate::supervision::telemetry::emit_pix_closure(reason);
 
             // Return this Session's share of the node-level aggregates now, rather than leaving it
             // to `close_session` below. The notification between here and there is a network send
@@ -7577,7 +8522,7 @@ where
                             session_id,
                             error_identifier_of(&slot, &session_id),
                             reply_routing,
-                            StartErrorReason::Unknown,
+                            StartErrorReason::from(reason),
                             "session error after pix failure",
                         )
                         .await;
@@ -7741,7 +8686,8 @@ where
                     }
                     hopr_utils::runtime::prelude::sleep(SURB_DEGRADED_POLL).await;
                 }
-                let mut switch = DegradedSwitch::default();
+                let hold = surb_degraded_hold(degraded_period);
+                let mut switch = DegradedSwitch::new(hold);
                 loop {
                     // A drain silences the notification outright, and the driver holds a clone of the
                     // control for as long as it runs: stop rather than outlive the stream it steers.
@@ -7750,8 +8696,13 @@ where
                     }
                     let recently_stalled =
                         switch.note_stall(loss_signal.stalled_for(SURB_DEGRADED_STALL), Instant::now());
-                    let next =
-                        exit_forward_path_is_degraded(&loss_signal, &surb_estimator, &surb_mgmt, recently_stalled);
+                    let next = exit_forward_path_is_degraded(
+                        &loss_signal,
+                        &surb_estimator,
+                        &surb_mgmt,
+                        recently_stalled,
+                        hold,
+                    );
                     // Degraded by frames that stalled is a dark forward path, which reports faster still
                     // (`SURB_DARK_NOTIFY_PERIOD`); degraded by loss alone keeps the degraded period.
                     let dark = next && recently_stalled;
@@ -7803,6 +8754,91 @@ where
             announced_surb_target = announced.surb_target,
             "started the exit keep-alive stream"
         );
+    }
+
+    /// Starts the task that sends the Session's forward receipts to the Entry, if the Entry asked for them.
+    ///
+    /// Sends only while the Entry refills SURBs, the stock is above the keep-alive reserve and PIX is not
+    /// draining, and counts each receipt like a keep-alive.
+    fn spawn_exit_forward_receipts(&self, session_id: SessionId, slot: &SessionSlot, msg_sender: S) {
+        let Some(receipts) = slot.forward_receipts.clone() else {
+            return;
+        };
+        let Some(mut woken) = receipts.take_wake() else {
+            return;
+        };
+        let (estimator, balancer, fill) = (
+            slot.surb_estimator.clone(),
+            slot.surb_mgmt.clone(),
+            slot.pix_fill.clone(),
+        );
+        let routing = slot.routing_opts.clone();
+        let mut sender = {
+            let estimator = estimator.clone();
+            msg_sender.with(move |(routing, data): (DestinationRouting, ApplicationDataOut)| {
+                let data = count_return_packet_surb(&estimator, data);
+                #[cfg(feature = "telemetry")]
+                telemetry::record_session_surb_consumed(&session_id, 1);
+                futures::future::ok::<_, S::Error>((routing, data))
+            })
+        };
+
+        let handle = hopr_utils::spawn_as_abortable!(async move {
+            loop {
+                // Also when an interval fills up, so that a fast Session does not overflow it, or a burst window
+                // opens; and faster while it is open
+                let poll = if receipts.burst_open_at(Instant::now()) {
+                    BURST_POLL
+                } else {
+                    FORWARD_RECEIPT_POLL
+                };
+                futures::select! {
+                    _ = futures::FutureExt::fuse(hopr_utils::runtime::prelude::sleep(poll)) => {}
+                    _ = futures::StreamExt::next(&mut woken) => {}
+                }
+                if !balancer.counterparty_refills()
+                    || estimator.saturating_diff() <= current_keep_alive_surb_reserve(&balancer)
+                    || fill.get().is_some_and(|control| control.is_draining())
+                {
+                    continue;
+                }
+                let Some(Receipt { seq, first_seq, tags }) = receipts.take_due(Instant::now()) else {
+                    continue;
+                };
+                let count = tags.len();
+                // Two copies inside a burst window, where the receipts are the ones that judge and the paths are
+                // not yet known to be good, if the stock stays above the reserve after the first
+                let copies = if receipts.burst_open_at(Instant::now())
+                    && estimator.saturating_diff() > current_keep_alive_surb_reserve(&balancer) + 1
+                {
+                    2
+                } else {
+                    1
+                };
+                for copy in 0..copies {
+                    // Data sent meanwhile may have used the stock the second copy was counted on
+                    if copy > 0 && estimator.saturating_diff() <= current_keep_alive_surb_reserve(&balancer) {
+                        break;
+                    }
+                    let msg = HoprStartProtocol::ForwardReceipts(ForwardReceiptsMessage {
+                        session_id,
+                        seq,
+                        first_seq,
+                        tags: tags.clone(),
+                    });
+                    match send_via_msg_sender(&mut sender, routing.clone(), msg, "forward receipts").await {
+                        Ok(()) => {
+                            FORWARD_RECEIPTS_SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            debug!(%session_id, seq, first_seq, tags = count, "forward receipts sent");
+                        }
+                        Err(error) => debug!(%session_id, %error, "failed to send forward receipts"),
+                    }
+                }
+            }
+        });
+        slot.abort_handles
+            .lock()
+            .insert(SessionHandles::ForwardReceipts, handle);
     }
 
     /// The slot under `session_id`, if it is driven by `control_plane` (see [`PixControlPlane`]).
@@ -8003,6 +9039,13 @@ where
             return Err(SessionManagerError::Other(anyhow!("ssa request with no indices")).into());
         };
 
+        // Fixed at establishment, with the dimensions.
+        let pool = slot
+            .current_ssa_state
+            .get()
+            .map(SessionSsaState::pool)
+            .ok_or_else(|| SessionManagerError::Other(anyhow!("ssa request for a session without PIX state")))?;
+
         let pix_toolbox = self.pix_toolbox.get().cloned().ok_or(SessionManagerError::NotStarted)?;
         // Clone kept on this task: `pix_toolbox` itself is moved into the blocking commitment task,
         // while the deposit-data request below needs it here.
@@ -8019,7 +9062,7 @@ where
                 for ssa_id in ids {
                     let (commitment, guard) = pix_toolbox
                         .share_processor
-                        .new_guarded_exit_commitment(ssa_id, params)?;
+                        .new_guarded_exit_commitment(ssa_id, params, pool)?;
                     commitments.push((ssa_id.ssa_index(), HoprPixGroupElement(commitment.to_bytes())));
                     guards.push(guard);
                 }
@@ -8046,13 +9089,27 @@ where
         // this message or not at all, so a batch sent without it buys service the Entry can never
         // pay for.
         let ssa_indices = ssa_ids.iter().map(|ssa_id| ssa_id.ssa_index()).collect::<Vec<_>>();
-        let deposit_data = Self::request_deposit_data(&pix_toolbox_local, session_id, &ssa_indices).await?;
+        let deposit_data = Self::request_deposit_data(&pix_toolbox_local, session_id, pool, &ssa_indices).await?;
 
         if !self.sessions.contains_key(&session_id) {
             return Err(SessionManagerError::NonExistingSession.into());
         }
 
         let deposit_data = deposit_data_for_batch(&session_id, &ssa_indices, deposit_data)?;
+
+        // The pool may have taken a good part of the registrations' lifetime, and the commitment
+        // deadline only starts at `SsaRequestSent`, after this send. Reading each registration
+        // refreshes it, so the answer to this request gets the whole lifetime after the send. One that
+        // lapsed while the pool answered is not sent for: the Entry would answer a request the Exit can
+        // no longer match, after it has been told to deposit.
+        if !refresh_registrations(&pix_toolbox_local.share_processor, ssa_ids) {
+            return Err(SessionManagerError::DepositPoolTooSlow(format!(
+                "session {session_id} had its commitment registrations lapse while the pool answered"
+            ))
+            .into());
+        }
+
+        // Only a request that is going out has its deposit data kept for the `DepositNeeded` to come.
         if let Some(ssa_state) = slot.current_ssa_state.get() {
             ssa_state.remember_sent_deposit_data(&deposit_data);
         }
@@ -8070,10 +9127,12 @@ where
         count_exit_control_send(
             ExitControlKind::SsaRequest,
             ExitSessionKind::Pix,
-            send_via_msg_sender(
+            send_counted_via_msg_sender(
                 &mut msg_sender,
                 slot.routing_opts.clone(),
                 data.clone(),
+                &slot.surb_estimator,
+                &session_id,
                 "session SSA commitment request message",
             )
             .await,
@@ -8138,7 +9197,7 @@ where
         count_exit_control_send(
             ExitControlKind::CommitmentRetransmissionRequest,
             ExitSessionKind::Pix,
-            send_via_msg_sender(
+            send_counted_via_msg_sender(
                 &mut msg_sender,
                 slot.routing_opts.clone(),
                 HoprStartProtocol::SsaRequest(SsaServerCommitmentMessage::recommit(
@@ -8146,6 +9205,8 @@ where
                     params,
                     [(ssa_id.ssa_index(), runs)],
                 )),
+                &slot.surb_estimator,
+                &session_id,
                 "ssa commitment retransmission request",
             )
             .await,
@@ -8272,7 +9333,10 @@ where
             return Answered(answer_while_draining(reason));
         }
 
-        if matches!(reason, ClosureReason::PixFailure | ClosureReason::MissingDepositData) {
+        if matches!(
+            reason,
+            ClosureReason::PixFailure | ClosureReason::MissingDepositData | ClosureReason::DepositPoolTooSlow
+        ) {
             return Answered(None);
         }
 
@@ -8759,6 +9823,15 @@ where
             HoprStartProtocol::KeepAlive(m) => m.session_id == *pseudonym && self.sessions.contains_key(&m.session_id),
             HoprStartProtocol::SsaCommit(m) => m.session_id == *pseudonym && self.sessions.contains_key(&m.session_id),
 
+            // From the Exit, so for an outgoing Session only.
+            HoprStartProtocol::ForwardReceipts(m) => {
+                m.session_id == *pseudonym
+                    && self
+                        .sessions
+                        .get(&m.session_id)
+                        .is_some_and(|slot| matches!(slot.routing_opts, DestinationRouting::Forward { .. }))
+            }
+
             // Only the Exit asks for SSA commitments, and only of its own Entry: an outgoing
             // (Forward) Session, or one this node is still initiating. An Exit-side (Return) slot
             // never legitimately receives one.
@@ -8793,6 +9866,17 @@ where
             .get(session)
             .map(|slot| slot.surb_mgmt.on_counterparty_wiped())
             .is_some()
+    }
+
+    /// Counts `count` share-less SURBs that arrived for `pseudonym`, if an Exit-side Session holds it.
+    ///
+    /// The SURB store reports them on insertion, so each one is counted once, whatever happens to its packet.
+    pub fn note_shareless_surbs(&self, pseudonym: &HoprPseudonym, count: u64) {
+        if let Some(slot) = self.sessions.get(pseudonym)
+            && matches!(slot.routing_opts, DestinationRouting::Return(_))
+        {
+            slot.pix_supervisor.note_shareless_surbs(count);
+        }
     }
 
     /// The main method to be called whenever data are received.
@@ -8873,13 +9957,42 @@ where
                 return Ok(DispatchResult::Dropped(DropReason::StaleStartMessage));
             }
 
+            // Forward receipts are handled here: they only feed the sink, and they cost the Entry a SURB.
+            if let HoprStartProtocol::ForwardReceipts(receipts) = &msg {
+                // A receipt rides on a SURB; a packet that came over a forward path has a tag and spent none
+                if in_data.packet_info.forward_receipt_tag.is_some() {
+                    trace!(%pseudonym, "dropping forward receipts that did not arrive on a SURB");
+                    crate::counters::SESSION_STALE_START_MESSAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(all(feature = "telemetry", not(test)))]
+                    METRIC_DISPATCHED_MSGS.increment_by(&["dropped_stale_start"], 1);
+                    return Ok(DispatchResult::Dropped(DropReason::StaleStartMessage));
+                }
+                if let Some(slot) = self.sessions.get(&pseudonym) {
+                    // Spent like a keep-alive, not a reply: it must not count as one heard
+                    slot.surb_mgmt.note_keep_alive_consumed(&slot.surb_estimator);
+                    #[cfg(feature = "telemetry")]
+                    telemetry::record_session_surb_consumed(&pseudonym, 1);
+                }
+                if let Some(sink) = self.forward_receipt_sink.get() {
+                    sink.receipts(pseudonym, receipts.seq, receipts.first_seq, &receipts.tags);
+                }
+                FORWARD_RECEIPTS_RECEIVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(all(feature = "telemetry", not(test)))]
+                METRIC_DISPATCHED_MSGS.increment_by(&["processed"], 1);
+                return Ok(DispatchResult::Processed);
+            }
+
             // This is a Start protocol message, so we send it to the handler, with the packet info
             // and what the packet did to the SURB store. `StartSession` parks on admission, so it
             // gets its own lane; a flood of it must not delay a live Session's control traffic.
             trace!("dispatching Start protocol message");
+            // `SsaCommit` waits on the PIX pool, so it gets a lane too: it must not delay the others.
             let is_session_lane = matches!(msg, HoprStartProtocol::StartSession(_));
+            let is_commit_lane = matches!(msg, HoprStartProtocol::SsaCommit(_));
             let lane = if is_session_lane {
                 self.start_session_tx.get()
+            } else if is_commit_lane {
+                self.start_commit_tx.get()
             } else {
                 self.start_control_tx.get()
             };
@@ -8898,7 +10011,13 @@ where
                         };
                         let prev = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if is_full_queue_warn_due(prev) {
-                            let lane = if is_session_lane { "session" } else { "control" };
+                            let lane = if is_session_lane {
+                                "session"
+                            } else if is_commit_lane {
+                                "commit"
+                            } else {
+                                "control"
+                            };
                             warn!(
                                 %pseudonym,
                                 lane,
@@ -8962,6 +10081,12 @@ where
                     return Ok(DispatchResult::Dropped(DropReason::SinkClosed));
                 }
 
+                if let (Some(receipts), Some(tag)) =
+                    (&session_slot.forward_receipts, in_data.packet_info.forward_receipt_tag)
+                {
+                    receipts.note(tag);
+                }
+
                 match session_slot.session_tx.try_send(in_data) {
                     Ok(_) => {
                         #[cfg(all(feature = "telemetry", not(test)))]
@@ -9020,11 +10145,15 @@ where
     pub fn benchmark_start_queue(&self, capacity: usize) -> errors::Result<impl FnMut() -> usize + use<S>> {
         let (session_tx, session_rx) = crossfire::mpsc::bounded_blocking_async(capacity);
         let (control_tx, control_rx) = crossfire::mpsc::bounded_blocking_async(capacity);
+        let (commit_tx, commit_rx) = crossfire::mpsc::bounded_blocking_async(capacity);
         self.start_session_tx
             .set(session_tx)
             .map_err(|_| SessionManagerError::AlreadyStarted)?;
         self.start_control_tx
             .set(control_tx)
+            .map_err(|_| SessionManagerError::AlreadyStarted)?;
+        self.start_commit_tx
+            .set(commit_tx)
             .map_err(|_| SessionManagerError::AlreadyStarted)?;
         Ok(move || {
             let mut drained = 0;
@@ -9032,6 +10161,9 @@ where
                 drained += 1;
             }
             while control_rx.try_recv().is_ok() {
+                drained += 1;
+            }
+            while commit_rx.try_recv().is_ok() {
                 drained += 1;
             }
             drained
@@ -9064,8 +10196,10 @@ where
             cycle_budget: None,
             admission_token: Default::default(),
             raised_surb_target: Default::default(),
+            forward_receipts: None,
             exit_resume: Default::default(),
             instance: SlotInstance::new(0),
+            opening: None,
         };
         self.sessions.insert(session_id, slot);
         self.slot_allocated
@@ -9102,8 +10236,10 @@ where
             cycle_budget: None,
             admission_token: Default::default(),
             raised_surb_target: Default::default(),
+            forward_receipts: None,
             exit_resume: Default::default(),
             instance: SlotInstance::new(0),
+            opening: None,
         };
         self.sessions.insert(session_id, slot);
         self.slot_allocated
@@ -9432,6 +10568,14 @@ where
         }
     }
 
+    /// The SURB target the Entry announced, clamped to the node's maximum, with `0` kept for "none announced".
+    ///
+    /// Unlike [`resolved_surb_target`](Self::resolved_surb_target) there is no balancer-rate fallback: the share-less
+    /// allowance must not grow with the Exit's own egress rate.
+    fn announced_surb_target(&self, announced: u32) -> u64 {
+        (announced as u64).min(self.cfg.maximum_surb_buffer_size as u64)
+    }
+
     /// A fresh ingress channel for the data plane of an Exit Session: the sender dispatch feeds, the
     /// stream the `HoprSession` reads, and the handle that ends it (which drops the receiver, see
     /// [`DropAbortable`](hopr_utils::runtime::DropAbortable)).
@@ -9532,7 +10676,10 @@ where
                         futures::future::ready(Ok::<_, std::io::Error>(item))
                     })
                     .rate_limit_with_controller(egress_rate_control)
-                    .buffer((2 * announced_surb_target) as usize)
+                    .buffer(exit_egress_buffer_size(
+                        announced_surb_target,
+                        self.cfg.exit_egress_buffer_cap,
+                    ))
                     // Outermost, so the write is noted on entry, ahead of the limiter that holds replies while
                     // the stock is thin.
                     .with(move |item: EgressItem| {
@@ -9607,7 +10754,7 @@ where
             let _ = instance.stream_progress.set(progress);
         }
 
-        Ok(session.with_slot_instance(instance.id()))
+        Ok(session.with_slot_instance(instance.id(), instance.refusal.clone()))
     }
 
     /// Hands a paid Exit PIX Session, which a client has come back for, to its new data plane: the
@@ -9764,6 +10911,12 @@ where
                 moka::ops::compute::Op::Put(SessionSlot {
                     session_tx: new_tx.take().expect("the swap closure runs once"),
                     instance: instance.clone(),
+                    // The repeat of this attempt is answered with the same `SessionResumed`.
+                    opening: Some(Arc::new(ExitOpening {
+                        challenge: session_req.challenge,
+                        answered_repeats: Default::default(),
+                        resumed_stream_base: Some(stream_base),
+                    })),
                     ..old.clone()
                 })
             });
@@ -9815,10 +10968,12 @@ where
         if let Err(error) = count_exit_control_send(
             ExitControlKind::SessionEstablished,
             ExitSessionKind::of(session_req.capabilities.0),
-            send_via_msg_sender(
+            send_counted_via_msg_sender(
                 &mut msg_sender,
                 reply_routing.clone(),
                 established,
+                &held.surb_estimator,
+                &session_id,
                 "session resumption message of a taken over session",
             )
             .await,
@@ -10065,6 +11220,29 @@ where
             }
         };
 
+        // The Entry chooses the deposit pool, and reads the `SsaRequest` that follows an accepted Session as
+        // agreement to it. A pool this node does not serve is therefore refused, resume attempts included.
+        let offered_pool = offered_pix_pool(session_req.additional_data);
+        let pool_terms = match offered.map(|_| self.cfg.pix_config.pool(offered_pool)) {
+            Some(None) => {
+                debug!(
+                    challenge = session_req.challenge,
+                    pool = %offered_pool,
+                    "refusing a client offering a PIX deposit pool this node does not serve"
+                );
+                return self
+                    .refuse_session_start(
+                        reply_routing,
+                        &session_req,
+                        PixAdmissionRejection::UnsupportedPool,
+                        StartErrorReason::UnacceptablePixParams,
+                        "session error message due to an unserved PIX deposit pool",
+                    )
+                    .await;
+            }
+            served => served.flatten(),
+        };
+
         // A resume request is only for a held PIX Session, with takeover enabled: anything else is refused
         // before anything is reserved, and the Entry continues under a fresh pseudonym.
         let held = if resume_requested {
@@ -10126,6 +11304,85 @@ where
             }
         }
 
+        // A fresh request under a held pseudonym is refused as an occupied one further down, which an Entry retries.
+        // One that offers another pool than the held PIX Session's cannot succeed while that Session is held, so it
+        // is told `NotResumable` and the Entry continues under a fresh pseudonym.
+        if held.is_none()
+            && offered.is_some()
+            && self
+                .sessions
+                .get(&pseudonym)
+                .is_some_and(|slot| slot.exit_pix_pool().is_some_and(|pool| pool != offered_pool))
+        {
+            debug!(
+                challenge = session_req.challenge,
+                %session_id,
+                pool = %offered_pool,
+                "refusing a fresh PIX session: the pseudonym holds a session in another deposit pool"
+            );
+            return self
+                .refuse_session_start(
+                    reply_routing,
+                    &session_req,
+                    PixAdmissionRejection::TakeoverIneligible,
+                    StartErrorReason::NotResumable,
+                    "session error due to a held session in another PIX deposit pool",
+                )
+                .await;
+        }
+
+        // A new Session this node would refuse anyway is refused before the session server is asked. These reads are
+        // not atomic and a takeover reuses its slot and budget; the reservations below still decide races.
+        if held.is_none() {
+            let full = || self.active_sessions.load(Ordering::Relaxed) >= self.incoming_session_limit();
+            // An idle-expired Session gives its slot back only when the cache's maintenance runs, so the check runs
+            // it before refusing, as the allocation below does.
+            if full() && {
+                self.sessions.run_pending_tasks();
+                full()
+            } {
+                debug!("no slots available for a new session, refusing before admission");
+                return self
+                    .refuse_session_start(
+                        reply_routing,
+                        &session_req,
+                        PixAdmissionRejection::NoSessionSlot,
+                        StartErrorReason::NoSlotsAvailable,
+                        "session error message due to lack of slots",
+                    )
+                    .await;
+            }
+            // Admission only narrows the pool's quota range, so the pool's own policy gives the least batch this
+            // offer reserves. An offer outside the range has none and is left to the permanent parameter check below.
+            let node_policy = self
+                .cfg
+                .pix_config
+                .effective_for(&SessionAdmissionDecision::default())
+                .narrowed_to(pool_terms);
+            if let Some(params) = &offered
+                && let Some(min_batch) = node_policy.ssa_batch_size_for_quota(pix_params_to_quota(params))
+                && let requested = cycle_budget_for(params, min_batch)
+                && let outstanding = self.live_cycle_bytes.load(Ordering::Relaxed)
+                && outstanding.saturating_add(requested) > self.cfg.pix_config.max_live_cycle_bytes
+            {
+                debug!(
+                    requested,
+                    outstanding,
+                    ceiling = self.cfg.pix_config.max_live_cycle_bytes,
+                    "live-cycle budget cannot fit this PIX offer, refusing before admission"
+                );
+                return self
+                    .refuse_session_start(
+                        reply_routing,
+                        &session_req,
+                        PixAdmissionRejection::LiveCycleCapacity,
+                        StartErrorReason::NoSlotsAvailable,
+                        "session error message due to an exhausted live-cycle budget",
+                    )
+                    .await;
+            }
+        }
+
         let admission = match self.request_admission(session_id, &session_req, offered).await {
             Ok(decision) => decision,
             Err(reason) => {
@@ -10147,7 +11404,7 @@ where
                     .await;
             }
         };
-        let pix_policy = self.cfg.pix_config.effective_for(&admission);
+        let pix_policy = self.cfg.pix_config.effective_for(&admission).narrowed_to(pool_terms);
 
         // Verify the offer against the terms this Session was admitted on.
         let Some((client_params, ssas_per_request)) =
@@ -10240,6 +11497,9 @@ where
 
         let (session_tx, session_rx, session_rx_ah) = self.new_exit_ingress();
 
+        let wants_forward_receipts =
+            self.cfg.forward_receipts && session_req.additional_data & FORWARD_RECEIPTS_REQUESTED != 0;
+        let forward_receipts = wants_forward_receipts.then(|| Arc::new(ExitReceipts::new(Instant::now())));
         let instance = SlotInstance::new_with(
             session_req.challenge,
             session_req.capabilities.0.contains(Capability::Resumable),
@@ -10259,8 +11519,14 @@ where
             cycle_budget,
             admission_token: Default::default(),
             raised_surb_target: Default::default(),
+            forward_receipts,
             exit_resume: Default::default(),
             instance: instance.clone(),
+            opening: Some(Arc::new(ExitOpening {
+                challenge: session_req.challenge,
+                answered_repeats: Default::default(),
+                resumed_stream_base: None,
+            })),
         };
         slot.abort_handles.lock().insert(SessionHandles::Ingress, session_rx_ah);
         // What a takeover has to match, and the limiter the balancer and any successor data plane
@@ -10277,7 +11543,9 @@ where
         // back, otherwise it would block this pseudonym until idle eviction. The atomic
         // insert (inside the helper) also prevents a TOCTOU race, so only one concurrent
         // request can claim the slot for a given pseudonym.
-        let Some(mut slot_guard) = self.allocate_session_slot(session_id, slot.clone()) else {
+        let Some(mut slot_guard) =
+            self.allocate_session_slot_within(self.incoming_session_limit(), session_id, slot.clone())
+        else {
             // No slots available for this pseudonym
             debug!("no slots available for this pseudonym");
             return self
@@ -10305,15 +11573,23 @@ where
         {
             // We use the same dimensions the client offered.
             slot.current_ssa_state
-                .set(SessionSsaState::new(client_params))
+                .set(SessionSsaState::new(client_params, offered_pool))
                 .map_err(|_| SessionManagerError::other(anyhow::anyhow!("session pix state must be uninitialized")))?;
 
             let supervisor_config = SupervisorConfig {
                 ssas_per_request,
                 ..self.cfg.pix_config.supervisor_config()
             };
-            let (handle, action_rx) =
-                spawn_supervisor_worker(supervisor_config, client_params, session_id, std::time::Instant::now());
+            let announced_surb_target =
+                self.announced_surb_target(initiation_options(session_req.additional_data) as u32);
+            let (handle, action_rx) = spawn_supervisor_worker(
+                supervisor_config,
+                client_params,
+                session_id,
+                std::time::Instant::now(),
+                slot.pix_supervisor.shareless_surbs.clone(),
+                announced_surb_target,
+            );
 
             let _ = slot.pix_egress_gate.set(handle.gate.clone());
             let _ = slot.pix_supervisor.set(handle);
@@ -10469,6 +11745,8 @@ where
             loss_signal,
         );
 
+        self.spawn_exit_forward_receipts(session_id, &slot, msg_sender.clone());
+
         // Extract useful information about the session from the Start protocol message
         let incoming_session = IncomingSession {
             id: session_id,
@@ -10508,10 +11786,12 @@ where
         count_exit_control_send(
             ExitControlKind::SessionEstablished,
             ExitSessionKind::of(session_req.capabilities.0),
-            send_via_msg_sender(
+            send_counted_via_msg_sender(
                 &mut msg_sender,
                 reply_routing.clone(),
                 data,
+                &slot.surb_estimator,
+                &session_id,
                 "session establishment message",
             )
             .await,
@@ -10580,7 +11860,8 @@ where
             }
             debug!(?session_id, challenge, "session establishment complete");
         } else {
-            error!(%session_id, challenge, "unknown session establishment attempt or expired");
+            // Expected once a repeated `StartSession` has been answered more than once.
+            debug!(%session_id, challenge, "unknown session establishment attempt or expired");
         }
         Ok(())
     }
@@ -10611,7 +11892,7 @@ where
                         "received post-establishment session error naming the challenge of this Session — closing it"
                     );
                     instance.refuse(reason);
-                    self.close_session_scoped(&pseudonym, ClosureReason::Eviction, CloseScope::Instance(&instance));
+                    self.close_session_scoped(&pseudonym, ClosureReason::from(reason), CloseScope::Instance(&instance));
                 } else {
                     debug!(
                         %pseudonym, %challenge,
@@ -10630,8 +11911,24 @@ where
                 );
                 // Best-effort close; the session may have already been removed. An error about a Session that is
                 // not resumable (a non-PIX Session, or one whose Exit predates resumption) names it by Session ID,
-                // so a stale one can still close a successor: the wire format cannot name the instance.
-                self.close_session(&session_id);
+                // so a stale one can still close a successor: the wire format cannot name the instance. For an
+                // outgoing Session the reason is recorded on the instance that is closed, so the app can read it.
+                // A stale error about an earlier Session under this pseudonym can thus be recorded here.
+                let outgoing = self
+                    .sessions
+                    .get(&session_id)
+                    .filter(|slot| matches!(slot.routing_opts, DestinationRouting::Forward { .. }))
+                    .map(|slot| slot.instance.clone());
+                if let Some(instance) = outgoing {
+                    instance.refuse(reason);
+                    self.close_session_scoped(
+                        &session_id,
+                        ClosureReason::from(reason),
+                        CloseScope::Instance(&instance),
+                    );
+                } else {
+                    self.close_session(&session_id);
+                }
             }
         }
 
@@ -10717,7 +12014,7 @@ where
     }
 
     /// Applies a SURB buffer target the Entry announced for an Exit-side Session: the balancer's
-    /// set-point, the SURB ring and the fill reserve.
+    /// set-point, the SURB ring, the fill reserve and the share-less SURB allowance.
     ///
     /// What a `BalancerTarget` keep-alive does with its figure, and what a takeover does with the
     /// figure its `StartSession` carries, since the successor's Entry may have changed its target
@@ -10745,6 +12042,11 @@ where
         // a raise. The fill reserve is re-derived separately, after it, from the same
         // clamped figure: it follows a lowered target too.
         let announced = announced_raw.min(self.cfg.maximum_surb_buffer_size as u64);
+        // Only ever raised, so a flagged zero or a lowered target leaves the allowance as it is.
+        session_slot
+            .pix_supervisor
+            .shareless_surbs
+            .raise_announced_target(announced);
         let balanced = !session_slot.surb_mgmt.is_disabled();
         // A flagged announcement of zero is "no target", not "a target of zero": the Exit
         // reads zero that way everywhere (`BalancerStateValues::is_disabled`, the ring's
@@ -10849,10 +12151,10 @@ where
             .transpose()
             .map_err(SessionManagerError::other)?;
 
-        // Insert the newly received coefficients into the SSA Reconstructor
+        // Insert the newly received coefficients into the SSA Reconstructor, off the shared CPU pool
         let pix_toolbox_clone = pix_toolbox.clone();
-        let ssa_client_commitment_state = hopr_utils::parallelize::cpu::spawn_blocking(
-            move || {
+        let ingested =
+            crate::pix_pool::spawn_pix_blocking(crate::pix_pool::PixPoolOperation::CommitmentIngest, move || {
                 pix_toolbox_clone
                     .share_processor
                     .insert_coefficient_commitments(
@@ -10862,15 +12164,38 @@ where
                         msg.coefficient_commitments.into_iter().map(|(k, v)| (k, v.0)),
                     )
                     .map_err(SessionManagerError::PixError)
-            },
-            "ssa commitment reconstructor",
-        )
-        .await
-        .map_err(|_| {
-            SessionManagerError::Other(anyhow::anyhow!(
-                "failed to insert SSA coefficients into the SSA reconstructor"
-            ))
-        })??;
+            })
+            .await
+            .map_err(|_| {
+                SessionManagerError::Other(anyhow::anyhow!(
+                    "failed to insert SSA coefficients into the SSA reconstructor"
+                ))
+            })?;
+        let ssa_client_commitment_state = match ingested {
+            Ok(state) => state,
+            // Only the Entry can send an unproven commitment, and nothing it sends later revives the SSA:
+            // constant-term messages keep failing and the rest are ignored. Close the Session instead.
+            Err(SessionManagerError::PixError(hopr_protocol_pix::errors::PixError::UnprovenSsaCommitment)) => {
+                error!(%session_id, %ssa_id, "closing the session: its SSA commitment carries no valid proof");
+                let (control_plane, routing) = (session_slot.pix_supervisor.clone(), session_slot.routing_opts.clone());
+                if let Some(gate) = session_slot.pix_egress_gate.get() {
+                    gate.poison();
+                }
+                drop(session_slot);
+                self.stop_pix_fill(&session_id, &control_plane);
+                self.close_session_scoped_and_notify(
+                    &session_id,
+                    ClosureReason::PixFailure,
+                    &control_plane,
+                    routing,
+                    StartErrorReason::Unknown,
+                    "session error after an unproven SSA commitment",
+                )
+                .await;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         // A verifiable commitment is what starts the deposit clock, so tell the supervisor before
         // the observer below can report anything against it.
@@ -11252,12 +12577,13 @@ where
 
         // Cap how many SSAs a single request may ask us to commit to.
         //
-        // The wire format alone permits `MAX_SSAS_PER_REQUEST` (27) commitments per message, and
+        // The wire format alone permits `MAX_RECEIVED_SSAS_PER_REQUEST` commitments per message, and
         // every accepted entry costs a full `new_ssa_commitment` (hundreds of thousands of EC
         // commitments) plus thousands of outbound `SsaCommit` packets, and emits its own
         // `ReadyToDeposit` — i.e. its own on-chain deposit. Without a cap, a single packet from a
-        // misbehaving Exit amplifies into minutes of Entry CPU, a large packet burst, and up to 27
-        // simultaneous deposits bounded only by the per-deposit allocation limit.
+        // misbehaving Exit amplifies into minutes of Entry CPU, a large packet burst, and up to
+        // `MAX_RECEIVED_SSAS_PER_REQUEST` simultaneous deposits bounded only by the per-deposit allocation
+        // limit.
         //
         // Rejecting the whole message rather than the surplus is deliberate: a truncated batch would
         // leave the Exit holding reconstructor cycles for indices it will never receive commitments
@@ -11756,13 +13082,13 @@ where
                 // params on Exit).  If the client sends commitments that exceed the
                 // Exit's expected dimensions, the Exit rejects them as InvalidInput.
                 let pix_toolbox_clone = pix_toolbox.clone();
-                let client_commitment = hopr_utils::parallelize::cpu::spawn_blocking(
+                let client_commitment = crate::pix_pool::spawn_pix_blocking(
+                    crate::pix_pool::PixPoolOperation::CommitmentGeneration,
                     move || {
                         pix_toolbox_clone
                             .share_generator
                             .new_ssa_commitment(&pseudonym, ssa_index)
                     },
-                    "client_ssa_commitment",
                 )
                 .await
                 .map_err(SessionManagerError::other)?
@@ -11798,14 +13124,16 @@ where
                     deposit_address,
                     quota_per_ssa,
                     // Rebuilt rather than carried: the `id` is not on the wire, because this message
-                    // already says which Session and which SSA these bytes belong to.
-                    deposit_data: PixDepositData {
-                        id: PixAddressId::new(&pseudonym, ssa_index),
-                        data: deposit_payloads
+                    // already says which Session and which SSA these bytes belong to. Nor is the pool:
+                    // it is the one this Session offered.
+                    deposit_data: PixDepositData::new(
+                        ssa_state.pool(),
+                        PixAddressId::new(&pseudonym, ssa_index),
+                        deposit_payloads
                             .remove(&ssa_index)
                             .map(|payload| payload.0)
                             .unwrap_or_default(),
-                    },
+                    ),
                 };
                 staged.push((quota, commitment_msgs));
             }
@@ -12213,17 +13541,17 @@ mod tests {
         };
 
         assert_eq!(
-            session_config_with(&node, Capabilities::empty(), Some(16)).max_frames_behind_gap,
+            session_config_with(&node, Capabilities::empty(), None, Some(16)).max_frames_behind_gap,
             Some(16),
             "the session's own value must win over the node default"
         );
         assert_eq!(
-            session_config_with(&node, Capabilities::empty(), None).max_frames_behind_gap,
+            session_config_with(&node, Capabilities::empty(), None, None).max_frames_behind_gap,
             Some(256),
             "saying nothing must inherit the node default"
         );
         assert_eq!(
-            session_config_with(&node, Capabilities::empty(), Some(0)).max_frames_behind_gap,
+            session_config_with(&node, Capabilities::empty(), None, Some(0)).max_frames_behind_gap,
             None,
             "zero disables the bound for this session, matching the env knob's semantics"
         );
@@ -12234,7 +13562,7 @@ mod tests {
     fn a_session_override_should_not_reach_a_session_that_can_retransmit() {
         let node = SessionManagerConfig::default();
         assert_eq!(
-            session_config_with(&node, Capability::RetransmissionAck.into(), Some(4)).max_frames_behind_gap,
+            session_config_with(&node, Capability::RetransmissionAck.into(), None, Some(4)).max_frames_behind_gap,
             None,
             "retransmission can recover the gap, so no caller should be able to cut the wait short"
         );
@@ -12263,6 +13591,83 @@ mod tests {
         assert_eq!(session_config(&cfg, Capabilities::empty()).max_frames_behind_gap, None);
     }
 
+    #[test]
+    fn session_config_should_forward_max_frame_age_and_filter_zero() {
+        let node = SessionManagerConfig::default();
+        assert_eq!(
+            session_config_with(
+                &node,
+                Capability::Segmentation | Capability::NoDelay,
+                Some(Duration::from_secs(2)),
+                None,
+            )
+            .max_frame_age,
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            session_config_with(
+                &node,
+                Capability::RetransmissionAck.into(),
+                Some(Duration::from_secs(2)),
+                None,
+            )
+            .max_frame_age,
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            session_config_with(&node, Capability::Segmentation.into(), Some(Duration::ZERO), None).max_frame_age,
+            None,
+            "zero max_frame_age must be normalized to None"
+        );
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn new_session_should_reject_invalid_flow_control_and_raw_max_frame_age() {
+        let mgr: SessionManager<futures::channel::mpsc::UnboundedSender<(DestinationRouting, ApplicationDataOut)>> =
+            SessionManager::new(SessionManagerConfig::default());
+
+        for capabilities in [
+            Capabilities::empty(),
+            Capability::Segmentation.into(),
+            Capability::Segmentation | Capability::NoDelay,
+            Capability::Segmentation | Capability::RetransmissionNack,
+        ] {
+            let err = mgr
+                .new_session(
+                    Address::default(),
+                    SessionTarget::ExitNode(0),
+                    SessionClientConfig {
+                        capabilities,
+                        flow_control: Some(crate::FlowControlConfig::default()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("flow_control without RetransmissionAck must be rejected before handshake");
+            assert!(
+                matches!(err, TransportSessionError::InvalidConfig(_)),
+                "expected InvalidConfig for capabilities {capabilities:?}, got {err:?}"
+            );
+        }
+
+        let err = mgr
+            .new_session(
+                Address::default(),
+                SessionTarget::ExitNode(0),
+                SessionClientConfig {
+                    capabilities: Capabilities::empty(),
+                    max_frame_age: Some(Duration::from_millis(50)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("positive max_frame_age on raw session must be rejected before handshake");
+        assert!(
+            matches!(err, TransportSessionError::InvalidConfig(_)),
+            "expected InvalidConfig, got {err:?}"
+        );
+    }
+
     /// Balancer state with the given target sitting at the given level.
     fn gate_state(target: u64, buffer_level: u64) -> BalancerStateValues {
         let state = BalancerStateValues::new(SurbBalancerConfig {
@@ -12273,6 +13678,142 @@ mod tests {
             .buffer_level
             .store(buffer_level, std::sync::atomic::Ordering::Relaxed);
         state
+    }
+
+    /// How a stand-in sink treats the one packet a control send hands it.
+    #[derive(Clone, Copy)]
+    enum SinkMode {
+        NeverReady,
+        StartSendFails,
+        FlushFails,
+        FlushNeverCompletes,
+        Accepts,
+    }
+
+    #[derive(Clone, Debug)]
+    struct StandInSinkError;
+
+    impl std::fmt::Display for StandInSinkError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("stand-in sink failure")
+        }
+    }
+
+    impl std::error::Error for StandInSinkError {}
+
+    struct StandInSink(SinkMode);
+
+    impl Sink<(DestinationRouting, ApplicationDataOut)> for StandInSink {
+        type Error = StandInSinkError;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            match self.0 {
+                SinkMode::NeverReady => std::task::Poll::Pending,
+                _ => std::task::Poll::Ready(Ok(())),
+            }
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            _: (DestinationRouting, ApplicationDataOut),
+        ) -> Result<(), Self::Error> {
+            match self.0 {
+                SinkMode::StartSendFails => Err(StandInSinkError),
+                _ => Ok(()),
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            match self.0 {
+                SinkMode::FlushFails => std::task::Poll::Ready(Err(StandInSinkError)),
+                SinkMode::FlushNeverCompletes => std::task::Poll::Pending,
+                _ => std::task::Poll::Ready(Ok(())),
+            }
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Sends one counted control packet into a sink of `mode`, and returns the result with the estimator's
+    /// `(consumed, refunded)`.
+    async fn counted_control_send(mode: SinkMode) -> anyhow::Result<(errors::Result<()>, u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let estimator = AtomicSurbFlowEstimator::default();
+        let mut sink = StandInSink(mode);
+        let result = send_counted_via_msg_sender(
+            &mut sink,
+            DestinationRouting::Return(HoprPseudonym::random().into()),
+            ApplicationData::new(SESSION_APPLICATION_TAG, b"short")?,
+            &estimator,
+            &HoprPseudonym::random(),
+            "test control message",
+        )
+        .await;
+        Ok((
+            result,
+            estimator.consumed.load(Relaxed),
+            estimator.refunded.load(Relaxed),
+        ))
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn a_control_send_into_a_sink_that_is_never_ready_gives_its_surb_back() -> anyhow::Result<()> {
+        let (result, consumed, refunded) = counted_control_send(SinkMode::NeverReady).await?;
+        assert!(matches!(result, Err(TransportSessionError::Timeout)), "got {result:?}");
+        assert_eq!(
+            (1, 1),
+            (consumed, refunded),
+            "the packet was never accepted, so the SURB is back"
+        );
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn a_control_send_the_sink_refuses_to_start_gives_its_surb_back() -> anyhow::Result<()> {
+        let (result, consumed, refunded) = counted_control_send(SinkMode::StartSendFails).await?;
+        assert!(result.is_err());
+        assert_eq!((1, 1), (consumed, refunded));
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn a_control_send_whose_flush_fails_keeps_its_debit() -> anyhow::Result<()> {
+        let (result, consumed, refunded) = counted_control_send(SinkMode::FlushFails).await?;
+        assert!(result.is_err());
+        assert_eq!(
+            (1, 0),
+            (consumed, refunded),
+            "the sink took the packet, which may be on its way"
+        );
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn a_control_send_whose_flush_never_completes_keeps_its_debit() -> anyhow::Result<()> {
+        let (result, consumed, refunded) = counted_control_send(SinkMode::FlushNeverCompletes).await?;
+        assert!(matches!(result, Err(TransportSessionError::Timeout)), "got {result:?}");
+        assert_eq!((1, 0), (consumed, refunded));
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn an_accepted_and_flushed_control_send_keeps_its_debit() -> anyhow::Result<()> {
+        let (result, consumed, refunded) = counted_control_send(SinkMode::Accepts).await?;
+        assert!(result.is_ok(), "got {result:?}");
+        assert_eq!((1, 0), (consumed, refunded));
+        Ok(())
     }
 
     /// A packet short enough to have room for a SURB. `max_surbs_with_message` is
@@ -12650,6 +14191,39 @@ mod tests {
         admission.retired(pseudonym)
     }
 
+    /// SURBs the store discards while resolution looks for a return packet's SURB are booked through its handle as
+    /// evicted in the estimator that counted it; a packet that then starves still gives its own SURB back.
+    #[test]
+    fn a_counted_return_packet_should_book_the_surbs_discarded_for_it_as_evicted() -> anyhow::Result<()> {
+        use crate::balancer::SurbFlowEstimator;
+
+        let estimator = AtomicSurbFlowEstimator::default();
+        estimator.produced.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
+        let data = count_return_packet_surb(&estimator, small_outgoing_packet()?);
+        assert!(
+            data.surb_refund.books_evictions(),
+            "a counted packet carries the way to book"
+        );
+        assert_eq!(9, estimator.saturating_diff());
+
+        // Resolution discarded three SURBs on its way to the one it took.
+        data.surb_refund.book_evicted(3);
+        assert_eq!(3, estimator.evicted.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(6, estimator.saturating_diff(), "the level drops by what the store lost");
+
+        // The next packet finds nothing, discards two more, and times out.
+        let starved = count_return_packet_surb(&estimator, small_outgoing_packet()?);
+        starved.surb_refund.book_evicted(2);
+        starved.surb_refund.give_back();
+        assert_eq!(5, estimator.evicted.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            4,
+            estimator.saturating_diff(),
+            "10 produced, 2 consumed less the 1 the starved packet gave back, 5 discarded"
+        );
+        Ok(())
+    }
+
     /// A return packet the Exit counted as consumed, and routing resolution then dropped for want of a
     /// SURB, spent nothing. Its refund counts the SURB as given back in the estimator that counted it,
     /// on a counter of its own rather than one fewer consumed: the balancer reads the counters as deltas
@@ -12719,8 +14293,10 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
+                opening: None,
             },
         );
 
@@ -12918,6 +14494,297 @@ mod tests {
             "an SsaRequest for a failed initiation's pseudonym must be stale, got {refused:?}"
         );
 
+        Ok(())
+    }
+
+    /// When a `StartSession` was sent, and its bytes.
+    type SentRequest = (Instant, Vec<u8>);
+
+    /// What the Entry-side repeat tests need: a manager whose transport records every `StartSession` it is given.
+    struct RepeatingEntry {
+        mgr: SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>,
+        sent: Arc<parking_lot::Mutex<Vec<SentRequest>>>,
+        pseudonym: HoprPseudonym,
+        bob: Address,
+        _transport: tokio::task::JoinHandle<anyhow::Result<()>>,
+    }
+
+    /// An Entry that repeats after `interval` at most `max_resends` times, waiting `base * 2` for an answer.
+    fn repeating_entry(base: Duration, interval: Duration, max_resends: u32) -> anyhow::Result<RepeatingEntry> {
+        let mgr = SessionManager::new(SessionManagerConfig {
+            initiation_timeout_base: base,
+            initiation_resend_interval: interval,
+            max_initiation_resends: max_resends,
+            ..Default::default()
+        });
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = sent.clone();
+        let mut transport = MockMsgSender::new();
+        transport.expect_send_message().returning(move |_, data| {
+            recorded.lock().push((Instant::now(), data.data.plain_text.to_vec()));
+            Box::pin(async { Ok(()) })
+        });
+        let (new_session_tx, _) = futures::channel::mpsc::channel(1024);
+        let (sender, handle) = mock_packet_planning(transport);
+        mgr.start(sender, new_session_tx, None, None)?;
+        Ok(RepeatingEntry {
+            mgr,
+            sent,
+            pseudonym: HoprPseudonym::random(),
+            bob: (&ChainKeypair::random()).into(),
+            _transport: handle,
+        })
+    }
+
+    impl RepeatingEntry {
+        async fn new_session(&self) -> errors::Result<HoprSession> {
+            self.mgr
+                .new_session(
+                    self.bob,
+                    SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse().expect("valid address"))),
+                    SessionClientConfig {
+                        capabilities: None.into(),
+                        pseudonym: self.pseudonym.into(),
+                        surb_management: None,
+                        ..Default::default()
+                    },
+                )
+                .await
+        }
+
+        async fn wait_for_sends(&self, count: usize) -> anyhow::Result<()> {
+            timeout(Duration::from_secs(5), async {
+                while self.sent.lock().len() < count {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .with_context(|| format!("only {} StartSessions were sent, not {count}", self.sent.lock().len()))
+        }
+    }
+
+    /// An unanswered `StartSession` is repeated, byte for byte, at doubling gaps, and the attempt still times out.
+    #[test_log::test(tokio::test)]
+    async fn an_unanswered_start_session_is_repeated_with_doubling_gaps() -> anyhow::Result<()> {
+        let entry = repeating_entry(Duration::from_millis(500), Duration::from_millis(50), 3)?;
+
+        let began = Instant::now();
+        let result = entry.new_session().await;
+        let elapsed = began.elapsed();
+
+        assert!(matches!(result, Err(TransportSessionError::Timeout)), "got {result:?}");
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "the deadline must not move, took {elapsed:?}"
+        );
+        let sent = entry.sent.lock();
+        assert_eq!(4, sent.len(), "the request and its three repeats");
+        assert!(
+            sent.iter().all(|(_, bytes)| bytes == &sent[0].1),
+            "every repeat is identical"
+        );
+        // Repeats are due 50, 150 and 350 ms after the first send; a little slack for the clock read.
+        for (at, due) in sent[1..].iter().map(|(at, _)| at).zip([50, 150, 350]) {
+            assert!(
+                at.duration_since(sent[0].0) + Duration::from_millis(10) >= Duration::from_millis(due),
+                "a repeat came before {due} ms"
+            );
+        }
+        Ok(())
+    }
+
+    /// A repeat that would fall at or after the deadline is not sent.
+    #[test_log::test(tokio::test)]
+    async fn a_start_session_repeat_due_at_or_after_the_deadline_is_not_sent() -> anyhow::Result<()> {
+        // The wait is 100 ms; repeats would be due at 50, 150, 350 ... ms.
+        let entry = repeating_entry(Duration::from_millis(50), Duration::from_millis(50), 10)?;
+
+        let result = entry.new_session().await;
+
+        assert!(matches!(result, Err(TransportSessionError::Timeout)), "got {result:?}");
+        assert_eq!(2, entry.sent.lock().len(), "only the repeat due before the deadline");
+        Ok(())
+    }
+
+    /// Once the Exit answers, no further repeat goes out and the Session is returned.
+    #[test_log::test(tokio::test)]
+    async fn the_start_session_repeats_stop_once_the_exit_answers() -> anyhow::Result<()> {
+        let entry = repeating_entry(Duration::from_millis(500), Duration::from_millis(50), 3)?;
+        let attempt = tokio::spawn({
+            let mgr = entry.mgr.clone();
+            let (bob, pseudonym) = (entry.bob, entry.pseudonym);
+            async move {
+                mgr.new_session(
+                    bob,
+                    SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                    SessionClientConfig {
+                        capabilities: None.into(),
+                        pseudonym: pseudonym.into(),
+                        surb_management: None,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(anyhow::Error::from)
+            }
+        });
+
+        entry.wait_for_sends(2).await?;
+        let Some(HoprStartProtocol::StartSession(request)) = entry.sent.lock().first().and_then(|(_, bytes)| {
+            HoprStartProtocol::decode(HoprStartProtocol::START_PROTOCOL_MESSAGE_TAG, bytes).ok()
+        }) else {
+            anyhow::bail!("the first message must be a StartSession");
+        };
+        entry.mgr.dispatch_message(
+            entry.pseudonym,
+            start_packet(HoprStartProtocol::SessionEstablished(StartEstablished {
+                orig_challenge: request.challenge,
+                session_id: entry.pseudonym,
+            }))?,
+        )?;
+
+        let session = timeout(Duration::from_secs(5), attempt)
+            .await
+            .context("the attempt never finished")??
+            .context("the attempt must succeed once answered")?;
+        // The next repeat would have been due 100 ms after the previous one.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(2, entry.sent.lock().len(), "no repeat after the answer");
+        drop(session);
+        Ok(())
+    }
+
+    /// A cap of 0 sends the `StartSession` once, as before repeats existed.
+    #[test_log::test(tokio::test)]
+    async fn a_zero_repeat_cap_sends_the_start_session_once() -> anyhow::Result<()> {
+        let entry = repeating_entry(Duration::from_millis(100), Duration::from_millis(10), 0)?;
+
+        let result = entry.new_session().await;
+
+        assert!(matches!(result, Err(TransportSessionError::Timeout)), "got {result:?}");
+        assert_eq!(1, entry.sent.lock().len());
+        Ok(())
+    }
+
+    /// A repeat the transport fails to send is logged and skipped; the attempt runs on to the later ones.
+    #[test_log::test(tokio::test)]
+    async fn a_failed_repeat_does_not_end_the_initiation() -> anyhow::Result<()> {
+        let mgr = SessionManager::new(SessionManagerConfig {
+            initiation_timeout_base: Duration::from_millis(250),
+            initiation_resend_interval: Duration::from_millis(30),
+            max_initiation_resends: 2,
+            ..Default::default()
+        });
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+
+        // A sink that refuses its second item, which is the first repeat.
+        #[derive(Clone)]
+        struct FlakySink(Arc<std::sync::atomic::AtomicUsize>);
+        impl Sink<(DestinationRouting, ApplicationDataOut)> for FlakySink {
+            type Error = futures::channel::mpsc::SendError;
+
+            fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(
+                self: Pin<&mut Self>,
+                _: (DestinationRouting, ApplicationDataOut),
+            ) -> Result<(), Self::Error> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 1 {
+                    let (mut closed, receiver) = futures::channel::mpsc::unbounded::<()>();
+                    drop(receiver);
+                    return closed.start_send(());
+                }
+                Ok(())
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sender = FlakySink(attempts.clone());
+        let (new_session_tx, _) = futures::channel::mpsc::channel(1024);
+        mgr.start(sender, new_session_tx, None, None)?;
+
+        let result = mgr
+            .new_session(
+                (&ChainKeypair::random()).into(),
+                SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                SessionClientConfig {
+                    capabilities: None.into(),
+                    surb_management: None,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        assert!(matches!(result, Err(TransportSessionError::Timeout)), "got {result:?}");
+        assert_eq!(3, attempts.load(Ordering::Relaxed), "the second repeat is still sent");
+        Ok(())
+    }
+
+    /// Records each `advance_generation` with how many `StartSession`s had been sent by then.
+    struct GenerationRecorder {
+        sent: Arc<parking_lot::Mutex<Vec<SentRequest>>>,
+        calls: parking_lot::Mutex<Vec<(usize, SessionId)>>,
+    }
+
+    impl SurbAdmissionControl for GenerationRecorder {
+        fn admit(&self, _: &SessionId, _: usize) -> AdmissionToken {
+            AdmissionToken::NONE
+        }
+
+        fn retire(&self, _: &SessionId, _: AdmissionToken) {}
+
+        fn advance_generation(&self, pseudonym: &SessionId) {
+            self.calls.lock().push((self.sent.lock().len(), *pseudonym));
+        }
+    }
+
+    /// Each repeat starts a new SURB generation just before it is sent, and the first send does not.
+    #[test_log::test(tokio::test)]
+    async fn each_start_session_repeat_starts_a_new_surb_generation_before_it_is_sent() -> anyhow::Result<()> {
+        let entry = repeating_entry(Duration::from_millis(500), Duration::from_millis(30), 3)?;
+        let recorder = Arc::new(GenerationRecorder {
+            sent: entry.sent.clone(),
+            calls: Default::default(),
+        });
+        assert!(entry.mgr.set_surb_admission(recorder.clone()));
+
+        let result = entry.new_session().await;
+
+        assert!(matches!(result, Err(TransportSessionError::Timeout)), "got {result:?}");
+        assert_eq!(
+            vec![(1, entry.pseudonym), (2, entry.pseudonym), (3, entry.pseudonym)],
+            *recorder.calls.lock(),
+            "one call per repeat, each after the sends before it and before its own"
+        );
+        Ok(())
+    }
+
+    /// With repeats off, no SURB generation is started.
+    #[test_log::test(tokio::test)]
+    async fn no_surb_generation_is_started_when_repeats_are_off() -> anyhow::Result<()> {
+        let entry = repeating_entry(Duration::from_millis(100), Duration::from_millis(10), 0)?;
+        let recorder = Arc::new(GenerationRecorder {
+            sent: entry.sent.clone(),
+            calls: Default::default(),
+        });
+        assert!(entry.mgr.set_surb_admission(recorder.clone()));
+
+        let result = entry.new_session().await;
+
+        assert!(matches!(result, Err(TransportSessionError::Timeout)), "got {result:?}");
+        assert!(recorder.calls.lock().is_empty());
         Ok(())
     }
 
@@ -13669,7 +15536,8 @@ mod tests {
                 &signal,
                 &mgr.sessions.get(&pseudonym).unwrap().surb_estimator,
                 &mgr.sessions.get(&pseudonym).unwrap().surb_mgmt,
-                false
+                false,
+                surb_degraded_hold(Duration::from_secs(1))
             ),
             "the rule and the control must agree on the recovery"
         );
@@ -14067,11 +15935,14 @@ mod tests {
         // passed it is no longer dark.
         signal.frame_completed();
         let _loss = lose_frames_continuously(signal.clone(), degraded / 4);
-        timeout(SURB_DEGRADED_HOLD + Duration::from_secs(3), async {
-            while control.is_dark() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
+        timeout(
+            surb_degraded_hold(Duration::from_secs(1)) + Duration::from_secs(3),
+            async {
+                while control.is_dark() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            },
+        )
         .await
         .context("the Session stayed dark after its frames completed again")?;
         assert!(control.is_degraded(), "the loss that goes on keeps it degraded");
@@ -15311,7 +17182,7 @@ mod tests {
             &pseudonym,
             SurbsStored {
                 saved: 0,
-                evicted: 10_000
+                evicted: 10_000,
             }
         ));
 
@@ -16150,13 +18021,14 @@ mod tests {
         });
         let estimator = AtomicSurbFlowEstimator::default();
         let reserve = current_keep_alive_surb_reserve(&state);
+        let hold = surb_degraded_hold(Duration::from_secs(1));
         assert!(reserve > 0);
 
         // No loss yet, everything else in place.
         state.note_counterparty_refills();
         estimator.produced.fetch_add(reserve + 1, Relaxed);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &state, false, hold),
             "a whole forward path has nothing to report faster about"
         );
 
@@ -16168,7 +18040,7 @@ mod tests {
             ..Default::default()
         });
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &unread, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &unread, false, hold),
             "an Entry that has not shown it refills has no reader for the report"
         );
 
@@ -16176,20 +18048,20 @@ mod tests {
         let at_reserve = AtomicSurbFlowEstimator::default();
         at_reserve.produced.fetch_add(reserve, Relaxed);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &at_reserve, &state, false),
+            !exit_forward_path_is_degraded(&signal, &at_reserve, &state, false, hold),
             "at the reserve the normal period is what the Exit can afford"
         );
 
         // All three.
         assert!(
-            exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            exit_forward_path_is_degraded(&signal, &estimator, &state, false, hold),
             "loss, a reader and a stock above the reserve is a degraded forward path"
         );
 
         // And the loss ages out of the hold, which is what returns the Session to its normal period.
-        std::thread::sleep(SURB_DEGRADED_HOLD * 2);
+        std::thread::sleep(hold * 2);
         assert!(
-            !exit_forward_path_is_degraded(&signal, &estimator, &state, false),
+            !exit_forward_path_is_degraded(&signal, &estimator, &state, false, hold),
             "a loss older than the hold is not a degraded forward path"
         );
     }
@@ -16214,10 +18086,11 @@ mod tests {
         estimator
             .produced
             .fetch_add(current_keep_alive_surb_reserve(&state) + 1, Relaxed);
-        let mut switch = DegradedSwitch::default();
+        let hold = surb_degraded_hold(Duration::from_secs(1));
+        let mut switch = DegradedSwitch::new(hold);
         let mut degraded_at = |now: Instant| {
             let recently_stalled = switch.note_stall(signal.stalled_for(SURB_DEGRADED_STALL), now);
-            exit_forward_path_is_degraded(&signal, &estimator, &state, recently_stalled)
+            exit_forward_path_is_degraded(&signal, &estimator, &state, recently_stalled, hold)
         };
 
         signal.segment_received(1);
@@ -16236,13 +18109,52 @@ mod tests {
         // with it, and the Session stays degraded for the hold, as after a loss.
         signal.frame_completed();
         assert!(
-            degraded_at(stalled_at + SURB_DEGRADED_HOLD),
+            degraded_at(stalled_at + hold),
             "a stall counts for the hold after it was last seen"
         );
         assert!(
-            !degraded_at(stalled_at + SURB_DEGRADED_HOLD + Duration::from_millis(1)),
+            !degraded_at(stalled_at + hold + Duration::from_millis(1)),
             "after the hold, with no loss and no stall, the path is whole again"
         );
+    }
+
+    /// A longer degraded period holds three of those periods, with no cap.
+    #[test]
+    fn the_stall_hold_is_three_degraded_periods() {
+        let hold = surb_degraded_hold(Duration::from_secs(5));
+        assert_eq!(Duration::from_secs(15), hold);
+        let mut switch = DegradedSwitch::new(hold);
+        let stalled_at = Instant::now();
+        assert!(switch.note_stall(true, stalled_at));
+        assert!(switch.note_stall(false, stalled_at + hold));
+        assert!(!switch.note_stall(false, stalled_at + hold + Duration::from_millis(1)));
+    }
+
+    /// The loss rule uses the hold it is given, not a fixed one.
+    #[test]
+    fn the_degraded_rule_uses_the_given_hold() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let signal = FrameLossSignal::new();
+        let state = BalancerStateValues::new(SurbBalancerConfig {
+            target_surb_buffer_size: 10_000,
+            max_surbs_per_sec: 100,
+            ..Default::default()
+        });
+        let estimator = AtomicSurbFlowEstimator::default();
+        state.note_counterparty_refills();
+        estimator
+            .produced
+            .fetch_add(current_keep_alive_surb_reserve(&state) + 1, Relaxed);
+        signal.record();
+        let short = surb_degraded_hold(Duration::from_millis(100));
+        let long = surb_degraded_hold(Duration::from_secs(5));
+        assert!(exit_forward_path_is_degraded(&signal, &estimator, &state, false, short));
+        std::thread::sleep(short + Duration::from_millis(100));
+        assert!(!exit_forward_path_is_degraded(
+            &signal, &estimator, &state, false, short
+        ));
+        assert!(exit_forward_path_is_degraded(&signal, &estimator, &state, false, long));
     }
 
     /// The level notification is not sent on a SURB the Session does not have.
@@ -16495,7 +18407,7 @@ mod tests {
     /// The driver tells the stream about a change of darkness, and only about a change, as for degradation.
     #[test]
     fn the_driver_switches_the_dark_cadence_only_on_transitions() {
-        let mut switch = DegradedSwitch::default();
+        let mut switch = DegradedSwitch::new(surb_degraded_hold(Duration::from_secs(1)));
         let polled = [false, true, true, false, false, true];
         let acted: Vec<Option<bool>> = polled.iter().map(|next| switch.change_dark_to(*next)).collect();
         assert_eq!(vec![None, Some(true), None, Some(false), None, Some(true)], acted);
@@ -16567,7 +18479,7 @@ mod tests {
     /// The driver tells the stream about a change in its answer, and only about a change.
     #[test]
     fn the_driver_acts_only_on_transitions() {
-        let mut switch = DegradedSwitch::default();
+        let mut switch = DegradedSwitch::new(surb_degraded_hold(Duration::from_secs(1)));
         let polled = [false, false, true, true, true, false, true, false, false];
         let acted: Vec<Option<bool>> = polled.iter().map(|next| switch.change_to(*next)).collect();
         assert_eq!(
@@ -16671,8 +18583,10 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
+                opening: None,
             },
         );
         Ok((mgr, control))
@@ -19489,17 +21403,36 @@ mod tests {
         enforce_pix: bool,
         admission: Option<SessionAdmissionSink>,
     ) -> anyhow::Result<AdmissionFixture> {
-        use hopr_protocol_pix::{SsaGeneratorConfig, SsaReconstructorConfig};
-
-        let mgr = SessionManager::new(SessionManagerConfig {
-            pix_config: IncomingSessionPixConfig {
-                enforce_pix,
-                quota_range,
+        started_manager_admitting_with(
+            SessionManagerConfig {
+                pix_config: IncomingSessionPixConfig {
+                    enforce_pix,
+                    quota_range,
+                    ..Default::default()
+                },
+                session_admission_timeout: Duration::from_millis(200),
                 ..Default::default()
             },
-            session_admission_timeout: Duration::from_millis(200),
-            ..Default::default()
-        });
+            admission,
+        )
+    }
+
+    /// As [`started_manager_admitting_small_params`], from a complete `cfg`.
+    fn started_manager_admitting_with(
+        cfg: SessionManagerConfig,
+        admission: Option<SessionAdmissionSink>,
+    ) -> anyhow::Result<AdmissionFixture> {
+        Ok(started_manager_admitting_with_workers(cfg, admission)?.0)
+    }
+
+    /// As [`started_manager_admitting_with`], also returning the manager's background workers' abort handles.
+    fn started_manager_admitting_with_workers(
+        cfg: SessionManagerConfig,
+        admission: Option<SessionAdmissionSink>,
+    ) -> anyhow::Result<(AdmissionFixture, Vec<AbortHandle>)> {
+        use hopr_protocol_pix::{SsaGeneratorConfig, SsaReconstructorConfig};
+
+        let mgr = SessionManager::new(cfg);
 
         let pix_toolbox = pix_toolbox_with_pool(
             SsaShareGenerator::new(SsaGeneratorConfig {
@@ -19529,9 +21462,9 @@ mod tests {
 
         let (sender, handle) = mock_packet_planning(transport);
         let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
-        mgr.start(sender.clone(), new_session_tx, Some(pix_toolbox), admission)?;
+        let workers = mgr.start(sender.clone(), new_session_tx, Some(pix_toolbox), admission)?;
 
-        Ok((mgr, sender, handle, err_rx, new_session_rx))
+        Ok(((mgr, sender, handle, err_rx, new_session_rx), workers))
     }
 
     /// An Entry offering [`small_pix_params`], i.e. an offer the fixture's node accepts.
@@ -19735,6 +21668,258 @@ mod tests {
         transport.await??;
         handler.abort();
         Ok(())
+    }
+
+    /// [`pix_offer`] naming the deposit pool `pool`.
+    fn pix_offer_for_pool(pool: u8) -> StartInitiation<SessionTarget, HoprSessionCapabilities> {
+        StartInitiation {
+            additional_data: with_offered_pix_pool(small_pix_additional_data(), PixPoolId::new(pool)),
+            ..pix_offer()
+        }
+    }
+
+    /// An Exit serving the original pool and pool 5, the latter on `terms`.
+    fn two_pool_config(terms: IncomingPixPoolConfig) -> SessionManagerConfig {
+        SessionManagerConfig {
+            pix_config: IncomingSessionPixConfig {
+                quota_range: 1..=small_params_quota(),
+                pools: vec![IncomingPixPoolConfig::new(PixPoolId::ORIGINAL), terms],
+                ..Default::default()
+            },
+            session_admission_timeout: Duration::from_millis(200),
+            ..Default::default()
+        }
+    }
+
+    /// The Entry reads an `SsaRequest` as agreement to the pool it offered, so an Exit that does not
+    /// serve that pool refuses the Session, and does so before the session server is asked (hoprnet#8872).
+    #[test_log::test(tokio::test)]
+    async fn a_pix_offer_for_an_unserved_pool_is_refused_without_asking_the_session_server() -> anyhow::Result<()> {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked_by_handler = asked.clone();
+        let (admission, handler) = spawn_admission_handler(move |_| {
+            asked_by_handler.fetch_add(1, Ordering::Relaxed);
+            Ok(SessionAdmissionDecision::default())
+        });
+        // The default configuration serves the original pool only.
+        let (mgr, sender, transport, err_rx, _incoming) =
+            started_manager_admitting_small_params(1..=small_params_quota(), false, Some(admission))?;
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer_for_pool(1))
+            .await?;
+
+        let err = err_rx.await.context("send_message was never called")?;
+        assert_eq!(StartErrorReason::UnacceptablePixParams, err.reason);
+        assert_eq!(
+            0,
+            asked.load(Ordering::Relaxed),
+            "an unserved pool must not cost a round trip"
+        );
+        assert_eq!(0, mgr.num_active_sessions());
+
+        sender.close_channel();
+        transport.await??;
+        handler.abort();
+        Ok(())
+    }
+
+    /// A Session offering a pool the Exit serves is established in that pool, and one without PIX is
+    /// established whatever the pool bits say.
+    #[test_log::test(tokio::test)]
+    async fn a_pix_offer_for_a_served_pool_is_established_in_that_pool() -> anyhow::Result<()> {
+        let (mgr, sender, transport, _err_rx, mut incoming) =
+            started_manager_admitting_with(two_pool_config(IncomingPixPoolConfig::new(PixPoolId::new(5))), None)?;
+
+        // The session server takes each Session as it is established.
+        let mut established = Vec::new();
+        for pool in [0, 5] {
+            let pseudonym = HoprPseudonym::random();
+            mgr.handle_incoming_session_initiation(pseudonym, pix_offer_for_pool(pool))
+                .await?;
+            established.push(incoming.next().await.context("the session must be handed on")?);
+            let slot = mgr
+                .sessions
+                .get(&pseudonym)
+                .context("the session must be established")?;
+            assert_eq!(
+                Some(PixPoolId::new(pool)),
+                slot.current_ssa_state.get().map(SessionSsaState::pool),
+                "the Session settles in the pool it offered"
+            );
+        }
+
+        let plain = HoprPseudonym::random();
+        let no_pix = StartInitiation {
+            additional_data: with_offered_pix_pool(0, PixPoolId::new(9)),
+            ..no_pix_offer()
+        };
+        mgr.handle_incoming_session_initiation(plain, no_pix).await?;
+        established.push(incoming.next().await.context("the session must be handed on")?);
+        assert!(mgr.sessions.get(&plain).is_some(), "without PIX the bits name no pool");
+        assert_eq!(3, mgr.num_active_sessions());
+
+        sender.close_channel();
+        transport.await??;
+        Ok(())
+    }
+
+    /// A pool's own quota range decides for its Sessions: an offer the node-wide range accepts is
+    /// refused in a pool that narrows the range past it.
+    #[test_log::test(tokio::test)]
+    async fn a_pools_quota_range_narrows_the_node_wide_one_for_its_sessions() -> anyhow::Result<()> {
+        let quota = small_params_quota();
+        let (mgr, sender, transport, err_rx, _incoming) = started_manager_admitting_with(
+            two_pool_config(IncomingPixPoolConfig {
+                quota_range: Some(1..=quota - 1),
+                ..IncomingPixPoolConfig::new(PixPoolId::new(5))
+            }),
+            None,
+        )?;
+
+        let original = HoprPseudonym::random();
+        mgr.handle_incoming_session_initiation(original, pix_offer_for_pool(0))
+            .await?;
+        assert!(
+            mgr.sessions.get(&original).is_some(),
+            "the original pool keeps the node-wide range"
+        );
+
+        let narrowed = HoprPseudonym::random();
+        mgr.handle_incoming_session_initiation(narrowed, pix_offer_for_pool(5))
+            .await?;
+        let err = err_rx.await.context("send_message was never called")?;
+        assert_eq!(StartErrorReason::UnacceptablePixParams, err.reason);
+        assert!(mgr.sessions.get(&narrowed).is_none());
+
+        sender.close_channel();
+        transport.await??;
+        Ok(())
+    }
+
+    /// A pool narrows the terms of its Sessions and never widens them.
+    #[test]
+    fn a_pool_narrows_the_admitted_quota_range_and_the_batch_cap() {
+        let cfg = IncomingSessionPixConfig {
+            quota_range: 100..=200,
+            supervision: SupervisorConfig {
+                ssas_per_request: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let node = cfg.effective_for(&SessionAdmissionDecision::default());
+        assert_eq!(
+            node,
+            node.clone().narrowed_to(None),
+            "a Session without PIX has no pool"
+        );
+
+        let unchanged = IncomingPixPoolConfig::new(PixPoolId::new(5));
+        assert_eq!(node, node.clone().narrowed_to(Some(&unchanged)));
+
+        let narrower = IncomingPixPoolConfig {
+            quota_range: Some(150..=180),
+            ssas_per_request: Some(2),
+            ..unchanged.clone()
+        };
+        let narrowed = node.clone().narrowed_to(Some(&narrower));
+        assert_eq!(150..=180, narrowed.quota_range);
+        assert_eq!(2, narrowed.ssas_per_request);
+
+        // The session server's range and the pool's are both intersected with the node's.
+        let decided = cfg
+            .effective_for(&SessionAdmissionDecision::default().with_pix_quota_range(120..=160))
+            .narrowed_to(Some(&narrower));
+        assert_eq!(150..=160, decided.quota_range);
+
+        // Validation refuses wider terms; if they got here anyway, they still could not widen anything.
+        let wider = IncomingPixPoolConfig {
+            quota_range: Some(1..=1000),
+            ssas_per_request: Some(9),
+            ..unchanged
+        };
+        let widened = node.clone().narrowed_to(Some(&wider));
+        assert_eq!(100..=200, widened.quota_range);
+        assert_eq!(4, widened.ssas_per_request);
+    }
+
+    /// The pools an Exit serves must be distinct, and each inside the node-wide terms that the rest
+    /// of the validation judges.
+    #[test]
+    fn the_served_pools_must_be_distinct_and_inside_the_node_wide_terms() {
+        let default = IncomingSessionPixConfig::default();
+        assert_eq!(vec![IncomingPixPoolConfig::new(PixPoolId::ORIGINAL)], default.pools);
+        assert!(default.pool(PixPoolId::ORIGINAL).is_some());
+        assert!(default.pool(PixPoolId::new(1)).is_none());
+
+        let with_pools = |pools: Vec<IncomingPixPoolConfig>| IncomingSessionPixConfig {
+            pools,
+            ..IncomingSessionPixConfig::default()
+        };
+        let pool = |id: u8| IncomingPixPoolConfig::new(PixPoolId::new(id));
+        let node_range = default.quota_range.clone();
+        let node_batch = default.supervision.ssas_per_request;
+
+        let valid = with_pools(vec![
+            pool(0),
+            IncomingPixPoolConfig {
+                quota_range: Some(*node_range.start() + 1..=*node_range.end() - 1),
+                ssas_per_request: Some(1),
+                ..pool(7)
+            },
+        ]);
+        validate_incoming_session_pix_config(&valid, MAX_ASSUMED_SESSION_PACKET_RATE)
+            .expect("a second pool inside the node-wide terms must validate");
+
+        let refused = [
+            ("no pool", with_pools(Vec::new())),
+            ("a pool named twice", with_pools(vec![pool(0), pool(7), pool(7)])),
+            (
+                "a quota range reaching past the node-wide one",
+                with_pools(vec![IncomingPixPoolConfig {
+                    quota_range: Some(*node_range.start()..=*node_range.end() + 1),
+                    ..pool(0)
+                }]),
+            ),
+            (
+                "a quota range starting below the node-wide one",
+                with_pools(vec![IncomingPixPoolConfig {
+                    quota_range: Some(*node_range.start() - 1..=*node_range.end()),
+                    ..pool(0)
+                }]),
+            ),
+            (
+                "an empty quota range",
+                with_pools(vec![IncomingPixPoolConfig {
+                    #[allow(clippy::reversed_empty_ranges)]
+                    quota_range: Some(*node_range.end()..=*node_range.start()),
+                    ..pool(0)
+                }]),
+            ),
+            (
+                "a batch cap of zero",
+                with_pools(vec![IncomingPixPoolConfig {
+                    ssas_per_request: Some(0),
+                    ..pool(0)
+                }]),
+            ),
+            (
+                "a batch cap above the node-wide one",
+                with_pools(vec![IncomingPixPoolConfig {
+                    ssas_per_request: Some(node_batch + 1),
+                    ..pool(0)
+                }]),
+            ),
+        ];
+        for (what, cfg) in refused {
+            assert!(
+                matches!(
+                    validate_incoming_session_pix_config(&cfg, MAX_ASSUMED_SESSION_PACKET_RATE),
+                    Err(TransportSessionError::InvalidConfig(_))
+                ),
+                "{what} must be refused"
+            );
+        }
     }
 
     /// The feature itself: one Exit, one Entry offering the same thing, two targets, two answers.
@@ -20093,8 +22278,17 @@ mod tests {
         budget: Option<RefusalReplyBudget>,
         admission: Option<SessionAdmissionSink>,
     ) -> anyhow::Result<RefusingFixture> {
+        manager_refusing_openings_with(0, budget, admission)
+    }
+
+    /// As [`manager_refusing_every_opening`], with `maximum_sessions` slots.
+    fn manager_refusing_openings_with(
+        maximum_sessions: usize,
+        budget: Option<RefusalReplyBudget>,
+        admission: Option<SessionAdmissionSink>,
+    ) -> anyhow::Result<RefusingFixture> {
         let mgr = RecordingManager::new(SessionManagerConfig {
-            maximum_sessions: 0,
+            maximum_sessions,
             refusal_reply_budget: budget,
             ..Default::default()
         });
@@ -20187,7 +22381,9 @@ mod tests {
 
         probe::reset();
         let (admission, handler) = spawn_admission_handler(|_| Err("not served here".into()));
-        let (mgr, mut sent, _new_sessions, _handles) = manager_refusing_every_opening(
+        // With room for Sessions: a full node refuses before it asks the session server.
+        let (mgr, mut sent, _new_sessions, _handles) = manager_refusing_openings_with(
+            10,
             Some(RefusalReplyBudget {
                 burst: 1,
                 refill_period: Duration::from_secs(3600),
@@ -20386,6 +22582,219 @@ mod tests {
             err_rx.await.is_err(),
             "no SessionError may be sent for an admitted session"
         );
+        handler.abort();
+        Ok(())
+    }
+
+    /// A node already at its incoming Session limit refuses a new Session with `NoSlotsAvailable` without asking
+    /// the session server.
+    #[test_log::test(tokio::test)]
+    async fn a_node_at_its_incoming_limit_refuses_without_asking_the_session_server() -> anyhow::Result<()> {
+        use crate::supervision::telemetry::probe;
+
+        probe::reset();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (admission, handler) = spawn_admission_handler({
+            let asked = asked.clone();
+            move |_| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Ok(SessionAdmissionDecision::default())
+            }
+        });
+        let (mgr, sender, transport, err_rx, _incoming) = started_manager_admitting_with(
+            SessionManagerConfig {
+                maximum_sessions: 2,
+                reserved_outgoing_sessions: Some(1),
+                pix_config: IncomingSessionPixConfig {
+                    quota_range: 1..=small_params_quota(),
+                    ..Default::default()
+                },
+                session_admission_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            Some(admission),
+        )?;
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
+            .await?;
+        assert_eq!(1, mgr.num_active_sessions());
+        assert_eq!(1, asked.load(Ordering::Relaxed));
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
+            .await?;
+        let err = timeout(Duration::from_secs(5), err_rx)
+            .await
+            .context("the refusal was not sent in time")?
+            .context("send_message was never called")?;
+        assert_eq!(StartErrorReason::NoSlotsAvailable, err.reason);
+        assert_eq!(
+            1,
+            asked.load(Ordering::Relaxed),
+            "the session server must not be asked again"
+        );
+        assert_eq!(1, mgr.num_active_sessions());
+        assert_eq!(1, probe::get("exit_control/refusal_no_session_slot/pix/sent"));
+
+        sender.close_channel();
+        transport.await??;
+        handler.abort();
+        Ok(())
+    }
+
+    /// An idle-expired Session that still holds the last incoming slot does not get a new Session refused early:
+    /// the early check runs the cache's maintenance before refusing, as the allocation does.
+    #[test_log::test(tokio::test)]
+    async fn an_expired_session_does_not_get_a_new_one_refused_early() -> anyhow::Result<()> {
+        use crate::supervision::telemetry::probe;
+
+        probe::reset();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (admission, handler) = spawn_admission_handler({
+            let asked = asked.clone();
+            move |_| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Ok(SessionAdmissionDecision::default())
+            }
+        });
+        let idle_timeout = Duration::from_millis(300);
+        let ((mgr, sender, transport, _err_rx, mut incoming), workers) = started_manager_admitting_with_workers(
+            SessionManagerConfig {
+                maximum_sessions: 2,
+                reserved_outgoing_sessions: Some(1),
+                idle_timeout,
+                pix_config: IncomingSessionPixConfig {
+                    quota_range: 1..=small_params_quota(),
+                    ..Default::default()
+                },
+                session_admission_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            Some(admission),
+        )?;
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
+            .await?;
+        assert_eq!(1, mgr.num_active_sessions());
+        timeout(Duration::from_secs(2), incoming.next())
+            .await
+            .context("the first Session was not announced")?;
+
+        // Keep the expiration worker from reclaiming the slot, so that only the early check can.
+        workers.iter().for_each(|w| w.abort());
+        tokio::time::sleep(idle_timeout * 3).await;
+        assert_eq!(
+            mgr.incoming_session_limit(),
+            mgr.active_sessions.load(Ordering::Relaxed),
+            "the expired Session must still hold the last slot"
+        );
+        let second = HoprPseudonym::random();
+        mgr.handle_incoming_session_initiation(second, pix_offer()).await?;
+        assert_eq!(2, asked.load(Ordering::Relaxed), "the session server must be asked");
+        assert!(mgr.sessions.contains_key(&second), "the new Session must be admitted");
+        assert_eq!(1, mgr.num_active_sessions(), "the expired Session gave its slot back");
+        assert_eq!(0, probe::get("exit_control/refusal_no_session_slot/pix/sent"));
+
+        sender.close_channel();
+        transport.await??;
+        handler.abort();
+        Ok(())
+    }
+
+    /// A PIX offer that cannot fit the live-cycle budget is refused with `NoSlotsAvailable` without asking the
+    /// session server. The node's smallest batch counts, which in fixed mode is the configured one.
+    #[rstest::rstest]
+    #[case::dynamic_batch(true, 1)]
+    #[case::fixed_batch_of_two(false, 2)]
+    #[test_log::test(tokio::test)]
+    async fn a_pix_offer_over_the_live_cycle_budget_is_refused_without_asking_the_session_server(
+        #[case] allow_dynamic_ssa_batches: bool,
+        #[case] smallest_batch: usize,
+    ) -> anyhow::Result<()> {
+        use crate::supervision::telemetry::probe;
+
+        probe::reset();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (admission, handler) = spawn_admission_handler({
+            let asked = asked.clone();
+            move |_| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Ok(SessionAdmissionDecision::default())
+            }
+        });
+        let (mgr, sender, transport, err_rx, _incoming) = started_manager_admitting_with(
+            SessionManagerConfig {
+                maximum_sessions: 100,
+                pix_config: IncomingSessionPixConfig {
+                    quota_range: 1..=small_params_quota(),
+                    supervision: SupervisorConfig {
+                        allow_dynamic_ssa_batches,
+                        ssas_per_request: 2,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                session_admission_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            Some(admission),
+        )?;
+        // Leave one byte short of what the offer needs.
+        let outstanding =
+            mgr.cfg.pix_config.max_live_cycle_bytes - cycle_budget_for(&small_pix_params(), smallest_batch) + 1;
+        mgr.live_cycle_bytes.store(outstanding, Ordering::Relaxed);
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
+            .await?;
+        let err = timeout(Duration::from_secs(5), err_rx)
+            .await
+            .context("the refusal was not sent in time")?
+            .context("send_message was never called")?;
+        assert_eq!(StartErrorReason::NoSlotsAvailable, err.reason);
+        assert_eq!(0, asked.load(Ordering::Relaxed), "the session server must not be asked");
+        assert_eq!(0, mgr.num_active_sessions());
+        assert_eq!(outstanding, mgr.live_cycle_bytes.load(Ordering::Relaxed));
+        assert_eq!(1, probe::get("exit_control/refusal_live_cycle_capacity/pix/sent"));
+
+        sender.close_channel();
+        transport.await??;
+        handler.abort();
+        Ok(())
+    }
+
+    /// An offer outside the node's `quota_range` is still refused as `UnacceptablePixParams` when the live-cycle
+    /// budget is also too tight for it, so the Entry does not retry what can never be accepted.
+    #[test_log::test(tokio::test)]
+    async fn an_out_of_range_offer_under_a_tight_budget_is_refused_as_unacceptable() -> anyhow::Result<()> {
+        use crate::supervision::telemetry::probe;
+
+        probe::reset();
+        let (admission, handler) = spawn_admission_handler(|_| Ok(SessionAdmissionDecision::default()));
+        let (mgr, sender, transport, err_rx, _incoming) = started_manager_admitting_with(
+            SessionManagerConfig {
+                maximum_sessions: 100,
+                pix_config: IncomingSessionPixConfig {
+                    quota_range: 1..=small_params_quota() - 1,
+                    ..Default::default()
+                },
+                session_admission_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            Some(admission),
+        )?;
+        mgr.live_cycle_bytes
+            .store(mgr.cfg.pix_config.max_live_cycle_bytes, Ordering::Relaxed);
+
+        mgr.handle_incoming_session_initiation(HoprPseudonym::random(), pix_offer())
+            .await?;
+        let err = timeout(Duration::from_secs(5), err_rx)
+            .await
+            .context("the refusal was not sent in time")?
+            .context("send_message was never called")?;
+        assert_eq!(StartErrorReason::UnacceptablePixParams, err.reason);
+        assert_eq!(0, probe::get("exit_control/refusal_live_cycle_capacity/pix/sent"));
+
+        sender.close_channel();
+        transport.await??;
         handler.abort();
         Ok(())
     }
@@ -20700,6 +23109,8 @@ mod tests {
 
         let cfg = SessionManagerConfig {
             maximum_sessions: 2,
+            // No reserve, so that incoming Sessions can fill the whole cache.
+            reserved_outgoing_sessions: Some(0),
             idle_timeout: Duration::from_secs(3600),
             ..Default::default()
         };
@@ -22329,8 +24740,10 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
+                opening: None,
             },
         );
 
@@ -22424,8 +24837,10 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
+                opening: None,
             }
         };
 
@@ -22498,8 +24913,10 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
+                opening: None,
             },
         );
 
@@ -22593,8 +25010,10 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
+                opening: None,
             },
         );
         (mgr, estimator)
@@ -22630,6 +25049,152 @@ mod tests {
                 },
             },
         )?;
+        Ok(())
+    }
+
+    /// The share-less SURBs the store reports for an Exit-side Session add up in its total.
+    #[test_log::test(tokio::test)]
+    async fn noted_shareless_surbs_add_up_in_the_session_total() -> anyhow::Result<()> {
+        let (mgr, _msg_rx, _new_session_rx, pseudonym) =
+            exit_session_reporting_levels_with(Capabilities::empty(), 64, SessionManagerConfig::default()).await?;
+        let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+        let total = || slot.pix_supervisor.shareless_surbs.total.load(Ordering::Relaxed);
+
+        mgr.note_shareless_surbs(&pseudonym, 0);
+        assert_eq!(0, total());
+        mgr.note_shareless_surbs(&pseudonym, 7);
+        mgr.note_shareless_surbs(&pseudonym, 5);
+        assert_eq!(12, total());
+        Ok(())
+    }
+
+    /// A pseudonym no Session holds is ignored, and so is an Entry-side Session, whose own SURBs the Exit supplies.
+    #[test_log::test(tokio::test)]
+    async fn noted_shareless_surbs_are_ignored_for_an_unknown_pseudonym_and_an_entry_side_session() -> anyhow::Result<()>
+    {
+        let (mgr, _msg_rx, _new_session_rx, pseudonym) =
+            exit_session_reporting_levels_with(Capabilities::empty(), 64, SessionManagerConfig::default()).await?;
+        let total = || {
+            mgr.sessions
+                .get(&pseudonym)
+                .map(|slot| slot.pix_supervisor.shareless_surbs.total.load(Ordering::Relaxed))
+                .context("the session slot must exist")
+        };
+
+        mgr.note_shareless_surbs(&HoprPseudonym::random(), 9);
+        assert_eq!(0, total()?, "an unknown pseudonym");
+
+        make_session_outgoing(&mgr, &pseudonym, Address::from(&ChainKeypair::random()));
+        mgr.note_shareless_surbs(&pseudonym, 9);
+        assert_eq!(0, total()?, "an Entry-side Session");
+        Ok(())
+    }
+
+    /// An Entry that announced no SURB target is held to the configured allowance, whatever the Exit's own
+    /// balancer-rate fallback is.
+    #[test]
+    fn an_unannounced_surb_target_does_not_raise_the_shareless_allowance() {
+        let mgr =
+            SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(SessionManagerConfig {
+                initial_return_session_egress_rate: 100_000,
+                maximum_surb_buffer_size: 5_000,
+                ..Default::default()
+            });
+
+        assert!(mgr.resolved_surb_target(0) > 5_000, "the fallback is large");
+        assert_eq!(0, mgr.announced_surb_target(0));
+        assert_eq!(1_000, mgr.announced_surb_target(1_000));
+        assert_eq!(
+            5_000,
+            mgr.announced_surb_target(u32::MAX),
+            "clamped to the node's maximum"
+        );
+    }
+
+    /// A target the Entry raises during the Session reaches the share-less tally, clamped to the node's maximum; a
+    /// lowered one does not.
+    #[test_log::test(tokio::test)]
+    async fn a_raised_surb_target_raises_the_one_the_shareless_allowance_is_read_from() -> anyhow::Result<()> {
+        let (mgr, _msg_rx, _new_session_rx, pseudonym) = exit_session_reporting_levels_with(
+            Capabilities::empty(),
+            64,
+            SessionManagerConfig {
+                maximum_surb_buffer_size: 50_000,
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        for (announced, expected) in [(40_000, 40_000), (100, 40_000), (0, 40_000), (u64::MAX, 50_000)] {
+            mgr.handle_keep_alive(pseudonym, keep_alive_announcing(pseudonym, announced))
+                .await?;
+            let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+            assert_eq!(
+                expected,
+                slot.pix_supervisor
+                    .shareless_surbs
+                    .announced_target
+                    .load(Ordering::Relaxed),
+                "after announcing {announced}"
+            );
+        }
+        Ok(())
+    }
+
+    /// An Entry feeding a funded Session share-less SURBs gets it closed, however fast it sends them.
+    #[test_log::test(tokio::test)]
+    async fn noted_shareless_surbs_close_a_funded_session() -> anyhow::Result<()> {
+        crate::supervision::telemetry::probe::reset();
+        let (mgr, _msg_rx, pseudonym) = recovering_exit_pix_session(
+            Capabilities::empty(),
+            None,
+            crate::supervision::PixFillConfig::default(),
+            None,
+        )
+        .await?;
+        assert!(
+            mgr.active_sessions().contains(&pseudonym),
+            "the funded session starts open"
+        );
+        // The fixture only queues the funding events; the front's clocks, which take the baseline, arm as they are
+        // handled.
+        let gate = mgr
+            .sessions
+            .get(&pseudonym)
+            .and_then(|slot| slot.pix_supervisor.get().map(|supervisor| supervisor.gate.clone()))
+            .context("the session must have a supervisor")?;
+        timeout(Duration::from_secs(5), async {
+            while !gate.funded() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the front cycle was never funded")?;
+
+        // Exactly the default allowance of 20 000: tolerated. The supervisor gets time to handle every notice sent
+        // on the way, so it cannot find the later total already over the allowance when it does.
+        let send = |shareless: u64| mgr.note_shareless_surbs(&pseudonym, shareless);
+        for _ in 0..20 {
+            send(1_000);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            mgr.active_sessions().contains(&pseudonym),
+            "the allowance itself is tolerated"
+        );
+
+        // One more, ending short of the next multiple of 1 024, and the Entry stops there.
+        send(1);
+
+        assert!(
+            wait_for_no_active_sessions(&mgr).await,
+            "the supervisor must close the session on share-less SURBs"
+        );
+        assert_eq!(
+            1,
+            crate::supervision::telemetry::probe::get("closures/shareless_surbs"),
+            "the close reason must be the share-less SURBs"
+        );
         Ok(())
     }
 
@@ -22857,6 +25422,7 @@ mod tests {
         let (mock_sender, mut sent) = futures::channel::mpsc::unbounded();
         let _ahs = mgr.start(mock_sender, new_session_tx, None, None)?;
 
+        // The pre-inserted slot has no `opening`, so this is not a recognised repeat and is refused as before.
         let mut packet = start_packet(HoprStartProtocol::StartSession(no_pix_offer()))?;
         packet.packet_info.num_saved_surbs = 2;
         packet.packet_info.num_evicted_surbs = 1;
@@ -22878,6 +25444,416 @@ mod tests {
 
         assert_eq!(carried, estimator.produced.load(Relaxed), "booked once");
         assert_eq!(1, estimator.evicted.load(Relaxed), "and its eviction once");
+        Ok(())
+    }
+
+    /// A started PIX-capable Exit whose every sent message arrives on the returned receiver.
+    fn exit_answering_repeats(
+        admission: Option<SessionAdmissionSink>,
+    ) -> anyhow::Result<(
+        RecordingManager,
+        Originated,
+        futures::channel::mpsc::Receiver<IncomingSession>,
+    )> {
+        use hopr_protocol_pix::{SsaGeneratorConfig, SsaReconstructorConfig};
+
+        let mgr = RecordingManager::new(SessionManagerConfig {
+            pix_config: IncomingSessionPixConfig {
+                quota_range: 1..=small_params_quota(),
+                ..Default::default()
+            },
+            session_admission_timeout: Duration::from_secs(5),
+            ..Default::default()
+        });
+        let pix_toolbox = pix_toolbox_with_pool(
+            SsaShareGenerator::new(SsaGeneratorConfig {
+                polynomials_per_ssa: 2,
+                threshold: 2,
+                surplus_shares: TEST_SURPLUS_SHARES,
+            })
+            .into(),
+            SsaReconstructor::new(SsaReconstructorConfig::default()).into(),
+        );
+        let (mock_sender, sent) = futures::channel::mpsc::unbounded();
+        let (new_session_tx, new_sessions) = futures::channel::mpsc::channel(16);
+        mgr.start(mock_sender, new_session_tx, Some(pix_toolbox), admission)?;
+        Ok((mgr, sent, new_sessions))
+    }
+
+    /// Takes sent messages until one of kind `want` arrives; a `SessionError` on the way fails the test.
+    async fn next_start_message(
+        sent: &mut Originated,
+        want: StartProtocolDiscriminants,
+    ) -> anyhow::Result<HoprStartProtocol> {
+        timeout(Duration::from_secs(5), async {
+            while let Some((_, data)) = sent.next().await {
+                let msg = HoprStartProtocol::decode(data.data.application_tag, &data.data.plain_text)?;
+                if StartProtocolDiscriminants::from(msg.clone()) == want {
+                    return Ok(msg);
+                }
+                anyhow::ensure!(
+                    !matches!(msg, HoprStartProtocol::SessionError(_)),
+                    "unexpected refusal: {msg:?}"
+                );
+            }
+            anyhow::bail!("the manager's sender closed")
+        })
+        .await
+        .with_context(|| format!("no {want:?} was sent"))?
+    }
+
+    /// A repeated PIX opening that brought `saved` SURBs.
+    fn repeated_start_packet(saved: usize) -> anyhow::Result<ApplicationDataIn> {
+        let mut packet = start_packet(HoprStartProtocol::StartSession(pix_offer()))?;
+        packet.packet_info.num_saved_surbs = saved;
+        Ok(packet)
+    }
+
+    /// Gives the Session a stock of SURBs to answer over, which its own control traffic would otherwise use up.
+    fn give_surb_stock(mgr: &RecordingManager, pseudonym: HoprPseudonym) -> anyhow::Result<()> {
+        let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+        slot.surb_estimator.produced.fetch_add(100, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Waits until the Exit has released its claim on `pseudonym`'s opening, i.e. the handler is done.
+    async fn opening_released(mgr: &RecordingManager, pseudonym: HoprPseudonym) -> anyhow::Result<()> {
+        timeout(Duration::from_secs(5), async {
+            while mgr.incoming_openings.contains_key(&pseudonym) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .context("the opening's claim was never released")
+    }
+
+    /// Everything sent that is a `SessionError` or a `SessionEstablished`, after letting the Exit settle.
+    async fn settled_answers(sent: &mut Originated) -> Vec<HoprStartProtocol> {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut answers = Vec::new();
+        while let Ok((_, data)) = sent.try_recv() {
+            if let Ok(msg @ (HoprStartProtocol::SessionError(_) | HoprStartProtocol::SessionEstablished(_))) =
+                HoprStartProtocol::decode(data.data.application_tag, &data.data.plain_text)
+            {
+                answers.push(msg);
+            }
+        }
+        answers
+    }
+
+    /// A repeated `StartSession` for an established Session gets one more `SessionEstablished` and nothing else.
+    #[test_log::test(tokio::test)]
+    async fn a_repeated_start_session_is_answered_with_session_established() -> anyhow::Result<()> {
+        use crate::supervision::telemetry::probe;
+
+        probe::reset();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (admission, handler) = spawn_admission_handler({
+            let asked = asked.clone();
+            move |_| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Ok(SessionAdmissionDecision::default())
+            }
+        });
+        let (mgr, mut sent, _incoming) = exit_answering_repeats(Some(admission))?;
+        let pseudonym = HoprPseudonym::random();
+
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?;
+        opening_released(&mgr, pseudonym).await?;
+        give_surb_stock(&mgr, pseudonym)?;
+        let reserved = mgr.live_cycle_bytes.load(Ordering::Relaxed);
+        assert!(reserved > 0, "fixture: a PIX Session holds cycle budget");
+        let _ = settled_answers(&mut sent).await;
+
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        let HoprStartProtocol::SessionEstablished(est) =
+            next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?
+        else {
+            anyhow::bail!("not a SessionEstablished");
+        };
+        assert_eq!((MIN_CHALLENGE, pseudonym), (est.orig_challenge, est.session_id));
+        opening_released(&mgr, pseudonym).await?;
+
+        assert!(
+            settled_answers(&mut sent).await.is_empty(),
+            "no second answer and no refusal"
+        );
+        assert_eq!(1, asked.load(Ordering::Relaxed), "the session server is asked once");
+        assert_eq!(
+            reserved,
+            mgr.live_cycle_bytes.load(Ordering::Relaxed),
+            "no further budget"
+        );
+        assert_eq!(1, mgr.num_active_sessions());
+        assert_eq!(1, probe::get("exit_control/session_established/pix/sent"));
+        assert_eq!(1, probe::get("exit_control/session_established_replay/pix/sent"));
+        assert_eq!(0, probe::get("exit_control/refusal_no_session_slot/pix/sent"));
+        handler.abort();
+        Ok(())
+    }
+
+    /// Only the same challenge marks a repeat: another one under a held pseudonym is refused as before.
+    #[test_log::test(tokio::test)]
+    async fn a_start_session_with_a_different_challenge_under_a_held_pseudonym_is_still_refused() -> anyhow::Result<()>
+    {
+        let (mgr, mut sent, _incoming) = exit_answering_repeats(None)?;
+        let pseudonym = HoprPseudonym::random();
+
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?;
+        opening_released(&mgr, pseudonym).await?;
+
+        mgr.dispatch_message(
+            pseudonym,
+            start_packet(HoprStartProtocol::StartSession(StartInitiation {
+                challenge: MIN_CHALLENGE + 1,
+                ..pix_offer()
+            }))?,
+        )?;
+        let refusal = timeout(Duration::from_secs(5), async {
+            while let Some((_, data)) = sent.next().await {
+                if let HoprStartProtocol::SessionError(error) =
+                    HoprStartProtocol::decode(data.data.application_tag, &data.data.plain_text)?
+                {
+                    return Ok::<_, anyhow::Error>(error);
+                }
+            }
+            anyhow::bail!("the manager's sender closed")
+        })
+        .await
+        .context("no refusal was sent")??;
+
+        assert_eq!(ErrorIdentifier::Challenge(MIN_CHALLENGE + 1), refusal.identifier);
+        assert_eq!(StartErrorReason::NoSlotsAvailable, refusal.reason);
+        Ok(())
+    }
+
+    /// A repeat that arrives while the original is still being admitted is dropped; the original answers.
+    #[test_log::test(tokio::test)]
+    async fn a_repeat_arriving_while_the_original_is_admitted_is_dropped() -> anyhow::Result<()> {
+        let (admission_tx, mut admission_rx) =
+            futures::channel::mpsc::channel::<(SessionAdmissionRequest, crate::types::SessionAdmissionReply)>(4);
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let handler = tokio::spawn(async move {
+            if let Some((_, reply)) = admission_rx.next().await {
+                let _ = release_rx.await;
+                let _ = reply.send(Ok(SessionAdmissionDecision::default()));
+            }
+        });
+        let (mgr, mut sent, _incoming) = exit_answering_repeats(Some(admission_tx))?;
+        let pseudonym = HoprPseudonym::random();
+        let repeats_before = crate::counters::START_SESSION_REPEATS_RECEIVED.load(Ordering::Relaxed);
+
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        timeout(Duration::from_secs(5), async {
+            while !mgr.incoming_openings.contains_key(&pseudonym) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .context("the original was never claimed")?;
+        let mut repeat = repeated_start_packet(3)?;
+        repeat.packet_info.num_evicted_surbs = 2;
+        let carried = repeat.num_surbs_with_msg() as u64;
+        assert!(carried > 0, "fixture: the repeat must leave room for a SURB");
+        mgr.dispatch_message(pseudonym, repeat)?;
+        timeout(Duration::from_secs(5), async {
+            while crate::counters::START_SESSION_REPEATS_RECEIVED.load(Ordering::Relaxed) == repeats_before {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .context("the repeat was never handled")?;
+        release_tx
+            .send(())
+            .map_err(|_| anyhow!("the admission handler is gone"))?;
+
+        next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?;
+        opening_released(&mgr, pseudonym).await?;
+        let answers = settled_answers(&mut sent).await;
+        assert!(
+            answers.is_empty(),
+            "exactly one SessionEstablished and no SessionError, got {answers:?}"
+        );
+        assert_eq!(1, mgr.num_active_sessions());
+        let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+        assert_eq!(
+            carried,
+            slot.surb_estimator.produced.load(Ordering::Relaxed),
+            "the repeat's SURBs are booked once the Session exists"
+        );
+        assert_eq!(
+            2,
+            slot.surb_estimator.evicted.load(Ordering::Relaxed),
+            "and so are the SURBs it wiped"
+        );
+        handler.abort();
+        Ok(())
+    }
+
+    /// A repeat that finds the original already booked, but its claim not yet released, is booked directly.
+    #[test_log::test(tokio::test)]
+    async fn a_repeat_after_the_original_booked_is_booked_directly() -> anyhow::Result<()> {
+        let (mgr, mut sent, _incoming) = exit_answering_repeats(None)?;
+        let pseudonym = HoprPseudonym::random();
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?;
+        opening_released(&mgr, pseudonym).await?;
+
+        // The window between the original's booking and the release of its claim.
+        mgr.incoming_openings.insert(
+            pseudonym,
+            Arc::new(InFlightOpening {
+                challenge: MIN_CHALLENGE,
+                pending: parking_lot::Mutex::new(None),
+            }),
+        );
+        let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+        let before = slot.surb_estimator.produced.load(Ordering::Relaxed);
+        // Handed to the lane directly: what dispatch could not book for want of a slot.
+        let lane = mgr.start_session_tx.get().context("the manager must be started")?;
+        lane.try_send((
+            pseudonym,
+            HoprStartProtocol::StartSession(pix_offer()),
+            Default::default(),
+            SurbsStored { saved: 3, evicted: 1 },
+            tracing::Span::none(),
+        ))
+        .map_err(|error| anyhow!("the lane refused the repeat: {error}"))?;
+
+        timeout(Duration::from_secs(5), async {
+            while slot.surb_estimator.produced.load(Ordering::Relaxed) < before + 3 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .context("the repeat's SURBs were never booked")?;
+        assert_eq!(1, slot.surb_estimator.evicted.load(Ordering::Relaxed));
+        mgr.incoming_openings.invalidate(&pseudonym);
+        Ok(())
+    }
+
+    /// A repeat for an established Session whose SURBs dispatch could not book, for want of a slot, books them.
+    #[test_log::test(tokio::test)]
+    async fn a_repeat_for_an_established_session_books_the_surbs_dispatch_left() -> anyhow::Result<()> {
+        let (mgr, mut sent, _incoming) = exit_answering_repeats(None)?;
+        let pseudonym = HoprPseudonym::random();
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?;
+        opening_released(&mgr, pseudonym).await?;
+
+        let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+        let before = slot.surb_estimator.produced.load(Ordering::Relaxed);
+        let lane = mgr.start_session_tx.get().context("the manager must be started")?;
+        lane.try_send((
+            pseudonym,
+            HoprStartProtocol::StartSession(pix_offer()),
+            Default::default(),
+            SurbsStored { saved: 4, evicted: 1 },
+            tracing::Span::none(),
+        ))
+        .map_err(|error| anyhow!("the lane refused the repeat: {error}"))?;
+
+        timeout(Duration::from_secs(5), async {
+            while slot.surb_estimator.produced.load(Ordering::Relaxed) < before + 4 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .context("the repeat's SURBs were never booked")?;
+        assert_eq!(1, slot.surb_estimator.evicted.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    /// SURBs a repeat carries onto a replay's claim are booked with the replay's, and later ones go straight to the
+    /// slot.
+    #[test_log::test(tokio::test)]
+    async fn surbs_carried_onto_a_replays_claim_are_booked_with_it() -> anyhow::Result<()> {
+        let (mgr, mut sent, _incoming) = exit_answering_repeats(None)?;
+        let pseudonym = HoprPseudonym::random();
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?;
+        opening_released(&mgr, pseudonym).await?;
+        let slot = mgr.sessions.get(&pseudonym).context("the session slot must exist")?;
+        let estimator = &slot.surb_estimator;
+        let booked = || {
+            (
+                estimator.produced.load(Ordering::Relaxed),
+                estimator.evicted.load(Ordering::Relaxed),
+            )
+        };
+        let (produced, evicted) = booked();
+        let claim = InFlightOpening {
+            challenge: MIN_CHALLENGE,
+            pending: parking_lot::Mutex::new(Some(SurbsStored::default())),
+        };
+
+        // A second repeat lands on the replay's claim while the replay is in flight: carried, not booked.
+        mgr.carry_or_book_repeat_surbs(&claim, &pseudonym, SurbsStored { saved: 3, evicted: 1 });
+        assert_eq!((produced, evicted), booked());
+
+        // The replay books its own and the carried counts together.
+        book_replay_surbs(&claim, &slot, &pseudonym, SurbsStored { saved: 2, evicted: 0 });
+        assert_eq!((produced + 5, evicted + 1), booked());
+
+        // Once drained, a later repeat books directly.
+        mgr.carry_or_book_repeat_surbs(&claim, &pseudonym, SurbsStored { saved: 4, evicted: 0 });
+        assert_eq!((produced + 9, evicted + 1), booked());
+        Ok(())
+    }
+
+    /// A repeat is answered only while the Session holds a SURB to answer over.
+    #[test_log::test(tokio::test)]
+    async fn a_repeat_is_not_answered_while_the_session_holds_no_surb() -> anyhow::Result<()> {
+        let (mgr, mut sent, _incoming) = exit_answering_repeats(None)?;
+        let pseudonym = HoprPseudonym::random();
+
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?;
+        opening_released(&mgr, pseudonym).await?;
+        let _ = settled_answers(&mut sent).await;
+
+        // The opening brought none, and the establishment used one, so the estimate is 0.
+        mgr.dispatch_message(pseudonym, repeated_start_packet(0)?)?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        opening_released(&mgr, pseudonym).await?;
+        let answers = settled_answers(&mut sent).await;
+        assert!(answers.is_empty(), "no SURB, no answer, got {answers:?}");
+
+        // The skipped repeat did not use up the cap: with a stock the next one is answered.
+        give_surb_stock(&mgr, pseudonym)?;
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?;
+        Ok(())
+    }
+
+    /// Past `MAX_ANSWERED_START_REPEATS`, further repeats are dropped unanswered.
+    #[test_log::test(tokio::test)]
+    async fn repeats_beyond_the_cap_are_not_answered() -> anyhow::Result<()> {
+        let (mgr, mut sent, _incoming) = exit_answering_repeats(None)?;
+        let pseudonym = HoprPseudonym::random();
+
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?;
+        opening_released(&mgr, pseudonym).await?;
+        give_surb_stock(&mgr, pseudonym)?;
+
+        for _ in 0..MAX_ANSWERED_START_REPEATS {
+            mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+            next_start_message(&mut sent, StartProtocolDiscriminants::SessionEstablished).await?;
+            opening_released(&mgr, pseudonym).await?;
+        }
+        let _ = settled_answers(&mut sent).await;
+
+        mgr.dispatch_message(pseudonym, start_packet(HoprStartProtocol::StartSession(pix_offer()))?)?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        opening_released(&mgr, pseudonym).await?;
+        let answers = settled_answers(&mut sent).await;
+        assert!(
+            answers.is_empty(),
+            "the repeat past the cap is not answered, got {answers:?}"
+        );
         Ok(())
     }
 
@@ -24058,6 +27034,8 @@ mod tests {
                         max_ssa_delivery_time: Duration::MAX,
                         max_deposit_wait: Duration::MAX,
                         max_recovery_idle: Duration::MAX,
+                        max_recovery_silence: Duration::MAX,
+                        max_shareless_surbs: 20_000,
                         max_recovery_time: Duration::MAX,
                         tombstone_retention_window: Duration::MAX,
                         ..Default::default()
@@ -24086,7 +27064,13 @@ mod tests {
             "clamped max_recovery_idle ({:?}) must stay under the reconstructor lifetime ({lifetime:?})",
             sup.max_recovery_idle
         );
-        crate::supervision::validate_pix_supervision(sup, &hopr_protocol_pix::SsaReconstructorConfig::default())
+        // The reconstructor's registration lifetime is raised past the clamped delivery window, which the
+        // validator requires to be shorter than it; everything else is the default's.
+        let long_lived = hopr_protocol_pix::SsaReconstructorConfig {
+            incomplete_commitment_lifetime: cap + Duration::from_secs(1),
+            ..Default::default()
+        };
+        crate::supervision::validate_pix_supervision(sup, &long_lived)
             .expect("a normalized config must satisfy every cross-component invariant, not only representability");
 
         // Which is exactly the condition that makes every deadline representable.
@@ -24124,6 +27108,8 @@ mod tests {
             pix_config: IncomingSessionPixConfig {
                 supervision: SupervisorConfig {
                     max_recovery_idle: Duration::from_secs(600),
+                    max_recovery_silence: Duration::from_secs(700),
+                    max_shareless_surbs: 20_000,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -24286,6 +27272,8 @@ mod tests {
                 pix_config: IncomingSessionPixConfig {
                     supervision: SupervisorConfig {
                         max_recovery_idle: Duration::MAX,
+                        max_recovery_silence: Duration::MAX,
+                        max_shareless_surbs: 20_000,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -24300,6 +27288,72 @@ mod tests {
         .expect(
             "normalizing a programmatic config must not leave recovery-idle beyond the reconstructor's state lifetime",
         );
+    }
+
+    /// A programmatic config that only raised `max_recovery_idle` (or the fill heartbeat) predates the silence
+    /// bound and keeps its default one, so normalization has to lift the silence bound past what the caller set.
+    #[test]
+    fn programmatic_configs_that_predate_the_silence_bound_stay_valid() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let with = |idle: Duration, heartbeat: Duration, silence: Option<Duration>| {
+            let mut supervision = SupervisorConfig {
+                max_recovery_idle: idle,
+                ..Default::default()
+            };
+            if let Some(silence) = silence {
+                supervision.max_recovery_silence = silence;
+            }
+            supervision.fill.heartbeat = heartbeat;
+            let mgr: SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>> =
+                SessionManager::new(SessionManagerConfig {
+                    pix_config: IncomingSessionPixConfig {
+                        supervision,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            mgr.cfg.pix_config.supervision.clone()
+        };
+
+        let secs = Duration::from_secs;
+        let lifetime = SsaReconstructorConfig::default().unused_verifier_lifetime;
+        for (idle, heartbeat, silence) in [
+            (Duration::MAX, secs(60), None),
+            (secs(600), secs(60), None),
+            (secs(60), secs(400), None),
+            (secs(60), secs(60), Some(secs(60) + Duration::from_millis(500))),
+            (secs(60), secs(1799), Some(secs(1799) + Duration::from_millis(500))),
+            (
+                secs(60),
+                lifetime - Duration::from_millis(1),
+                Some(lifetime - Duration::from_micros(500)),
+            ),
+            (
+                secs(60),
+                lifetime - Duration::from_nanos(2),
+                Some(lifetime - Duration::from_nanos(1)),
+            ),
+        ] {
+            let sup = with(idle, heartbeat, silence);
+            if let Some(silence) = silence {
+                assert_eq!(
+                    sup.max_recovery_silence, silence,
+                    "a valid silence must be kept unchanged"
+                );
+            }
+            assert!(
+                sup.max_recovery_silence > sup.max_recovery_idle,
+                "silence ({:?}) must exceed idle ({:?})",
+                sup.max_recovery_silence,
+                sup.max_recovery_idle
+            );
+            assert!(sup.max_recovery_silence > sup.fill.heartbeat);
+            crate::supervision::validate_pix_supervision(&sup, &SsaReconstructorConfig::default())
+                .with_context(|| format!("idle {idle:?} and heartbeat {heartbeat:?} must stay valid"))?;
+        }
+
+        Ok(())
     }
 
     /// Verifies that an incoming Session whose PIX quota cannot reach the acceptable range within
@@ -24840,8 +27894,9 @@ mod tests {
     /// needs it and does not get it cannot ask for it later — it would simply never deposit, and the
     /// Session would die on the Exit's own commitment deadline, blamed on the peer. Failing here
     /// costs one Session that was not going to work, and points at the local pool instead: the Entry
-    /// is told with `UnacceptablePixParams` rather than the supervisor's generic `Unknown`, and this
-    /// node records [`ClosureReason::MissingDepositData`] rather than `PixFailure`.
+    /// is told `UnacceptablePixParams`, a permanent reason, rather than the supervisor's generic
+    /// `Unknown`, and this node records [`ClosureReason::MissingDepositData`] rather than `PixFailure`. A pool
+    /// that is merely slow is told `Busy` instead, see the `request_deposit_data` tests below.
     ///
     /// The event stream is dropped rather than left unanswered, which reaches the same failure
     /// through the listener check instead of [`DEPOSIT_DATA_REQUEST_TIMEOUT`] — the same error, the
@@ -24931,7 +27986,7 @@ mod tests {
         assert!(
             sent.iter()
                 .any(|m| m == &format!("error:{}", StartErrorReason::UnacceptablePixParams)),
-            "the Entry must be told with a reason that names the failure, got {sent:?}"
+            "the Entry must be told with a permanent reason, got {sent:?}"
         );
 
         bob_sender.close_channel();
@@ -25125,7 +28180,8 @@ mod tests {
 
     /// The default live-cycle budget must admit at least as many PIX Sessions as a node manages by
     /// default, or the Session limit stops being the first one reached and the documented default
-    /// no longer holds.
+    /// no longer holds. An Exit takes fewer incoming Sessions than that (the outgoing reserve), so the
+    /// budget keeps about 10 Sessions of headroom at the default.
     ///
     /// The per-Session figure is what admission reserves at the default batch of one, not the bare
     /// peak of one cycle: `cycle_budget_for` multiplies by `MAX_OVERLAPPING_BATCHES`.
@@ -27700,7 +30756,7 @@ mod tests {
             generator,
             SsaReconstructor::new(SsaReconstructorConfig::default()).into(),
         );
-        let state = SessionSsaState::new(params);
+        let state = SessionSsaState::new(params, PixPoolId::ORIGINAL);
         state.stage_unpublished([owed_quota(pseudonym, 1)?, owed_quota(pseudonym, 2)?]);
 
         let (mut sender, mut sent) = futures::channel::mpsc::unbounded::<(DestinationRouting, ApplicationDataOut)>();
@@ -27880,10 +30936,11 @@ mod tests {
             ssa_id: SsaId::new(pseudonym, ssa_index),
             deposit_address,
             quota_per_ssa: 1,
-            deposit_data: PixDepositData {
-                id: PixAddressId::new(&pseudonym, ssa_index),
-                data: Box::default(),
-            },
+            deposit_data: PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&pseudonym, ssa_index),
+                Box::<[u8]>::default(),
+            ),
         })
     }
 
@@ -27902,7 +30959,7 @@ mod tests {
     /// The owed set is claimed once, handed back whole, and replaced by a newer batch.
     #[test]
     fn owed_members_are_claimed_once_and_replaced_by_a_newer_batch() -> anyhow::Result<()> {
-        let state = SessionSsaState::new(small_pix_params());
+        let state = SessionSsaState::new(small_pix_params(), PixPoolId::ORIGINAL);
         let pseudonym = HoprPseudonym::random();
         let owed = |index: u32| owed_quota(pseudonym, index);
         let index = |index: u32| SsaIndex::new(index).context("non-zero");
@@ -27943,7 +31000,7 @@ mod tests {
     /// a whole grace, and a re-send starts the grace over.
     #[test]
     fn a_late_repeat_resends_only_announced_members_once_per_grace() -> anyhow::Result<()> {
-        let state = SessionSsaState::new(small_pix_params());
+        let state = SessionSsaState::new(small_pix_params(), PixPoolId::ORIGINAL);
         let pseudonym = HoprPseudonym::random();
         let owed = |index: u32| owed_quota(pseudonym, index);
         let index = |index: u32| SsaIndex::new(index).context("non-zero");
@@ -28056,7 +31113,7 @@ mod tests {
     /// different reason for the same index, or the same reason for a different one, is news again.
     #[test]
     fn only_the_first_of_a_repeated_refusal_is_news() {
-        let state = SessionSsaState::new(small_pix_params());
+        let state = SessionSsaState::new(small_pix_params(), PixPoolId::ORIGINAL);
         let two = SsaIndex::new(2);
         let three = SsaIndex::new(3);
 
@@ -28241,7 +31298,7 @@ mod tests {
     /// raising the knob is what actually admits a larger batch.
     ///
     /// Each accepted entry costs a full client commitment plus its own on-chain deposit, so without
-    /// this cap one inbound packet could amplify into up to `MAX_SSAS_PER_REQUEST` (27) deposits.
+    /// this cap one inbound packet could amplify into up to `MAX_RECEIVED_SSAS_PER_REQUEST` deposits.
     #[test_log::test(tokio::test)]
     async fn entry_rejects_ssa_request_exceeding_configured_ssa_cap() -> anyhow::Result<()> {
         use std::collections::BTreeMap;
@@ -28967,24 +32024,405 @@ mod tests {
         Ok(())
     }
 
-    /// Verifies that a PIX Session whose Entry never answers the `SsaRequest` is closed when the
-    /// commitment deadline expires.
+    /// An SSA commitment without a valid proof closes the Exit's Session and tells the Entry (hoprnet#8513).
     ///
-    /// This used to be spelled as a deposit-timeout test, with `max_ssa_delivery_time: 0` and a
-    /// 50 ms `max_deposit_wait`. A zero delivery time makes the *commitment* deadline fire
-    /// immediately, so the assertion held whatever the deposit deadline did — it would have passed
-    /// with that deadline removed entirely. The deposit deadline cannot be reached from this
-    /// fixture at all: arming it needs a `CommitmentVerified`, and a mock transport has no Entry to
-    /// send one. That path is covered end-to-end by `hopr-lib`'s `deposit_timeout_closes_session`.
+    /// Nothing the Entry sends later can revive the SSA, so a Session left open would only linger; a message
+    /// arriving after the close must not bring it back.
+    #[test_log::test(tokio::test)]
+    async fn an_unproven_ssa_commitment_closes_the_session() -> anyhow::Result<()> {
+        use std::collections::HashMap;
+
+        use hopr_crypto_packet::prelude::{HoprPixCommitmentProof, HoprPixGroupElement};
+        use hopr_protocol_pix::{Field, PixGroup, PixScalar, PolynomialIndex, SsaCommitmentProof};
+
+        let (mut exit, _first) = paid_exit(PaidExitOptions::default()).await?;
+        let toolbox = exit.mgr.pix_toolbox.get().cloned().context("the exit has a toolbox")?;
+        let ssa_id = SsaId::new(exit.pseudonym, SsaIndex::MIN);
+        eventually(Duration::from_secs(2), || {
+            toolbox.share_processor.contains_builder(&ssa_id)
+        })
+        .await
+        .then_some(())
+        .context("the opening SSA request never registered an exit commitment")?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+
+        let identity = {
+            let g: PixGroup<HoprPixSpec> = Default::default();
+            HoprPixGroupElement::try_from(g.to_bytes().as_ref()).context("identity element must be valid")?
+        };
+        // The constant terms sum to the identity, whose discrete logarithm is zero: a proof made with
+        // any other secret does not verify.
+        let wrong_secret = <PixScalar<HoprPixSpec> as Field>::ONE;
+        let proof = HoprPixCommitmentProof::from(
+            SsaCommitmentProof::<HoprPixSpec>::prove(&ssa_id, &wrong_secret, &PixGroup::<HoprPixSpec>::default())
+                .context("the proof must be constructible")?,
+        );
+        let (pseudonym, polys) = (exit.pseudonym, exit.params.polys_per_ssa());
+        let commit = move |coefficient_index| SsaClientCommitmentMessage {
+            session_id: pseudonym,
+            ssa_index: SsaIndex::MIN,
+            coefficient_index,
+            commitment_proof: Some(proof),
+            coefficient_commitments: (0..polys)
+                .map(|poly| (poly as PolynomialIndex, identity))
+                .collect::<HashMap<_, _>>(),
+        };
+
+        // The first pass delivers every constant term, and the Exit closes the Session on it.
+        exit.mgr.handle_ssa_commit(exit.pseudonym, commit(0)).await?;
+
+        assert!(
+            exit.mgr.sessions.get(&exit.pseudonym).is_none(),
+            "the session must be closed"
+        );
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(vec![StartErrorReason::Unknown], seen.errors, "{seen:?}");
+        assert!(
+            !toolbox.share_processor.contains_builder(&ssa_id),
+            "the commitment builder must go with the session"
+        );
+
+        // A later message finds no Session and does not resurrect one.
+        assert!(exit.mgr.handle_ssa_commit(exit.pseudonym, commit(0)).await.is_err());
+        assert!(exit.mgr.sessions.get(&exit.pseudonym).is_none());
+        Ok(())
+    }
+
+    /// Ingesting one cycle's commitment burst must leave the shared CPU pool to packets (hoprnet#8765).
     ///
-    /// So `max_deposit_wait` is set far out of reach here, leaving the commitment deadline as the
-    /// only thing that can close the Session.
+    /// The Exit takes the burst's ~45 `SsaCommit` messages at once. On the shared pool their jobs took
+    /// every thread, and a packet decode queued behind them waited for the whole burst. The bound is
+    /// relative to the burst's own length, so the verdict does not depend on machine speed.
+    #[test_log::test(tokio::test(flavor = "multi_thread", worker_threads = 2))]
+    async fn ssa_commit_burst_leaves_the_shared_pool_to_packets() -> anyhow::Result<()> {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+
+        use hopr_crypto_packet::prelude::{HoprPixCommitmentProof, HoprPixGroupElement};
+        use hopr_protocol_pix::{EntryShareGenerator, SsaReconstructor, SsaShareGenerator};
+        use hopr_protocol_start::StartInitiation;
+        use hopr_utils::parallelize::cpu;
+
+        use crate::types::{DEFAULT_PIX_POLYS_PER_SSA, DEFAULT_PIX_SHARES_PER_POLY, DEFAULT_PIX_SURPLUS_SHARES};
+
+        // The test sizes the shared pool, which takes a process of its own, so it runs itself again,
+        // alone, in a child process. Under `cargo test` its siblings would share the pool.
+        const ALONE: &str = "HOPR_TEST_SSA_COMMIT_BURST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let module = module_path!().split_once("::").map_or("", |(_, module)| module);
+            let name = format!("{module}::ssa_commit_burst_leaves_the_shared_pool_to_packets");
+            let run = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", name.as_str(), "--nocapture"])
+                .env(ALONE, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            print!("{stdout}{}", String::from_utf8_lossy(&run.stderr));
+            anyhow::ensure!(
+                run.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "the test failed, or did not run, in a process of its own"
+            );
+            return Ok(());
+        }
+
+        // A shared pool smaller than the burst, as on any Exit.
+        anyhow::ensure!(
+            cpu::init_thread_pool(2).is_ok(),
+            "the shared CPU pool was built before this test could size it"
+        );
+
+        let dims = SsaGeneratorConfig {
+            polynomials_per_ssa: DEFAULT_PIX_POLYS_PER_SSA,
+            threshold: DEFAULT_PIX_SHARES_PER_POLY,
+            surplus_shares: DEFAULT_PIX_SURPLUS_SHARES,
+        };
+        let (pix_toolbox, pix_events_rx) = PixToolbox::new(
+            SsaShareGenerator::new(dims).into(),
+            SsaReconstructor::new(SsaReconstructorConfig::default()).into(),
+        );
+        let mut pix_events_rx = Box::pin(crate::testing::answering_deposit_pool(pix_events_rx, |id| {
+            vec![id.ssa_index().get() as u8; 3]
+        }));
+
+        let mgr = SessionManager::new(SessionManagerConfig::default());
+        let mut transport = MockMsgSender::new();
+        transport
+            .expect_send_message()
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+        let (sender, sender_handle) = mock_packet_planning(transport);
+        let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
+        let _notifications = tokio::spawn(async move {
+            pin_mut!(new_session_rx);
+            while new_session_rx.next().await.is_some() {}
+        });
+        mgr.start(sender.clone(), new_session_tx, Some(pix_toolbox.clone()), None)?;
+
+        let entry = HoprPseudonym::random();
+        mgr.handle_incoming_session_initiation(
+            entry,
+            StartInitiation {
+                challenge: MIN_CHALLENGE,
+                target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                capabilities: HoprSessionCapabilities(Capability::UsePIX.into()),
+                additional_data: pix_additional_data(
+                    DEFAULT_PIX_POLYS_PER_SSA,
+                    DEFAULT_PIX_SHARES_PER_POLY,
+                    DEFAULT_PIX_SURPLUS_SHARES,
+                ),
+            },
+        )
+        .await?;
+
+        let ssa_id = SsaId::new(entry, SsaIndex::MIN);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !pix_toolbox.share_processor.contains_builder(&ssa_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the opening SSA request never registered an exit commitment")?;
+
+        // The Entry's answer: one default cycle's commitment, chunked as it goes on the wire.
+        let entry_generator = SsaShareGenerator::<HoprPixSpec>::new(dims);
+        let burst: Vec<SsaClientCommitmentMessage<SessionId, HoprPixGroupElement, HoprPixCommitmentProof>> =
+            SsaClientCommitmentMessage::new_multiple(
+                entry,
+                entry_generator.new_ssa_commitment(&entry, SsaIndex::MIN)?,
+            )?;
+        let burst_len = burst.len();
+
+        // Packet decodes, one every 2 ms, each waiting on the shared pool as the pipeline's do.
+        let stop = Arc::new(AtomicBool::new(false));
+        let prober = tokio::spawn({
+            let stop = stop.clone();
+            async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(2));
+                let mut probes = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    tick.tick().await;
+                    probes.push(tokio::spawn(async {
+                        let sent = Instant::now();
+                        let _ = cpu::spawn_decode_blocking(|| (), "packet_decode").await;
+                        (sent, sent.elapsed())
+                    }));
+                }
+                probes
+            }
+        });
+
+        // All at once, as the control lane hands them over.
+        let started = Instant::now();
+        for result in futures::future::join_all(burst.into_iter().map(|msg| mgr.handle_ssa_commit(entry, msg))).await {
+            result?;
+        }
+        let burst_time = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        // Every probe must come back: one still queued would leave its wait out of the verdict.
+        let probes = tokio::time::timeout(Duration::from_secs(5), futures::future::try_join_all(prober.await?))
+            .await
+            .context("a probed packet decode never finished")??;
+
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = pix_events_rx.next().await {
+                if matches!(&event, HoprSessionOutPixEvent::DepositNeeded(quota, _) if quota.ssa_id == ssa_id) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await?;
+        assert!(completed, "the burst must complete the cycle's commitment");
+
+        let mut waits: Vec<Duration> = probes
+            .into_iter()
+            .filter(|(sent, _)| *sent >= started && *sent < started + burst_time)
+            .map(|(_, wait)| wait)
+            .collect();
+        waits.sort_unstable();
+        let worst = *waits.last().context("no packet decode was probed during the burst")?;
+        let median = waits[waits.len() / 2];
+        tracing::info!(
+            ?burst_time,
+            ?median,
+            ?worst,
+            probes = waits.len(),
+            burst_len,
+            "packet decode waits during the commitment burst"
+        );
+        assert!(
+            worst * 4 < burst_time,
+            "a packet decode waited {worst:?} during a {burst_time:?} commitment burst (median {median:?}): the burst \
+             held every shared pool thread"
+        );
+
+        sender.close_channel();
+        sender_handle.await??;
+        Ok(())
+    }
+
+    /// Commitment ingest must not hold up the control messages of other Sessions (hoprnet#8773).
+    ///
+    /// `SsaCommit` waits on the PIX pool, so a burst of them used up the control lane's width, and a
+    /// `KeepAlive` of another Session queued behind it. The PIX pool is held busy here, which is what
+    /// a long burst does on a one-thread pool, and more `SsaCommit`s than the control lane is wide are
+    /// dispatched. The `KeepAlive` must be handled while every one of them is still waiting.
+    #[test_log::test(tokio::test)]
+    async fn a_keep_alive_is_not_held_up_by_commitment_ingest() -> anyhow::Result<()> {
+        use std::{
+            collections::HashMap,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+
+        use hopr_crypto_packet::prelude::HoprPixGroupElement;
+        use hopr_protocol_pix::{PixGroup, PolynomialIndex, SsaGeneratorConfig, SsaReconstructorConfig};
+        use hopr_protocol_start::StartInitiation;
+
+        // The control lane is `maximum_sessions + 10` wide.
+        const MAXIMUM_SESSIONS: usize = 2;
+        const COMMITS: usize = 3 * (MAXIMUM_SESSIONS + 10);
+
+        let pix_toolbox = pix_toolbox_with_pool(
+            SsaShareGenerator::new(SsaGeneratorConfig {
+                polynomials_per_ssa: 2,
+                threshold: 2,
+                surplus_shares: 1,
+            })
+            .into(),
+            SsaReconstructor::new(SsaReconstructorConfig::default()).into(),
+        );
+        let mgr: TestManager = SessionManager::new(SessionManagerConfig {
+            maximum_sessions: MAXIMUM_SESSIONS,
+            pix_config: IncomingSessionPixConfig {
+                quota_range: 0..=1024 * 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut transport = MockMsgSender::new();
+        transport
+            .expect_send_message()
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+        let (sender, sender_handle) = mock_packet_planning(transport);
+        let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
+        let _notifications = tokio::spawn(async move {
+            pin_mut!(new_session_rx);
+            while new_session_rx.next().await.is_some() {}
+        });
+        mgr.start(sender.clone(), new_session_tx, Some(pix_toolbox.clone()), None)?;
+
+        let entry = HoprPseudonym::random();
+        mgr.handle_incoming_session_initiation(
+            entry,
+            StartInitiation {
+                challenge: MIN_CHALLENGE,
+                target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                capabilities: HoprSessionCapabilities(Capability::UsePIX.into()),
+                additional_data: small_pix_additional_data(),
+            },
+        )
+        .await?;
+
+        // Another Session, whose keep-alive leaves a mark once it has been handled.
+        let other = HoprPseudonym::random();
+        let _other_rx = mgr.pre_populate_session_with_receiver(
+            other,
+            DestinationRouting::Forward {
+                destination: Box::new(Address::from(&ChainKeypair::random()).into()),
+                pseudonym: Some(other),
+                forward_options: RoutingOptions::Hops(1.try_into()?),
+                return_options: None,
+            },
+        );
+
+        // Hold the PIX pool: the jobs queue ahead of every commitment ingest, in order.
+        let release = Arc::new(AtomicBool::new(false));
+        // The pool is process-wide: release the holders on every exit, so a failure here cannot
+        // hang the other tests that need it.
+        struct ReleaseOnExit(Arc<AtomicBool>);
+        impl Drop for ReleaseOnExit {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _release_on_exit = ReleaseOnExit(release.clone());
+        let holders: Vec<_> = (0..256)
+            .map(|_| {
+                let release = release.clone();
+                tokio::spawn(crate::pix_pool::spawn_pix_blocking(
+                    crate::pix_pool::PixPoolOperation::CommitmentIngest,
+                    move || {
+                        while !release.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    },
+                ))
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let identity = HoprPixGroupElement::try_from(PixGroup::<HoprPixSpec>::default().to_bytes().as_ref())?;
+        let coefficient_commitments: HashMap<PolynomialIndex, _> = (0..2).map(|poly| (poly, identity)).collect();
+        for _ in 0..COMMITS {
+            let dispatched = mgr.dispatch_message(
+                entry,
+                start_packet(HoprStartProtocol::SsaCommit(SsaClientCommitmentMessage {
+                    session_id: entry,
+                    ssa_index: SsaIndex::MIN,
+                    coefficient_index: 1,
+                    commitment_proof: None,
+                    coefficient_commitments: coefficient_commitments.clone(),
+                }))?,
+            )?;
+            assert!(matches!(dispatched, DispatchResult::Processed));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        mgr.dispatch_message(other, keep_alive_packet_signalling(other, PacketSignals::default())?)?;
+        let handled = tokio::time::timeout(Duration::from_secs(2), async {
+            while mgr
+                .sessions
+                .get(&other)
+                .is_none_or(|slot| slot.surb_mgmt.keep_alives_consumed() == 0)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        release.store(true, Ordering::Relaxed);
+        for holder in holders {
+            holder.await??;
+        }
+        handled.context("the keep-alive of another Session waited behind commitment ingest")?;
+
+        sender.close_channel();
+        sender_handle.await??;
+        Ok(())
+    }
+
+    /// A PIX Session whose Entry never answers the `SsaRequest` has the request re-sent once, byte for
+    /// byte, and is then closed once the commitment deadline expires.
+    ///
+    /// The deposit pool answers and the Session holds SURBs, so the request goes out and its re-send is
+    /// not skipped. With a 500 ms deadline and a 200 ms interval the first re-send is due at about 200 ms
+    /// and the second, at 600 ms, would fall past the deadline, so it is not sent. `max_deposit_wait` is
+    /// far out of reach: arming it needs a `CommitmentVerified`, which a mock transport cannot send.
     #[test_log::test(tokio::test)]
     async fn session_is_closed_when_the_entry_never_commits() -> anyhow::Result<()> {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         use hopr_protocol_pix::{SsaGeneratorConfig, SsaReconstructorConfig};
         use hopr_protocol_start::StartInitiation;
+
+        const DELIVERY: Duration = Duration::from_millis(500);
 
         let ssa_gen_config = SsaGeneratorConfig {
             polynomials_per_ssa: 2,
@@ -28992,7 +32430,7 @@ mod tests {
             surplus_shares: 1,
         };
 
-        let (pix_toolbox, _) = PixToolbox::new(
+        let pix_toolbox = pix_toolbox_with_pool(
             SsaShareGenerator::new(ssa_gen_config).into(),
             SsaReconstructor::new(SsaReconstructorConfig::default()).into(),
         );
@@ -29001,15 +32439,10 @@ mod tests {
             pix_config: IncomingSessionPixConfig {
                 quota_range: 0..=1024 * 1024 * 1024,
                 supervision: SupervisorConfig {
-                    // Short, so the deadline under test fires quickly.
-                    max_ssa_delivery_time: Duration::from_millis(50),
-                    // Scaled with it, since it has to stay under the delivery deadline. Nothing arms
-                    // it here — the Entry sends no commitment at all, so there is no scope to
-                    // re-request and the deadline under test is the only one that can fire.
-                    commitment_recommit_interval: Duration::from_millis(10),
-                    // Under the delivery deadline for the same reason. It would not fire here in any
-                    // case — this is the opening batch, which is never re-sent.
-                    ssa_request_resend_interval: Duration::from_millis(20),
+                    max_ssa_delivery_time: DELIVERY,
+                    // Nothing arms it: the Entry sends no commitment, so there is nothing to re-request.
+                    commitment_recommit_interval: Duration::from_millis(100),
+                    ssa_request_resend_interval: Duration::from_millis(200),
                     // Far out of reach, so it cannot be what closes the Session.
                     max_deposit_wait: Duration::from_secs(3600),
                     ..Default::default()
@@ -29019,25 +32452,17 @@ mod tests {
             ..Default::default()
         });
 
-        let mut bob_transport = MockMsgSender::new();
-        // handle_incoming_session_initiation sends SessionEstablished + SsaRequest (2 messages).
-        bob_transport
-            .expect_send_message()
-            .returning(|_, _| Box::pin(async { Ok(()) }));
-        bob_transport
-            .expect_send_message()
-            .returning(|_, _| Box::pin(async { Ok(()) }));
-
-        let (bob_sender, bob_handle) = mock_packet_planning(bob_transport);
+        let (bob_sender, mut sent) = futures::channel::mpsc::unbounded();
         let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
         let _notifications = tokio::spawn(async move {
             pin_mut!(new_session_rx);
             while let Some(_session) = new_session_rx.next().await {}
         });
-        mgr.start(bob_sender.clone(), new_session_tx, Some(pix_toolbox.clone()), None)?;
+        mgr.start(bob_sender, new_session_tx, Some(pix_toolbox), None)?;
 
         let alice_pseudonym = HoprPseudonym::random();
-
+        // Taken before the deadline can be armed, so the lower bound below holds whatever the scheduling.
+        let started = Instant::now();
         mgr.handle_incoming_session_initiation(
             alice_pseudonym,
             StartInitiation {
@@ -29048,13 +32473,131 @@ mod tests {
             },
         )
         .await?;
-
-        // Session is active after establishment.
         assert_eq!(vec![alice_pseudonym], mgr.active_sessions());
 
-        // The supervisor arms the commitment deadline once the `SsaRequest` goes out and closes the
-        // Session 50 ms later; the teardown that follows is asynchronous.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        // Stock the Session with SURBs, or the driver skips the re-send for lack of one to send it over.
+        {
+            let slot = mgr
+                .sessions
+                .get(&alice_pseudonym)
+                .context("the session slot must exist")?;
+            slot.surb_estimator
+                .produced
+                .fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        let mut next_message = async || {
+            tokio::time::timeout(Duration::from_secs(10), sent.next())
+                .await
+                .context("timed out waiting for a message from Bob")?
+                .context("Bob's sender closed")
+                .map(|(_, data)| data)
+        };
+
+        let established = next_message().await?;
+        assert!(
+            msg_type(&established, StartProtocolDiscriminants::SessionEstablished),
+            "the first message is SessionEstablished"
+        );
+        let request = next_message().await?;
+        assert!(
+            msg_type(&request, StartProtocolDiscriminants::SsaRequest),
+            "the second message is the opening SsaRequest"
+        );
+        let resend = next_message().await?;
+        assert!(
+            msg_type(&resend, StartProtocolDiscriminants::SsaRequest),
+            "the third message is a re-send of the request"
+        );
+        assert_eq!(
+            (request.data.application_tag, &request.data.plain_text),
+            (resend.data.application_tag, &resend.data.plain_text),
+            "the re-send is the request byte for byte"
+        );
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while mgr.num_active_sessions() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("session should be closed once the commitment deadline expires")?;
+        assert!(
+            started.elapsed() >= DELIVERY,
+            "the Session closed after {:?}, earlier than the {DELIVERY:?} deadline counted from before the initiation",
+            started.elapsed()
+        );
+
+        // The Session is already closed, so nothing more is sent. The deadline guard itself is covered by the
+        // supervisor tests.
+        while let Ok((_, data)) = sent.try_recv() {
+            assert!(
+                !msg_type(&data, StartProtocolDiscriminants::SsaRequest),
+                "no second re-send may follow"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// A re-send skipped because the Session holds no SURB is counted as skipped, not sent.
+    ///
+    /// Nothing stocks the Session, and `SessionEstablished` has used its one SURB, so the re-send due at 200 ms
+    /// is skipped.
+    #[test_log::test(tokio::test)]
+    async fn a_resend_skipped_for_want_of_a_surb_is_counted_as_skipped() -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        use hopr_protocol_pix::{SsaGeneratorConfig, SsaReconstructorConfig};
+        use hopr_protocol_start::StartInitiation;
+
+        use crate::supervision::telemetry::probe;
+
+        probe::reset();
+        let pix_toolbox = pix_toolbox_with_pool(
+            SsaShareGenerator::new(SsaGeneratorConfig {
+                polynomials_per_ssa: 2,
+                threshold: 2,
+                surplus_shares: 1,
+            })
+            .into(),
+            SsaReconstructor::new(SsaReconstructorConfig::default()).into(),
+        );
+        let mgr = SessionManager::new(SessionManagerConfig {
+            pix_config: IncomingSessionPixConfig {
+                quota_range: 0..=1024 * 1024 * 1024,
+                supervision: SupervisorConfig {
+                    max_ssa_delivery_time: Duration::from_millis(500),
+                    commitment_recommit_interval: Duration::from_millis(100),
+                    ssa_request_resend_interval: Duration::from_millis(200),
+                    max_deposit_wait: Duration::from_secs(3600),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let (bob_sender, mut sent) = futures::channel::mpsc::unbounded();
+        let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
+        let _notifications = tokio::spawn(async move {
+            pin_mut!(new_session_rx);
+            while let Some(_session) = new_session_rx.next().await {}
+        });
+        mgr.start(bob_sender, new_session_tx, Some(pix_toolbox), None)?;
+
+        mgr.handle_incoming_session_initiation(
+            HoprPseudonym::random(),
+            StartInitiation {
+                challenge: MIN_CHALLENGE,
+                target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                capabilities: HoprSessionCapabilities(Capability::UsePIX.into()),
+                additional_data: small_pix_additional_data(),
+            },
+        )
+        .await?;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
             while mgr.num_active_sessions() > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -29062,11 +32605,13 @@ mod tests {
         .await
         .context("session should be closed once the commitment deadline expires")?;
 
-        assert!(mgr.active_sessions().is_empty());
-
-        bob_sender.close_channel();
-        bob_handle.await??;
-
+        let mut requests = 0;
+        while let Ok((_, data)) = sent.try_recv() {
+            requests += usize::from(msg_type(&data, StartProtocolDiscriminants::SsaRequest));
+        }
+        assert_eq!(1, requests, "only the opening request is sent");
+        assert_eq!(1, probe::get("exit_control/ssa_request_resend/pix/skipped_no_surb"));
+        assert_eq!(0, probe::get("exit_control/ssa_request_resend/pix/sent"));
         Ok(())
     }
 
@@ -29300,6 +32845,65 @@ mod tests {
         Ok(())
     }
 
+    /// The pool id is bits 34 to 41 of the initiation's additional data and nothing else (hoprnet#8872).
+    #[test]
+    fn the_offered_pix_pool_is_read_from_its_own_bits_only() {
+        let base = into_initiation_additional_data(DEFAULT_PIX_PARAMS.into_additional_data(0), Duration::from_secs(30));
+
+        assert_eq!(
+            PixPoolId::ORIGINAL,
+            offered_pix_pool(base),
+            "no pool bits is the original pool"
+        );
+        // The resume bit below the id and the reserved bit above it are no pool.
+        assert_eq!(
+            PixPoolId::ORIGINAL,
+            offered_pix_pool(base | INITIATION_RESUME_ATTEMPT | FORWARD_RECEIPTS_REQUESTED | 1 << 42)
+        );
+
+        for id in [1, 0x80, u8::MAX] {
+            let pool = PixPoolId::new(id);
+            let offered = with_offered_pix_pool(base | INITIATION_RESUME_ATTEMPT, pool);
+            assert_eq!(pool, offered_pix_pool(offered), "pool {id} must round-trip");
+            assert_eq!(
+                base | INITIATION_RESUME_ATTEMPT,
+                offered & !INITIATION_PIX_POOL_MASK,
+                "naming pool {id} must leave every other bit alone"
+            );
+            // A second choice replaces the first.
+            assert_eq!(
+                PixPoolId::ORIGINAL,
+                offered_pix_pool(with_offered_pix_pool(offered, PixPoolId::ORIGINAL))
+            );
+        }
+    }
+
+    /// Reading the offer does not judge the pool: that is the configuration's question.
+    #[test]
+    fn decode_pix_offer_leaves_the_deposit_pool_to_the_configuration() -> anyhow::Result<()> {
+        let target = SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?));
+        let offer = |capabilities: Capabilities, pool: u8| StartInitiation {
+            challenge: 0,
+            target: target.clone(),
+            capabilities: HoprSessionCapabilities(capabilities),
+            additional_data: with_offered_pix_pool(
+                into_initiation_additional_data(DEFAULT_PIX_PARAMS.into_additional_data(0), Duration::ZERO),
+                PixPoolId::new(pool),
+            ),
+        };
+
+        for pool in [0, 1, u8::MAX] {
+            assert_eq!(
+                Ok(Some(DEFAULT_PIX_PARAMS)),
+                decode_pix_offer(&offer(Capability::UsePIX.into(), pool))
+            );
+        }
+        // Without PIX there is no deposit, so the bits name nothing.
+        assert_eq!(Ok(None), decode_pix_offer(&offer(Capability::Segmentation.into(), 1)));
+
+        Ok(())
+    }
+
     /// The Exit judges an offer by its quota alone; the split is the Entry's choice.
     ///
     /// The surplus is insurance against the return relayers the *Entry* picks for its SURBs, and only
@@ -29482,8 +33086,10 @@ mod tests {
             cycle_budget: None,
             admission_token: Default::default(),
             raised_surb_target: Default::default(),
+            forward_receipts: None,
             exit_resume: Default::default(),
             instance: SlotInstance::new(0),
+            opening: None,
         };
         let guard = mgr.allocate_session_slot(session_id, slot.clone());
         assert!(guard.is_some(), "slot allocation must succeed");
@@ -29517,9 +33123,137 @@ mod tests {
             cycle_budget: None,
             admission_token: Default::default(),
             raised_surb_target: Default::default(),
+            forward_receipts: None,
             exit_resume: Default::default(),
             instance: SlotInstance::new(0),
+            opening: None,
         }
+    }
+
+    #[rstest]
+    #[case(100, None, 90)]
+    #[case(5, None, 4)]
+    #[case(1, None, 1)]
+    #[case(100, Some(25), 75)]
+    #[case(2, Some(5), 1)]
+    #[case(10, Some(0), 10)]
+    fn incoming_session_limit_derives_and_clamps_the_reserve(
+        #[case] maximum_sessions: usize,
+        #[case] reserved: Option<usize>,
+        #[case] expected: usize,
+    ) {
+        let mgr = TestManager::new(SessionManagerConfig {
+            maximum_sessions,
+            reserved_outgoing_sessions: reserved,
+            ..Default::default()
+        });
+        assert_eq!(expected, mgr.incoming_session_limit());
+    }
+
+    /// Incoming slots stop at `maximum_sessions - reserve`, while outgoing ones may use the whole limit.
+    #[test_log::test(tokio::test)]
+    async fn outgoing_slots_may_use_the_reserve_that_incoming_slots_may_not() -> anyhow::Result<()> {
+        let mgr = TestManager::new(SessionManagerConfig {
+            maximum_sessions: 4,
+            reserved_outgoing_sessions: Some(2),
+            ..Default::default()
+        });
+
+        let mut guards = Vec::new();
+        for _ in 0..2 {
+            let id = HoprPseudonym::random();
+            guards.push(
+                mgr.allocate_session_slot_within(mgr.incoming_session_limit(), id, unregistered_slot(id))
+                    .context("incoming slot below the incoming limit must be allocated")?,
+            );
+        }
+
+        let id = HoprPseudonym::random();
+        assert!(
+            mgr.allocate_session_slot_within(mgr.incoming_session_limit(), id, unregistered_slot(id))
+                .is_none(),
+            "an incoming slot must not take the outgoing reserve"
+        );
+
+        for _ in 0..2 {
+            let id = HoprPseudonym::random();
+            guards.push(
+                mgr.allocate_session_slot(id, unregistered_slot(id))
+                    .context("outgoing slot must be allocated up to the full limit")?,
+            );
+        }
+        let id = HoprPseudonym::random();
+        assert!(mgr.allocate_session_slot(id, unregistered_slot(id)).is_none());
+        assert_eq!(4, mgr.num_active_sessions());
+        Ok(())
+    }
+
+    /// An Exit refuses incoming Sessions beyond `maximum_sessions - reserve`, leaving the reserve free.
+    #[test_log::test(tokio::test)]
+    async fn incoming_sessions_are_refused_once_only_the_outgoing_reserve_is_left() -> anyhow::Result<()> {
+        use hopr_utils::network_types::prelude::SealedHost;
+
+        let mgr = TestManager::new(SessionManagerConfig {
+            maximum_sessions: 3,
+            reserved_outgoing_sessions: Some(1),
+            idle_timeout: Duration::from_secs(3600),
+            ..Default::default()
+        });
+
+        // The replies are sent from a background task: count them, so the test waits for all three.
+        let (sent_tx, mut sent_rx) = futures::channel::mpsc::unbounded();
+        let mut transport = MockMsgSender::new();
+        transport.expect_send_message().times(3).returning(move |_, data| {
+            let _ = sent_tx.unbounded_send(HoprStartProtocol::decode(
+                data.data.application_tag,
+                &data.data.plain_text,
+            ));
+            futures::future::ok(()).boxed()
+        });
+
+        let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(1);
+        let _notifications = tokio::spawn(async move {
+            pin_mut!(new_session_rx);
+            while let Some(_session) = new_session_rx.next().await {}
+        });
+        let (sender, _handle) = mock_packet_planning(transport);
+        mgr.start(sender, new_session_tx, None, None)?;
+
+        for i in 0..3 {
+            mgr.handle_incoming_session_initiation(
+                HoprPseudonym::random(),
+                StartInitiation {
+                    challenge: MIN_CHALLENGE + i as u64,
+                    target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                    capabilities: HoprSessionCapabilities::empty(),
+                    additional_data: 0,
+                },
+            )
+            .await?;
+        }
+        let mut last_reply = None;
+        for _ in 0..3 {
+            last_reply = Some(
+                tokio::time::timeout(Duration::from_secs(5), sent_rx.next())
+                    .await
+                    .context("two establishments and one refusal must be sent")?
+                    .context("the reply channel must stay open")??,
+            );
+        }
+        assert!(
+            matches!(last_reply, Some(HoprStartProtocol::SessionError(ref e)) if e.reason == StartErrorReason::NoSlotsAvailable),
+            "the third reply must refuse with NoSlotsAvailable, got {last_reply:?}"
+        );
+        assert_eq!(2, mgr.num_active_sessions());
+
+        // The reserved slot is still there for an outgoing Session. `new_session` would need a peer
+        // answering its `StartSession`, which this fixture lacks, so the slot is claimed directly.
+        let id = HoprPseudonym::random();
+        let _guard = mgr
+            .allocate_session_slot(id, unregistered_slot(id))
+            .context("the reserved slot must stay free for an outgoing Session")?;
+        assert_eq!(3, mgr.num_active_sessions());
+        Ok(())
     }
 
     /// A commit that finds its slot already gone must still commit the Session.
@@ -29740,18 +33474,23 @@ mod tests {
         drop(pix_events);
         let _ = pix_toolbox;
 
-        let ssa_state = SessionSsaState::new(PixParams::try_new(2, 2, TEST_SURPLUS_SHARES, LOCAL_PIX_SUITE)?);
+        let ssa_state = SessionSsaState::new(
+            PixParams::try_new(2, 2, TEST_SURPLUS_SHARES, LOCAL_PIX_SUITE)?,
+            PixPoolId::ORIGINAL,
+        );
 
         // What the pool sent: the right entry, then a same-index entry belonging to another Session.
         let replies = vec![
-            PixDepositData {
-                id: PixAddressId::new(&session_id, SsaIndex::MIN),
-                data: b"mine".as_slice().into(),
-            },
-            PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            },
+            PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&session_id, SsaIndex::MIN),
+                b"mine".as_slice(),
+            ),
+            PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            ),
         ];
 
         // Only the validated map is remembered, which is the whole point.
@@ -29795,6 +33534,18 @@ mod tests {
         batch: &[SsaIndex],
         script: impl FnOnce(Vec<PixAddressId>) -> Vec<PixDepositData> + Send + 'static,
     ) -> errors::Result<HoprPixDepositData> {
+        request_deposit_data_pool(session_id, batch, DEPOSIT_DATA_REQUEST_TIMEOUT, false, script).await
+    }
+
+    /// [`request_deposit_data_answered_with`] with the deadline, and with the choice of whether the pool
+    /// closes its reply channel once the script has run out instead of holding it open.
+    async fn request_deposit_data_pool(
+        session_id: SessionId,
+        batch: &[SsaIndex],
+        deadline: Duration,
+        close_when_done: bool,
+        script: impl FnOnce(Vec<PixAddressId>) -> Vec<PixDepositData> + Send + 'static,
+    ) -> errors::Result<HoprPixDepositData> {
         let (pix_toolbox, pix_events) = PixToolbox::new(
             SsaShareGenerator::new(SsaGeneratorConfig {
                 polynomials_per_ssa: 2,
@@ -29814,17 +33565,109 @@ mod tests {
                         return;
                     }
                 }
+                if close_when_done {
+                    return;
+                }
                 // Held open, not dropped — see above. The task is torn down with the test's runtime.
                 std::future::pending::<()>().await;
             }
         });
 
-        SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::request_deposit_data(
+        SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::request_deposit_data_within(
             &pix_toolbox,
             session_id,
+            PixPoolId::ORIGINAL,
             batch,
+            deadline,
         )
         .await
+    }
+
+    /// The request names the Session's deposit pool, and only that pool's answers are used: every
+    /// pool on the node hears the request, and another pool's data cannot pay for this Session.
+    #[test_log::test(tokio::test)]
+    async fn the_deposit_data_request_names_the_pool_and_ignores_answers_of_another() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
+        let pool = PixPoolId::new(5);
+        let (pix_toolbox, pix_events) = PixToolbox::new(
+            SsaShareGenerator::new(SsaGeneratorConfig {
+                polynomials_per_ssa: 2,
+                threshold: 2,
+                surplus_shares: 1,
+            })
+            .into(),
+            Arc::new(SsaReconstructor::new(SsaReconstructorConfig::default())),
+        );
+
+        let (asked_tx, asked_rx) = oneshot::channel();
+        tokio::task::spawn(async move {
+            let mut events = Box::pin(pix_events);
+            if let Some(HoprSessionOutPixEvent::DepositDataRequest(request)) = events.next().await {
+                let _ = asked_tx.send(request.pool);
+                let mut created = request.deposit_data_created;
+                // Another pool answers every id first, then the Session's own pool does.
+                for answering in [PixPoolId::ORIGINAL, request.pool] {
+                    for id in &request.deposit_ids {
+                        let data = if answering == request.pool {
+                            b"mine".as_slice()
+                        } else {
+                            b"another pool's".as_slice()
+                        };
+                        if created.send(PixDepositData::new(answering, *id, data)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let collected =
+            SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::request_deposit_data_within(
+                &pix_toolbox,
+                session_id,
+                pool,
+                &batch,
+                DEPOSIT_DATA_REQUEST_TIMEOUT,
+            )
+            .await
+            .context("the Session's own pool answered every SSA")?;
+
+        assert_eq!(pool, asked_rx.await?, "the request must name the Session's pool");
+        assert_eq!(batch.len(), collected.len());
+        for entry in &collected {
+            assert_eq!(pool, entry.pool);
+            assert_eq!(b"mine".as_slice(), &*entry.data);
+        }
+        Ok(())
+    }
+
+    /// A node whose only answers come from another pool has no deposit data for the Session, which is
+    /// a fault of the node and not a slow pool.
+    #[test_log::test(tokio::test)]
+    async fn answers_of_another_pool_alone_are_missing_deposit_data() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN];
+
+        // The helper asks for the original pool; the pool that answers is another one.
+        let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(200), false, |ids| {
+            ids.into_iter()
+                .map(|id| PixDepositData::new(PixPoolId::new(5), id, b"another pool's".as_slice()))
+                .collect()
+        })
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::MissingDepositData(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
     }
 
     /// A reply the batch has no place for must not cost a reply that was asked for.
@@ -29843,14 +33686,15 @@ mod tests {
         let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
 
         let collected = request_deposit_data_answered_with(session_id, &batch, move |ids| {
-            std::iter::once(PixDepositData {
-                id: PixAddressId::new(&other_session, SsaIndex::MIN),
-                data: b"someone else's".as_slice().into(),
-            })
-            .chain(ids.into_iter().map(|id| PixDepositData {
-                id,
-                data: b"mine".as_slice().into(),
-            }))
+            std::iter::once(PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            ))
+            .chain(
+                ids.into_iter()
+                    .map(|id| PixDepositData::new(PixPoolId::ORIGINAL, id, b"mine".as_slice())),
+            )
             .collect()
         })
         .await
@@ -29886,9 +33730,12 @@ mod tests {
         let collected = request_deposit_data_answered_with(session_id, &batch, |ids| {
             let mut replies = ids
                 .iter()
-                .map(|id| PixDepositData {
-                    id: *id,
-                    data: vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                .map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        *id,
+                        vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                    )
                 })
                 .collect::<Vec<_>>();
             // The repeat of the first answer is inserted before the last one, so counting items
@@ -29932,10 +33779,11 @@ mod tests {
             ids.iter()
                 .flat_map(|id| {
                     std::iter::repeat_n(
-                        PixDepositData {
-                            id: PixAddressId::new(&other_session, id.ssa_index()),
-                            data: b"someone else's".as_slice().into(),
-                        },
+                        PixDepositData::new(
+                            PixPoolId::ORIGINAL,
+                            PixAddressId::new(&other_session, id.ssa_index()),
+                            b"someone else's".as_slice(),
+                        ),
                         2,
                     )
                 })
@@ -29978,13 +33826,19 @@ mod tests {
             // One unusable reply per requested id, then the answers themselves — `2 * requested`
             // replies in total, with the one that closes the gap sitting on the boundary.
             ids.iter()
-                .map(|id| PixDepositData {
-                    id: PixAddressId::new(&other_session, id.ssa_index()),
-                    data: b"someone else's".as_slice().into(),
+                .map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        PixAddressId::new(&other_session, id.ssa_index()),
+                        b"someone else's".as_slice(),
+                    )
                 })
-                .chain(ids.iter().map(|id| PixDepositData {
-                    id: *id,
-                    data: vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                .chain(ids.iter().map(|id| {
+                    PixDepositData::new(
+                        PixPoolId::ORIGINAL,
+                        *id,
+                        vec![id.ssa_index().get() as u8].into_boxed_slice(),
+                    )
                 }))
                 .collect()
         })
@@ -30003,6 +33857,145 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    /// A pool that stays silent past the deadline is too slow, which the Entry may retry.
+    #[test_log::test(tokio::test)]
+    async fn a_silent_pool_past_the_deadline_is_too_slow() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
+
+        // The pool answers one SSA and holds the channel open, so only the deadline can end the read.
+        let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(100), false, |ids| {
+            vec![PixDepositData::new(PixPoolId::ORIGINAL, ids[0], b"mine".as_slice())]
+        })
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::DepositPoolTooSlow(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    /// A pool that closes its reply channel with entries missing cannot supply them: a retry meets the same.
+    #[test_log::test(tokio::test)]
+    async fn a_pool_closing_its_replies_early_is_missing_data() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
+
+        let result = timeout(
+            Duration::from_secs(1),
+            request_deposit_data_pool(session_id, &batch, DEPOSIT_DATA_REQUEST_TIMEOUT, true, |ids| {
+                vec![PixDepositData::new(PixPoolId::ORIGINAL, ids[0], b"mine".as_slice())]
+            }),
+        )
+        .await
+        .context("a closed channel must end the read before the deadline")?;
+
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::MissingDepositData(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    /// Answers for other SSAs are a fault, even when the deadline also passed.
+    #[test_log::test(tokio::test)]
+    async fn a_pool_answering_for_other_ssas_is_missing_data_even_past_the_deadline() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let other_session: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN, SsaIndex::new(2).expect("non-zero")];
+
+        let result = request_deposit_data_pool(session_id, &batch, Duration::from_millis(100), false, move |_| {
+            vec![PixDepositData::new(
+                PixPoolId::ORIGINAL,
+                PixAddressId::new(&other_session, SsaIndex::MIN),
+                b"someone else's".as_slice(),
+            )]
+        })
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::MissingDepositData(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
+        Ok(())
+    }
+
+    /// A full request queue is the pool being too slow; a closed one means nothing listens.
+    #[test_log::test(tokio::test)]
+    async fn a_full_request_queue_is_too_slow_and_a_closed_one_is_missing_data() -> anyhow::Result<()> {
+        let session_id: SessionId = HoprPseudonym::random();
+        let batch = [SsaIndex::MIN];
+        let new_toolbox = || {
+            PixToolbox::new(
+                SsaShareGenerator::new(SsaGeneratorConfig {
+                    polynomials_per_ssa: 2,
+                    threshold: 2,
+                    surplus_shares: 1,
+                })
+                .into(),
+                Arc::new(SsaReconstructor::new(SsaReconstructorConfig::default())),
+            )
+        };
+        type Mgr = SessionManager<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>;
+
+        // Nobody reads the events, so filling the queue leaves the next request nowhere to go.
+        let (full, _events) = new_toolbox();
+        loop {
+            let (deposit_data_created, _rx) = futures::channel::mpsc::channel(1);
+            if full
+                .pix_events
+                .try_send(HoprSessionOutPixEvent::DepositDataRequest(PixDepositDataRequest::new(
+                    PixPoolId::ORIGINAL,
+                    Vec::new(),
+                    deposit_data_created,
+                )))
+                .is_err()
+            {
+                break;
+            }
+        }
+        let result = Mgr::request_deposit_data(&full, session_id, PixPoolId::ORIGINAL, &batch).await;
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::DepositPoolTooSlow(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
+
+        let (closed, events) = new_toolbox();
+        drop(events);
+        let result = Mgr::request_deposit_data(&closed, session_id, PixPoolId::ORIGINAL, &batch).await;
+        assert!(
+            matches!(
+                result,
+                Err(TransportSessionError::Manager(SessionManagerError::MissingDepositData(
+                    _
+                )))
+            ),
+            "got {result:?}"
+        );
         Ok(())
     }
 
@@ -30045,7 +34038,7 @@ mod tests {
         );
 
         // Funding wakes the parked writer, which ends the episode.
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         timeout(Duration::from_secs(5), permit)
             .await
             .context("funding must wake the parked packet")?
@@ -30232,7 +34225,7 @@ mod tests {
 
         let estimator = AtomicSurbFlowEstimator::default();
         estimator.produced.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
-        let refund = SurbRefund::to(estimator.refunded.clone());
+        let refund = SurbRefund::to(estimator.refunded.clone()).and_book_evictions_to(estimator.evicted.clone());
 
         let (_, data) = offer_counted_packet(&ServiceGate::new(10, 10), &estimator)?
             .await
@@ -30248,7 +34241,7 @@ mod tests {
             futures::poll!(&mut parked).is_pending(),
             "the packet must park rather than resolve"
         );
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let (_, data) = timeout(Duration::from_secs(5), parked)
             .await
             .context("funding must wake the parked packet")?
@@ -31244,7 +35237,7 @@ mod tests {
         let gate = ServiceGate::new(0, 10);
         let (routing, data) = data_packet()?;
         let permit = acquire_egress_permit(Some(gate.clone()), routing, data);
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         timeout(Duration::from_secs(5), permit)
             .await
             .context("funding must wake the parked packet")?
@@ -31266,6 +35259,140 @@ mod tests {
             probe::get("gate_block_observations/predeposit_exhausted"),
             "closed on its own series too"
         );
+        Ok(())
+    }
+
+    // Forward receipts
+
+    /// What a receipt reported: (pseudonym, seq, first seq, tags).
+    type ReportedReceipt = (HoprPseudonym, u32, u32, Vec<u32>);
+
+    #[derive(Default)]
+    struct RecordingSink(parking_lot::Mutex<Vec<ReportedReceipt>>);
+
+    impl ForwardReceiptSink for RecordingSink {
+        fn receipts(&self, pseudonym: HoprPseudonym, seq: u32, first_seq: u32, tags: &[u32]) {
+            self.0.lock().push((pseudonym, seq, first_seq, tags.to_vec()));
+        }
+    }
+
+    /// The `StartSession` an Entry sends, for a config that sets `forward_receipts` and optionally installs a sink.
+    async fn start_session_sent_by_entry(
+        forward_receipts: bool,
+        with_sink: bool,
+        client: SessionClientConfig,
+    ) -> anyhow::Result<StartInitiation<SessionTarget, HoprSessionCapabilities>> {
+        let mgr = SessionManager::new(SessionManagerConfig {
+            initiation_timeout_base: Duration::from_millis(100),
+            idle_timeout: Duration::from_secs(120),
+            forward_receipts,
+            ..Default::default()
+        });
+        if with_sink {
+            assert!(mgr.set_forward_receipt_sink(Arc::new(RecordingSink::default())));
+        }
+
+        let sent: Arc<parking_lot::Mutex<Vec<StartInitiation<SessionTarget, HoprSessionCapabilities>>>> =
+            Default::default();
+        let captured = sent.clone();
+        let mut transport = MockMsgSender::new();
+        transport
+            .expect_send_message()
+            .once()
+            .withf(move |_, data| msg_type(data, StartProtocolDiscriminants::StartSession))
+            .returning(move |_, data| {
+                if let Ok(StartProtocol::StartSession(init)) =
+                    HoprStartProtocol::decode(data.data.application_tag, &data.data.plain_text)
+                {
+                    captured.lock().push(init);
+                }
+                Box::pin(async { Ok(()) })
+            });
+        let (new_session_tx, _) = futures::channel::mpsc::channel(1024);
+        let (sender, _handle) = mock_packet_planning(transport);
+        mgr.start(sender, new_session_tx, None, None)?;
+
+        let peer: Address = (&ChainKeypair::random()).into();
+        let _ = mgr
+            .new_session(
+                peer,
+                SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                SessionClientConfig {
+                    pseudonym: HoprPseudonym::random().into(),
+                    ..client
+                },
+            )
+            .await;
+
+        let mut sent = sent.lock();
+        anyhow::ensure!(sent.len() == 1, "exactly one StartSession must have been sent");
+        Ok(sent.remove(0))
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn the_entry_should_request_forward_receipts_only_when_enabled() -> anyhow::Result<()> {
+        use hopr_api::types::primitive::bounded::BoundedSize;
+
+        let one: BoundedSize<{ RoutingOptions::MAX_INTERMEDIATE_HOPS }> = 1.try_into()?;
+        let relay: Address = (&ChainKeypair::random()).into();
+        let client = || SessionClientConfig {
+            capabilities: None.into(),
+            forward_path_options: RoutingOptions::Hops(one),
+            ..Default::default()
+        };
+        let cases = [
+            ("enabled", true, true, client(), true),
+            ("flag off", false, true, client(), false),
+            ("no sink", true, false, client(), false),
+            (
+                "no SURB management",
+                true,
+                true,
+                SessionClientConfig {
+                    surb_management: None,
+                    ..client()
+                },
+                false,
+            ),
+            (
+                "no rate control",
+                true,
+                true,
+                SessionClientConfig {
+                    capabilities: Capability::NoRateControl.into(),
+                    ..client()
+                },
+                false,
+            ),
+            (
+                "zero hops",
+                true,
+                true,
+                SessionClientConfig {
+                    forward_path_options: RoutingOptions::Hops(BoundedSize::MIN),
+                    ..client()
+                },
+                false,
+            ),
+            (
+                "explicit path",
+                true,
+                true,
+                SessionClientConfig {
+                    forward_path_options: RoutingOptions::IntermediatePath(vec![relay.into()].try_into()?),
+                    ..client()
+                },
+                false,
+            ),
+        ];
+        for (name, flag, sink, client, requested) in cases {
+            let init = start_session_sent_by_entry(flag, sink, client).await?;
+            assert_eq!(
+                requested,
+                init.additional_data & FORWARD_RECEIPTS_REQUESTED != 0,
+                "{name}"
+            );
+        }
         Ok(())
     }
 
@@ -31818,7 +35945,7 @@ mod tests {
 
         // Superseded while it waits; then funded.
         instance.supersede();
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let outcome = timeout(Duration::from_secs(5), parked)
             .await
             .context("the parked write must resolve")?;
@@ -32535,7 +36662,9 @@ mod tests {
         let _first = rig.connect_pix(Some(pseudonym)).await?;
         let slot = remove_slot_if(&rig.mgr.sessions, &pseudonym, |_| true).context("the slot is removed")?;
 
-        let claim = rig.mgr.claim_pix_ledger(pseudonym, rig.params, None);
+        let claim = rig
+            .mgr
+            .claim_pix_ledger(pseudonym, rig.params, PixPoolId::ORIGINAL, None);
         assert!(rig.parked_ledger(&pseudonym).is_none(), "the claim took it out");
 
         slot.instance.park_records(pseudonym);
@@ -32567,7 +36696,9 @@ mod tests {
 
         let slot = remove_slot_if(&rig.mgr.sessions, &pseudonym, |_| true).context("the slot is removed")?;
         // The close has not got to `release_session_slot` yet.
-        let claim = rig.mgr.claim_pix_ledger(pseudonym, rig.params, None);
+        let claim = rig
+            .mgr
+            .claim_pix_ledger(pseudonym, rig.params, PixPoolId::ORIGINAL, None);
         assert!(claim.ledger.has_watermark(), "the ledger continues");
         assert!(
             rig.generator.emission_progress(&pseudonym).is_some(),
@@ -32620,6 +36751,167 @@ mod tests {
         Ok(())
     }
 
+    /// [`entry_cfg`] for a PIX Session that settles in the deposit pool `pool`.
+    fn entry_cfg_in_pool(pool: u8, pseudonym: Option<HoprPseudonym>) -> SessionClientConfig {
+        SessionClientConfig {
+            pix_pool: PixPoolId::new(pool),
+            ..entry_cfg(Capability::UsePIX | Capability::Segmentation, pseudonym)
+        }
+    }
+
+    /// A PIX `StartSession` names the deposit pool of the client's configuration, and one without PIX
+    /// names none (hoprnet#8872).
+    #[test_log::test(tokio::test)]
+    async fn a_pix_initiation_names_the_configured_deposit_pool() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let _original = rig.connect_pix(None).await?;
+        let _other = rig.connect(entry_cfg_in_pool(3, None)).await?;
+        let _plain = rig
+            .connect(SessionClientConfig {
+                pix_pool: PixPoolId::new(3),
+                ..entry_cfg(Capabilities::empty(), None)
+            })
+            .await?;
+
+        let offered = rig
+            .initiations
+            .lock()
+            .iter()
+            .copied()
+            .map(offered_pix_pool)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vec![PixPoolId::ORIGINAL, PixPoolId::new(3), PixPoolId::ORIGINAL],
+            offered
+        );
+        Ok(())
+    }
+
+    /// The deposit data the Entry hands on names the pool of the Session. The Exit does not send it.
+    #[test_log::test(tokio::test)]
+    async fn the_deposit_announced_to_the_entry_names_the_pool_of_its_session() -> anyhow::Result<()> {
+        let mut rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let session = rig.connect(entry_cfg_in_pool(3, None)).await?;
+        let pseudonym = *session.id();
+        rig.request(pseudonym, 1).await.context("the opening batch")?;
+
+        let event = tokio::time::timeout(Duration::from_secs(5), rig.events.next())
+            .await
+            .context("no PIX event followed the batch")?
+            .context("the PIX event stream ended")?;
+        let HoprSessionOutPixEvent::ReadyToDeposit(quota) = event else {
+            anyhow::bail!("the first PIX event of the batch must be ReadyToDeposit");
+        };
+        assert_eq!(PixPoolId::new(3), quota.deposit_data.pool);
+        Ok(())
+    }
+
+    /// An offer the Exit refuses leaves no PIX state behind, so it does not fix the pool of its
+    /// pseudonym: the caller may fall back to another pool under the same pseudonym.
+    #[test_log::test(tokio::test)]
+    async fn a_refused_first_offer_does_not_fix_the_pool_of_its_pseudonym() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+
+        rig.reply_with(StubReply::Refused(StartErrorReason::UnacceptablePixParams));
+        let err = rig
+            .connect(entry_cfg_in_pool(3, Some(pseudonym)))
+            .await
+            .err()
+            .context("the stub Exit refuses the offer")?;
+        assert!(
+            matches!(
+                err.downcast_ref::<TransportSessionError>(),
+                Some(TransportSessionError::Rejected(StartErrorReason::UnacceptablePixParams))
+            ),
+            "expected UnacceptablePixParams, got {err:?}"
+        );
+        assert!(
+            rig.parked_ledger(&pseudonym).is_none(),
+            "a refused first offer parks no ledger"
+        );
+
+        rig.reply_with(StubReply::Established);
+        let _fallback = rig.connect_pix(Some(pseudonym)).await?;
+        assert_eq!(
+            Some(PixPoolId::ORIGINAL),
+            rig.initiations.lock().last().copied().map(offered_pix_pool)
+        );
+        Ok(())
+    }
+
+    /// The pool is fixed for a pseudonym while the Entry holds PIX state for it, live or parked: a
+    /// reconnect naming another pool is refused as an Exit holding the Session refuses it, nothing is
+    /// sent, and the held state stays for a return to its pool.
+    #[rstest]
+    #[case::the_predecessor_is_live(false)]
+    #[case::the_ledger_is_parked(true)]
+    #[test_log::test(tokio::test)]
+    async fn a_reconnect_naming_another_pool_is_refused_and_keeps_the_held_state(
+        #[case] parked: bool,
+    ) -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let _first = rig.hold_state(pseudonym).await?;
+        assert!(rig.watermark(&pseudonym).is_some());
+        if parked {
+            remove_slot_if(&rig.mgr.sessions, &pseudonym, |_| true).context("the slot is removed")?;
+            assert!(rig.parked_ledger(&pseudonym).is_some());
+        }
+        let sent = rig.initiations.lock().len();
+
+        let err = rig
+            .connect(entry_cfg_in_pool(3, Some(pseudonym)))
+            .await
+            .err()
+            .context("another pool under the pseudonym must be refused")?;
+        assert!(
+            matches!(
+                err.downcast_ref::<TransportSessionError>(),
+                Some(TransportSessionError::Rejected(StartErrorReason::NotResumable))
+            ),
+            "expected NotResumable, got {err:?}"
+        );
+        assert_eq!(sent, rig.initiations.lock().len(), "no StartSession is sent");
+        assert!(rig.generator.emission_progress(&pseudonym).is_some());
+        if parked {
+            assert!(rig.parked_ledger(&pseudonym).is_some(), "the ledger stays parked");
+        } else {
+            assert!(rig.watermark(&pseudonym).is_some(), "the live Session is untouched");
+        }
+
+        // The held pool again continues what the first Session holds.
+        rig.reply_with(StubReply::Resumed(TEST_STREAM_BASE));
+        let _second = rig.connect_pix(Some(pseudonym)).await?;
+        assert!(rig.last_attempt()?, "the held pool resumes");
+        Ok(())
+    }
+
+    /// A ledger of another deposit pool is replaced, and the generator forgets the pseudonym with it.
+    #[test_log::test(tokio::test)]
+    async fn a_ledger_of_another_pool_is_replaced_and_the_generator_forgets() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let _first = rig.connect_pix(Some(pseudonym)).await?;
+        rig.request(pseudonym, 1).await?;
+        assert!(rig.generator.emission_progress(&pseudonym).is_some());
+        assert!(rig.mgr.close_session(&pseudonym));
+        assert!(rig.parked_ledger(&pseudonym).is_some());
+
+        let other = PixPoolId::new(3);
+        let claim = rig.mgr.claim_pix_ledger(pseudonym, rig.params, other, None);
+        assert_eq!(Some(other), claim.ledger.pool());
+        assert!(!claim.ledger.has_watermark());
+        assert!(rig.generator.emission_progress(&pseudonym).is_none());
+        let ssa_state = claim.ledger.ssa_state.clone();
+        drop(claim);
+
+        // Dropped unattached, the claim parks the ledger again, and the same pool reuses it.
+        let same = rig.mgr.claim_pix_ledger(pseudonym, rig.params, other, None);
+        assert!(Arc::ptr_eq(&ssa_state, &same.ledger.ssa_state));
+        Ok(())
+    }
+
     /// A ledger whose dimensions are not the generator's current ones is replaced, and the generator
     /// forgets the pseudonym with it.
     #[test_log::test(tokio::test)]
@@ -32633,7 +36925,7 @@ mod tests {
         assert!(rig.parked_ledger(&pseudonym).is_some());
 
         let other = PixParams::try_new(3, 2, TEST_SURPLUS_SHARES, LOCAL_PIX_SUITE)?;
-        let claim = rig.mgr.claim_pix_ledger(pseudonym, other, None);
+        let claim = rig.mgr.claim_pix_ledger(pseudonym, other, PixPoolId::ORIGINAL, None);
         assert_eq!(Some(other), claim.ledger.params());
         assert_eq!(
             None,
@@ -32648,7 +36940,7 @@ mod tests {
         drop(claim);
 
         // Dropped unattached, the claim parks the ledger again, and matching dimensions reuse it.
-        let same = rig.mgr.claim_pix_ledger(pseudonym, other, None);
+        let same = rig.mgr.claim_pix_ledger(pseudonym, other, PixPoolId::ORIGINAL, None);
         assert!(
             Arc::ptr_eq(&ssa_state, &same.ledger.ssa_state),
             "matching dimensions reuse the ledger"
@@ -32910,7 +37202,7 @@ mod tests {
         rig.request(generator_only, 1).await?;
         rig.emit_cycle(&generator_only)?;
         rig.mgr.close_session(&generator_only);
-        let fresh = EntryPixLedger::new(rig.params);
+        let fresh = EntryPixLedger::new(rig.params, PixPoolId::ORIGINAL);
         rig.mgr.pix_ledgers.insert(generator_only, fresh);
         assert!(rig.generator.emission_progress(&generator_only).is_some());
         rig.reply_with(StubReply::Resumed(TEST_STREAM_BASE));
@@ -32927,7 +37219,9 @@ mod tests {
             rig.params.surplus_shares(),
             LOCAL_PIX_SUITE,
         )?;
-        rig.mgr.pix_ledgers.insert(replaced, EntryPixLedger::new(other));
+        rig.mgr
+            .pix_ledgers
+            .insert(replaced, EntryPixLedger::new(other, PixPoolId::ORIGINAL));
         rig.reply_with(StubReply::Established);
         let _fresh = rig.connect_pix(Some(replaced)).await?;
         assert!(!rig.last_attempt()?, "a replaced ledger starts over");
@@ -32993,6 +37287,35 @@ mod tests {
         rig.request(pseudonym, 1).await?;
         assert_eq!(1, rig.deposits().await);
         assert_eq!(Some(SsaIndex::MIN), rig.watermark(&pseudonym));
+        Ok(())
+    }
+
+    /// Forgetting the pseudonym's PIX state after a `NotResumable` refusal also starts a new SURB generation for it.
+    #[test_log::test(tokio::test)]
+    async fn a_not_resumable_refusal_starts_a_new_surb_generation() -> anyhow::Result<()> {
+        struct Generations(parking_lot::Mutex<Vec<SessionId>>);
+        impl SurbAdmissionControl for Generations {
+            fn admit(&self, _: &SessionId, _: usize) -> AdmissionToken {
+                AdmissionToken::NONE
+            }
+
+            fn retire(&self, _: &SessionId, _: AdmissionToken) {}
+
+            fn advance_generation(&self, pseudonym: &SessionId) {
+                self.0.lock().push(*pseudonym);
+            }
+        }
+
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let _first = rig.hold_state(pseudonym).await?;
+        let generations = Arc::new(Generations(Default::default()));
+        assert!(rig.mgr.set_surb_admission(generations.clone()));
+        assert!(generations.0.lock().is_empty());
+
+        rig.reply_with(StubReply::Refused(StartErrorReason::NotResumable));
+        rig.connect_pix(Some(pseudonym)).await.expect_err("refused");
+        assert_eq!(vec![pseudonym], *generations.0.lock());
         Ok(())
     }
 
@@ -33353,6 +37676,42 @@ mod tests {
         Ok(())
     }
 
+    /// An error naming the Session by its ID, as an Exit does for a Session that is not resumable, fails a setup
+    /// still in progress with the Exit's reason, like one naming the challenge does.
+    #[test_log::test(tokio::test)]
+    async fn an_exit_error_naming_the_session_id_during_setup_fails_new_session_with_the_exits_reason()
+    -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+
+        let injector = async {
+            let instance = slot_instance_in_setup(&rig.mgr, &pseudonym).await?;
+            rig.mgr
+                .handle_session_error(
+                    pseudonym,
+                    StartErrorType {
+                        identifier: ErrorIdentifier::SessionId(pseudonym),
+                        reason: StartErrorReason::UnacceptablePixParams,
+                    },
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(instance)
+        };
+        let (connected, injected) = tokio::join!(rig.connect(balanced_entry_cfg(pseudonym)), injector);
+        let instance = injected?;
+        let err = connected.expect_err("the Exit closed the Session during its setup");
+        assert!(
+            matches!(
+                err.downcast_ref::<TransportSessionError>(),
+                Some(TransportSessionError::Rejected(StartErrorReason::UnacceptablePixParams))
+            ),
+            "got {err:?}"
+        );
+        assert!(instance.is_superseded());
+        assert!(rig.mgr.sessions.get(&pseudonym).is_none(), "no slot is left");
+        Ok(())
+    }
+
     /// A reconnect under the same pseudonym that replaces a Session still waiting for its SURBs fails that
     /// setup with `Closed`, and leaves the replacement in place, instead of returning a dead Session.
     #[test_log::test(tokio::test)]
@@ -33452,6 +37811,163 @@ mod tests {
         Ok(())
     }
 
+    /// The Exit's reason for closing an established Session stays readable from the app's handle: the read
+    /// ends with 0 bytes, and [`HoprSession::refusal`] says why.
+    #[test_log::test(tokio::test)]
+    async fn an_exit_error_after_establishment_is_readable_from_the_session() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+        let challenge = rig.mgr.sessions.get(&pseudonym).context("slot")?.instance.challenge;
+        assert_eq!(None, session.refusal());
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::Challenge(challenge),
+                    reason: StartErrorReason::Busy,
+                },
+            )
+            .await?;
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(Some(StartErrorReason::Busy), session.refusal());
+        Ok(())
+    }
+
+    /// An unpaid-deposit error from the Exit closes the Entry's Session, and the app reads why.
+    #[test_log::test(tokio::test)]
+    async fn a_deposit_not_received_error_is_readable_from_the_session() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+        let challenge = rig.mgr.sessions.get(&pseudonym).context("slot")?.instance.challenge;
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::Challenge(challenge),
+                    reason: StartErrorReason::DepositNotReceived,
+                },
+            )
+            .await?;
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(Some(StartErrorReason::DepositNotReceived), session.refusal());
+        Ok(())
+    }
+
+    /// An Exit error that names the Session by its ID, as it does for a Session that is not resumable, is
+    /// readable from the app's handle too; one naming another Session changes nothing.
+    #[test_log::test(tokio::test)]
+    async fn an_exit_error_naming_the_session_id_is_readable_from_the_session() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::SessionId(HoprPseudonym::random()),
+                    reason: StartErrorReason::Busy,
+                },
+            )
+            .await?;
+        assert!(
+            rig.mgr.sessions.get(&pseudonym).is_some(),
+            "another Session's error is dropped"
+        );
+        assert_eq!(None, session.refusal());
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::SessionId(pseudonym),
+                    reason: StartErrorReason::Busy,
+                },
+            )
+            .await?;
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(Some(StartErrorReason::Busy), session.refusal());
+        Ok(())
+    }
+
+    /// A `DepositNotReceived` error that names the Session by its ID closes the Session and is readable too.
+    #[test_log::test(tokio::test)]
+    async fn a_deposit_not_received_error_naming_the_session_id_is_readable_from_the_session() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+
+        rig.mgr
+            .handle_session_error(
+                pseudonym,
+                StartErrorType {
+                    identifier: ErrorIdentifier::SessionId(pseudonym),
+                    reason: StartErrorReason::DepositNotReceived,
+                },
+            )
+            .await?;
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(Some(StartErrorReason::DepositNotReceived), session.refusal());
+        assert!(rig.mgr.sessions.get(&pseudonym).is_none(), "the Session is closed");
+        Ok(())
+    }
+
+    /// A Session that is closed without an error from the Exit has no refusal to read.
+    #[test_log::test(tokio::test)]
+    async fn a_session_closed_without_an_exit_error_has_no_refusal() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let mut session = rig.connect_pix(Some(pseudonym)).await?;
+        assert!(rig.mgr.close_session(&pseudonym));
+
+        let mut buffer = [0u8; 16];
+        let read = timeout(
+            Duration::from_secs(5),
+            futures::AsyncReadExt::read(&mut session, &mut buffer),
+        )
+        .await
+        .context("the read must end once the Session is closed")??;
+        assert_eq!(0, read);
+        assert_eq!(None, session.refusal());
+        Ok(())
+    }
+
     /// Refusing an SSA request closes the Session the request was for, not a successor that took its pseudonym.
     #[test_log::test(tokio::test)]
     async fn refusing_an_ssa_request_leaves_a_successor_alone() -> anyhow::Result<()> {
@@ -33544,12 +38060,18 @@ mod tests {
         fund: bool,
         idle_timeout: Option<Duration>,
         max_predeposit_packets: Option<u64>,
+        /// The supervisor's `max_deposit_wait`, if the test lets it expire.
+        max_deposit_wait: Option<Duration>,
         /// Whether the Entry's requests carry `Capability::Resumable`.
         resume_capable: bool,
         /// The session server's admission channel, if the test drives it.
         session_admission: Option<SessionAdmissionSink>,
         /// Bits OR-ed into the `additional_data` of the Entry's requests.
         additional_bits: u128,
+        /// The node's `maximum_sessions`, if the test narrows it.
+        maximum_sessions: Option<usize>,
+        /// The deposit pools the Exit serves.
+        pools: Vec<IncomingPixPoolConfig>,
     }
 
     impl Default for PaidExitOptions {
@@ -33567,9 +38089,12 @@ mod tests {
                 fund: true,
                 idle_timeout: None,
                 max_predeposit_packets: None,
+                max_deposit_wait: None,
                 resume_capable: true,
                 session_admission: None,
                 additional_bits: 0,
+                pools: IncomingSessionPixConfig::default().pools,
+                maximum_sessions: None,
             }
         }
     }
@@ -33645,6 +38170,9 @@ mod tests {
     async fn paid_exit(options: PaidExitOptions) -> anyhow::Result<(PaidExit, IncomingSession)> {
         let params = fill_pix_params();
         let mgr = RecordingManager::new(SessionManagerConfig {
+            maximum_sessions: options
+                .maximum_sessions
+                .unwrap_or_else(|| SessionManagerConfig::default().maximum_sessions),
             surb_balance_notify_period: Some(KEEP_ALIVE_PERIOD),
             surb_resolution_wait: Duration::from_millis(100),
             // Fast enough that a test's writer, not the limiter, sets the organic rate.
@@ -33654,6 +38182,7 @@ mod tests {
                 .unwrap_or_else(|| SessionManagerConfig::default().idle_timeout),
             pix_config: IncomingSessionPixConfig {
                 quota_range: 0..=pix_params_to_quota(&params),
+                pools: options.pools,
                 resume_window: options.resume_window,
                 supervision: SupervisorConfig {
                     max_recovery_idle: Duration::from_secs(31),
@@ -33662,6 +38191,9 @@ mod tests {
                     max_predeposit_packets: options
                         .max_predeposit_packets
                         .unwrap_or(SupervisorConfig::default().max_predeposit_packets),
+                    max_deposit_wait: options
+                        .max_deposit_wait
+                        .unwrap_or(SupervisorConfig::default().max_deposit_wait),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -34204,6 +38736,7 @@ mod tests {
     #[case::an_operator_eviction(Duration::from_secs(60), ClosureReason::Eviction, true, true)]
     #[case::a_pix_failure(Duration::from_secs(60), ClosureReason::PixFailure, true, true)]
     #[case::a_missing_deposit(Duration::from_secs(60), ClosureReason::MissingDepositData, true, true)]
+    #[case::a_slow_deposit_pool(Duration::from_secs(60), ClosureReason::DepositPoolTooSlow, true, true)]
     #[case::not_the_instance_scope(Duration::from_secs(60), ClosureReason::EmptyRead, false, true)]
     #[case::nothing_paid_for(Duration::from_secs(60), ClosureReason::EmptyRead, true, false)]
     #[test_log::test(tokio::test)]
@@ -34931,7 +39464,7 @@ mod tests {
         let _ = exit.originated(Duration::from_millis(100)).await;
 
         // The gate is funded: the parked writer is admitted, and must be refused all the same.
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         let outcome = timeout(Duration::from_secs(3), parked)
             .await
             .context("the writer must end")??;
@@ -35056,6 +39589,137 @@ mod tests {
         new.session.flush().await?;
         let progress = exit.instance()?.stream_progress.get().cloned().context("progress")?;
         assert_eq!(base, progress.highest_sent());
+        Ok(())
+    }
+
+    /// A repeat of a resume attempt whose takeover is done is answered with the same `SessionResumed`, over a
+    /// counted SURB, and not with a `SessionEstablished` the Entry would refuse.
+    #[test_log::test(tokio::test)]
+    async fn a_repeated_resume_attempt_is_answered_with_the_same_session_resumed() -> anyhow::Result<()> {
+        use crate::supervision::telemetry::probe;
+
+        let (mut exit, _first) = paid_exit(PaidExitOptions::default()).await?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+        probe::reset();
+
+        exit.reconnect(MIN_CHALLENGE + 1).await?;
+        let _second = exit.next_session().await?;
+        let seen = exit.originated(Duration::from_millis(200)).await;
+        assert_eq!(1, seen.resumed.len(), "{seen:?}");
+        let base = seen.resumed[0].stream_base;
+        let consumed = exit.slot()?.surb_estimator.consumed.load(Ordering::Relaxed);
+
+        let repeat = HoprStartProtocol::StartSession(exit.request(MIN_CHALLENGE + 1)?);
+        exit.mgr.dispatch_message(exit.pseudonym, start_packet(repeat)?)?;
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(0, seen.established, "{seen:?}");
+        assert!(seen.errors.is_empty(), "{seen:?}");
+        assert_eq!(1, seen.resumed.len(), "{seen:?}");
+        assert_eq!(
+            (MIN_CHALLENGE + 1, exit.pseudonym, base),
+            (
+                seen.resumed[0].orig_challenge,
+                seen.resumed[0].session_id,
+                seen.resumed[0].stream_base
+            )
+        );
+        assert_eq!(
+            consumed + 1,
+            exit.slot()?.surb_estimator.consumed.load(Ordering::Relaxed),
+            "the replay is counted as a used SURB"
+        );
+        assert_eq!(1, probe::get("exit_control/session_established_replay/pix/sent"));
+        assert_eq!(1, exit.mgr.num_active_sessions());
+        Ok(())
+    }
+
+    /// A repeat of a resume attempt whose takeover could not deliver its plane is not confirmed: the instance is
+    /// detached, so the repeat is refused as a duplicate, which the Entry retries with a new challenge.
+    #[test_log::test(tokio::test)]
+    async fn a_repeat_of_a_resume_attempt_whose_takeover_failed_is_not_confirmed() -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions::default()).await?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+
+        // Without a session server the taken-over plane cannot be delivered, and the new instance is detached.
+        exit.incoming.close();
+        let _ = exit.reconnect(MIN_CHALLENGE + 1).await;
+        let _ = exit.originated(Duration::from_millis(300)).await;
+        assert!(
+            exit.slot()?.is_detached(),
+            "the failed takeover detaches the new instance"
+        );
+
+        let repeat = HoprStartProtocol::StartSession(exit.request(MIN_CHALLENGE + 1)?);
+        exit.mgr.dispatch_message(exit.pseudonym, start_packet(repeat)?)?;
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert!(
+            seen.resumed.is_empty(),
+            "a detached instance is not confirmed: {seen:?}"
+        );
+        assert_eq!(0, seen.established, "{seen:?}");
+        assert_eq!(vec![StartErrorReason::NoSlotsAvailable], seen.errors, "{seen:?}");
+        Ok(())
+    }
+
+    /// A repeat of a resume attempt that arrives while its takeover is still being admitted is dropped: no `Busy`,
+    /// no second takeover, and the one answer is the original's.
+    #[test_log::test(tokio::test)]
+    async fn a_repeat_of_a_resume_attempt_during_its_takeover_is_dropped() -> anyhow::Result<()> {
+        let gated = GatedAdmission::default();
+        let (mut exit, _first) = paid_exit(PaidExitOptions {
+            session_admission: Some(gated.sink()),
+            ..Default::default()
+        })
+        .await?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+        let before = gated.requests();
+
+        gated.hold_next.store(true, Ordering::SeqCst);
+        let attempt = HoprStartProtocol::StartSession(exit.request(MIN_CHALLENGE + 1)?);
+        exit.mgr
+            .dispatch_message(exit.pseudonym, start_packet(attempt.clone())?)?;
+        timeout(Duration::from_secs(5), async {
+            while gated.requests() == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("the takeover never asked the session server")?;
+        exit.mgr.dispatch_message(exit.pseudonym, start_packet(attempt)?)?;
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert!(seen.errors.is_empty(), "the repeat is dropped, not refused: {seen:?}");
+        assert_eq!(
+            before + 1,
+            gated.requests(),
+            "the repeat does not start a second takeover"
+        );
+
+        gated.release.notify_one();
+        let _second = exit.next_session().await?;
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(1, seen.resumed.len(), "{seen:?}");
+        assert!(seen.errors.is_empty(), "{seen:?}");
+        assert_eq!(0, seen.established, "{seen:?}");
+        assert!(!exit.instance()?.is_superseded());
+        Ok(())
+    }
+
+    /// A takeover reuses its slot, so a node at its incoming limit still takes a held Session over.
+    #[test_log::test(tokio::test)]
+    async fn a_takeover_is_not_refused_by_the_early_capacity_check() -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions {
+            maximum_sessions: Some(1),
+            ..Default::default()
+        })
+        .await?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+        assert_eq!(1, exit.mgr.num_active_sessions());
+
+        exit.reconnect(MIN_CHALLENGE + 1).await?;
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(1, seen.resumed.len(), "{seen:?}");
+        assert!(seen.errors.is_empty(), "{seen:?}");
+        assert_eq!(MIN_CHALLENGE + 1, exit.instance()?.challenge);
         Ok(())
     }
 
@@ -35493,6 +40157,83 @@ mod tests {
         Ok(())
     }
 
+    /// A PIX Session whose first deposit never arrives, because its deadline expires or its observer closes, ends
+    /// with `DepositNotReceived` toward the Entry.
+    #[rstest]
+    #[case::observer_closed(false)]
+    #[case::deadline_expired(true)]
+    #[test_log::test(tokio::test)]
+    async fn an_unpaid_deposit_is_reported_to_the_entry_as_not_received(
+        #[case] deadline_expires: bool,
+    ) -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions {
+            fund: false,
+            max_deposit_wait: deadline_expires.then_some(Duration::from_millis(300)),
+            fill: crate::supervision::PixFillConfig {
+                min_surb_reserve: 1,
+                drain_after_close: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await?;
+        let slot = exit.slot()?;
+        let supervisor = slot.pix_supervisor.get().context("a PIX session has a supervisor")?;
+        let ssa_id = SsaId::new(exit.pseudonym, SsaIndex::new(1).context("index one is non-zero")?);
+        for event in [
+            SessionPixEvent::SsaRequestSent(ssa_id),
+            SessionPixEvent::CommitmentVerified(ssa_id),
+        ]
+        .into_iter()
+        .chain((!deadline_expires).then_some(SessionPixEvent::DepositObserverClosed(ssa_id)))
+        {
+            supervisor
+                .send_event(event)
+                .await
+                .map_err(|()| anyhow!("the supervisor stopped accepting events"))?;
+        }
+
+        let seen = exit.originated(Duration::from_secs(2)).await;
+        assert_eq!(vec![StartErrorReason::DepositNotReceived], seen.errors, "{seen:?}");
+        assert!(wait_for_no_active_sessions(&exit.mgr).await, "the Session is closed");
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_unpaid_deposit_is_reported_as_not_received() {
+        for reason in [
+            SessionPixCloseReason::DepositTimeout,
+            SessionPixCloseReason::DepositObserverClosed,
+        ] {
+            assert_eq!(StartErrorReason::DepositNotReceived, StartErrorReason::from(reason));
+        }
+        for reason in [
+            SessionPixCloseReason::CommitmentTimeout,
+            SessionPixCloseReason::RecoveryIdle,
+            SessionPixCloseReason::RecoveryDeadline,
+            SessionPixCloseReason::UnverifiableShares,
+            SessionPixCloseReason::SharelessSurbs,
+            SessionPixCloseReason::SupervisorUnavailable,
+        ] {
+            assert_eq!(StartErrorReason::Unknown, StartErrorReason::from(reason), "{reason}");
+        }
+    }
+
+    #[test]
+    fn the_entry_records_an_unpaid_deposit_as_unrealized() {
+        assert_eq!(
+            ClosureReason::UnrealizedDeposit,
+            ClosureReason::from(StartErrorReason::DepositNotReceived)
+        );
+        for reason in [
+            StartErrorReason::Unknown,
+            StartErrorReason::Busy,
+            StartErrorReason::NotResumable,
+        ] {
+            assert_eq!(ClosureReason::Eviction, ClosureReason::from(reason), "{reason}");
+        }
+    }
+
     /// After a takeover, the error names the successor's challenge.
     #[test_log::test(tokio::test)]
     async fn a_session_error_after_a_takeover_names_the_successors_challenge() -> anyhow::Result<()> {
@@ -35806,6 +40547,444 @@ mod tests {
         Ok(())
     }
 
+    /// An Exit that predates the bit reads the options and the idle timeout from the other bits.
+    #[test]
+    fn the_forward_receipts_bit_should_not_change_what_an_old_exit_reads() {
+        let options = 0xdead_beef_0123_4567u64;
+        let idle = Duration::from_secs(120);
+        let plain = into_initiation_additional_data(options, idle);
+        let with_bit = plain | FORWARD_RECEIPTS_REQUESTED;
+        assert_eq!(initiation_options(plain), initiation_options(with_bit));
+        assert_eq!(announced_idle_timeout(plain), announced_idle_timeout(with_bit));
+        assert_eq!(Some(idle), announced_idle_timeout(with_bit));
+    }
+
+    /// An Exit Session whose Entry asks for forward receipts (`bit`), with the stock held at `stock` SURBs.
+    async fn exit_session_for_receipts(
+        forward_receipts: bool,
+        bit: bool,
+        entry_refills: bool,
+        stock: u64,
+    ) -> anyhow::Result<(
+        RecordingManager,
+        Originated,
+        futures::channel::mpsc::Receiver<IncomingSession>,
+        HoprPseudonym,
+    )> {
+        let mgr = RecordingManager::new(SessionManagerConfig {
+            forward_receipts,
+            ..Default::default()
+        });
+        let (msg_tx, msg_rx) = futures::channel::mpsc::unbounded();
+        let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(4);
+        mgr.start(msg_tx, new_session_tx, None, None)?;
+
+        let pseudonym = HoprPseudonym::random();
+        mgr.handle_incoming_session_initiation(
+            pseudonym,
+            StartInitiation {
+                challenge: MIN_CHALLENGE,
+                target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                capabilities: HoprSessionCapabilities(Capability::Segmentation.into()),
+                additional_data: into_initiation_additional_data(64, Duration::ZERO)
+                    | if bit { FORWARD_RECEIPTS_REQUESTED } else { 0 },
+            },
+        )
+        .await?;
+
+        if entry_refills {
+            dispatch_entry_keep_alive(&mgr, pseudonym, KeepAliveFlag::BalancerTarget.into(), 0, 0)?;
+            wait_for_counterparty_refills(&mgr, &pseudonym).await?;
+        }
+        mgr.sessions
+            .get(&pseudonym)
+            .context("the session slot must exist")?
+            .surb_estimator
+            .produced
+            .fetch_add(stock, std::sync::atomic::Ordering::Relaxed);
+        Ok((mgr, msg_rx, new_session_rx, pseudonym))
+    }
+
+    /// Delivers `count` Session data packets with consecutive tags from `first`.
+    fn deliver_tagged_data(
+        mgr: &RecordingManager,
+        pseudonym: HoprPseudonym,
+        first: u32,
+        count: u32,
+    ) -> anyhow::Result<()> {
+        for tag in first..first + count {
+            mgr.dispatch_message(
+                pseudonym,
+                ApplicationDataIn {
+                    data: ApplicationData::new(SESSION_APPLICATION_TAG, vec![0u8; 8])?,
+                    packet_info: IncomingPacketInfo {
+                        forward_receipt_tag: Some(tag),
+                        ..Default::default()
+                    },
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The forward receipts originated for `pseudonym` over `window`, as `(seq, tags, data)`.
+    async fn receipts_during(
+        rx: &mut Originated,
+        pseudonym: HoprPseudonym,
+        window: Duration,
+    ) -> Vec<(u32, Vec<u32>, ApplicationDataOut)> {
+        originated_during(rx, window)
+            .await
+            .into_iter()
+            .filter(|(routing, _)| matches!(routing, DestinationRouting::Return(SurbMatcher::Pseudonym(p)) if *p == pseudonym))
+            .filter_map(|(_, data)| {
+                match HoprStartProtocol::decode(data.data.application_tag, &data.data.plain_text).ok()? {
+                    StartProtocol::ForwardReceipts(m) => Some((m.seq, m.tags, data)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn an_exit_should_send_a_receipt_that_is_counted_and_refundable() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let (mgr, mut rx, _incoming, pseudonym) = exit_session_for_receipts(true, true, true, 1_000).await?;
+        let estimator = mgr.sessions.get(&pseudonym).context("slot")?.surb_estimator.clone();
+        let consumed = estimator.consumed.load(Relaxed);
+
+        deliver_tagged_data(&mgr, pseudonym, 100, 60)?;
+        let receipts = receipts_during(&mut rx, pseudonym, Duration::from_millis(800)).await;
+
+        anyhow::ensure!(!receipts.is_empty(), "no receipt was sent");
+        let (seq, tags, data) = &receipts[0];
+        assert_eq!(1, *seq);
+        assert_eq!((100..160).collect::<Vec<_>>(), *tags);
+        assert!(data.surb_refund.is_counted(), "a receipt carries its refund");
+        assert_eq!(consumed + receipts.len() as u64, estimator.consumed.load(Relaxed));
+        data.surb_refund.give_back();
+        assert_eq!(
+            1,
+            estimator.refunded.load(Relaxed),
+            "a dropped receipt gives its SURB back"
+        );
+        Ok(())
+    }
+
+    /// Bursts of 250 awaiting the task, which cross the half-full mark mid-burst: the receipt must not wait for the
+    /// 250 ms poll, or the packets that arrive meanwhile overflow the interval.
+    #[test_log::test(tokio::test)]
+    async fn a_fast_session_should_overflow_no_interval() -> anyhow::Result<()> {
+        let (mgr, mut rx, _incoming, pseudonym) = exit_session_for_receipts(true, true, true, 1_000_000).await?;
+        let mut next = 0;
+        let mut receipts = Vec::new();
+        for _ in 0..12 {
+            deliver_tagged_data(&mgr, pseudonym, next, 250)?;
+            next += 250;
+            receipts.extend(receipts_during(&mut rx, pseudonym, Duration::from_millis(30)).await);
+        }
+        anyhow::ensure!(receipts.len() >= 3, "{} receipts", receipts.len());
+        let seqs: Vec<u32> = receipts.iter().map(|(seq, ..)| *seq).collect();
+        assert_eq!((1..=seqs.len() as u32).collect::<Vec<_>>(), seqs, "no overflow jump");
+        Ok(())
+    }
+
+    /// A receipt is sent twice while a burst window is open, and once otherwise; every copy is counted.
+    #[test_log::test(tokio::test)]
+    async fn a_receipt_should_be_sent_twice_inside_a_burst_window_and_once_outside() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let (mgr, mut rx, _incoming, pseudonym) = exit_session_for_receipts(true, true, true, 1_000_000).await?;
+        let estimator = mgr.sessions.get(&pseudonym).context("slot")?.surb_estimator.clone();
+        let consumed = estimator.consumed.load(Relaxed);
+
+        // The first packet opens no window; after a quiet second the next ones do
+        deliver_tagged_data(&mgr, pseudonym, 0, 1)?;
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        deliver_tagged_data(&mgr, pseudonym, 1, 10)?;
+        let inside = receipts_during(&mut rx, pseudonym, Duration::from_millis(400)).await;
+        assert_eq!(vec![1, 1], inside.iter().map(|(seq, ..)| *seq).collect::<Vec<_>>());
+
+        // Past the window (the cooldown keeps it from reopening) one copy
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        deliver_tagged_data(&mgr, pseudonym, 11, 1)?;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        deliver_tagged_data(&mgr, pseudonym, 12, 1)?;
+        deliver_tagged_data(&mgr, pseudonym, 13, 60)?;
+        let outside = receipts_during(&mut rx, pseudonym, Duration::from_millis(800)).await;
+        assert_eq!(vec![2], outside.iter().map(|(seq, ..)| *seq).collect::<Vec<_>>());
+
+        assert_eq!(consumed + 3, estimator.consumed.load(Relaxed), "every copy is counted");
+        Ok(())
+    }
+
+    /// The second copy needs the stock to stay above the keep-alive reserve after the first.
+    #[test_log::test(tokio::test)]
+    async fn the_second_copy_should_keep_the_stock_above_the_reserve() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // The stock is the reserve plus 1 (one copy) or plus 2 (two)
+        for (above_reserve, copies) in [(1u64, 1), (2, 2)] {
+            let (mgr, mut rx, _incoming, pseudonym) = exit_session_for_receipts(true, true, true, 1_000).await?;
+            let slot = mgr.sessions.get(&pseudonym).context("slot")?;
+            let target = current_keep_alive_surb_reserve(&slot.surb_mgmt) + above_reserve;
+            let estimator = slot.surb_estimator.clone();
+            let held = estimator.saturating_diff();
+            if held > target {
+                estimator.consumed.fetch_add(held - target, Relaxed);
+            } else {
+                estimator.produced.fetch_add(target - held, Relaxed);
+            }
+            drop(slot);
+
+            deliver_tagged_data(&mgr, pseudonym, 0, 1)?;
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            deliver_tagged_data(&mgr, pseudonym, 1, 10)?;
+            let sent = receipts_during(&mut rx, pseudonym, Duration::from_millis(400)).await;
+            assert_eq!(copies, sent.len(), "{above_reserve} above the reserve");
+        }
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn an_exit_should_send_no_receipts_when_its_flag_is_off_or_the_entry_did_not_ask() -> anyhow::Result<()> {
+        for (flag, bit) in [(false, true), (true, false)] {
+            let (mgr, mut rx, _incoming, pseudonym) = exit_session_for_receipts(flag, bit, true, 1_000).await?;
+            deliver_tagged_data(&mgr, pseudonym, 0, 60)?;
+            let receipts = receipts_during(&mut rx, pseudonym, Duration::from_millis(800)).await;
+            assert!(receipts.is_empty(), "flag {flag}, bit {bit}");
+        }
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn an_exit_should_hold_receipts_while_the_stock_is_at_the_reserve() -> anyhow::Result<()> {
+        // The stock stays below the reserve (16 for the announced target of 64)
+        let (mgr, mut rx, _incoming, pseudonym) = exit_session_for_receipts(true, true, true, 0).await?;
+        deliver_tagged_data(&mgr, pseudonym, 0, 60)?;
+        assert!(
+            receipts_during(&mut rx, pseudonym, Duration::from_millis(800))
+                .await
+                .is_empty()
+        );
+
+        mgr.sessions
+            .get(&pseudonym)
+            .context("slot")?
+            .surb_estimator
+            .produced
+            .fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
+        let receipts = receipts_during(&mut rx, pseudonym, Duration::from_millis(800)).await;
+        anyhow::ensure!(
+            !receipts.is_empty(),
+            "the held receipt must go out once the stock recovers"
+        );
+        assert_eq!(60, receipts[0].1.len());
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn an_exit_should_send_no_receipts_to_an_entry_that_does_not_refill() -> anyhow::Result<()> {
+        let (mgr, mut rx, _incoming, pseudonym) = exit_session_for_receipts(true, true, false, 1_000).await?;
+        deliver_tagged_data(&mgr, pseudonym, 0, 60)?;
+        assert!(
+            receipts_during(&mut rx, pseudonym, Duration::from_millis(800))
+                .await
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn the_receipts_task_should_stop_when_the_session_closes() -> anyhow::Result<()> {
+        let (mgr, mut rx, _incoming, pseudonym) = exit_session_for_receipts(true, true, true, 1_000).await?;
+        deliver_tagged_data(&mgr, pseudonym, 0, 60)?;
+        anyhow::ensure!(
+            !receipts_during(&mut rx, pseudonym, Duration::from_millis(800))
+                .await
+                .is_empty(),
+            "the task must be running"
+        );
+
+        let slot = mgr.sessions.get(&pseudonym).context("slot")?;
+        let receipts = slot.forward_receipts.clone().context("opted in")?;
+        drop(slot);
+        assert!(mgr.close_session(&pseudonym));
+        for tag in 0..60 {
+            receipts.note(tag);
+        }
+        assert!(
+            receipts_during(&mut rx, pseudonym, Duration::from_millis(800))
+                .await
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    /// An Entry-side slot for `pseudonym` on a started manager that has `sink` installed.
+    fn entry_with_sink(pseudonym: HoprPseudonym, sink: Arc<RecordingSink>) -> anyhow::Result<RecordingManager> {
+        let mgr = RecordingManager::new(Default::default());
+        let (new_session_tx, _) = futures::channel::mpsc::channel(1024);
+        let (mock_sender, _) = futures::channel::mpsc::unbounded();
+        mgr.start(mock_sender, new_session_tx, None, None)?;
+        assert!(mgr.set_forward_receipt_sink(sink));
+
+        let (dummy_tx, _) = crossfire::mpsc::bounded_blocking_async::<ApplicationDataIn>(SESSION_FORWARD_CAPACITY);
+        let peer: Address = (&ChainKeypair::random()).into();
+        mgr.sessions.insert(
+            pseudonym,
+            SessionSlot {
+                session_tx: dummy_tx,
+                routing_opts: DestinationRouting::Forward {
+                    destination: Box::new(peer.into()),
+                    pseudonym: Some(pseudonym),
+                    forward_options: RoutingOptions::Hops(hopr_api::types::primitive::bounded::BoundedSize::MIN),
+                    return_options: RoutingOptions::Hops(hopr_api::types::primitive::bounded::BoundedSize::MIN).into(),
+                },
+                abort_handles: Default::default(),
+                surb_mgmt: Default::default(),
+                surb_estimator: Default::default(),
+                current_ssa_state: Default::default(),
+                pix_supervisor: Default::default(),
+                pix_egress_gate: Default::default(),
+                pix_fill: Default::default(),
+                exit_loss_signal: Default::default(),
+                returned_packets: Default::default(),
+                cycle_budget: None,
+                admission_token: Default::default(),
+                raised_surb_target: Default::default(),
+                forward_receipts: None,
+                exit_resume: Default::default(),
+                instance: SlotInstance::new(0),
+                opening: None,
+            },
+        );
+        Ok(mgr)
+    }
+
+    fn receipts_message(
+        session_id: HoprPseudonym,
+        seq: u32,
+        first_seq: u32,
+        tags: Vec<u32>,
+    ) -> anyhow::Result<ApplicationDataIn> {
+        Ok(ApplicationDataIn {
+            data: HoprStartProtocol::ForwardReceipts(ForwardReceiptsMessage {
+                session_id,
+                seq,
+                first_seq,
+                tags,
+            })
+            .try_into()?,
+            packet_info: Default::default(),
+        })
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn an_entry_should_pass_receipts_to_the_sink_and_count_the_surb() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let pseudonym = HoprPseudonym::random();
+        let sink = Arc::new(RecordingSink::default());
+        let mgr = entry_with_sink(pseudonym, sink.clone())?;
+        let received = FORWARD_RECEIPTS_RECEIVED.load(Relaxed);
+
+        let result = mgr.dispatch_message(pseudonym, receipts_message(pseudonym, 4, 3, vec![7, 8, 9])?)?;
+        assert!(matches!(result, DispatchResult::Processed));
+
+        assert_eq!(vec![(pseudonym, 4, 3, vec![7, 8, 9])], *sink.0.lock());
+        let slot = mgr.sessions.get(&pseudonym).context("slot")?;
+        assert_eq!(1, slot.surb_estimator.consumed.load(Relaxed));
+        assert_eq!(
+            1,
+            slot.surb_mgmt.keep_alives_consumed(),
+            "booked as a keep-alive, not a reply"
+        );
+        assert_eq!(
+            1,
+            slot.returned_packets.load(Relaxed),
+            "it also counts as returned service"
+        );
+        assert!(FORWARD_RECEIPTS_RECEIVED.load(Relaxed) > received);
+        Ok(())
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn an_entry_should_neither_count_nor_pass_on_receipts_that_did_not_arrive_on_a_surb() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let pseudonym = HoprPseudonym::random();
+        let sink = Arc::new(RecordingSink::default());
+        let mgr = entry_with_sink(pseudonym, sink.clone())?;
+
+        let mut forward = receipts_message(pseudonym, 1, 1, vec![7])?;
+        forward.packet_info.forward_receipt_tag = Some(1);
+        let result = mgr.dispatch_message(pseudonym, forward)?;
+        assert!(matches!(result, DispatchResult::Dropped(DropReason::StaleStartMessage)));
+        assert!(sink.0.lock().is_empty());
+        let slot = mgr.sessions.get(&pseudonym).context("slot")?;
+        assert_eq!(0, slot.surb_estimator.consumed.load(Relaxed));
+        Ok(())
+    }
+
+    /// A sink that keeps what it was told about the Session lifecycle, as `(pseudonym, instance, started)`.
+    #[derive(Default)]
+    struct LifecycleSink(parking_lot::Mutex<Vec<(HoprPseudonym, u64, bool)>>);
+
+    impl ForwardReceiptSink for LifecycleSink {
+        fn receipts(&self, _: HoprPseudonym, _: u32, _: u32, _: &[u32]) {}
+
+        fn session_started(&self, pseudonym: HoprPseudonym, instance: u64) {
+            self.0.lock().push((pseudonym, instance, true));
+        }
+
+        fn session_ended(&self, pseudonym: HoprPseudonym, instance: u64) {
+            self.0.lock().push((pseudonym, instance, false));
+        }
+    }
+
+    /// Every teardown parks, which ends the receipts of its own instance once; the late teardown of a replaced
+    /// instance names the old instance, which the sink must not mistake for its successor.
+    #[test]
+    fn a_teardown_should_end_the_receipts_of_its_own_instance_once() {
+        let pseudonym = HoprPseudonym::random();
+        let sink = Arc::new(LifecycleSink::default());
+        let (old, new) = (SlotInstance::new(1), SlotInstance::new(2));
+        for instance in [&old, &new] {
+            let _ = instance.receipts.set(sink.clone());
+        }
+        // The successor starts before the old instance's late teardown
+        sink.session_started(pseudonym, new.id());
+        old.park_records(pseudonym);
+        old.park_records(pseudonym);
+        new.park_records(pseudonym);
+        assert_eq!(
+            vec![
+                (pseudonym, new.id(), true),
+                (pseudonym, old.id(), false),
+                (pseudonym, new.id(), false)
+            ],
+            *sink.0.lock()
+        );
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn an_entry_should_drop_stale_receipts() -> anyhow::Result<()> {
+        let pseudonym = HoprPseudonym::random();
+        let sink = Arc::new(RecordingSink::default());
+        let mgr = entry_with_sink(pseudonym, sink.clone())?;
+
+        // For no Session, and naming another Session than the one it arrived under
+        let other = HoprPseudonym::random();
+        for (arrived_under, session_id) in [(other, other), (pseudonym, other)] {
+            let result = mgr.dispatch_message(arrived_under, receipts_message(session_id, 1, 1, vec![1])?)?;
+            assert!(matches!(result, DispatchResult::Dropped(DropReason::StaleStartMessage)));
+        }
+        assert!(sink.0.lock().is_empty());
+        Ok(())
+    }
+
     #[test_log::test(tokio::test)]
     async fn a_window_ending_without_a_takeover_funds_no_new_cycle() -> anyhow::Result<()> {
         let (mut exit, _first) = paid_exit(PaidExitOptions {
@@ -36024,7 +41203,7 @@ mod tests {
                 true,
             )?,
             _ => {
-                exit.additional_bits = INITIATION_BEHAVIOUR_BITS;
+                exit.additional_bits = FORWARD_RECEIPTS_REQUESTED;
                 exit.request(MIN_CHALLENGE + 6)?
             }
         };
@@ -36043,11 +41222,20 @@ mod tests {
         Ok(())
     }
 
-    /// Behaviour bits of the initiation are part of the terms a takeover must match.
+    /// `additional_data` bits naming the deposit pool `id`.
+    const fn pool_bits(id: u8) -> u128 {
+        with_offered_pix_pool(0, PixPoolId::new(id))
+    }
+
+    /// Behaviour bits of the initiation are part of the terms a takeover must match: the forward
+    /// receipts request and the deposit pool. The Exit serves the pools 0 and 1.
     #[rstest]
-    #[case::equal_bits_are_taken_over(INITIATION_BEHAVIOUR_BITS, INITIATION_BEHAVIOUR_BITS, true)]
-    #[case::bits_added_are_refused(0, INITIATION_BEHAVIOUR_BITS, false)]
-    #[case::bits_dropped_are_refused(INITIATION_BEHAVIOUR_BITS, 0, false)]
+    #[case::equal_bits_are_taken_over(FORWARD_RECEIPTS_REQUESTED, FORWARD_RECEIPTS_REQUESTED, true)]
+    #[case::bits_added_are_refused(0, FORWARD_RECEIPTS_REQUESTED, false)]
+    #[case::bits_dropped_are_refused(FORWARD_RECEIPTS_REQUESTED, 0, false)]
+    #[case::the_same_pool_is_taken_over(pool_bits(1), pool_bits(1), true)]
+    #[case::another_served_pool_is_refused(pool_bits(1), pool_bits(0), false)]
+    #[case::a_pool_added_is_refused(pool_bits(0), pool_bits(1), false)]
     #[test_log::test(tokio::test)]
     async fn a_takeover_must_carry_the_behaviour_bits_of_the_establishment(
         #[case] established_with: u128,
@@ -36056,6 +41244,10 @@ mod tests {
     ) -> anyhow::Result<()> {
         let (mut exit, _first) = paid_exit(PaidExitOptions {
             additional_bits: established_with,
+            pools: vec![
+                IncomingPixPoolConfig::new(PixPoolId::ORIGINAL),
+                IncomingPixPoolConfig::new(PixPoolId::new(1)),
+            ],
             ..Default::default()
         })
         .await?;
@@ -36072,6 +41264,58 @@ mod tests {
             assert_eq!(vec![StartErrorReason::NotResumable], seen.errors, "{seen:?}");
             assert!(Arc::ptr_eq(&before, &after), "the held slot is untouched");
         }
+        Ok(())
+    }
+
+    /// A fresh request under a held pseudonym that offers another served pool cannot succeed while the
+    /// Session is held: it is told `NotResumable` rather than to retry, and the held Session is left alone.
+    #[test_log::test(tokio::test)]
+    async fn a_fresh_request_offering_another_pool_under_a_held_pseudonym_is_not_resumable() -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions {
+            pools: vec![
+                IncomingPixPoolConfig::new(PixPoolId::ORIGINAL),
+                IncomingPixPoolConfig::new(PixPoolId::new(1)),
+            ],
+            ..Default::default()
+        })
+        .await?;
+        let before = exit.instance()?;
+        let _ = exit.originated(Duration::from_millis(50)).await;
+
+        exit.additional_bits = pool_bits(1);
+        exit.start_fresh(MIN_CHALLENGE + 1).await?;
+
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(vec![StartErrorReason::NotResumable], seen.errors, "{seen:?}");
+        assert_eq!(0, seen.established + seen.resumed.len(), "{seen:?}");
+        assert!(
+            exit.incoming.try_recv().is_err(),
+            "nothing is handed to the application"
+        );
+        assert!(Arc::ptr_eq(&before, &exit.instance()?), "the held slot is untouched");
+        assert_eq!(
+            Some(PixPoolId::ORIGINAL),
+            exit.slot()?.current_ssa_state.get().map(SessionSsaState::pool)
+        );
+        Ok(())
+    }
+
+    /// A resume attempt naming a pool the Exit does not serve is refused as any Session offering that
+    /// pool is, and leaves the held Session alone.
+    #[test_log::test(tokio::test)]
+    async fn a_resume_attempt_naming_an_unserved_pool_is_refused_as_unacceptable() -> anyhow::Result<()> {
+        let (mut exit, _first) = paid_exit(PaidExitOptions::default()).await?;
+        let before = exit.instance()?;
+        exit.additional_bits = pool_bits(1);
+        exit.reconnect(MIN_CHALLENGE + 1).await?;
+
+        let seen = exit.originated(Duration::from_millis(300)).await;
+        assert_eq!(vec![StartErrorReason::UnacceptablePixParams], seen.errors, "{seen:?}");
+        assert!(Arc::ptr_eq(&before, &exit.instance()?), "the held slot is untouched");
+        assert_eq!(
+            Some(PixPoolId::ORIGINAL),
+            exit.slot()?.current_ssa_state.get().map(SessionSsaState::pool)
+        );
         Ok(())
     }
 
@@ -36164,5 +41408,27 @@ mod tests {
         assert_eq!(Some(10), mgr.last_challenges.get(&pseudonym));
         mgr.note_challenge(pseudonym, 12);
         assert_eq!(Some(12), mgr.last_challenges.get(&pseudonym));
+    }
+
+    #[test]
+    fn exit_egress_buffer_size_should_follow_the_target_up_to_the_cap() {
+        assert_eq!(
+            exit_egress_buffer_size(7_000, DEFAULT_EXIT_EGRESS_BUFFER_CAP),
+            DEFAULT_EXIT_EGRESS_BUFFER_CAP
+        );
+        assert_eq!(
+            exit_egress_buffer_size(133_332, DEFAULT_EXIT_EGRESS_BUFFER_CAP),
+            DEFAULT_EXIT_EGRESS_BUFFER_CAP
+        );
+        assert_eq!(exit_egress_buffer_size(100, DEFAULT_EXIT_EGRESS_BUFFER_CAP), 200);
+        assert_eq!(exit_egress_buffer_size(2_048, 4_096), 4_096);
+        assert_eq!(exit_egress_buffer_size(u64::MAX, 4_096), 4_096);
+    }
+
+    #[test]
+    fn exit_egress_buffer_size_should_be_at_least_one() {
+        assert_eq!(exit_egress_buffer_size(0, DEFAULT_EXIT_EGRESS_BUFFER_CAP), 1);
+        assert_eq!(exit_egress_buffer_size(7_000, 1), 1);
+        assert_eq!(exit_egress_buffer_size(7_000, 0), 1);
     }
 }

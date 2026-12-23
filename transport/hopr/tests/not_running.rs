@@ -299,6 +299,11 @@ fn peer_id_conversion_is_repeatable() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn peer_id_without_a_packet_key_is_an_error() {
+    assert!(peer_id_to_public_key(&PeerId::random()).is_err());
+}
+
 // --- HoprTransportProcess display ---
 
 #[test]

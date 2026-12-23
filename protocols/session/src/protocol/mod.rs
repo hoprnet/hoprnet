@@ -85,6 +85,9 @@ impl<const C: usize> std::fmt::Display for SessionMessage<C> {
     }
 }
 
+/// Number of bytes by which peers' `C` may differ from ours during the payload zero-prefix rollout.
+pub(crate) const PAYLOAD_SIZE_TOLERANCE: usize = 16;
+
 impl<const C: usize> SessionMessage<C> {
     /// Header size of the session message.
     /// This is currently the version byte, the size of [`SessionMessageDiscriminants`] representation
@@ -222,8 +225,8 @@ impl<const C: usize> Decoder for SessionCodec<C> {
         // Message length
         let payload_len = u16::from_be_bytes([src[2], src[3]]) as usize;
 
-        // Check the maximum message length for version 1
-        if payload_len > SessionMessage::<C>::MAX_MESSAGE_LENGTH {
+        // Check the maximum message length for version 1, allowing for a peer with a larger `C`
+        if payload_len > SessionMessage::<C>::MAX_MESSAGE_LENGTH + PAYLOAD_SIZE_TOLERANCE {
             // The next boundary is unknown; the session reader must terminate.
             return Err(SessionError::IncorrectMessageLength);
         }
@@ -322,6 +325,52 @@ mod tests {
             }
             _ => panic!("invalid type"),
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn codec_should_decode_control_messages_of_peers_with_a_different_capacity() -> anyhow::Result<()> {
+        const C: usize = ApplicationData::PAYLOAD_SIZE;
+
+        fn round_trip<const P: usize>() -> anyhow::Result<()> {
+            let mut buf = BytesMut::new();
+            let entries = SegmentRequest::<P>::MAX_ENTRIES;
+            let request = SegmentRequest::<P>::from_iter((1..=entries as FrameId).map(|f| (f, [0b00000001].into())));
+            SessionCodec::<P>.encode(SessionMessage::Request(request), &mut buf)?;
+            let acks = (1..=FrameAcknowledgements::<P>::MAX_ACK_FRAMES as FrameId).collect::<Vec<_>>();
+            SessionCodec::<P>.encode(SessionMessage::Acknowledge(acks.clone().try_into()?), &mut buf)?;
+
+            let Some(SessionMessage::<C>::Request(request)) = SessionCodec::<C>.decode(&mut buf)? else {
+                anyhow::bail!("expected a request");
+            };
+            assert_eq!(entries, request.frames().count());
+            assert_eq!(entries, request.len());
+            assert_eq!(
+                (1..=entries as FrameId).map(|f| SegmentId(f, 7)).collect::<Vec<_>>(),
+                request.into_iter().collect::<Vec<_>>()
+            );
+
+            let Some(SessionMessage::<C>::Acknowledge(decoded)) = SessionCodec::<C>.decode(&mut buf)? else {
+                anyhow::bail!("expected an acknowledgement");
+            };
+            assert_eq!(acks, decoded.into_iter().collect::<Vec<_>>());
+            assert!(buf.is_empty());
+
+            Ok(())
+        }
+
+        round_trip::<{ C - PAYLOAD_SIZE_TOLERANCE }>()?;
+        round_trip::<C>()?;
+        round_trip::<{ C + PAYLOAD_SIZE_TOLERANCE }>()?;
+
+        let mut buf = BytesMut::new();
+        SessionCodec::<{ C + PAYLOAD_SIZE_TOLERANCE + 1 }>
+            .encode(SessionMessage::Acknowledge(FrameAcknowledgements::default()), &mut buf)?;
+        assert!(matches!(
+            SessionCodec::<C>.decode(&mut buf),
+            Err(SessionError::IncorrectMessageLength)
+        ));
 
         Ok(())
     }

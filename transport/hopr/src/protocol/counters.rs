@@ -13,29 +13,70 @@ use hopr_api::types::crypto::types::OffchainPublicKey;
 ///
 /// Tracks the number of messages sent and acknowledgments received for a
 /// single peer. All operations are lock-free using relaxed atomic ordering.
+///
+/// Next to the counters that every flush swaps to zero, it keeps totals that never reset, so a
+/// second reader (the ack-silence judge) can follow a peer without disturbing the flush.
+///
+/// The two count "sent" at different points. For a packet this node originates, the flush counter
+/// (read by the path planner) counts it when it is encoded. The total (read by the judge) counts it
+/// only once the send queue took it, so a packet the queue drops after its timeout does not count
+/// against the peer's silence. "The send queue" is the mixer's input: a packet that the stream layer
+/// drops below it (a peer's full channel, a stalled or failed stream) still counts as sent.
 #[derive(Debug, Default)]
 pub struct PeerProtocolCounters {
     messages_sent: AtomicU64,
     acks_received: AtomicU64,
+    total_sent: AtomicU64,
+    total_acked: AtomicU64,
 }
 
 impl PeerProtocolCounters {
-    /// Record that a message was sent to this peer.
+    /// Record that a message was sent to this peer, in both the flush counter and the total: for a
+    /// packet that the send queue already took (a forwarded one).
     #[inline]
     pub fn record_message_sent(&self) {
+        self.record_message_encoded();
+        self.record_message_taken();
+    }
+
+    /// Record a message for this peer in the flush counter only, when it is encoded and not yet
+    /// handed to the send queue.
+    #[inline]
+    pub fn record_message_encoded(&self) {
         self.messages_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record in the total only that the send queue took a message for this peer. Pairs with
+    /// [`Self::record_message_encoded`].
+    #[inline]
+    pub fn record_message_taken(&self) {
+        self.total_sent.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record that an acknowledgment was received from this peer.
     #[inline]
     pub fn record_ack_received(&self) {
         self.acks_received.fetch_add(1, Ordering::Relaxed);
+        self.total_acked.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record that `count` acknowledgments were received from this peer in a batch.
     #[inline]
     pub fn record_acks_received(&self, count: u64) {
         self.acks_received.fetch_add(count, Ordering::Relaxed);
+        self.total_acked.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Cumulative `(sent, acknowledged)` counts since creation; unlike [`Self::take`] a read leaves
+    /// them untouched. "Sent" is a packet the send queue (the mixer's input) took, not one that was only encoded; a
+    /// packet dropped below the mixer still counts.
+    ///
+    /// The two loads are independent, like the swaps in [`Self::take`].
+    pub fn totals(&self) -> (u64, u64) {
+        (
+            self.total_sent.load(Ordering::Relaxed),
+            self.total_acked.load(Ordering::Relaxed),
+        )
     }
 
     /// Swap the sent-message counter to 0, returning the accumulated value.
@@ -121,6 +162,20 @@ impl PeerProtocolCounterRegistry {
             .collect()
     }
 
+    /// Cumulative `(peer, total_sent, total_acked)` of every peer, including idle ones.
+    ///
+    /// Not reset by [`Self::drain`] or [`Self::drain_settled`], so it can be read at any rate next to
+    /// the flush.
+    pub fn totals_snapshot(&self) -> Vec<(OffchainPublicKey, u64, u64)> {
+        self.inner
+            .iter()
+            .map(|entry| {
+                let (sent, acked) = entry.value().totals();
+                (*entry.key(), sent, acked)
+            })
+            .collect()
+    }
+
     /// Swap all counters to 0, returning `(peer, msgs_sent, acks_received)` for non-zero entries.
     pub fn drain(&self) -> Vec<(OffchainPublicKey, u64, u64)> {
         self.inner
@@ -153,6 +208,26 @@ mod tests {
 
         assert_eq!(sent, 0);
         assert_eq!(received, 0);
+    }
+
+    #[test]
+    fn encoded_message_should_raise_only_the_flush_counter() {
+        let counters = PeerProtocolCounters::default();
+
+        counters.record_message_encoded();
+
+        assert_eq!(counters.totals(), (0, 0));
+        assert_eq!(counters.take_sent(), 1);
+    }
+
+    #[test]
+    fn taken_message_should_raise_only_the_total() {
+        let counters = PeerProtocolCounters::default();
+
+        counters.record_message_taken();
+
+        assert_eq!(counters.take_sent(), 0);
+        assert_eq!(counters.totals(), (1, 0));
     }
 
     #[test]
@@ -255,6 +330,52 @@ mod tests {
 
         let second_drain = registry.drain();
         assert!(second_drain.is_empty(), "counters should be zero after drain");
+    }
+
+    #[tokio::test]
+    async fn totals_should_survive_every_way_of_draining() -> anyhow::Result<()> {
+        let registry = PeerProtocolCounterRegistry::default();
+        let peer = *OffchainKeypair::random().public();
+        let counters = registry.get_or_create(&peer);
+
+        for _ in 0..5 {
+            counters.record_message_sent();
+        }
+        counters.record_ack_received();
+        counters.record_acks_received(2);
+        assert_eq!(counters.totals(), (5, 3));
+
+        assert_eq!(counters.take(), (5, 3));
+        assert_eq!(counters.totals(), (5, 3), "take must not touch the totals");
+
+        counters.record_message_sent();
+        assert_eq!(registry.drain().len(), 1);
+        counters.record_message_sent();
+        assert_eq!(registry.drain_settled(Duration::ZERO).await.len(), 1);
+        counters.record_acks_received(4);
+
+        let snapshot = registry.totals_snapshot();
+        let (_, sent, acked) = snapshot.first().context("the peer must be in the snapshot")?;
+        assert_eq!(
+            (*sent, *acked),
+            (7, 7),
+            "drain and drain_settled must not touch the totals"
+        );
+        assert_eq!(
+            counters.take(),
+            (0, 4),
+            "reading the totals must not disturb the swapped counters"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn totals_snapshot_should_list_idle_peers_too() {
+        let registry = PeerProtocolCounterRegistry::default();
+        let peer = *OffchainKeypair::random().public();
+        registry.get_or_create(&peer);
+
+        assert_eq!(registry.totals_snapshot(), vec![(peer, 0, 0)]);
     }
 
     #[tokio::test]

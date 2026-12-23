@@ -1,7 +1,7 @@
 [package]
 name = "hopr-lib"
 description = "HOPR library implementing the HOPR protocol"
-version = "5.0.0-rc.6"
+version = "5.0.0-rc.16"
 edition.workspace = true
 license.workspace = true
 readme = "README.md"
@@ -38,6 +38,10 @@ name = "pipeline_concurrency_roles"
 required-features = ["testing"]
 
 [[test]]
+name = "transport_ipv6-size3"
+required-features = ["testing"]
+
+[[test]]
 name = "transport_liveness-size3"
 required-features = ["testing"]
 
@@ -60,6 +64,10 @@ required-features = ["testing"]
 [[test]]
 name = "transport_session_pix"
 required-features = ["testing"]
+
+[[test]]
+name = "transport_session_pix_throughput"
+required-features = ["testing", "telemetry"]
 
 [[test]]
 name = "transport_tickets"
@@ -85,7 +93,7 @@ state-dump = [
   "dep:serde_json",
   "hopr-api/serde",
   "hopr-chain-connector?/state-dump",
-  "hopr-network-graph?/state-dump",
+  "hopr-network-graph/state-dump",
   "hopr-transport-p2p?/state-dump",
 ]
 default = ["pix-bjj", "transport-announce-quic"]
@@ -107,7 +115,7 @@ pix-bjj = ["hopr-transport/pix-bjj"]
 pix-secp256k1 = ["hopr-transport/pix-secp256k1"]
 telemetry = [
   "hopr-transport/telemetry",
-  "hopr-network-graph?/telemetry",
+  "hopr-network-graph/telemetry",
   "hopr-api/types-telemetry",
   "hopr-utils/telemetry",
 ]
@@ -153,14 +161,12 @@ testing = [
   "dep:hopr-ticket-manager",
   "dep:hopr-transport-p2p",
   "dep:hopr-ct-full-network",
-  "dep:hopr-network-graph",
   "dep:hopr-chain-connector",
   "hopr-chain-connector/testing",
   "hopr-chain-connector/runtime-tokio",
   "hopr-transport-p2p/runtime-tokio",
   "hopr-transport-p2p/testing",
   "hopr-transport-p2p/transport-quic",
-  "hopr-network-graph/petgraph",
   "hopr-network-graph/graph-api",
   "hopr-ticket-manager/redb",
 ] # testing related functionality
@@ -211,13 +217,15 @@ hopr-utils = { workspace = true, features = [
   "platform",
 ] }
 hopr-transport = { workspace = true }
+# `hopr-transport` already requires `FocusedLoopback` (the SURB-collapse recovery triggers)
+# unconditionally, so this was never actually optional once that crate started depending on it.
+hopr-network-graph = { workspace = true, features = ["petgraph"] }
 
 # Concrete components for the emulated-node testing feature only.
 hopr-chain-connector = { workspace = true, optional = true }
 hopr-ticket-manager = { workspace = true, optional = true }
 hopr-transport-p2p = { workspace = true, optional = true }
 hopr-ct-full-network = { workspace = true, optional = true }
-hopr-network-graph = { workspace = true, optional = true }
 
 [build-dependencies]
 toml_edit = { version = "0.25", default-features = false, features = ["parse"] }

@@ -7,7 +7,6 @@
     "group:allDigest",
     ":disableDependencyDashboard"
   ],
-  "baseBranchPatterns": ["$default", "/^release\\/\\d+\\.\\d+$/"],
   "prCreation": "not-pending",
   "semanticCommits": "enabled",
   "rangeStrategy": "bump",
@@ -52,15 +51,7 @@
     },
     {
       "description": "Disable known-incompatible crate updates",
-      "matchPackageNames": [
-        "libp2p",
-        "multiaddr",
-        "libp2p-stream",
-        "parameterized",
-        "cipher",
-        "chacha20",
-        "digest"
-      ],
+      "matchPackageNames": ["parameterized", "cipher", "chacha20", "digest"],
       "enabled": false
     }
   ]

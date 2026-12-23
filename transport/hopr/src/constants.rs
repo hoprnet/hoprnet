@@ -15,15 +15,24 @@ pub(crate) const MAXIMUM_MSG_OUTGOING_BUFFER_SIZE: usize = 256;
 /// Default number of probes buffered in the probe lane before the probe emitter observes
 /// backpressure. Operators set `output_priority.probe_lane_capacity` to change it.
 ///
-/// The lane is small on purpose. `continuously_scan` records a probe in its timeout cache only once
-/// the send returns, so whatever a probe waits in this lane is already inside its 3 s timeout. A lane
-/// of 16 bounds that wait to 16 probes, at most 59 kB (16 × 3,669 B), and the back-pressure holds the
-/// emitter instead: the probe share is applied by the scheduler, which is where the pacing belongs.
+/// The lane is small on purpose. A neighbor probe is recorded in its timeout cache only once its
+/// `send` returns, so a wait in this lane delays when that 3 s clock starts rather than eating into
+/// it. A loopback probe is recorded before the send instead, to close a race with its reply
+/// classifier (`active_path_probes` in `transport/probe/src/probe.rs`), so for a loopback probe a
+/// wait in this lane does eat into its 3 s timeout. Either way, a lane of 16 bounds that wait to 16
+/// probes, at most 59 kB (16 × 3,669 B), and the back-pressure holds the emitter instead: the probe
+/// share is applied by the scheduler, which is where the pacing belongs.
 pub(crate) const MAXIMUM_PROBE_MSG_OUTGOING_BUFFER_SIZE: usize = 16;
 
 /// Time within Start protocol must finish session initiation.
-/// This base value is always multiplied by the (max) number of hops, times 2 (for both-ways).
+/// This base value is multiplied by (forward hops + return hops + 2).
 pub(crate) const SESSION_INITIATION_TIMEOUT_BASE: Duration = Duration::from_secs(5);
+
+/// First gap before an unanswered `StartSession` is repeated; each further gap doubles.
+pub(crate) const SESSION_INITIATION_RESEND_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How many times an unanswered `StartSession` is repeated (at +1, +3 and +7 s with the interval above).
+pub(crate) const SESSION_INITIATION_MAX_RESENDS: u32 = 3;
 
 #[cfg(test)]
 mod tests {
@@ -47,10 +56,12 @@ mod tests {
         );
     }
 
-    /// Guard against growing the default probe lane. `continuously_scan` starts a probe's timeout
-    /// before the probe waits in this lane, so every queued slot is timeout budget a probe spends not
-    /// being sent. The lane stays small enough that the back-pressure, not the buffer, paces the
-    /// emitter, and `output_priority.probe_lane_capacity` accepts no larger value.
+    /// Guard against growing the default probe lane. For a loopback probe, `continuously_scan`
+    /// starts its timeout before the probe waits in this lane, so every queued slot is timeout
+    /// budget that kind of probe spends not being sent (a neighbor probe's timeout starts only
+    /// after the lane, so this bound matters most for loopback probes). The lane stays small
+    /// enough that the back-pressure, not the buffer, paces the emitter, and
+    /// `output_priority.probe_lane_capacity` accepts no larger value.
     #[allow(clippy::assertions_on_constants)]
     #[test]
     fn probe_lane_stays_small_enough_to_keep_the_probe_timeout_honest() {

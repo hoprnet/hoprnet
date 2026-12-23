@@ -1,7 +1,7 @@
 [package]
 name = "hopr-transport"
 description = "Implements the main HOPR transport interface for the core library"
-version = "0.53.0"
+version = "0.68.0"
 edition.workspace = true
 license.workspace = true
 readme = "README.md"
@@ -154,6 +154,9 @@ hopr-transport-mixer = { workspace = true, features = [
 hopr-transport-probe = { workspace = true }
 hopr-transport-session = { workspace = true }
 hopr-transport-tag-allocator = { workspace = true }
+# `FocusedLoopback`: builds the loopback path for the SURB-collapse recovery trigger
+# (`watch_recovery_triggers`). Was dev-only before; this is the first production use.
+hopr-network-graph = { workspace = true, features = ["petgraph"] }
 
 # Optional deps enabled by the `testing` feature.
 # NOTE: `futures-concurrency` is a non-optional dependency (see above) because
@@ -190,7 +193,6 @@ hopr-chain-connector = { workspace = true, features = [
   "testing",
   "runtime-tokio",
 ] }
-hopr-network-graph = { workspace = true, features = ["petgraph"] }
 hopr-protocol-start = { workspace = true }
 hopr-protocol-session = { workspace = true, features = [
   "session-types",

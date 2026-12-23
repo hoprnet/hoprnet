@@ -64,7 +64,8 @@ fn validate_directory_exists(s: &str) -> Result<(), ValidationError> {
     serde(deny_unknown_fields)
 )]
 pub struct HoprLibConfig {
-    /// Configuration related to host specifics
+    /// Address and port the node listens on and announces: an IPv4 address, an IPv6 address or a
+    /// domain name.
     #[validate(nested)]
     #[default(default_host())]
     #[cfg_attr(feature = "serde", serde(default = "default_host"))]

@@ -17,6 +17,7 @@ mod sequencer;
 pub(crate) mod types;
 
 pub(crate) use reassembly::ReassemblerExt;
+pub use reorder::ReorderConfig;
 pub(crate) use reorder::SharedReorder;
 pub(crate) use segmenter::SegmenterExt;
 pub(crate) use sequencer::{SequencerConfig, SequencerExt};

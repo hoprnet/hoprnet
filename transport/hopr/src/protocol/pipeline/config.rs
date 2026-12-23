@@ -22,7 +22,14 @@ fn default_ack_out_buffer_size() -> usize {
 #[derive(Debug, Copy, Clone, smart_default::SmartDefault, Eq, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct AcknowledgementPipelineConfig {
-    /// Interval for which to wait to buffer acknowledgements before sending them out.
+    /// Maximum interval to wait for per-peer acknowledgements before flushing a partial batch.
+    ///
+    /// Full batches of `MAX_ACKNOWLEDGEMENTS_BATCH_SIZE` (33) flush immediately without waiting;
+    /// low-rate peers wait at most this interval before their partial batch flushes. A node's
+    /// `ack_buffer_interval` controls outgoing acknowledgements it sends back to peers, whereas a
+    /// receiver's `counter_flush_interval` controls its grace window for incoming acknowledgements
+    /// (the two knobs govern opposite sides of a link rather than constraining each other on the
+    /// same node).
     ///
     /// Default is 200 ms.
     #[default(default_ack_buffer_interval())]
@@ -31,10 +38,11 @@ pub struct AcknowledgementPipelineConfig {
         serde(default = "default_ack_buffer_interval", with = "humantime_serde")
     )]
     pub ack_buffer_interval: std::time::Duration,
-    /// Initial capacity when grouping outgoing acknowledgements.
+    /// Initial capacity for the number of peers with a buffered partial acknowledgement batch.
     ///
-    /// If set too low, it causes additional reallocations in the outgoing acknowledgement processing pipeline.
-    /// The value should grow if `ack_buffer_interval` grows.
+    /// It sizes both the per-peer map of buffered batches and the queue of their flush deadlines,
+    /// avoiding reallocations when a node buffers partial batches for many peers at once. Each
+    /// peer's batch `Vec` is pre-allocated separately to `MAX_ACKNOWLEDGEMENTS_BATCH_SIZE` (33).
     ///
     /// Default is 5.
     #[default(default_ack_grouping_capacity())]
@@ -174,12 +182,9 @@ pub struct PacketPipelineConfig {
     /// return packet the first time its SURBs are missing.
     ///
     /// The right value trades two failures against each other. Too short loses data on a session
-    /// whose SURB pool is only momentarily empty, which is why the wait exists at all. Too long
-    /// stalls **every** packet the node originates, not just this one: resolution preserves
-    /// submission order, so an unresolvable packet withholds everything behind it, and a
-    /// counterparty that has gone away never sends another SURB. An unbounded wait here took a
-    /// production exit's entire egress down for 1h44m while it still forwarded and acknowledged
-    /// normally.
+    /// whose SURB pool is only momentarily empty, which is why the wait exists at all. Too long holds
+    /// the later packets of the same pseudonym behind a packet whose counterparty has gone away and
+    /// never sends another SURB. Packets of other pseudonyms do not wait for it.
     ///
     /// **Set this if you know your session's frame timeout.** The default errs long, because a
     /// library cannot know it; a packet held past that timeout is discarded by the receiver anyway,
@@ -274,5 +279,12 @@ mod tests {
             ..PoolArbitrationConfig::default()
         };
         assert_eq!(disabled.to_arbitration(), ArbitrationConfig::Disabled);
+    }
+
+    #[test]
+    fn ack_pipeline_config_default_interval_is_200ms_and_valid() {
+        let cfg = AcknowledgementPipelineConfig::default();
+        assert_eq!(std::time::Duration::from_millis(200), cfg.ack_buffer_interval);
+        assert!(cfg.validate().is_ok());
     }
 }

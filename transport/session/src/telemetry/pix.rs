@@ -25,12 +25,15 @@
 //! | `hopr_pix_sessions_active` | MultiGauge | Sessions | supervisor turn (census delta) | `gate_mode` = `predeposit\|funded` |
 //! | `hopr_pix_cycles_active` | MultiGauge | cycles | supervisor turn (census delta) | `phase` = `awaiting_commitment\|awaiting_deposit\|recovering\|paid_tail` |
 //! | `hopr_pix_predeposit_exposure_packets` | SimpleGauge | packets | supervisor turn (census delta) | — |
+//! | `hopr_pix_share_debt_packets` | SimpleGauge | packets | supervisor turn (census delta) | — |
+//! | `hopr_pix_share_debt_max_packets` | SimpleGauge | packets | supervisor turn (high-water mark of the above) | — |
 //! | `hopr_pix_live_cycle_bytes` | SimpleGauge | bytes | admission reservation / release | — |
 //! | `hopr_pix_held_shares` | SimpleGauge | shares | progress notification delivery and progress behind the front, at most once a second; cycle retirement and Session close (recomputed) | — |
 //! | `hopr_pix_cycle_bytes_reserved_total` | SimpleCounter | bytes | admission reservation | — |
 //! | `hopr_pix_cycle_bytes_released_total` | SimpleCounter | bytes | reservation release | — |
 //! | `hopr_pix_cycles_total` | MultiCounter | cycles | supervisor transition (event-counted) | `event` = `requested\|committed\|funded\|recovered\|failed` |
 //! | `hopr_pix_ssa_requests_resent_total` | SimpleCounter | requests | supervisor re-send of an unanswered successor `SsaRequest` | — |
+//! | `hopr_pix_opening_ssa_requests_resent_total` | SimpleCounter | requests | supervisor re-send of an unanswered opening `SsaRequest` | — |
 //! | `hopr_pix_admission_rejections_total` | MultiCounter | refusals | incoming Start path | `reason` — see [`PixAdmissionRejection`] |
 //! | `hopr_pix_egress_packets_total` | MultiCounter | packets | supervisor turn (delta-counted from the gate) | `mode` = `predeposit\|funded` |
 //! | `hopr_pix_gate_blocks_total` | MultiCounter | episodes | first refusal of an episode | `reason` = `predeposit_exhausted\|share_lag\|closed` |
@@ -43,6 +46,8 @@
 //! | `hopr_pix_cycle_phase_seconds` | MultiHistogram | seconds | cycle leaves a phase | `phase` — same set as `hopr_pix_cycles_active` |
 //! | `hopr_pix_deposits_confirmed_uhopr_total` | SimpleCounter | µHOPR | deposit confirmed | — |
 //! | `hopr_pix_deposits_recovered_uhopr_total` | SimpleCounter | µHOPR | cycle finalization (recovered) | — |
+//! | `hopr_pix_pool_queue_wait_seconds` | SimpleHistogram | seconds | PIX pool job ends | — |
+//! | `hopr_pix_pool_execution_seconds` | MultiHistogram | seconds | PIX pool job ends | `operation` = `commitment_ingest\|commitment_generation` |
 //! | `hopr_pix_closures_total` | MultiCounter | Sessions | supervisor close | `reason` — see [`SessionPixCloseReason`] |
 //! | `hopr_pix_fill_backoff_total` | MultiCounter | occasions | fill withheld / stall onset | `reason` = `surb_reserve\|stalled` |
 //! | `hopr_pix_resumptions_total` | MultiCounter | occasions | data plane ends and the Session is detached / an Entry takes a held Session over / the resume window runs out / a takeover is refused | `event` = `detached\|taken_over\|window_expired\|refused` |
@@ -97,6 +102,19 @@
 //! hopr_pix_predeposit_exposure_packets
 //! # alert: sustained above what this Exit is willing to donate
 //! avg_over_time(hopr_pix_predeposit_exposure_packets[15m]) > 1e6
+//! ```
+//!
+//! *Share debt.* Packets funded fronts have been served beyond what their returned shares and
+//! unproven packets have earned. Each funded Session contributes at most `max_served_without_progress`, and its
+//! egress parks when it does. A full reading does not always mean the Entry is behind: a front that has spent its
+//! quota reads full too, and packets carried over from its predecessor count towards that quota.
+//! The value is sampled on supervisor turns, so with fill off a Session whose Entry has gone silent can keep its last
+//! value for up to `max_recovery_idle`. `hopr_pix_share_debt_max_packets` is the highest value seen at a supervisor
+//! turn since start, reset only on restart:
+//!
+//! ```promql
+//! hopr_pix_share_debt_packets
+//! hopr_pix_share_debt_max_packets
 //! ```
 //!
 //! *Where the lifecycle is stuck.* Cycles piling up in one phase name the stalled step — commitments
@@ -230,11 +248,16 @@
 //!   # should equal hopr_pix_live_cycle_bytes
 //! ```
 
-use crate::supervision::{
-    GateBlockReason, SessionPixCloseReason,
-    telemetry::{
-        PixAdmissionRejection, PixCycleEvent, PixCycleOutcome, PixCyclePhase, PixGateBlock, PixGateMode, PixShareKind,
-        PixStallCause,
+use std::time::Duration;
+
+use crate::{
+    pix_pool::PixPoolOperation,
+    supervision::{
+        GateBlockReason, SessionPixCloseReason,
+        telemetry::{
+            PixAdmissionRejection, PixCycleEvent, PixCycleOutcome, PixCyclePhase, PixGateBlock, PixGateMode,
+            PixShareKind, PixStallCause,
+        },
     },
 };
 
@@ -288,6 +311,14 @@ lazy_static::lazy_static! {
         "hopr_pix_predeposit_exposure_packets",
         "Packets served by currently unfunded PIX fronts and not yet converted into funded service"
     ).unwrap();
+    static ref METRIC_PIX_SHARE_DEBT: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
+        "hopr_pix_share_debt_packets",
+        "Packets served by funded PIX fronts beyond what their returned shares and unproven packets have earned; each Session contributes at most max_served_without_progress"
+    ).unwrap();
+    static ref METRIC_PIX_SHARE_DEBT_MAX: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
+        "hopr_pix_share_debt_max_packets",
+        "Highest hopr_pix_share_debt_packets seen at a supervisor turn since start; reset only on restart"
+    ).unwrap();
     static ref METRIC_PIX_LIVE_CYCLE_BYTES: hopr_api::types::telemetry::SimpleGauge = hopr_api::types::telemetry::SimpleGauge::new(
         "hopr_pix_live_cycle_bytes",
         "Reconstructor-cycle bytes currently reserved against the node's max_live_cycle_bytes"
@@ -312,6 +343,10 @@ lazy_static::lazy_static! {
     static ref METRIC_PIX_SSA_REQUESTS_RESENT: hopr_api::types::telemetry::SimpleCounter = hopr_api::types::telemetry::SimpleCounter::new(
         "hopr_pix_ssa_requests_resent_total",
         "Successor SsaRequests the PIX supervisor asked to have sent again because the Entry had not answered them"
+    ).unwrap();
+    static ref METRIC_PIX_OPENING_SSA_REQUESTS_RESENT: hopr_api::types::telemetry::SimpleCounter = hopr_api::types::telemetry::SimpleCounter::new(
+        "hopr_pix_opening_ssa_requests_resent_total",
+        "Opening SsaRequests the PIX supervisor asked to have sent again because the Entry had not answered them"
     ).unwrap();
     static ref METRIC_PIX_ADMISSION_REJECTIONS: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
         "hopr_pix_admission_rejections_total",
@@ -391,11 +426,28 @@ lazy_static::lazy_static! {
         "PIX Sessions detached when their data plane ended, taken over by a reconnecting Entry, expired from the resume window, or refused a takeover, by event",
         &["event"]
     ).unwrap();
+    static ref METRIC_PIX_POOL_QUEUE_WAIT: hopr_api::types::telemetry::SimpleHistogram = hopr_api::types::telemetry::SimpleHistogram::new(
+        "hopr_pix_pool_queue_wait_seconds",
+        "Time PIX commitment work waited for a thread of the PIX pool",
+        vec![0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0]
+    ).unwrap();
+    static ref METRIC_PIX_POOL_EXECUTION: hopr_api::types::telemetry::MultiHistogram = hopr_api::types::telemetry::MultiHistogram::new(
+        "hopr_pix_pool_execution_seconds",
+        "Time PIX commitment work ran on the PIX pool, by operation",
+        vec![0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0],
+        &["operation"]
+    ).unwrap();
 }
 
 /// Counts one event of the detach and takeover lifecycle.
 pub(crate) fn record_resumption(event: PixResumption) {
     METRIC_PIX_RESUMPTIONS_TOTAL.increment(&[event.to_string().as_str()]);
+}
+
+/// Observes one job of the PIX pool: how long it waited for a thread, and how long it ran.
+pub(crate) fn record_pix_pool_job(operation: PixPoolOperation, queue_wait: Duration, execution: Duration) {
+    METRIC_PIX_POOL_QUEUE_WAIT.observe(queue_wait.as_secs_f64());
+    METRIC_PIX_POOL_EXECUTION.observe(&[operation.to_string().as_str()], execution.as_secs_f64());
 }
 
 /// Moves `hopr_pix_sessions_active` for one gate mode by a signed delta.
@@ -413,6 +465,16 @@ pub(crate) fn add_predeposit_exposure(delta: i128) {
     METRIC_PIX_PREDEPOSIT_EXPOSURE.increment(delta as f64);
 }
 
+/// Moves `hopr_pix_share_debt_packets` by a signed delta.
+pub(crate) fn add_share_debt(delta: i128) {
+    METRIC_PIX_SHARE_DEBT.increment(delta as f64);
+}
+
+/// Publishes the high-water mark of the share debt; sampled once per supervisor turn, never lowered.
+pub(crate) fn set_share_debt_max(peak: u64) {
+    METRIC_PIX_SHARE_DEBT_MAX.set(peak as f64);
+}
+
 /// Counts `count` cycles undergoing one lifecycle transition.
 pub(crate) fn add_cycles_total(event: PixCycleEvent, count: u64) {
     METRIC_PIX_CYCLES_TOTAL.increment_by(&[event.to_string().as_str()], count);
@@ -424,6 +486,14 @@ pub(crate) fn add_cycles_total(event: PixCycleEvent, count: u64) {
 /// re-send moves no cycle through any of them.
 pub(crate) fn add_ssa_requests_resent(count: u64) {
     METRIC_PIX_SSA_REQUESTS_RESENT.increment_by(count);
+}
+
+/// Counts `count` re-sends of an unanswered opening `SsaRequest`.
+///
+/// Apart from [`add_ssa_requests_resent`]: a lost first request is a different fault from a successor
+/// the Entry has not yet admitted.
+pub(crate) fn add_opening_ssa_requests_resent(count: u64) {
+    METRIC_PIX_OPENING_SSA_REQUESTS_RESENT.increment_by(count);
 }
 
 /// Counts one incoming PIX Session refused before establishment.
@@ -659,7 +729,10 @@ mod tests {
         add_cycles_active(PixCyclePhase::Recovering, 2);
         add_cycles_total(PixCycleEvent::Requested, 5);
         add_ssa_requests_resent(2);
+        add_opening_ssa_requests_resent(1);
         set_held_shares(3);
+        add_share_debt(2);
+        set_share_debt_max(2);
         record_admission_rejection(PixAdmissionRejection::LiveCycleCapacity);
         record_cycle_bytes_reserved(1024);
         add_egress_packets(PixGateMode::Predeposit, 7);
@@ -685,7 +758,10 @@ mod tests {
             "hopr_pix_cycles_active{phase=\"recovering\"}",
             "hopr_pix_cycles_total{event=\"requested\"}",
             "hopr_pix_ssa_requests_resent_total",
+            "hopr_pix_opening_ssa_requests_resent_total",
             "hopr_pix_held_shares",
+            "hopr_pix_share_debt_packets",
+            "hopr_pix_share_debt_max_packets",
             "hopr_pix_admission_rejections_total{reason=\"live_cycle_capacity\"}",
             "hopr_pix_live_cycle_bytes",
             "hopr_pix_cycle_bytes_reserved_total",

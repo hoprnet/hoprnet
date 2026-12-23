@@ -4,7 +4,7 @@ use hopr_crypto_packet::prelude::*;
 
 pub use crate::{
     errors::IncomingPacketError,
-    types::{FoundSurb, IncomingPacket, OutgoingPacket, ResolvedAcknowledgement, SurbInsertOutcome},
+    types::{DiscardedSurbs, FoundSurb, IncomingPacket, OutgoingPacket, ResolvedAcknowledgement, SurbInsertOutcome},
 };
 
 /// A trait defining the operations required to store and retrieve SURBs (Single Use Reply Blocks) and their reply
@@ -19,6 +19,16 @@ pub trait SurbStore {
     /// This is used by the replying side when it is about to send a reply packet back
     /// to the sender.
     fn find_surb(&self, matcher: SurbMatcher) -> Option<FoundSurb>;
+
+    /// Takes the count of SURBs that [`find_surb`](Self::find_surb) discarded for `pseudonym` since the last call, and
+    /// resets it.
+    ///
+    /// A pop discards the SURBs it cannot use (see [`invalidate_relayer`](Self::invalidate_relayer)), on a miss as
+    /// well as a hit, so the count cannot ride on [`FoundSurb`]. Ask right after `find_surb` and book it once.
+    /// Defaults to zero, for stores that discard nothing.
+    fn take_discarded_surbs(&self, _pseudonym: &HoprPseudonym) -> DiscardedSurbs {
+        DiscardedSurbs::default()
+    }
 
     /// Stores the `surbs` and associates them with the given [`pseudonym`](HoprPseudonym).
     ///
@@ -208,6 +218,9 @@ pub trait PacketDecoder {
 
     /// Decodes the `data` received from the given [`sender`](PeerId)
     /// returns the corresponding [`IncomingPacket`] if the decoding into a HOPR packet was successful.
+    ///
+    /// Before returning [`IncomingPacket::Forwarded`], the decoder must refuse a ticket index the issuer already used
+    /// in that channel epoch: the pipeline and the [`UnacknowledgedTicketProcessor`] do not check it again.
     fn decode(&self, sender: PeerId, data: Bytes) -> Result<IncomingPacket, IncomingPacketError<Self::Error>>;
 }
 
@@ -239,12 +252,7 @@ pub trait UnacknowledgedTicketProcessor {
     /// and awaits to be [acknowledged](UnacknowledgedTicketProcessor::acknowledge_tickets)
     /// once an [`Acknowledgement`] is received from the `next_hop`.
     ///
-    /// Duplicates are detected per (issuer -> this node channel, epoch, index): `Err` is returned if
-    /// a ticket with the same index was already accepted on that channel and epoch (an attacker must
-    /// not be able to have many tickets accepted on the same index, since only one of them would
-    /// ever be redeemable). Implementations may bound how long an accepted index is remembered (the
-    /// HOPR implementation forgets it after `unack_ticket_timeout` or once its capacity is exceeded),
-    /// after which the same index is accepted again.
+    /// Duplicate ticket indices are not detected here: the decoder refuses them before a ticket gets this far.
     ///
     /// This operation should be reasonably fast and should not block the main processing pipeline.
     fn insert_unacknowledged_ticket(
@@ -253,15 +261,6 @@ pub trait UnacknowledgedTicketProcessor {
         challenge: HalfKeyChallenge,
         ticket: UnacknowledgedTicket,
     ) -> Result<(), Self::Error>;
-
-    /// Returns `true` if the given [`Self::Error`] was produced by a duplicate ticket index
-    /// rejection ([`insert_unacknowledged_ticket`](Self::insert_unacknowledged_ticket) refusing a
-    /// ticket whose index was already accepted on the same channel and epoch).
-    ///
-    /// Used by the processing pipeline to give such rejections their own rejection metric label.
-    /// This method has no default so every processor must state explicitly whether its error type
-    /// can carry this rejection.
-    fn is_duplicate_ticket_index_error(error: &Self::Error) -> bool;
 
     /// Finds and acknowledges previously inserted tickets, using incoming [`Acknowledgements`](Acknowledgement) from
     /// the upstream [`peer`](OffchainPublicKey).

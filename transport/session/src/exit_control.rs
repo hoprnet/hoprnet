@@ -131,6 +131,8 @@ pub(crate) enum ExitControlKind {
     RefusalNoPixSupport,
     /// Refused: unacceptable PIX parameters.
     RefusalUnacceptableParams,
+    /// Refused: a PIX deposit pool this node does not serve.
+    RefusalUnsupportedPool,
     /// Refused: the session server did not admit the target.
     RefusalTargetPolicy,
     /// Refused: the live-cycle budget cannot cover the Session.
@@ -149,6 +151,8 @@ pub(crate) enum ExitControlKind {
     PixFill,
     /// The `SessionEstablished` answering an admitted `StartSession`.
     SessionEstablished,
+    /// The `SessionEstablished` answering a repeated `StartSession`.
+    SessionEstablishedReplay,
     /// The request for the Entry's SSA commitments.
     SsaRequest,
     /// The SSA request, re-sent for want of an answer.
@@ -164,6 +168,7 @@ impl From<PixAdmissionRejection> for ExitControlKind {
         match rejection {
             PixAdmissionRejection::NoPixSupport => Self::RefusalNoPixSupport,
             PixAdmissionRejection::UnacceptableParams => Self::RefusalUnacceptableParams,
+            PixAdmissionRejection::UnsupportedPool => Self::RefusalUnsupportedPool,
             PixAdmissionRejection::TargetPolicy => Self::RefusalTargetPolicy,
             PixAdmissionRejection::LiveCycleCapacity => Self::RefusalLiveCycleCapacity,
             PixAdmissionRejection::NoSessionSlot => Self::RefusalNoSessionSlot,
@@ -206,6 +211,8 @@ pub(crate) enum ExitControlOutcome {
     DroppedBudget,
     /// The transport refused it or timed out.
     SendFailed,
+    /// Not sent: the Session held no SURB to send it over.
+    SkippedNoSurb,
 }
 
 /// Counts one packet the Exit sent, or declined to send, on a peer's behalf.

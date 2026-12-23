@@ -1,15 +1,18 @@
 mod codec;
 mod errors;
+mod peer_id_mapping;
 mod replay_filter;
 mod surb_store;
 mod ticket_processing;
 mod traits;
 mod types;
+mod unacked_value_ledger;
 #[cfg(test)]
 pub(crate) mod utils;
 
 pub use codec::{HoprCodecConfig, HoprDecoder, HoprEncoder, MAX_ACKNOWLEDGEMENTS_BATCH_SIZE};
 pub use errors::*;
+pub use peer_id_mapping::peer_id_mapper;
 pub use replay_filter::{
     MIN_CAPACITY_PER_SHARD, MIN_TRACKED_PACKETS, ReplayFilterConfig, ReplayToken, TagReplayFilter,
 };
@@ -20,6 +23,7 @@ pub use surb_store::{
 pub use ticket_processing::{HoprUnacknowledgedTicketProcessor, HoprUnacknowledgedTicketProcessorConfig};
 pub use traits::*;
 pub use types::*;
+pub use unacked_value_ledger::{ReserveError, UnackedValueLedger};
 
 pub mod prelude {
     pub use super::*;

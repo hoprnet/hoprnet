@@ -16,8 +16,8 @@ METRICS_DOC="$REPO_ROOT/METRICS.md"
 # Outputs tab-separated rows:  name \t type \t description \t detail
 # Requires 8 lines of trailing context to capture buckets/keys on later lines.
 extract_metrics() {
-  (cd "$REPO_ROOT" && grep -rA8 -E '(Simple|Multi)(Counter|Gauge|Histogram)::new\(' --exclude-dir='.git' --exclude-dir='target' --exclude-dir='.cargo' --exclude-dir='.claude' --include='*.rs' .) |
-    gawk '
+	(cd "$REPO_ROOT" && grep -rA8 -E '(Simple|Multi)(Counter|Gauge|Histogram)::new\(' --exclude-dir='.git' --exclude-dir='target' --exclude-dir='.cargo' --exclude-dir='.claude' --include='*.rs' .) |
+		gawk '
     /^\.\/misc\/metrics\// { next }
 
     # ── new ::new( call → flush previous metric and start fresh ──
@@ -84,64 +84,64 @@ extract_metrics() {
       }
     }
   ' |
-    LC_ALL=C sort -t$'\t' -k1,1
+		LC_ALL=C sort -t$'\t' -k1,1
 }
 
 # ── --generate: print a column-aligned markdown table and exit ────────────────
 if [[ ${1:-} == "--generate" ]]; then
-  # Collect rows first to compute column widths
-  extract_stderr=$(mktemp)
-  trap 'rm -f "$extract_stderr"' EXIT
-  rows=()
-  while IFS=$'\t' read -r name type desc detail; do
-    rows+=("$(printf "\`%s\`\t%s\t%s\t%s" "$name" "$type" "$desc" "$detail")")
-  done < <(extract_metrics 2>"$extract_stderr")
+	# Collect rows first to compute column widths
+	extract_stderr=$(mktemp)
+	trap 'rm -f "$extract_stderr"' EXIT
+	rows=()
+	while IFS=$'\t' read -r name type desc detail; do
+		rows+=("$(printf "\`%s\`\t%s\t%s\t%s" "$name" "$type" "$desc" "$detail")")
+	done < <(extract_metrics 2>"$extract_stderr")
 
-  if [[ ${#rows[@]} -eq 0 ]]; then
-    echo "ERROR: extract_metrics produced no output." >&2
-    if [[ -s $extract_stderr ]]; then
-      echo "stderr from extract_metrics:" >&2
-      cat "$extract_stderr" >&2
-    fi
-    exit 1
-  fi
+	if [[ ${#rows[@]} -eq 0 ]]; then
+		echo "ERROR: extract_metrics produced no output." >&2
+		if [[ -s $extract_stderr ]]; then
+			echo "stderr from extract_metrics:" >&2
+			cat "$extract_stderr" >&2
+		fi
+		exit 1
+	fi
 
-  # Compute max width per column (start with header widths)
-  headers=("Name" "Type" "Description" "Detail")
-  widths=(${#headers[0]} ${#headers[1]} ${#headers[2]} ${#headers[3]})
-  for row in "${rows[@]}"; do
-    IFS=$'\t' read -r c1 c2 c3 c4 <<<"$row"
-    ((${#c1} > widths[0])) && widths[0]=${#c1}
-    ((${#c2} > widths[1])) && widths[1]=${#c2}
-    ((${#c3} > widths[2])) && widths[2]=${#c3}
-    ((${#c4} > widths[3])) && widths[3]=${#c4}
-  done
+	# Compute max width per column (start with header widths)
+	headers=("Name" "Type" "Description" "Detail")
+	widths=(${#headers[0]} ${#headers[1]} ${#headers[2]} ${#headers[3]})
+	for row in "${rows[@]}"; do
+		IFS=$'\t' read -r c1 c2 c3 c4 <<<"$row"
+		((${#c1} > widths[0])) && widths[0]=${#c1}
+		((${#c2} > widths[1])) && widths[1]=${#c2}
+		((${#c3} > widths[2])) && widths[2]=${#c3}
+		((${#c4} > widths[3])) && widths[3]=${#c4}
+	done
 
-  # Print header
-  printf "| %-${widths[0]}s | %-${widths[1]}s | %-${widths[2]}s | %-${widths[3]}s |\n" \
-    "${headers[0]}" "${headers[1]}" "${headers[2]}" "${headers[3]}"
-  # Print separator
-  printf "| %s | %s | %s | %s |\n" \
-    "$(printf '%0.s-' $(seq 1 ${widths[0]}))" \
-    "$(printf '%0.s-' $(seq 1 ${widths[1]}))" \
-    "$(printf '%0.s-' $(seq 1 ${widths[2]}))" \
-    "$(printf '%0.s-' $(seq 1 ${widths[3]}))"
-  # Print rows
-  for row in "${rows[@]}"; do
-    IFS=$'\t' read -r c1 c2 c3 c4 <<<"$row"
-    printf "| %-${widths[0]}s | %-${widths[1]}s | %-${widths[2]}s | %-${widths[3]}s |\n" \
-      "$c1" "$c2" "$c3" "$c4"
-  done
-  exit 0
+	# Print header
+	printf "| %-${widths[0]}s | %-${widths[1]}s | %-${widths[2]}s | %-${widths[3]}s |\n" \
+		"${headers[0]}" "${headers[1]}" "${headers[2]}" "${headers[3]}"
+	# Print separator
+	printf "| %s | %s | %s | %s |\n" \
+		"$(printf '%0.s-' $(seq 1 ${widths[0]}))" \
+		"$(printf '%0.s-' $(seq 1 ${widths[1]}))" \
+		"$(printf '%0.s-' $(seq 1 ${widths[2]}))" \
+		"$(printf '%0.s-' $(seq 1 ${widths[3]}))"
+	# Print rows
+	for row in "${rows[@]}"; do
+		IFS=$'\t' read -r c1 c2 c3 c4 <<<"$row"
+		printf "| %-${widths[0]}s | %-${widths[1]}s | %-${widths[2]}s | %-${widths[3]}s |\n" \
+			"$c1" "$c2" "$c3" "$c4"
+	done
+	exit 0
 fi
 
 # ── --fix: regenerate METRICS.md in place and stage it ─────────────────────────
 if [[ ${1:-} == "--fix" ]]; then
-  expected=$(bash "$0" --generate)
-  echo "$expected" >"$METRICS_DOC"
-  git -C "$REPO_ROOT" add "$METRICS_DOC"
-  echo "METRICS.md updated and staged."
-  exit 0
+	expected=$(bash "$0" --generate)
+	echo "$expected" >"$METRICS_DOC"
+	git -C "$REPO_ROOT" add "$METRICS_DOC"
+	echo "METRICS.md updated and staged."
+	exit 0
 fi
 
 # ── Cardinality guard ────────────────────────────────────────────────────────
@@ -157,36 +157,36 @@ fi
 DENIED_LABELS='session_id|ssa_id|ssa_index|pseudonym|peer|peerid|address|safe_address|deposit_address|target|error'
 
 check_cardinality() {
-  local violations=()
-  while IFS=$'\t' read -r name _type _desc detail; do
-    [[ $name == hopr_pix_* ]] || continue
-    [[ $detail == keys:* ]] || continue
-    local keys="${detail#keys: }"
-    keys="${keys%%;*}"
-    local key
-    for key in ${keys//,/ }; do
-      if [[ $key =~ ^($DENIED_LABELS)$ ]]; then
-        violations+=("$name is labelled by '$key'")
-      fi
-    done
-  done < <(extract_metrics)
+	local violations=()
+	while IFS=$'\t' read -r name _type _desc detail; do
+		[[ $name == hopr_pix_* ]] || continue
+		[[ $detail == keys:* ]] || continue
+		local keys="${detail#keys: }"
+		keys="${keys%%;*}"
+		local key
+		for key in ${keys//,/ }; do
+			if [[ $key =~ ^($DENIED_LABELS)$ ]]; then
+				violations+=("$name is labelled by '$key'")
+			fi
+		done
+	done < <(extract_metrics)
 
-  if [[ ${#violations[@]} -gt 0 ]]; then
-    echo "ERROR: unbounded label on a hopr_pix_* aggregate:" >&2
-    printf '  %s\n' "${violations[@]}" >&2
-    echo "" >&2
-    echo "These metrics are node-level aggregates and must not be keyed by an identifier." >&2
-    echo "See the metric contract in transport/session/src/telemetry/pix.rs." >&2
-    return 1
-  fi
-  return 0
+	if [[ ${#violations[@]} -gt 0 ]]; then
+		echo "ERROR: unbounded label on a hopr_pix_* aggregate:" >&2
+		printf '  %s\n' "${violations[@]}" >&2
+		echo "" >&2
+		echo "These metrics are node-level aggregates and must not be keyed by an identifier." >&2
+		echo "See the metric contract in transport/session/src/telemetry/pix.rs." >&2
+		return 1
+	fi
+	return 0
 }
 
 # ── Lint mode ────────────────────────────────────────────────────────────────
 
 if [[ ! -f $METRICS_DOC ]]; then
-  echo "ERROR: METRICS.md not found at $METRICS_DOC" >&2
-  exit 1
+	echo "ERROR: METRICS.md not found at $METRICS_DOC" >&2
+	exit 1
 fi
 
 check_cardinality
@@ -194,18 +194,18 @@ check_cardinality
 # Normalize a markdown table: collapse runs of whitespace around pipes so that
 # column-aligned (prettified) tables compare equal to compact ones.
 normalize_table() {
-  sed -E 's/[ ]+\|/|/g; s/\|[ ]+/|/g; s/\|-+/|---/g'
+	sed -E 's/[ ]+\|/|/g; s/\|[ ]+/|/g; s/\|-+/|---/g'
 }
 
 # Generate expected content and compare with the actual file (whitespace-tolerant)
 expected=$(bash "$0" --generate)
 
 if ! diff -q <(echo "$expected" | normalize_table) <(normalize_table <"$METRICS_DOC") >/dev/null 2>&1; then
-  echo "ERROR: METRICS.md is out of date. Differences:"
-  diff -u <(normalize_table <"$METRICS_DOC") <(echo "$expected" | normalize_table) | head -40
-  echo ""
-  echo "Run:  $0 --generate > METRICS.md"
-  exit 1
+	echo "ERROR: METRICS.md is out of date. Differences:"
+	diff -u <(normalize_table <"$METRICS_DOC") <(echo "$expected" | normalize_table) | head -40
+	echo ""
+	echo "Run:  $0 --generate > METRICS.md"
+	exit 1
 fi
 
 count=$(echo "$expected" | tail -n +3 | wc -l | tr -d ' ')

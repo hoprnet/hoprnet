@@ -1,13 +1,14 @@
 //! This crate defines the Start sub-protocol used for HOPR Session initiation and management.
 //!
 //! The Start protocol is used to establish Session as described in HOPR
-//! [`RFC-0012`](https://github.com/hoprnet/rfc/tree/main/rfcs/RFC-0012-session-start-protocol).
+//! [`RFC-0009`](https://github.com/hoprnet/rfc/tree/main/rfcs/RFC-0009-session-start-protocol)
 //! and is implemented via the [`StartProtocol`] enum.
 //!
 //! The protocol is defined via generic arguments `I` (for Session ID), `T` (for Session Target),
-//! `C` (for Session capabilities) and `G` (for Session Stealth Address commitment representation).
+//! `C` (for Session capabilities), `G` (for Session Stealth Address commitment representation), `K` (for the
+//! commitment proof) and `D` (for the deposit payload).
 //!
-//! Per `RFC-0012`, the types `I` and `T` are serialized/deserialized to the CBOR binary format
+//! Per `RFC-0009`, the types `I` and `T` are serialized/deserialized to the CBOR binary format
 //! (see [`RFC7049`](https://datatracker.ietf.org/doc/html/rfc7049)) and therefore must implement
 //! `serde::Serialize + serde::Deserialize`.
 //! The capability type `C` must be expressible as a single unsigned byte.
@@ -31,6 +32,7 @@ pub type StartChallenge = u64;
 
 /// Lists all Start protocol error reasons.
 #[repr(u8)]
+#[non_exhaustive]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, strum::Display, strum::FromRepr)]
 pub enum StartErrorReason {
     /// Unknown error.
@@ -49,9 +51,11 @@ pub enum StartErrorReason {
     /// will not be served by this recipient however the request is phrased. Distinct from
     /// [`Busy`](Self::Busy) because that one is transient and worth retrying.
     TargetNotAdmitted = 4,
-    /// The recipient cannot resume the Session under this pseudonym; open a new one under a fresh
-    /// pseudonym.
+    /// The recipient cannot resume the Session under this pseudonym, or holds one under it in another
+    /// PIX deposit pool; open a new one under a fresh pseudonym.
     NotResumable = 5,
+    /// The Session was closed because a deposit the Entry owed for a PIX cycle was not received in time.
+    DepositNotReceived = 6,
 }
 
 impl StartErrorReason {
@@ -114,10 +118,12 @@ pub struct StartInitiation<T, C> {
     /// and the lower 32 bits of them are the SURB balancer target.
     ///
     /// The least significant 64 bits are reserved: the lowest 32 carry the sender's session idle timeout in
-    /// whole seconds (`0` if not announced), bit 32 is reserved for forward receipts (hoprnet#8702), and bit 33
-    /// marks an attempt to resume a Session (answered by [`StartProtocol::SessionResumed`]). Bits 34 to 63 stay
-    /// reserved (for a resume secret, see hoprnet#8723). Senders set unused bits to `0` and receivers ignore
-    /// them, so that they can be allocated later without breaking older decoders.
+    /// whole seconds (`0` if not announced), bit 32 asks the Exit for forward receipts (see
+    /// [`StartProtocol::ForwardReceipts`]), and bit 33 marks an attempt to resume a Session (answered by
+    /// [`StartProtocol::SessionResumed`]). Bits 34 to 41 carry the id of the PIX deposit pool the Entry offers,
+    /// `0` being the network's original pool; an Exit refuses a PIX Session for a pool it does not serve (see
+    /// hoprnet#8872). Bits 42 to 63 stay reserved. Senders set unused bits to `0` and receivers ignore them, so
+    /// that they can be allocated later without breaking older decoders.
     pub additional_data: u128,
 }
 
@@ -177,9 +183,14 @@ pub struct StartResumed<I> {
 ///      Entry->>Exit: SsaCommit (SessionID, SsaIndex, CoeffIndex, PolyCoeffs)
 ///      Entry->>Exit: KeepAlive (SessionID)
 ///      Exit->>Entry: KeepAlive (SessionID)
+///      Note over Entry,Exit: if the Entry set the receipts bit, ForwardReceipts (SessionID, Seq, Tags) from Exit to Entry
 ///      Note over Entry,Exit: Data
 ///      else If Exit cannot accept a new session
 ///      Exit->>Entry: SessionError (Challenge, Reason)
+///      end
+///      opt If Exit's answer does not arrive
+///      Entry->>Exit: SessionInitiation (same Challenge), repeated
+///      Exit->>Entry: SessionEstablished (Challenge, SessionID)
 ///      end
 ///      opt If initiation attempt times out
 ///      Note left of Entry: Failure
@@ -202,11 +213,12 @@ pub enum StartProtocol<I, T, C, G, K, D> {
     SessionError(StartErrorType<I>),
     /// A ping message to keep the session alive.
     KeepAlive(KeepAliveMessage<I>),
+    /// Receipts of the Session packets that reached the Exit.
+    ForwardReceipts(ForwardReceiptsMessage<I>) = 6,
     /// Confirmation that the counterparty took over a Session it still held (see [`StartResumed`]).
     ///
     /// Sent only in answer to a resume attempt, in place of
-    /// [`SessionEstablished`](StartProtocol::SessionEstablished). It has tag 7 because tag 6 is reserved for
-    /// forward receipts (hoprnet#8702).
+    /// [`SessionEstablished`](StartProtocol::SessionEstablished).
     SessionResumed(StartResumed<I>) = 7,
 }
 
@@ -470,6 +482,22 @@ pub struct KeepAliveMessage<I> {
     pub additional_data: u64,
 }
 
+/// The most tags a [`ForwardReceiptsMessage`] can carry.
+pub const MAX_FORWARD_RECEIPT_TAGS: usize = 768;
+
+/// Receipt of the Session packets that reached the Exit, sent by the Exit to the Entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardReceiptsMessage<I> {
+    /// Session ID.
+    pub session_id: I,
+    /// Receipt number, starting at 1; the last interval it covers.
+    pub seq: u32,
+    /// The first interval it covers: it repeats the tags of `first_seq..=seq`, so that a lost receipt is covered.
+    pub first_seq: u32,
+    /// Tags of the packets received in those intervals, see `forward_receipt_tag` of the packet info.
+    pub tags: Vec<u32>,
+}
+
 /// [Flags](KeepAliveFlag) that can be sent via the [`KeepAliveMessage`].
 ///
 /// The flags can define the meaning of the `additional_data` field.
@@ -537,6 +565,11 @@ impl<I, T, C, G, K, D> StartProtocol<I, T, C, G, K, D> {
             + size_of::<u16>()
             + 1,
     );
+    /// Maximum number of SSAs a received SsaRequest message may carry, see
+    /// [`ApplicationData::MAX_RECEIVED_PAYLOAD_SIZE`].
+    pub const MAX_RECEIVED_SSAS_PER_REQUEST: u16 = ((ApplicationData::MAX_RECEIVED_PAYLOAD_SIZE - 13)
+        / (size_of::<hopr_protocol_pix::SsaIndex>() + Self::PIX_COEFF_COMMITMENT_REPR_SIZE))
+        as u16;
     /// Maximum number of SSAs that can be requested in a single SsaRequest message.
     pub const MAX_SSAS_PER_REQUEST: u16 = ((ApplicationData::PAYLOAD_SIZE - 13)
         / (size_of::<hopr_protocol_pix::SsaIndex>() + Self::PIX_COEFF_COMMITMENT_REPR_SIZE))
@@ -701,6 +734,21 @@ where
                 data.extend_from_slice(&ping.additional_data.to_be_bytes());
                 let session_id = serde_cbor_2::to_vec(&ping.session_id)?;
                 data.extend(session_id);
+            }
+            StartProtocol::ForwardReceipts(receipts) => {
+                if receipts.tags.len() > MAX_FORWARD_RECEIPT_TAGS {
+                    return Err(StartProtocolError::ParseError("fr.too_many_tags".into()));
+                }
+                if receipts.first_seq > receipts.seq {
+                    return Err(StartProtocolError::ParseError("fr.first_seq".into()));
+                }
+                data.extend_from_slice(&receipts.seq.to_be_bytes());
+                data.extend_from_slice(&receipts.first_seq.to_be_bytes());
+                data.extend_from_slice(&(receipts.tags.len() as u16).to_be_bytes());
+                for tag in &receipts.tags {
+                    data.extend_from_slice(&tag.to_be_bytes());
+                }
+                data.extend(serde_cbor_2::to_vec(&receipts.session_id)?);
             }
             StartProtocol::SsaCommit(commit) => {
                 data.extend_from_slice(&commit.ssa_index.get().to_be_bytes());
@@ -1041,6 +1089,42 @@ where
                         reason: StartErrorReason::from_repr(body[reason_start]).unwrap_or(StartErrorReason::Unknown),
                     })
                 }
+                StartProtocolDiscriminants::ForwardReceipts => {
+                    const PREFIX: usize = 2 * size_of::<u32>() + size_of::<u16>();
+                    if body.len() < PREFIX {
+                        return Err(StartProtocolError::InvalidLength);
+                    }
+                    let seq = u32::from_be_bytes(body[..4].try_into().map_err(|_| StartProtocolError::InvalidLength)?);
+                    let first_seq =
+                        u32::from_be_bytes(body[4..8].try_into().map_err(|_| StartProtocolError::InvalidLength)?);
+                    if first_seq > seq {
+                        return Err(StartProtocolError::ParseError("fr.first_seq".into()));
+                    }
+                    let count = u16::from_be_bytes(
+                        body[8..PREFIX]
+                            .try_into()
+                            .map_err(|_| StartProtocolError::InvalidLength)?,
+                    ) as usize;
+                    if count > MAX_FORWARD_RECEIPT_TAGS {
+                        return Err(StartProtocolError::ParseError("fr.too_many_tags".into()));
+                    }
+                    // One byte at least is left for the CBOR session id
+                    let ids_end = PREFIX + count * size_of::<u32>();
+                    if body.len() <= ids_end {
+                        return Err(StartProtocolError::InvalidLength);
+                    }
+                    StartProtocol::ForwardReceipts(ForwardReceiptsMessage {
+                        seq,
+                        first_seq,
+                        tags: body[PREFIX..ids_end]
+                            .as_chunks::<{ size_of::<u32>() }>()
+                            .0
+                            .iter()
+                            .map(|c| u32::from_be_bytes(*c))
+                            .collect(),
+                        session_id: serde_cbor_2::from_slice(&body[ids_end..])?,
+                    })
+                }
                 StartProtocolDiscriminants::KeepAlive => {
                     if body.len() < 1 + size_of::<u64>() {
                         return Err(StartProtocolError::InvalidLength);
@@ -1205,8 +1289,9 @@ where
                     // by serde rather than reaching the session layer — the same guard the
                     // commitment entries get below, for free.
                     let mut de = serde_cbor_2::Deserializer::from_slice(&body[size_of::<u32>()..]);
-                    let deposit_data = decode_deposit_data::<D, _>(&mut de, Self::MAX_SSAS_PER_REQUEST as usize)
-                        .map_err(|e| StartProtocolError::ParseError(format!("deposit_data: {e}")))?;
+                    let deposit_data =
+                        decode_deposit_data::<D, _>(&mut de, Self::MAX_RECEIVED_SSAS_PER_REQUEST as usize)
+                            .map_err(|e| StartProtocolError::ParseError(format!("deposit_data: {e}")))?;
                     let deposit_data_len = de.byte_offset();
                     let mut next_offset = size_of::<u32>() + deposit_data_len;
 
@@ -1219,7 +1304,7 @@ where
                             .try_into()
                             .map_err(|_| StartProtocolError::ParseError("num_commitments".into()))?,
                     );
-                    if num_commitments > Self::MAX_SSAS_PER_REQUEST {
+                    if num_commitments > Self::MAX_RECEIVED_SSAS_PER_REQUEST {
                         return Err(StartProtocolError::NumberOfCommitments);
                     }
                     next_offset += size_of::<u16>();
@@ -1413,10 +1498,10 @@ mod tests {
     }
 
     #[test]
-    fn reserved_tag_6_should_decode_as_unknown_message() {
+    fn unassigned_tag_8_should_decode_as_unknown_message() {
         let data = [
             StartProtocol::<String, String, u8, Box<[u8]>, Box<[u8]>, MinimalDeposit>::START_PROTOCOL_VERSION,
-            6,
+            8,
             0,
             1,
             0,
@@ -1438,10 +1523,10 @@ mod tests {
         assert_eq!(3, StartProtocolDiscriminants::SsaRequest as u8);
         assert_eq!(4, StartProtocolDiscriminants::SessionError as u8);
         assert_eq!(5, StartProtocolDiscriminants::KeepAlive as u8);
+        assert_eq!(6, StartProtocolDiscriminants::ForwardReceipts as u8);
         assert_eq!(7, StartProtocolDiscriminants::SessionResumed as u8);
-        // Tag 6 is skipped (reserved for forward receipts), so the count is one less than the last tag + 1.
-        assert_eq!(7, <StartProtocolDiscriminants as strum::EnumCount>::COUNT);
-        assert!(StartProtocolDiscriminants::from_repr(6).is_none());
+        assert_eq!(8, <StartProtocolDiscriminants as strum::EnumCount>::COUNT);
+        assert!(StartProtocolDiscriminants::from_repr(8).is_none());
 
         // A message of an existing kind, as an old peer encodes it, still decodes
         let old = StartProtocol::<String, String, u8, Box<[u8]>, Box<[u8]>, MinimalDeposit>::SessionEstablished(
@@ -1552,6 +1637,7 @@ mod tests {
             StartErrorReason::UnacceptablePixParams,
             StartErrorReason::TargetNotAdmitted,
             StartErrorReason::NotResumable,
+            StartErrorReason::DepositNotReceived,
         ] {
             let sent = StartProtocol::SessionError(StartErrorType {
                 identifier: ErrorIdentifier::Challenge(10),
@@ -1582,9 +1668,30 @@ mod tests {
             StartErrorReason::Unknown,
             StartErrorReason::NoSlotsAvailable,
             StartErrorReason::Busy,
+            StartErrorReason::DepositNotReceived,
         ] {
             assert!(!reason.is_permanent(), "{reason}");
         }
+    }
+
+    /// The wire value of every reason is fixed. An unknown byte is read back as `Unknown` by
+    /// `a_session_error_reason_this_build_does_not_know_decodes_as_unknown`.
+    #[rstest::rstest]
+    #[case::unknown(StartErrorReason::Unknown, 0)]
+    #[case::no_slots_available(StartErrorReason::NoSlotsAvailable, 1)]
+    #[case::busy(StartErrorReason::Busy, 2)]
+    #[case::unacceptable_pix_params(StartErrorReason::UnacceptablePixParams, 3)]
+    #[case::target_not_admitted(StartErrorReason::TargetNotAdmitted, 4)]
+    #[case::not_resumable(StartErrorReason::NotResumable, 5)]
+    #[case::deposit_not_received(StartErrorReason::DepositNotReceived, 6)]
+    fn every_error_reason_has_a_stable_wire_value(#[case] reason: StartErrorReason, #[case] wire: u8) {
+        assert_eq!(reason as u8, wire);
+        assert_eq!(StartErrorReason::from_repr(wire), Some(reason));
+    }
+
+    #[test]
+    fn a_byte_past_the_last_error_reason_is_not_a_reason() {
+        assert_eq!(None, StartErrorReason::from_repr(7));
     }
 
     /// A reason byte this build does not know must still decode, as `Unknown`.
@@ -2551,6 +2658,156 @@ mod tests {
         matches!(error, StartProtocolError::ParseError(context) if context == what)
     }
 
+    /// The discriminants are wire values: each keeps its tag.
+    #[test]
+    fn start_protocol_discriminants_should_be_pinned() {
+        use StartProtocolDiscriminants as D;
+        assert_eq!(
+            [
+                D::StartSession as u8,
+                D::SessionEstablished as u8,
+                D::SsaCommit as u8,
+                D::SsaRequest as u8,
+                D::SessionError as u8,
+                D::KeepAlive as u8,
+                D::ForwardReceipts as u8,
+            ],
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn start_protocol_forward_receipts_should_round_trip() -> anyhow::Result<()> {
+        type Msg = StartProtocol<SimplePseudonym, String, u8, Box<[u8]>, Box<[u8]>, MinimalDeposit>;
+        for count in [0, 1, MAX_FORWARD_RECEIPT_TAGS] {
+            let msg_1 = Msg::ForwardReceipts(ForwardReceiptsMessage {
+                session_id: SimplePseudonym::random(),
+                seq: 7,
+                first_seq: 3,
+                tags: (0..count as u32).map(|i| i.wrapping_mul(0x9e37_79b9)).collect(),
+            });
+            let (tag, msg) = msg_1.clone().encode()?;
+            assert!(msg.len() <= ApplicationData::PAYLOAD_SIZE, "must fit within a packet");
+            assert_eq!(msg_1, Msg::decode(tag, &msg)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn start_protocol_forward_receipts_should_refuse_too_many_tags() -> anyhow::Result<()> {
+        let msg = StartProtocol::<u32, String, u8, Box<[u8]>, Box<[u8]>, MinimalDeposit>::ForwardReceipts(
+            ForwardReceiptsMessage {
+                session_id: 10_u32,
+                seq: 1,
+                first_seq: 1,
+                tags: vec![0; MAX_FORWARD_RECEIPT_TAGS + 1],
+            },
+        );
+        let error = msg
+            .encode()
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("too many tags must not encode"))?;
+        assert!(is_parse_error(&error, "fr.too_many_tags"));
+        Ok(())
+    }
+
+    #[test]
+    fn start_protocol_forward_receipts_should_refuse_a_first_seq_after_its_seq() -> anyhow::Result<()> {
+        let receipts = |first_seq| {
+            StartProtocol::<u32, String, u8, Box<[u8]>, Box<[u8]>, MinimalDeposit>::ForwardReceipts(
+                ForwardReceiptsMessage {
+                    session_id: 10_u32,
+                    seq: 3,
+                    first_seq,
+                    tags: vec![],
+                },
+            )
+        };
+        let error = receipts(4)
+            .encode()
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("a first_seq after its seq must not encode"))?;
+        assert!(is_parse_error(&error, "fr.first_seq"));
+        receipts(3).encode()?;
+        Ok(())
+    }
+
+    #[test]
+    fn start_protocol_decode_should_reject_a_truncated_forward_receipts_list() {
+        let mut body = 1_u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&1_u32.to_be_bytes());
+        body.extend_from_slice(&3_u16.to_be_bytes());
+        body.extend_from_slice(&[0; 8]);
+        body.push(0x0a);
+        assert!(matches!(
+            decode_framed(StartProtocolDiscriminants::ForwardReceipts, &body),
+            Err(StartProtocolError::InvalidLength)
+        ));
+    }
+
+    /// The fixed part of a receipt body: `seq`, `first_seq` and the number of tags.
+    fn receipts_prefix(count: u16) -> Vec<u8> {
+        let mut body = 1_u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&1_u32.to_be_bytes());
+        body.extend_from_slice(&count.to_be_bytes());
+        body
+    }
+
+    #[test]
+    fn start_protocol_decode_should_reject_a_forward_receipts_count_above_the_maximum() {
+        let count = MAX_FORWARD_RECEIPT_TAGS + 1;
+        let mut body = receipts_prefix(count as u16);
+        body.extend(std::iter::repeat_n(0, count * size_of::<u32>()));
+        body.push(0x0a);
+        assert!(matches!(
+            decode_framed(StartProtocolDiscriminants::ForwardReceipts, &body),
+            Err(error) if is_parse_error(&error, "fr.too_many_tags")
+        ));
+    }
+
+    #[test]
+    fn start_protocol_decode_should_reject_a_forward_receipts_body_ending_after_the_tags() {
+        let mut body = receipts_prefix(2);
+        body.extend_from_slice(&[0; 8]);
+        assert!(matches!(
+            decode_framed(StartProtocolDiscriminants::ForwardReceipts, &body),
+            Err(StartProtocolError::InvalidLength)
+        ));
+    }
+
+    #[test]
+    fn start_protocol_decode_should_reject_trailing_bytes_after_the_forward_receipts_session_id() {
+        let mut body = receipts_prefix(1);
+        body.extend_from_slice(&[0; 4]);
+        body.push(0x0a);
+        assert!(decode_framed(StartProtocolDiscriminants::ForwardReceipts, &body).is_ok());
+        body.push(0x0a);
+        assert!(decode_framed(StartProtocolDiscriminants::ForwardReceipts, &body).is_err());
+    }
+
+    #[test]
+    fn start_protocol_decode_should_reject_a_forward_receipts_first_seq_after_its_seq() {
+        let mut body = 3_u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&4_u32.to_be_bytes());
+        body.extend_from_slice(&0_u16.to_be_bytes());
+        body.push(0x0a);
+        assert!(matches!(
+            decode_framed(StartProtocolDiscriminants::ForwardReceipts, &body),
+            Err(error) if is_parse_error(&error, "fr.first_seq")
+        ));
+    }
+
+    #[test]
+    fn start_protocol_decode_should_reject_an_unknown_discriminant() {
+        assert!(matches!(
+            Decoder::decode(
+                Decoder::START_PROTOCOL_MESSAGE_TAG,
+                &[Decoder::START_PROTOCOL_VERSION, 8, 0, 1, 0]
+            ),
+            Err(StartProtocolError::UnknownMessage)
+        ));
+    }
+
     /// The proof rides on constant-term messages only, and its presence is implied by the
     /// coefficient index rather than by a flag. An encoder that let the two disagree would
     /// desynchronise the decoder, so all three disagreements must be refused.
@@ -2849,6 +3106,28 @@ mod tests {
             matches!(decoded, Ok(StartProtocol::SsaRequest(ref req)) if req.deposit_data.len() == Decoder::MAX_SSAS_PER_REQUEST as usize),
             "a map at the bound must decode with all of its entries: {decoded:?}"
         );
+    }
+
+    #[test]
+    fn start_protocol_decode_should_accept_the_received_bound_of_ssas_and_commitments() -> anyhow::Result<()> {
+        let max = Decoder::MAX_RECEIVED_SSAS_PER_REQUEST;
+        assert!(max >= Decoder::MAX_SSAS_PER_REQUEST);
+
+        let deposit_data = serde_cbor_2::to_vec(
+            &(1..=max as u32)
+                .map(|i| (i, ()))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )?;
+        let entries = (1..=max as u32).map(|i| (i, [0u8; 33])).collect::<Vec<_>>();
+        let body = ssa_request_body_with_deposit_data(&deposit_data, max, &entries);
+
+        let Ok(StartProtocol::SsaRequest(req)) = decode_framed(StartProtocolDiscriminants::SsaRequest, &body) else {
+            anyhow::bail!("a request at the received bound must decode");
+        };
+        assert_eq!(max as usize, req.deposit_data.len());
+        assert_eq!(max as usize, req.commitments.len());
+
+        Ok(())
     }
 
     #[test]

@@ -4,17 +4,17 @@
 set -Eeuo pipefail
 
 usage() {
-  echo ""
-  echo "Usage: $0 <head_branch>"
-  echo ""
-  echo "$0 bot/close-2.2.0-rc.1"
-  echo
+	echo ""
+	echo "Usage: $0 <head_branch>"
+	echo ""
+	echo "$0 bot/close-2.2.0-rc.1"
+	echo
 }
 
 # return early with help info when requested
 { [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; } && {
-  usage
-  exit 0
+	usage
+	exit 0
 }
 
 # set mydir
@@ -27,21 +27,21 @@ artifacts=$(gh api --paginate repos/hoprnet/hoprnet/actions/runs/${workflow_run_
 rm -rf "${mydir}/dist"
 mkdir -p "${mydir}/dist/zip" "${mydir}/dist/unzip" "${mydir}/dist/upload"
 while IFS= read -r line; do
-  artifact_name=$(echo $line | awk '{print $1}')
-  artifact_url=$(echo $line | awk '{print $2}')
-  if ! curl -L -s -f -o "${mydir}/dist/zip/${artifact_name}.zip" -H "Authorization: Bearer ${GH_TOKEN}" "${artifact_url}"; then
-    echo "Error: Failed to download binary file ${artifact_name}"
-    exit 1
-  else
-    echo "Downloaded binary file ${artifact_name}"
-  fi
-  # Extract the zip file to its corresponding directory
-  unzip -o "${mydir}/dist/zip/${artifact_name}.zip" -d "${mydir}/dist/unzip/"
-  extracted_file=$(ls -1 "${mydir}/dist/unzip/" | head -n1)
-  mv "${mydir}/dist/unzip/${extracted_file}" "${mydir}/dist/upload/${artifact_name}"
-  if [[ ${artifact_name} =~ \.sha256$ ]]; then
-    hash=$(cat "${mydir}/dist/upload/${artifact_name}" | awk '{print $1}')
-    echo "${hash} ${artifact_name/\.sha256/}" >>"${mydir}/dist/upload/SHA256SUMS"
-    rm "${mydir}/dist/upload/${artifact_name}"
-  fi
+	artifact_name=$(echo $line | awk '{print $1}')
+	artifact_url=$(echo $line | awk '{print $2}')
+	if ! curl -L -s -f -o "${mydir}/dist/zip/${artifact_name}.zip" -H "Authorization: Bearer ${GH_TOKEN}" "${artifact_url}"; then
+		echo "Error: Failed to download binary file ${artifact_name}"
+		exit 1
+	else
+		echo "Downloaded binary file ${artifact_name}"
+	fi
+	# Extract the zip file to its corresponding directory
+	unzip -o "${mydir}/dist/zip/${artifact_name}.zip" -d "${mydir}/dist/unzip/"
+	extracted_file=$(ls -1 "${mydir}/dist/unzip/" | head -n1)
+	mv "${mydir}/dist/unzip/${extracted_file}" "${mydir}/dist/upload/${artifact_name}"
+	if [[ ${artifact_name} =~ \.sha256$ ]]; then
+		hash=$(cat "${mydir}/dist/upload/${artifact_name}" | awk '{print $1}')
+		echo "${hash} ${artifact_name/\.sha256/}" >>"${mydir}/dist/upload/SHA256SUMS"
+		rm "${mydir}/dist/upload/${artifact_name}"
+	fi
 done <<<"$artifacts"

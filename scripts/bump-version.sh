@@ -4,17 +4,17 @@
 set -Eeuo pipefail
 
 usage() {
-  echo ""
-  echo "Usage: $0 <new_version>"
-  echo ""
-  echo "\t<new_version> New version to be applied"
-  echo
+	echo ""
+	echo "Usage: $0 <new_version>"
+	echo ""
+	echo "\t<new_version> New version to be applied"
+	echo
 }
 
 # return early with help info when requested
 { [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; } && {
-  usage
-  exit 0
+	usage
+	exit 0
 }
 
 # set mydir

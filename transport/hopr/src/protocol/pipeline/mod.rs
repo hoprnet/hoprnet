@@ -1,13 +1,15 @@
 //! HOPR packet processing pipeline.
 
+mod ack_batcher;
 mod builder;
 mod config;
 
+use ack_batcher::PerPeerAckBatchStream;
 pub use builder::{PacketPipelineBuilder, Unset};
 use bytes::Bytes;
 pub use config::{AcknowledgementPipelineConfig, PacketPipelineConfig, PoolArbitrationConfig};
 use futures::{SinkExt, StreamExt, future::Either};
-use futures_time::{future::FutureExt as TimeExt, stream::StreamExt as TimeStreamExt};
+use futures_time::future::FutureExt as TimeExt;
 use hopr_api::{
     PeerId,
     node::TicketEvent,
@@ -69,29 +71,6 @@ fn default_pipeline_concurrency(available_parallelism: usize) -> usize {
     available_parallelism.max(1) * PIPELINE_CONCURRENCY_PER_CPU
 }
 
-/// The `reason` label to record on `hopr_packet_rejected_count` when the ticket processor rejects an
-/// incoming forwarded packet.
-///
-/// A duplicate ticket index gets its own label so that a replayed-index attack is directly
-/// observable in dashboards and can be alerted on separately from unrelated ticket-processing
-/// failures. Every other failure keeps the generic `unack_processing_error` bucket.
-///
-/// This is a free function rather than an inline `if` at the call site so that the mapping is
-/// reachable from tests: the counter itself is behind
-/// `#[cfg(all(feature = "telemetry", not(test)))]`, which would otherwise compile the branch out of
-/// every test build and leave the mapping unverifiable.
-///
-/// Gated to the builds that actually use it (the telemetry counter, or tests): without this, a
-/// plain `--lib` build without `telemetry` would emit a dead-code warning, which is an error in CI.
-#[cfg(any(feature = "telemetry", test))]
-fn unack_rejection_metric_label<T: UnacknowledgedTicketProcessor>(error: &T::Error) -> &'static str {
-    if T::is_duplicate_ticket_index_error(error) {
-        "duplicate_ticket_index"
-    } else {
-        "unack_processing_error"
-    }
-}
-
 /// Metric label a replayed packet is rejected under.
 ///
 /// Unlike `duplicate_ticket_index` this is not a ticket failure, so it gets a label of its own rather than sharing
@@ -113,7 +92,7 @@ lazy_static::lazy_static! {
     ).unwrap();
     static ref METRIC_PACKET_REJECTED_COUNT: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
         "hopr_packet_rejected_count",
-        "Number of incoming packets rejected due various reasons; reason=duplicate_ticket_index counts packets dropped before forwarding because their ticket index was already accepted on the same channel and epoch (replayed index attack); reason=replay counts packets dropped during decoding, as soon as their replay token is derived, because it had already been seen (these are not acknowledged)",
+        "Number of incoming packets rejected due various reasons; reason=duplicate_ticket_index counts packets dropped before forwarding because their ticket index was already used on the same channel and epoch, or is too old for the replay window to be told apart from a used one (a ticket of a past epoch counts as reason=invalid_ticket); reason=replay counts packets dropped during decoding, as soon as their replay token is derived, because it had already been seen (these are not acknowledged)",
         &["reason"]
     ).unwrap();
     // Tracks how often the Rayon-backed packet decode path exceeds PACKET_DECODING_TIMEOUT.
@@ -137,6 +116,10 @@ lazy_static::lazy_static! {
     static ref METRIC_SENT_ACKS: hopr_api::types::telemetry::SimpleCounter = hopr_api::types::telemetry::SimpleCounter::new(
         "hopr_protocol_ack_sent_count",
         "Number of sent message acknowledgements"
+    ).unwrap();
+    static ref METRIC_SENT_ACK_BATCHES: hopr_api::types::telemetry::SimpleCounter = hopr_api::types::telemetry::SimpleCounter::new(
+        "hopr_protocol_ack_batches_sent_count",
+        "Number of sent acknowledgement batch packets"
     ).unwrap();
     static ref METRIC_TICKETS_COUNT: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
         "hopr_tickets_count",
@@ -164,6 +147,51 @@ pub enum PacketPipelineProcesses {
     Mixer,
 }
 
+/// Sink adapter that raises the silence judge's total for the next hop once the inner sink took the
+/// packet (`start_send` follows a ready `poll_ready`). A packet the inner sink's timeout drops never
+/// reaches it, so it is not counted against the peer.
+struct CountOnAccept<S> {
+    inner: S,
+    counters: PeerProtocolCounterRegistry,
+}
+
+impl<S> futures::Sink<(OffchainPublicKey, PeerId, Bytes)> for CountOnAccept<S>
+where
+    S: futures::Sink<(PeerId, Bytes)> + Unpin,
+{
+    type Error = S::Error;
+
+    fn poll_ready(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_ready(cx)
+    }
+
+    fn start_send(
+        mut self: std::pin::Pin<&mut Self>,
+        (next_hop, peer, data): (OffchainPublicKey, PeerId, Bytes),
+    ) -> Result<(), Self::Error> {
+        std::pin::Pin::new(&mut self.inner).start_send((peer, data))?;
+        self.counters.get_or_create(&next_hop).record_message_taken();
+        Ok(())
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::pin::Pin::new(&mut self.inner).poll_close(cx)
+    }
+}
+
 /// Performs encoding of outgoing Application protocol packets into HOPR protocol outgoing packets.
 async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
     app_outgoing: AppOut,
@@ -180,6 +208,7 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
     WOut: futures::Sink<(PeerId, Bytes), Error = SinkTimeoutError<WOutErr>> + Clone + Unpin + Send + 'static,
     WOutErr: std::error::Error,
 {
+    let accepted_counters = counters.clone();
     let res = app_outgoing
         // Use `map().buffered()` (FuturesOrdered) instead of `then_concurrent()` (FuturesUnordered)
         // so that encoded packets are emitted in submission order, preserving session frame sequence.
@@ -215,12 +244,18 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
                 .await
                 {
                     Ok(Ok(Ok(packet))) => {
+                        let Some(peer) = peer_id_mapper().map_key_to_id(&packet.next_hop) else {
+                            tracing::error!(next_hop = %packet.next_hop, "dropping outgoing packet - no peer id for the next hop");
+                            return None;
+                        };
                         if !span_fields.is_disabled() {
                             span_fields.record("peer", packet.next_hop.to_peerid_str());
                         }
                         #[cfg(all(feature = "telemetry", not(test)))]
                         METRIC_PACKET_COUNT.increment(&["sent"]);
-                        counters.get_or_create(&packet.next_hop).record_message_sent();
+                        // Only the flush counter here; the judge's total is raised by `CountOnAccept`
+                        // once the send queue takes the packet.
+                        counters.get_or_create(&packet.next_hop).record_message_encoded();
 
                         // If the pipeline has an exit acknowledgement processor (i.e., on an Exit node),
                         // and the packet contains a non-empty encrypted partial SSA share (it is therefore an RP
@@ -250,7 +285,7 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
                         }
 
                         tracing::trace!("protocol message out");
-                        Some((packet.next_hop.into(), packet.data))
+                        Some((packet.next_hop, peer, packet.data))
                     }
                     Ok(Ok(Err(error))) => {
                         tracing::error!(%error, "outgoing packet could not be encoded");
@@ -273,7 +308,10 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
         .buffered(concurrency)
         .filter_map(futures::future::ready)
         .map(Ok)
-        .forward_to_timeout(wire_outgoing)
+        .forward_to_timeout(CountOnAccept {
+            inner: wire_outgoing,
+            counters: accepted_counters,
+        })
         .in_current_span()
         .await;
 
@@ -402,6 +440,36 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
 
                         None
                     },
+                    Ok(Ok(Err(IncomingPacketError::DuplicateTicketIndex(sender, ticket, issuer)))) => {
+                        tracing::warn!(
+                            %peer,
+                            previous_hop = sender.to_peerid_str(),
+                            %issuer,
+                            channel_epoch = ticket.channel_epoch,
+                            index = ticket.index,
+                            "rejected packet whose ticket index is already used, too old for the replay window or of a past epoch"
+                        );
+                        if let Err(error) = ticket_events_reject
+                            .send(TicketEvent::RejectedTicket(ticket, Some(issuer)))
+                            .await {
+                            tracing::error!(%error, "failed to notify rejection of the ticket with a duplicate index");
+                        }
+                        // The packet is not forwarded, but we send back a random acknowledgement
+                        ack_outgoing_failure
+                            .send((*sender, None))
+                            .await
+                            .unwrap_or_else(|error| {
+                                tracing::error!(%error, "failed to send ack to the egress queue");
+                            });
+
+                        #[cfg(all(feature = "telemetry", not(test)))]
+                        {
+                            METRIC_PACKET_REJECTED_COUNT.increment(&["duplicate_ticket_index"]);
+                            METRIC_TICKETS_COUNT.increment(&["rejected"]);
+                        }
+
+                        None
+                    },
                     Ok(Ok(Err(IncomingPacketError::InvalidTicket(sender, error)))) => {
                         tracing::error!(%peer, %error, "failed to validate ticket on the received packet");
                         if let Err(error) = ticket_events_reject
@@ -524,23 +592,12 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                         } = *fwd_packet;
                         // Per requirements, this call is not blocking
                         if let Err(error) = ticket_proc.insert_unacknowledged_ticket(&next_hop, ack_challenge, received_ticket) {
-                            // The processor itself only logs a duplicate at debug level, so this is the
-                            // only line this pipeline logs for a rejected packet
-                            if T::is_duplicate_ticket_index_error(&error) {
-                                tracing::warn!(
-                                    previous_hop = previous_hop.to_peerid_str(),
-                                    next_hop = next_hop.to_peerid_str(),
-                                    %error,
-                                    "rejected packet with an already accepted ticket index"
-                                );
-                            } else {
-                                tracing::error!(
-                                    previous_hop = previous_hop.to_peerid_str(),
-                                    next_hop = next_hop.to_peerid_str(),
-                                    %error,
-                                    "failed to insert unacknowledged ticket into the ticket processor"
-                                );
-                            }
+                            tracing::error!(
+                                previous_hop = previous_hop.to_peerid_str(),
+                                next_hop = next_hop.to_peerid_str(),
+                                %error,
+                                "failed to insert unacknowledged ticket into the ticket processor"
+                            );
 
                             // `UnacknowledgedTicket` is `Copy`, so `received_ticket` is still usable here
                             if let Err(error) = ticket_events_reject
@@ -561,7 +618,7 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
 
                             #[cfg(all(feature = "telemetry", not(test)))]
                             {
-                                METRIC_PACKET_REJECTED_COUNT.increment(&[unack_rejection_metric_label::<T>(&error)]);
+                                METRIC_PACKET_REJECTED_COUNT.increment(&["unack_processing_error"]);
                                 METRIC_TICKETS_COUNT.increment(&["rejected"]);
                             }
 
@@ -571,7 +628,11 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                         // First, relay the packet to the next hop
                         tracing::trace!("forwarding packet to the next hop");
 
-                        match wire_outgoing.send((next_hop.into(), data)).await {
+                        let Some(next_peer) = peer_id_mapper().map_key_to_id(&next_hop) else {
+                            tracing::error!(%next_hop, "failed to forward a packet - no peer id for the next hop");
+                            return None;
+                        };
+                        match wire_outgoing.send((next_peer, data)).await {
                             Ok(()) => {
                                 counters.get_or_create(&next_hop).record_message_sent();
 
@@ -616,6 +677,7 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                             num_saved_surbs: aux_info.num_surbs,
                             num_evicted_surbs: aux_info.num_evicted_surbs,
                             min_return_path_hops: aux_info.min_return_path_hops,
+                            forward_receipt_tag: aux_info.forward_receipt_tag,
                         }
                     }), span.clone()))
                 })
@@ -652,85 +714,68 @@ async fn start_outgoing_ack_pipeline<AckOut, E, WOut>(
     WOut: futures::Sink<(PeerId, Bytes)> + Clone + Unpin + Send + 'static,
     WOut::Error: std::error::Error,
 {
-    ack_outgoing
-        .map(move |message| {
-            let ((destination, maybe_ack_key), span) = message.into().into_parts();
-            let _entered = span.enter();
-            let packet_key = packet_key.clone();
-            // Sign acknowledgement with the given half-key or generate a signed random one
-            let ack = maybe_ack_key
-                .map(|ack_key| VerifiedAcknowledgement::new(ack_key, &packet_key))
-                .unwrap_or_else(|| VerifiedAcknowledgement::random(&packet_key));
-            (destination, WithContext::new(ack, span.clone()))
-        })
-        .buffer(futures_time::time::Duration::from(cfg.ack_buffer_interval))
-        .filter(|acks| futures::future::ready(!acks.is_empty()))
-        // Group by sender, reusing the same HashMap across buffer cycles so we don't
-        // re-allocate its bucket storage every `cfg.ack_buffer_interval` (default 200ms).
-        //
-        // The halfbrown map uses a Vec backing for a small number of distinct senders
-        // (<32) and transitions to hashbrown otherwise — calling `drain()` keeps the
-        // underlying allocation, leaving us with only the per-group Vec<Ack> to allocate
-        // (which downstream consumes as owned values).
-        .scan(
-            halfbrown::HashMap::<OffchainPublicKey, Vec<WithContext<VerifiedAcknowledgement>>, ahash::RandomState>::with_capacity_and_hasher(
-                cfg.ack_grouping_capacity,
-                ahash::RandomState::default(),
-            ),
-            |groups, buffered_acks| {
-                for (dst, ack) in buffered_acks {
-                    groups.entry(dst).or_default().push(ack);
-                }
-                tracing::trace!(
-                    num_groups = groups.len(),
-                    num_acks = groups.values().map(|v| v.len()).sum::<usize>(),
-                    "acknowledgements grouped"
-                );
-                let drained: Vec<_> = groups.drain().collect();
-                futures::future::ready(Some(futures::stream::iter(drained)))
-            },
-        )
-        .flatten()
+    let signed_acks = std::pin::pin!(ack_outgoing.map(move |message| {
+        let ((destination, maybe_ack_key), span) = message.into().into_parts();
+        let _entered = span.enter();
+        let packet_key = packet_key.clone();
+        // Sign acknowledgement with the given half-key or generate a signed random one
+        let ack = maybe_ack_key
+            .map(|ack_key| VerifiedAcknowledgement::new(ack_key, &packet_key))
+            .unwrap_or_else(|| VerifiedAcknowledgement::random(&packet_key));
+        (destination, WithContext::new(ack, span.clone()))
+    }));
+
+    PerPeerAckBatchStream::new(signed_acks, cfg.ack_buffer_interval, cfg.ack_grouping_capacity)
         .for_each_concurrent(
-            cfg.ack_output_concurrency.filter(|&n| n > 0).unwrap_or(DEFAULT_ACK_OUTPUT_CONCURRENCY),
+            cfg.ack_output_concurrency
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_ACK_OUTPUT_CONCURRENCY),
             move |(destination, acks)| {
                 let span = tracing::debug_span!(parent: None, "outgoing_ack_batch", peer = destination.to_peerid_str());
                 for ack in &acks {
                     span.follows_from(ack.span());
                 }
                 let acks = acks.into_iter().map(|ack| ack.value).collect::<Vec<_>>();
+                debug_assert!(acks.len() <= MAX_ACKNOWLEDGEMENTS_BATCH_SIZE);
                 let encoder = encoder.clone();
                 let mut wire_outgoing = wire_outgoing.clone();
                 async move {
-                    // Make sure that the acknowledgements are sent in batches of at most MAX_ACKNOWLEDGEMENTS_BATCH_SIZE
-                    // TODO: find better strategy to avoid reallocations
-                    let c = acks.chunks(MAX_ACKNOWLEDGEMENTS_BATCH_SIZE).map(|c| c.to_vec()).collect::<Vec<_>>();
-                    for ack_chunk in c {
-                        let encoder = encoder.clone();
-                        #[cfg(all(feature = "telemetry", not(test)))]
-                        let ack_chunk_len = ack_chunk.len() as u64;
-                        match hopr_utils::parallelize::cpu::spawn_fifo_blocking(move || encoder.encode_acknowledgements(&ack_chunk, &destination), "ack_encode").await {
-                            Ok(Ok(ack_packet)) => {
-                                wire_outgoing
-                                    .feed((ack_packet.next_hop.into(), ack_packet.data))
-                                    .await
-                                    .unwrap_or_else(|error| {
-                                        tracing::error!(%error, "failed to forward an acknowledgement to the transport layer");
-                                    });
-
+                    let Some(peer) = peer_id_mapper().map_key_to_id(&destination) else {
+                        tracing::error!(%destination, "dropping acknowledgements - no peer id for the destination");
+                        return;
+                    };
+                    #[cfg(all(feature = "telemetry", not(test)))]
+                    let ack_count = acks.len() as u64;
+                    match hopr_utils::parallelize::cpu::spawn_fifo_blocking(
+                        move || encoder.encode_acknowledgements(&acks, &destination),
+                        "ack_encode",
+                    )
+                    .await
+                    {
+                        Ok(Ok(ack_packet)) => match wire_outgoing.send((peer, ack_packet.data)).await {
+                            Ok(()) => {
                                 #[cfg(all(feature = "telemetry", not(test)))]
-                                METRIC_SENT_ACKS.increment_by(ack_chunk_len);
+                                {
+                                    METRIC_SENT_ACKS.increment_by(ack_count);
+                                    METRIC_SENT_ACK_BATCHES.increment();
+                                }
                             }
-                            Ok(Err(error)) => tracing::error!(%error, "failed to encode acknowledgements"),
-                            Err(error) => tracing::error!(%error, "parallel processing of the outgoing acknowledgements failed"),
+                            Err(error) => {
+                                tracing::error!(
+                                    %error,
+                                    "failed to forward an acknowledgement batch to the transport layer"
+                                );
+                            }
+                        },
+                        Ok(Err(error)) => tracing::error!(%error, "failed to encode acknowledgements"),
+                        Err(error) => {
+                            tracing::error!(%error, "parallel processing of the outgoing acknowledgements failed")
                         }
                     }
-                    if let Err(error) = wire_outgoing.flush().await {
-                        tracing::error!(%error, "failed to flush acknowledgements batch to the transport layer");
-                    }
                     tracing::trace!("acknowledgements out");
-                }.instrument(span)
-            }
+                }
+                .instrument(span)
+            },
         )
         .in_current_span()
         .await;
@@ -1012,11 +1057,6 @@ pub struct NoopTicketProcessor;
 
 impl UnacknowledgedTicketProcessor for NoopTicketProcessor {
     type Error = std::convert::Infallible;
-
-    #[inline]
-    fn is_duplicate_ticket_index_error(_: &Self::Error) -> bool {
-        false
-    }
 
     #[inline]
     fn insert_unacknowledged_ticket(
@@ -1459,6 +1499,210 @@ mod tests {
         })?
     }
 
+    /// Decoder that reports every packet as carrying an already accepted ticket index.
+    struct DuplicateIndexDecoder {
+        peer: OffchainPublicKey,
+        ticket: Ticket,
+        issuer: hopr_api::types::primitive::prelude::Address,
+    }
+
+    impl PacketDecoder for DuplicateIndexDecoder {
+        type Error = std::io::Error;
+
+        fn decode(&self, _: PeerId, _: Bytes) -> Result<IncomingPacket, IncomingPacketError<Self::Error>> {
+            Err(IncomingPacketError::DuplicateTicketIndex(
+                Box::new(self.peer),
+                Box::new(self.ticket),
+                self.issuer,
+            ))
+        }
+    }
+
+    /// A packet whose ticket index is already accepted is rejected with a ticket event and a random ack, and is not
+    /// forwarded.
+    #[tokio::test]
+    async fn duplicate_ticket_index_emits_rejection_and_random_ack_without_forwarding() -> anyhow::Result<()> {
+        use hopr_api::types::{
+            crypto::prelude::{ChainKeypair, Hash},
+            internal::prelude::{TicketBuilder, WinningProbability},
+            primitive::prelude::{Address, BytesRepresentable},
+        };
+
+        let peer = *OffchainKeypair::random().public();
+        let issuer = ChainKeypair::random().public().to_address();
+        let ticket = *TicketBuilder::default()
+            .amount(10)
+            .counterparty(Address::new(&[10u8; Address::SIZE]))
+            .eth_challenge(Default::default())
+            .win_prob(WinningProbability::ALWAYS)
+            .channel_epoch(1)
+            .index(7)
+            .build_signed(&ChainKeypair::random(), &Hash::default())?
+            .verified_ticket();
+        let decoder = std::sync::Arc::new(DuplicateIndexDecoder { peer, ticket, issuer });
+
+        let (events_tx, events_rx) = mpsc::unbounded();
+        let (ack_out_tx, ack_out_rx) = mpsc::unbounded();
+        let (ack_in_tx, ack_in_rx) = mpsc::unbounded();
+        let (app_tx, app_rx) = hopr_utils::network_types::crossfire_sink::bounded_sink_channel(4);
+        start_incoming_packet_pipeline(
+            (
+                futures::sink::drain(),
+                futures::stream::iter([(PeerId::from(peer), Bytes::from_static(&[0]))]),
+            ),
+            decoder,
+            std::sync::Arc::new(ScriptedTicketProc::resolving_nothing()),
+            events_tx,
+            (ack_out_tx, ack_in_tx),
+            ContextSender::new(app_tx).with_timeout(QUEUE_SEND_TIMEOUT),
+            PeerProtocolCounterRegistry::default(),
+            1,
+        )
+        .await;
+
+        let events = events_rx.collect::<Vec<_>>().await;
+        assert!(
+            matches!(events.as_slice(), [TicketEvent::RejectedTicket(t, Some(i))] if *i == issuer && t.index == 7),
+            "{events:?}"
+        );
+        let acks = ack_out_rx.collect::<Vec<_>>().await;
+        assert!(matches!(acks.as_slice(), [(sender, None)] if *sender == peer));
+        assert!(ack_in_rx.collect::<Vec<_>>().await.is_empty());
+        assert!(app_rx.collect::<Vec<_>>().await.is_empty());
+        Ok(())
+    }
+
+    /// A wire sink that never becomes ready, so the timeout drops every packet.
+    #[derive(Clone)]
+    struct NeverReady;
+
+    impl futures::Sink<(PeerId, Bytes)> for NeverReady {
+        type Error = std::convert::Infallible;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Pending
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: (PeerId, Bytes)) -> Result<(), Self::Error> {
+            unreachable!("the sink is never ready")
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A sink that takes the first packet and then blocks: only that one counts for the judge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(routing_logs)]
+    async fn outgoing_encoder_should_count_only_the_packets_the_queue_took_before_it_blocked() -> anyhow::Result<()> {
+        let next_hop = *OffchainKeypair::random().public();
+        let input = (0..2u8)
+            .map(|marker| {
+                let data = ApplicationDataOut::with_no_packet_info(ApplicationData::new(1234u64, vec![marker])?);
+                let path = hopr_api::types::internal::path::ValidatedPath::direct(
+                    *OffchainKeypair::random().public(),
+                    ChainKeypair::random().public().to_address(),
+                );
+                anyhow::Ok(WithContext::new(
+                    (ResolvedTransportRouting::forward_only(path), data),
+                    tracing::Span::none(),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let encoder = std::sync::Arc::new(ContextTestEncoder {
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+            next_hop: Some(next_hop),
+        });
+        let counters = PeerProtocolCounterRegistry::default();
+        // One slot for the sender and nobody reading: the second packet times out.
+        let (wire_tx, _wire_rx) = mpsc::channel(0);
+        start_outgoing_packet_pipeline(
+            futures::stream::iter(input),
+            encoder,
+            None::<NopExitAcknowledgementShareProcessor>,
+            wire_tx.with_timeout(QUEUE_SEND_TIMEOUT),
+            counters.clone(),
+            2,
+        )
+        .await;
+        let peer = counters.get_or_create(&next_hop);
+        assert_eq!(peer.totals().0, 1);
+        assert_eq!(peer.take_sent(), 2);
+        Ok(())
+    }
+
+    /// The flush counter counts a packet when it is encoded; the judge's total only when the send
+    /// queue takes it, so a packet the queue drops after its timeout is not held against the peer.
+    #[rstest::rstest]
+    #[case(true)]
+    #[case(false)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(routing_logs)]
+    async fn outgoing_encoder_should_count_a_packet_for_the_judge_only_when_the_queue_takes_it(
+        #[case] accepts: bool,
+    ) -> anyhow::Result<()> {
+        let next_hop = *OffchainKeypair::random().public();
+        let input = (0..2u8)
+            .map(|marker| {
+                let data = ApplicationDataOut::with_no_packet_info(ApplicationData::new(1234u64, vec![marker])?);
+                let path = hopr_api::types::internal::path::ValidatedPath::direct(
+                    *OffchainKeypair::random().public(),
+                    ChainKeypair::random().public().to_address(),
+                );
+                anyhow::Ok(WithContext::new(
+                    (ResolvedTransportRouting::forward_only(path), data),
+                    tracing::Span::none(),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let encoder = std::sync::Arc::new(ContextTestEncoder {
+            dispatch: tracing::dispatcher::get_default(Clone::clone),
+            next_hop: Some(next_hop),
+        });
+        let counters = PeerProtocolCounterRegistry::default();
+        let (wire_tx, wire_rx) = mpsc::channel(2);
+        if accepts {
+            start_outgoing_packet_pipeline(
+                futures::stream::iter(input),
+                encoder,
+                None::<NopExitAcknowledgementShareProcessor>,
+                wire_tx.with_timeout(QUEUE_SEND_TIMEOUT),
+                counters.clone(),
+                2,
+            )
+            .await;
+            assert_eq!(wire_rx.collect::<Vec<_>>().await.len(), 2);
+        } else {
+            start_outgoing_packet_pipeline(
+                futures::stream::iter(input),
+                encoder,
+                None::<NopExitAcknowledgementShareProcessor>,
+                NeverReady.with_timeout(QUEUE_SEND_TIMEOUT),
+                counters.clone(),
+                2,
+            )
+            .await;
+        }
+        let peer = counters.get_or_create(&next_hop);
+        assert_eq!(peer.totals().0, if accepts { 2 } else { 0 });
+        assert_eq!(peer.take_sent(), 2, "the flush counter counts every encoded packet");
+        Ok(())
+    }
+
     impl PacketEncoder for ContextTestEncoder {
         type Error = std::io::Error;
 
@@ -1481,6 +1725,7 @@ mod tests {
                     encrypted_pix_share: None,
                     data: Bytes::copy_from_slice(data.as_ref()),
                     minted_surbs: Vec::new(),
+                    forward_receipt_tag: None,
                 })
             } else {
                 Err(std::io::Error::other("context test stops after encoding entry"))
@@ -1503,6 +1748,7 @@ mod tests {
                 encrypted_pix_share: None,
                 data: Bytes::new(),
                 minted_surbs: Vec::new(),
+                forward_receipt_tag: None,
             })
         }
     }
@@ -1646,6 +1892,411 @@ mod tests {
         })?
     }
 
+    struct PerPeerAckCountEncoder;
+
+    impl PacketEncoder for PerPeerAckCountEncoder {
+        type Error = std::io::Error;
+
+        fn encode_packet<T: AsRef<[u8]> + Send + 'static, S: Into<PacketSignals> + Send + 'static>(
+            &self,
+            _: T,
+            _: ResolvedTransportRouting<HoprSurb>,
+            _: S,
+            _: Option<u8>,
+        ) -> Result<OutgoingPacket, Self::Error> {
+            unreachable!()
+        }
+
+        fn encode_acknowledgements(
+            &self,
+            acks: &[VerifiedAcknowledgement],
+            destination: &OffchainPublicKey,
+        ) -> Result<OutgoingPacket, Self::Error> {
+            let count = u8::try_from(acks.len())
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "ack batch exceeds u8::MAX"))?;
+            Ok(OutgoingPacket {
+                next_hop: *destination,
+                ack_challenge: Default::default(),
+                data: Bytes::from(vec![count]),
+                encrypted_pix_share: None,
+                minted_surbs: Vec::new(),
+                forward_receipt_tag: None,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_ack_batch_flushes_immediately_without_waiting_for_interval() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let key = OffchainKeypair::random();
+        let peer = *key.public();
+        let (mut ack_tx, ack_rx) = mpsc::channel(64);
+        let (wire_tx, mut wire_rx) = mpsc::channel(16);
+
+        let cfg = AcknowledgementPipelineConfig {
+            // Very long interval: must NOT wait for it once MAX_ACKNOWLEDGEMENTS_BATCH_SIZE is reached.
+            ack_buffer_interval: std::time::Duration::from_secs(10),
+            ..Default::default()
+        };
+
+        let pipeline = tokio::spawn(start_outgoing_ack_pipeline(
+            ack_rx,
+            std::sync::Arc::new(PerPeerAckCountEncoder),
+            cfg,
+            key,
+            wire_tx,
+        ));
+
+        for _ in 0..MAX_ACKNOWLEDGEMENTS_BATCH_SIZE {
+            ack_tx
+                .send(WithContext::new(
+                    (peer, Some(HalfKey::default())),
+                    tracing::Span::none(),
+                ))
+                .await?;
+        }
+
+        // Keep ack_tx open so the only trigger is hitting MAX_ACKNOWLEDGEMENTS_BATCH_SIZE.
+        let batch = tokio::time::timeout(std::time::Duration::from_millis(500), wire_rx.next())
+            .await
+            .context("full batch did not flush before ack_buffer_interval")?
+            .context("wire_rx closed early")?;
+        assert_eq!(batch.0, peer.into());
+        assert_eq!(
+            batch.1.as_ref(),
+            &[u8::try_from(MAX_ACKNOWLEDGEMENTS_BATCH_SIZE)?],
+            "expected exactly MAX_ACKNOWLEDGEMENTS_BATCH_SIZE acks in the flushed batch"
+        );
+
+        drop(ack_tx);
+        pipeline.await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_peer_acks_flush_independently_on_full_or_deadline() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let key = OffchainKeypair::random();
+        let peer_a = *OffchainKeypair::random().public();
+        let peer_b = *OffchainKeypair::random().public();
+        let (mut ack_tx, ack_rx) = mpsc::channel(128);
+        let (wire_tx, mut wire_rx) = mpsc::channel(16);
+
+        let interval = std::time::Duration::from_millis(120);
+        let cfg = AcknowledgementPipelineConfig {
+            ack_buffer_interval: interval,
+            ..Default::default()
+        };
+
+        let pipeline = tokio::spawn(start_outgoing_ack_pipeline(
+            ack_rx,
+            std::sync::Arc::new(PerPeerAckCountEncoder),
+            cfg,
+            key,
+            wire_tx,
+        ));
+
+        let peer_b_queued_at = std::time::Instant::now();
+        // Send 3 acks for peer B, then a full batch of 33 for peer A.
+        for _ in 0..3 {
+            ack_tx
+                .send(WithContext::new(
+                    (peer_b, Some(HalfKey::default())),
+                    tracing::Span::none(),
+                ))
+                .await?;
+        }
+        for _ in 0..MAX_ACKNOWLEDGEMENTS_BATCH_SIZE {
+            ack_tx
+                .send(WithContext::new(
+                    (peer_a, Some(HalfKey::default())),
+                    tracing::Span::none(),
+                ))
+                .await?;
+        }
+
+        // Peer A must arrive immediately (well before the 120 ms deadline) with all 33 acks.
+        let first = tokio::time::timeout(std::time::Duration::from_millis(80), wire_rx.next())
+            .await
+            .context("peer A full batch did not flush immediately")?
+            .context("wire_rx closed early")?;
+        assert_eq!(first.0, peer_a.into());
+        assert_eq!(first.1.as_ref(), &[u8::try_from(MAX_ACKNOWLEDGEMENTS_BATCH_SIZE)?]);
+
+        // Peer B must arrive after its deadline (not prematurely when peer A flushed) with its 3 acks.
+        let second = tokio::time::timeout(std::time::Duration::from_millis(500), wire_rx.next())
+            .await
+            .context("peer B partial batch did not flush on deadline")?
+            .context("wire_rx closed early")?;
+        let elapsed_b = peer_b_queued_at.elapsed();
+        assert_eq!(second.0, peer_b.into());
+        assert_eq!(second.1.as_ref(), &[3u8]);
+        assert!(
+            elapsed_b >= std::time::Duration::from_millis(100),
+            "peer B flushed prematurely after {elapsed_b:?} (interval={interval:?})"
+        );
+
+        drop(ack_tx);
+        pipeline.await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn continuous_acks_for_hot_peer_do_not_starve_expired_peer_deadline() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let key = OffchainKeypair::random();
+        let hot_peer = *OffchainKeypair::random().public();
+        let cold_peer = *OffchainKeypair::random().public();
+        let (wire_tx, mut wire_rx) = mpsc::channel(64);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deadline_cutoff = std::time::Instant::now() + std::time::Duration::from_secs(2);
+
+        // Stream that yields one ack for `cold_peer` and then keeps `hot_peer` continuously
+        // `Poll::Ready` (never returning `Poll::Pending`) until stopped, so the timer branch is
+        // never reached and only the pre-poll expiry check in `PerPeerAckBatchStream` can emit
+        // `cold_peer`.
+        struct ContinuousHotStream {
+            cold_peer: Option<OffchainPublicKey>,
+            hot_peer: OffchainPublicKey,
+            stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            cutoff: std::time::Instant,
+        }
+        impl futures::Stream for ContinuousHotStream {
+            type Item = WithContext<(OffchainPublicKey, Option<HalfKey>)>;
+
+            fn poll_next(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                if let Some(cold) = self.cold_peer.take() {
+                    return std::task::Poll::Ready(Some(WithContext::new(
+                        (cold, Some(HalfKey::default())),
+                        tracing::Span::none(),
+                    )));
+                }
+                if self.stop.load(std::sync::atomic::Ordering::Relaxed) || std::time::Instant::now() >= self.cutoff {
+                    return std::task::Poll::Ready(None);
+                }
+                std::task::Poll::Ready(Some(WithContext::new(
+                    (self.hot_peer, Some(HalfKey::default())),
+                    tracing::Span::none(),
+                )))
+            }
+        }
+
+        let cfg = AcknowledgementPipelineConfig {
+            ack_buffer_interval: std::time::Duration::from_millis(80),
+            ..Default::default()
+        };
+
+        let ack_stream = ContinuousHotStream {
+            cold_peer: Some(cold_peer),
+            hot_peer,
+            stop: stop.clone(),
+            cutoff: deadline_cutoff,
+        };
+
+        let pipeline = tokio::spawn(start_outgoing_ack_pipeline(
+            ack_stream,
+            std::sync::Arc::new(PerPeerAckCountEncoder),
+            cfg,
+            key,
+            wire_tx,
+        ));
+
+        let cold_peer_id: PeerId = cold_peer.into();
+        let found_cold = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            while let Some((peer, payload)) = wire_rx.next().await {
+                if peer == cold_peer_id {
+                    return Some(payload);
+                }
+            }
+            None
+        })
+        .await
+        .context("cold_peer deadline batch starved under hot_peer load")?;
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(found_cold.as_deref(), Some(&[1u8][..]));
+
+        // Drain any already-buffered hot batches so the pipeline exits cleanly.
+        drop(wire_rx);
+        pipeline.await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unrepresentable_ack_buffer_interval_does_not_panic_and_still_flushes_full_and_eof() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let key = OffchainKeypair::random();
+        let peer_a = *OffchainKeypair::random().public();
+        let peer_b = *OffchainKeypair::random().public();
+        let (mut ack_tx, ack_rx) = mpsc::channel(64);
+        let (wire_tx, mut wire_rx) = mpsc::channel(16);
+
+        let cfg = AcknowledgementPipelineConfig {
+            ack_buffer_interval: std::time::Duration::MAX,
+            ..Default::default()
+        };
+
+        let pipeline = tokio::spawn(start_outgoing_ack_pipeline(
+            ack_rx,
+            std::sync::Arc::new(PerPeerAckCountEncoder),
+            cfg,
+            key,
+            wire_tx,
+        ));
+
+        ack_tx
+            .send(WithContext::new(
+                (peer_b, Some(HalfKey::default())),
+                tracing::Span::none(),
+            ))
+            .await?;
+        for _ in 0..MAX_ACKNOWLEDGEMENTS_BATCH_SIZE {
+            ack_tx
+                .send(WithContext::new(
+                    (peer_a, Some(HalfKey::default())),
+                    tracing::Span::none(),
+                ))
+                .await?;
+        }
+
+        let first = tokio::time::timeout(std::time::Duration::from_millis(500), wire_rx.next())
+            .await
+            .context("full batch did not flush with Duration::MAX interval")?
+            .context("wire_rx closed early")?;
+        assert_eq!(first.0, peer_a.into());
+        assert_eq!(first.1.as_ref(), &[u8::try_from(MAX_ACKNOWLEDGEMENTS_BATCH_SIZE)?]);
+
+        // Closing the input must still flush the partial batch for peer B.
+        drop(ack_tx);
+        let second = tokio::time::timeout(std::time::Duration::from_millis(500), wire_rx.next())
+            .await
+            .context("partial batch did not flush on EOF with Duration::MAX interval")?
+            .context("wire_rx closed early")?;
+        assert_eq!(second.0, peer_b.into());
+        assert_eq!(second.1.as_ref(), &[1u8]);
+
+        pipeline.await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn asymmetric_endpoints_flush_outgoing_partial_batches_on_their_own_ack_buffer_interval() -> anyhow::Result<()>
+    {
+        use anyhow::Context as _;
+
+        let key_a = OffchainKeypair::random();
+        let key_b = OffchainKeypair::random();
+        let peer_a = *key_a.public();
+        let peer_b = *key_b.public();
+
+        let (mut ack_tx_a, ack_rx_a) = mpsc::channel(32);
+        let (mut ack_tx_b, ack_rx_b) = mpsc::channel(32);
+        let (wire_tx_a, wire_rx_a_to_b) = mpsc::channel(16);
+        let (wire_tx_b, wire_rx_b_to_a) = mpsc::channel(16);
+
+        let interval_a = std::time::Duration::from_millis(200);
+        let interval_b = std::time::Duration::from_millis(50);
+
+        let pipeline_a = tokio::spawn(start_outgoing_ack_pipeline(
+            ack_rx_a,
+            std::sync::Arc::new(PerPeerAckCountEncoder),
+            AcknowledgementPipelineConfig {
+                ack_buffer_interval: interval_a,
+                ..Default::default()
+            },
+            key_a,
+            wire_tx_a,
+        ));
+        let pipeline_b = tokio::spawn(start_outgoing_ack_pipeline(
+            ack_rx_b,
+            std::sync::Arc::new(PerPeerAckCountEncoder),
+            AcknowledgementPipelineConfig {
+                ack_buffer_interval: interval_b,
+                ..Default::default()
+            },
+            key_b,
+            wire_tx_b,
+        ));
+
+        // Record each batch's arrival in a task dedicated to its wire, so a stall in the test task
+        // neither reorders nor delays the measurements.
+        let stamp = |mut wire: mpsc::Receiver<(PeerId, Bytes)>| {
+            let (tx, rx) = mpsc::unbounded();
+            tokio::spawn(async move {
+                while let Some(batch) = wire.next().await {
+                    if tx.unbounded_send((std::time::Instant::now(), batch)).is_err() {
+                        break;
+                    }
+                }
+            });
+            rx
+        };
+        let mut arrivals_a_to_b = stamp(wire_rx_a_to_b);
+        let mut arrivals_b_to_a = stamp(wire_rx_b_to_a);
+
+        // Run two rounds while keeping both input streams open, proving each endpoint's own
+        // `ack_buffer_interval` independently governs its outgoing partial batches in both
+        // directions (and across timer resets).
+        for (a_count, b_count) in [(2u8, 3u8), (1u8, 4u8)] {
+            let round_start = std::time::Instant::now();
+            for _ in 0..a_count {
+                ack_tx_a
+                    .send(WithContext::new(
+                        (peer_b, Some(HalfKey::default())),
+                        tracing::Span::none(),
+                    ))
+                    .await?;
+            }
+            for _ in 0..b_count {
+                ack_tx_b
+                    .send(WithContext::new(
+                        (peer_a, Some(HalfKey::default())),
+                        tracing::Span::none(),
+                    ))
+                    .await?;
+            }
+
+            // Each endpoint's partial batch must flush on its own interval. The upper bound on B
+            // separates its 50 ms override from A's 200 ms, so an ignored override fails here.
+            let (b_at, b_batch) = tokio::time::timeout(std::time::Duration::from_secs(1), arrivals_b_to_a.next())
+                .await
+                .context("endpoint B did not flush its partial batch")?
+                .context("wire_rx_b_to_a closed early")?;
+            let b_elapsed = b_at.duration_since(round_start);
+            assert_eq!(b_batch.0, peer_a.into());
+            assert_eq!(b_batch.1.as_ref(), &[b_count]);
+            assert!(
+                (std::time::Duration::from_millis(40)..std::time::Duration::from_millis(150)).contains(&b_elapsed),
+                "endpoint B flushed after {b_elapsed:?}, outside its interval {interval_b:?}"
+            );
+
+            let (a_at, a_batch) = tokio::time::timeout(std::time::Duration::from_secs(1), arrivals_a_to_b.next())
+                .await
+                .context("endpoint A did not flush its partial batch")?
+                .context("wire_rx_a_to_b closed early")?;
+            let a_elapsed = a_at.duration_since(round_start);
+            assert_eq!(a_batch.0, peer_b.into());
+            assert_eq!(a_batch.1.as_ref(), &[a_count]);
+            assert!(
+                (std::time::Duration::from_millis(180)..std::time::Duration::from_millis(500)).contains(&a_elapsed),
+                "endpoint A flushed after {a_elapsed:?}, outside its interval {interval_a:?}"
+            );
+        }
+
+        drop(ack_tx_a);
+        drop(ack_tx_b);
+        pipeline_a.await?;
+        pipeline_b.await?;
+        Ok(())
+    }
+
     #[rstest::rstest]
     #[case(true, false, false)]
     #[case(false, false, false)]
@@ -1713,6 +2364,15 @@ mod tests {
                 counters.get_or_create(&next_hop).take_sent(),
                 if succeeds { markers.len() as u64 } else { 0 }
             );
+            assert_eq!(
+                counters.get_or_create(&next_hop).totals().0,
+                if succeeds && !wire_closed {
+                    markers.len() as u64
+                } else {
+                    0
+                },
+                "a sink error is not counted for the judge"
+            );
             for ((peer, data), marker) in delivered.iter().zip([11u8, 22]) {
                 assert_eq!(*peer, PeerId::from(next_hop));
                 assert_eq!(
@@ -1750,61 +2410,6 @@ mod tests {
             );
             anyhow::Ok(())
         })?
-    }
-
-    /// A ticket processor whose error type is the real [`HoprProtocolError`], so the metric-label
-    /// mapping can be exercised on both branches. `NoopTicketProcessor` cannot serve here: its
-    /// error type is `Infallible`, so it can never produce the duplicate-index variant.
-    struct LabelTestTicketProc;
-
-    impl UnacknowledgedTicketProcessor for LabelTestTicketProc {
-        type Error = HoprProtocolError;
-
-        fn insert_unacknowledged_ticket(
-            &self,
-            _: &OffchainPublicKey,
-            _: HalfKeyChallenge,
-            _: UnacknowledgedTicket,
-        ) -> Result<(), Self::Error> {
-            Ok(())
-        }
-
-        fn is_duplicate_ticket_index_error(error: &Self::Error) -> bool {
-            error.is_duplicate_ticket_index()
-        }
-
-        fn acknowledge_tickets(
-            &self,
-            _: OffchainPublicKey,
-            _: Vec<Acknowledgement>,
-        ) -> Result<Vec<ResolvedAcknowledgement>, TicketAcknowledgementError<Self::Error>> {
-            Ok(Vec::with_capacity(0))
-        }
-    }
-
-    /// The rejection metric label must separate a replayed ticket index from every other
-    /// ticket-processing failure, so the replay attack is alertable on its own.
-    ///
-    /// This is the discriminating pin for the label mapping: the counter increment itself is behind
-    /// `#[cfg(all(feature = "telemetry", not(test)))]` and is therefore absent from test builds, so
-    /// asserting on the extracted label function is the only way to keep the mapping honest. If the
-    /// two branches were collapsed back into one generic label, this test fails.
-    #[test]
-    fn duplicate_ticket_index_gets_its_own_rejection_metric_label() {
-        let duplicate = HoprProtocolError::DuplicateTicketIndex(Default::default(), 1, 5);
-        assert_eq!(
-            unack_rejection_metric_label::<LabelTestTicketProc>(&duplicate),
-            "duplicate_ticket_index",
-            "a replayed index must be reported under its own label"
-        );
-
-        for other in [HoprProtocolError::InvalidSender, HoprProtocolError::KeyNotFound] {
-            assert_eq!(
-                unack_rejection_metric_label::<LabelTestTicketProc>(&other),
-                "unack_processing_error",
-                "{other} must keep the generic label"
-            );
-        }
     }
 
     /// A replayed packet must be alertable on its own: it is dropped before the packet is authenticated, which is a
@@ -2075,10 +2680,6 @@ mod tests {
 
     impl UnacknowledgedTicketProcessor for ScriptedTicketProc {
         type Error = ScriptedError;
-
-        fn is_duplicate_ticket_index_error(_: &Self::Error) -> bool {
-            false
-        }
 
         fn insert_unacknowledged_ticket(
             &self,
@@ -2498,6 +3099,109 @@ mod tests {
             "a replayed packet must not be acknowledged, got {acked:?}"
         );
 
+        Ok(())
+    }
+
+    /// Regression test for #8802.
+    ///
+    /// The forwarded-packet and acknowledgement paths push into the same mixer as the egress. One
+    /// of them taking the last free slot between the egress's `poll_ready` and its `start_send`
+    /// used to make `start_send` return `Full`; `forward_to_timeout` propagated that error and the
+    /// egress of originated packets ended for good, so the node could never send again.
+    #[tokio::test]
+    async fn outgoing_pipeline_should_survive_a_mixer_slot_taken_after_poll_ready() -> anyhow::Result<()> {
+        use hopr_utils::network_types::timeout::TimeoutSink;
+
+        /// Wire sink that lets a competing mixer sender take the last free slot immediately before
+        /// `start_send` — what the forwarded and acknowledgement paths do in production.
+        struct RacingWire {
+            inner: TimeoutSink<crate::mixer::channel::Sender<(PeerId, Bytes)>>,
+            competitor: crate::mixer::channel::Sender<(PeerId, Bytes)>,
+        }
+
+        impl Clone for RacingWire {
+            fn clone(&self) -> Self {
+                Self {
+                    inner: self.inner.clone(),
+                    competitor: self.competitor.clone(),
+                }
+            }
+        }
+
+        impl futures::Sink<(PeerId, Bytes)> for RacingWire {
+            type Error = SinkTimeoutError<crate::mixer::SenderError>;
+
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_ready(cx)
+            }
+
+            fn start_send(self: std::pin::Pin<&mut Self>, item: (PeerId, Bytes)) -> Result<(), Self::Error> {
+                let this = self.get_mut();
+                // Competes for the slot exactly like a forwarded packet or an ack would. Tagged, so
+                // the assertion below cannot pass on this packet instead of the egress's own.
+                let _ = this.competitor.send((item.0, Bytes::from_static(b"competitor")));
+                std::pin::Pin::new(&mut this.inner).start_send(item)
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+            }
+
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::pin::Pin::new(&mut self.get_mut().inner).poll_close(cx)
+            }
+        }
+
+        let (mixer_tx, mut mixer_rx) = crate::mixer::channel::<(PeerId, Bytes)>(crate::mixer::MixerConfig {
+            capacity: 1,
+            ..crate::mixer::MixerConfig::new_uniform(std::time::Duration::ZERO, std::time::Duration::ZERO)
+        });
+        let wire = RacingWire {
+            inner: mixer_tx.clone().with_timeout(QUEUE_SEND_TIMEOUT),
+            competitor: mixer_tx.clone(),
+        };
+        drop(mixer_tx);
+
+        let peer = *OffchainKeypair::random().public();
+        let data = ApplicationDataOut::with_no_packet_info(ApplicationData::new(1234u64, vec![9])?);
+        let path =
+            hopr_api::types::internal::path::ValidatedPath::direct(peer, ChainKeypair::random().public().to_address());
+
+        start_outgoing_packet_pipeline(
+            futures::stream::iter([WithContext::new(
+                (ResolvedTransportRouting::forward_only(path), data),
+                tracing::debug_span!("session"),
+            )]),
+            std::sync::Arc::new(ContextTestEncoder {
+                dispatch: tracing::dispatcher::get_default(Clone::clone),
+                next_hop: Some(peer),
+            }),
+            None::<NopExitAcknowledgementShareProcessor>,
+            wire,
+            PeerProtocolCounterRegistry::default(),
+            1,
+        )
+        .await;
+
+        // The receiver is only polled here, so every slot stays taken until it is drained below.
+        let mut delivered = Vec::new();
+        while let Ok(Some(item)) = tokio::time::timeout(std::time::Duration::from_secs(1), mixer_rx.next()).await {
+            delivered.push(item.1);
+        }
+        assert!(
+            delivered.iter().any(|data| data.last() == Some(&9)),
+            "the egress must still deliver its own packet when another sender takes a slot after its poll_ready \
+             (#8802); it ended with Full instead. Delivered: {delivered:?}"
+        );
         Ok(())
     }
 }

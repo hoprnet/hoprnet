@@ -119,11 +119,20 @@ pub struct BuildCtx {
     /// Node configuration.
     pub cfg: HoprLibConfig,
     peer_discovery_rx: PeerDiscoveryRx,
+    host_multiaddr: Option<hopr_api::Multiaddr>,
     #[cfg(feature = "state-dump")]
     state_dump_sections: Vec<(&'static str, StateDumpSection)>,
 }
 
 impl BuildCtx {
+    /// The multiaddress the node listens on and announces, resolved once from `cfg.host` when the
+    /// node is built, so the listener and the announcement agree.
+    pub fn host_multiaddr(&self) -> Result<hopr_api::Multiaddr, HoprLibError> {
+        self.host_multiaddr.clone().ok_or(HoprLibError::BuilderError(
+            "the host multiaddress is resolved when the node is built",
+        ))
+    }
+
     /// Take the peer-discovery receiver. Returns `Some` on the first call, `None` afterwards.
     pub fn take_peer_discovery_rx(
         &self,
@@ -167,6 +176,7 @@ impl HoprBuilderWithIdentity {
                 packet_key: self.packet_key,
                 cfg,
                 peer_discovery_rx: Arc::new(parking_lot::Mutex::new(Some(peer_discovery_rx))),
+                host_multiaddr: None,
                 #[cfg(feature = "state-dump")]
                 state_dump_sections: Vec::new(),
             },
@@ -547,10 +557,12 @@ where
     Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
 {
     let peer_discovery_tx = Some(configured.peer_discovery_tx);
-    let ctx = configured.ctx;
+    let mut ctx = configured.ctx;
     // First, so it is in the log even when the configuration or the chain fails below.
     log_startup(&ctx);
     ctx.cfg.validate()?;
+    let host_multiaddr: hopr_api::Multiaddr = (&ctx.cfg.host).try_into().map_err(HoprLibError::TransportError)?;
+    ctx.host_multiaddr = Some(host_multiaddr.clone());
     #[cfg(feature = "state-dump")]
     let mut state_dump_factory = configured.state_dump_factory;
     #[cfg(feature = "state-dump")]
@@ -594,7 +606,7 @@ where
         (&chain_id, &transport_id),
         chain_api.clone(),
         graph.clone(),
-        vec![(&ctx.cfg.host).try_into().map_err(HoprLibError::TransportError)?],
+        vec![host_multiaddr],
         ctx.cfg.protocol.clone(),
     )
     .map_err(HoprLibError::TransportError)?;
@@ -643,7 +655,7 @@ where
         suggested_minimum_balance = %*SUGGESTED_NATIVE_BALANCE,
         "node about to start, checking for funds",
     );
-    let funding_timeout = Duration::from_secs(200);
+    let funding_timeout = Duration::from_hours(1);
     crate::helpers::wait_for_balance(*MIN_NATIVE_BALANCE, funding_timeout, me_onchain, &chain_api)
         .await
         .map_err(|_| {
@@ -764,13 +776,15 @@ where
                     "the safe does not hold enough wxHOPR to pay the node announcement (key-binding) fee, waiting for \
                      it to be funded before announcing the node",
                 );
-                let announce_timeout = Duration::from_secs(200);
+                let announce_timeout = Duration::from_hours(1);
                 crate::helpers::wait_for_balance(key_binding_fee, announce_timeout, safe_addr, &chain_api)
                     .await
                     .map_err(|_| {
                         HoprLibError::InsufficientFunds(format!(
-                            "the safe {safe_addr} does not hold enough wxHOPR (needs at least {key_binding_fee}) to \
-                             announce the node on chain; fund the safe with wxHOPR and restart the node"
+                            "the safe {safe_addr} did not hold enough wxHOPR (needs at least {key_binding_fee}) to \
+                             announce the node on chain within {} seconds; fund the safe with wxHOPR and restart the \
+                             node",
+                            announce_timeout.as_secs()
                         ))
                     })?;
             }
@@ -836,7 +850,7 @@ where
                             hopr_api::network::NetworkEvent::PeerConnected(p) => (p, true),
                             hopr_api::network::NetworkEvent::PeerDisconnected(p) => (p, false),
                         };
-                        if let Ok(opk) = hopr_api::OffchainPublicKey::from_peerid(&peer_id) {
+                        if let Some(opk) = hopr_transport::peer_id_mapper().map_id_to_public(&peer_id) {
                             graph_updater.record_edge(hopr_api::graph::MeasurableEdge::<
                                 hopr_transport::NeighborTelemetry,
                                 hopr_transport::PathTelemetry,
@@ -851,7 +865,7 @@ where
                                 health.set_neighbour_connected(opk, connected);
                             }
                         } else {
-                            tracing::error!(%peer_id, "failed to convert peer ID to public key for graph update");
+                            tracing::error!(%peer_id, "no packet key for the peer id, cannot update the graph");
                         }
                     }
                 })
@@ -1132,14 +1146,25 @@ macro_rules! impl_build_methods {
             processes.insert(HoprLibProcess::TicketEvents, tickets_handle);
             let new_ticket_tx = pre.ticket_event_subscribers.0.clone();
             let tmgr_clone = ticket_manager.clone();
+            // The transport's decoder and ticket processor reserve unacknowledged ticket values in this ledger;
+            // this task releases a winner's value once the ticket is in the manager queue.
+            let unacked_value_ledger = Arc::new(hopr_transport::UnackedValueLedger::new(
+                pre.cfg.protocol.packet.ack_processor.unack_ticket_timeout,
+            ));
+            let ledger_for_events = unacked_value_ledger.clone();
             spawn(
                 hopr_utils::runtime::diagnostics::instrument(
                     tickets_rx_stream
                     .for_each(move |event| {
-                        if let TicketEvent::WinningTicket(ticket) = &event
-                            && let Err(error) = tmgr_clone.insert_incoming_ticket(**ticket)
-                        {
-                            tracing::error!(%error, "failed to insert incoming ticket");
+                        if let TicketEvent::WinningTicket(ticket) = &event {
+                            let key = (
+                                *ticket.ticket.verified_issuer(),
+                                ticket.verified_ticket().channel_epoch,
+                                ticket.verified_ticket().index,
+                            );
+                            insert_then_release(&ledger_for_events, key, ticket.verified_ticket().amount, || {
+                                tmgr_clone.insert_incoming_ticket(**ticket).map(|_| ())
+                            });
                         }
                         match new_ticket_tx.try_broadcast(event) {
                             // No subscriber is listening right now, so there is nothing to deliver to
@@ -1224,6 +1249,7 @@ macro_rules! impl_build_methods {
                     pre.network,
                     pre.network_process,
                     tickets_tx,
+                    unacked_value_ledger,
                     ticket_factory,
                     Some(BroadcastSenderSink(pre.pix_event_subscribers.0.clone())),
                     pre.session_tx,
@@ -1279,7 +1305,27 @@ macro_rules! impl_build_methods {
 // and specialize both directly to `()` when disabled. There is no placeholder trait.
 macro_rules! impl_node_builders {
     ([$($dump:tt)*], [$($dump_arg:tt)*]) => {
-        // When session-server is ON: build methods only on HoprBuilderWithSession
+        // When session-server is ON: build methods only on HoprBuilderWithSession. Split from
+        // `into_parts` below: only the build methods call into `run_relay`/`run_exit`/`run_entry`
+        // and need `FocusedLoopback` for the SURB-collapse recovery triggers -- putting the
+        // bound on a shared impl block would narrow `into_parts` (and any `Graph` a downstream
+        // consumer supplies to it) for no reason.
+        #[cfg(feature = "session-server")]
+        impl<Chain, Graph, Net, Ct $($dump)*> HoprBuilderWithSession<Chain, Graph, Net, Ct, Dump>
+        where
+            Chain: HoprChainApi + Clone + Send + Sync + 'static,
+            Graph: HoprGraphApi<HoprNodeId = hopr_api::OffchainPublicKey> + Clone + Send + Sync + 'static,
+            <Graph as hopr_api::graph::NetworkGraphTraverse>::Observed:
+                hopr_api::graph::traits::EdgeObservableRead + Send + 'static,
+            <Graph as hopr_api::graph::NetworkGraphWrite>::Observed: hopr_api::graph::traits::EdgeObservableWrite + Send,
+            // Needed by `run_relay`/`run_exit`/`run_entry`'s SURB-collapse recovery triggers.
+            Graph: hopr_network_graph::FocusedLoopback,
+            Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
+            Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
+        {
+            impl_build_methods!();
+        }
+
         #[cfg(feature = "session-server")]
         impl<Chain, Graph, Net, Ct $($dump)*> HoprBuilderWithSession<Chain, Graph, Net, Ct, Dump>
         where
@@ -1291,8 +1337,6 @@ macro_rules! impl_node_builders {
             Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
             Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
         {
-            impl_build_methods!();
-
             fn into_parts(self) -> BuildParts<Chain, Graph, Net, Ct $($dump_arg)*> {
                 let mut processes = AbortableList::<HoprLibProcess>::default();
                 processes.insert(HoprLibProcess::SessionServer, self.session_handle);
@@ -1301,7 +1345,24 @@ macro_rules! impl_node_builders {
             }
         }
 
-        // When session-server is OFF: build methods directly on HoprBuilderConfigured
+        // When session-server is OFF: build methods directly on HoprBuilderConfigured. Same
+        // split as above, for the same reason.
+        #[cfg(not(feature = "session-server"))]
+        impl<Chain, Graph, Net, Ct $($dump)*> HoprBuilderConfigured<Chain, Graph, Net, Ct, Dump>
+        where
+            Chain: HoprChainApi + Clone + Send + Sync + 'static,
+            Graph: HoprGraphApi<HoprNodeId = hopr_api::OffchainPublicKey> + Clone + Send + Sync + 'static,
+            <Graph as hopr_api::graph::NetworkGraphTraverse>::Observed:
+                hopr_api::graph::traits::EdgeObservableRead + Send + 'static,
+            <Graph as hopr_api::graph::NetworkGraphWrite>::Observed: hopr_api::graph::traits::EdgeObservableWrite + Send,
+            // Needed by `run_relay`/`run_exit`/`run_entry`'s SURB-collapse recovery triggers.
+            Graph: hopr_network_graph::FocusedLoopback,
+            Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
+            Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
+        {
+            impl_build_methods!();
+        }
+
         #[cfg(not(feature = "session-server"))]
         impl<Chain, Graph, Net, Ct $($dump)*> HoprBuilderConfigured<Chain, Graph, Net, Ct, Dump>
         where
@@ -1313,8 +1374,6 @@ macro_rules! impl_node_builders {
             Net: NetworkView + NetworkStreamControl + Send + Sync + Clone + 'static,
             Ct: ProbingTrafficGeneration + CoverTrafficGeneration + Send + Sync + 'static,
         {
-            impl_build_methods!();
-
             fn into_parts(self) -> BuildParts<Chain, Graph, Net, Ct $($dump_arg)*> {
                 let (tx, _rx) = futures::channel::mpsc::channel::<IncomingSession>(1);
                 let processes = AbortableList::<HoprLibProcess>::default();
@@ -1328,6 +1387,22 @@ macro_rules! impl_node_builders {
 impl_node_builders!([, Dump: StateDumpFactory<Chain, Graph, Net>], [, Dump]);
 #[cfg(not(feature = "state-dump"))]
 impl_node_builders!([], []);
+
+/// Queues a winning ticket via `insert`, then releases its reserved value whether the insert succeeded or failed.
+///
+/// The ticket manager subtracts a queued ticket from the channel stake itself, so keeping the reservation as well
+/// would count the ticket twice; a failed insert is never queued.
+fn insert_then_release<E: std::fmt::Display>(
+    ledger: &hopr_transport::UnackedValueLedger,
+    (issuer, epoch, index): (hopr_api::types::primitive::prelude::Address, u32, u64),
+    face_amount: hopr_api::types::primitive::prelude::HoprBalance,
+    insert: impl FnOnce() -> Result<(), E>,
+) {
+    if let Err(error) = insert() {
+        tracing::error!(%error, "failed to insert incoming ticket");
+    }
+    ledger.hand_over(&issuer, epoch, index, face_amount);
+}
 
 #[cfg(test)]
 mod tests {
@@ -1569,5 +1644,39 @@ mod tests {
         assert_eq!(sections[1].0, "after");
         assert_eq!(sections[0].1(), serde_json::json!("first"));
         assert_eq!(sections[1].1(), serde_json::json!("second"));
+    }
+
+    #[test]
+    fn a_winning_ticket_is_released_only_after_its_queue_insert() {
+        use hopr_api::types::primitive::prelude::{Address, HoprBalance};
+
+        for outcome in [Ok(()), Err("queue full")] {
+            let ledger = hopr_transport::UnackedValueLedger::new(Duration::from_secs(60));
+            let issuer = Address::from([1u8; 20]);
+            let value = HoprBalance::from(40_u32);
+            ledger
+                .try_reserve(
+                    &issuer,
+                    1,
+                    7,
+                    value,
+                    value,
+                    HoprBalance::from(100_u32),
+                    HoprBalance::zero(),
+                )
+                .unwrap();
+
+            insert_then_release(&ledger, (issuer, 1, 7), value, || {
+                assert_eq!(value, ledger.reserved(&issuer), "still reserved while being queued");
+                outcome
+            });
+
+            assert_eq!(
+                HoprBalance::zero(),
+                ledger.reserved(&issuer),
+                "released after the insert"
+            );
+            assert_eq!(value, ledger.handoff_mark(&issuer), "the handoff is counted");
+        }
     }
 }
