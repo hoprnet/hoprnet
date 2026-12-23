@@ -36046,27 +36046,48 @@ mod tests {
         Ok(())
     }
 
-    /// The parked-ledger cache's listener must hold the sessions cache weakly: live slots own the ledger cache,
-    /// so a strong handle would be a cycle that outlives the manager.
+    /// A manager clone keeps the listener's sessions handle alive; a surviving ledger cache does not.
     #[test_log::test(tokio::test)]
-    async fn the_ledger_cache_holds_the_sessions_cache_weakly() -> anyhow::Result<()> {
+    async fn only_manager_clones_keep_the_sessions_handle_alive() {
         let mgr = RecordingManager::new(Default::default());
-        assert_eq!(1, Arc::strong_count(&mgr.sessions_anchor));
-        assert_eq!(
-            1,
-            Arc::weak_count(&mgr.sessions_anchor),
-            "only the ledger cache's listener"
-        );
+        assert_eq!(1, Arc::weak_count(&mgr.sessions_anchor), "the ledger cache's listener");
+        let clone = mgr.clone();
         let anchor = Arc::downgrade(&mgr.sessions_anchor);
+        let parked = mgr.pix_ledgers.clone();
         let pseudonym = HoprPseudonym::random();
-        mgr.pix_ledgers
-            .insert(pseudonym, EntryPixLedger::new(small_pix_params()));
+        parked.insert(pseudonym, EntryPixLedger::new(small_pix_params()));
+
         drop(mgr);
+        assert!(anchor.upgrade().is_some(), "the remaining manager keeps the handle alive");
+
+        drop(clone);
         assert!(
             anchor.upgrade().is_none(),
-            "nothing else keeps the sessions cache alive"
+            "the listener must not hold the sessions handle strongly"
         );
-        Ok(())
+        assert!(parked.contains_key(&pseudonym), "the ledger cache is still alive");
+    }
+
+    /// The production ledger cap does not reduce the separate retention budget for challenges.
+    #[test_log::test(tokio::test)]
+    async fn parked_ledgers_are_capped_without_evicting_last_challenges() {
+        let mgr = RecordingManager::new(SessionManagerConfig {
+            maximum_sessions: 16,
+            ..Default::default()
+        });
+        let params = small_pix_params();
+        let pseudonyms = (0..65).map(|_| HoprPseudonym::random()).collect::<Vec<_>>();
+        for &pseudonym in &pseudonyms {
+            mgr.pix_ledgers.insert(pseudonym, EntryPixLedger::new(params));
+            note_challenge_in(&mgr.last_challenges, pseudonym, StartChallenge::MAX);
+        }
+        mgr.pix_ledgers.run_pending_tasks();
+        mgr.last_challenges.run_pending_tasks();
+
+        assert_eq!(64, mgr.pix_ledgers.entry_count());
+        for pseudonym in pseudonyms {
+            assert_eq!(Some(StartChallenge::MAX), mgr.last_challenges.get(&pseudonym));
+        }
     }
 
     /// The served count is carried too: what the predecessor's Session returned before the reconnect
@@ -36456,6 +36477,29 @@ mod tests {
 
         let _claim = rig.mgr.claim_pix_ledger(pseudonym, rig.params, None);
         assert!(rig.generator.emission_progress(&pseudonym).is_none());
+        Ok(())
+    }
+
+    /// Losing the parked copy does not make the generator stale if the reconnect already holds the ledger.
+    #[test_log::test(tokio::test)]
+    async fn a_claim_with_the_live_ledger_keeps_state_without_a_parked_copy() -> anyhow::Result<()> {
+        let rig = reconnect_rig(small_pix_params(), Default::default()).await?;
+        let pseudonym = HoprPseudonym::random();
+        let _first = rig.hold_state(pseudonym).await?;
+        let live = rig
+            .mgr
+            .sessions
+            .get(&pseudonym)
+            .and_then(|slot| slot.instance.ledger())
+            .context("the predecessor holds its ledger")?;
+        assert!(rig.mgr.close_session(&pseudonym));
+        assert!(rig.mgr.pix_ledgers.remove(&pseudonym).is_some());
+
+        let claim = rig.mgr.claim_pix_ledger(pseudonym, rig.params, Some(live.clone()));
+        rig.mgr.pix_ledgers.run_pending_tasks();
+        assert!(Arc::ptr_eq(&live.ssa_state, &claim.ledger.ssa_state));
+        assert!(claim.ledger.has_watermark(), "the predecessor's watermark is retained");
+        assert!(rig.generator.emission_progress(&pseudonym).is_some());
         Ok(())
     }
 
