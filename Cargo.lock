@@ -4264,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-hopr"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4412,7 +4412,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport"
-version = "0.68.0"
+version = "0.68.1"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4562,7 +4562,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-session"
-version = "0.43.0"
+version = "0.43.1"
 dependencies = [
  "anyhow",
  "async-trait",

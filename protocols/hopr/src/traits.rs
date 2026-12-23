@@ -122,6 +122,17 @@ pub trait SurbStore {
         0
     }
 
+    /// Pins `pseudonym`'s generation serial while an outgoing Session uses it, so it is not aged
+    /// out while the Session is idle. Calls nest: each needs a matching
+    /// [`release_generation`](Self::release_generation).
+    ///
+    /// Defaults to a no-op, for stores that do not track generations.
+    fn hold_generation(&self, _pseudonym: &HoprPseudonym) {}
+
+    /// Undoes one [`hold_generation`](Self::hold_generation); a release without a hold is a no-op.
+    /// Once unheld, the serial ages out as usual.
+    fn release_generation(&self, _pseudonym: &HoprPseudonym) {}
+
     /// Admits `pseudonym` into the store's trusted class, behind an established Session, and returns
     /// the raw number naming this admission.
     ///
