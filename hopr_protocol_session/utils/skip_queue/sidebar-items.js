@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DelayedItem"],"fn":["skip_delay_channel"],"struct":["Skip","SkipDelayQueue","SkipDelayReceiver","SkipDelaySender"]};
