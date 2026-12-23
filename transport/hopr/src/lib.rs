@@ -70,7 +70,7 @@ use hopr_api::{
 };
 pub use hopr_crypto_packet::HoprPixSpec;
 pub use hopr_protocol_app::prelude::{ApplicationData, ApplicationDataIn, ApplicationDataOut, Tag};
-pub use hopr_protocol_hopr::{MIN_TRACKED_PACKETS, MemorySurbStore, SurbStore, peer_id_mapper};
+pub use hopr_protocol_hopr::{MIN_TRACKED_PACKETS, MemorySurbStore, SurbStore, UnackedValueLedger, peer_id_mapper};
 /// Re-exported so a consumer can name `<HoprPixSpec as PixSpec>::DepositAddress` and assert at
 /// compile time that it is the variant it can actually settle. Which instantiation is in play is
 /// a feature-graph outcome rather than a local decision, and getting it wrong is otherwise silent
@@ -85,7 +85,9 @@ use hopr_protocol_pix::ShareResolution;
 /// `poisson_channel`, `channel` and `MixerSink` are reached through this module.
 pub use hopr_transport_mixer as mixer;
 pub use hopr_transport_probe::{
-    Dial, NeighborTelemetry, PathTelemetry, ProbeControl, errors::ProbeError, ping::PingQueryReplier,
+    Dial, NeighborTelemetry, PathTelemetry, ProbeControl,
+    errors::ProbeError,
+    ping::{ManualProbeRequest, PingQueryReplier},
 };
 use hopr_transport_probe::{
     Probe,
@@ -142,9 +144,13 @@ use hopr_api::{
     chain::{ChainReadTicketOperations, ChainWriteTicketOperations, PixDepositSecret},
     node::{PixAddressId, PixDepositAddressReceived, PixEvent, PixNewDepositAddress, PixPrivateKeyRecovered},
     tickets::TicketFactory,
-    types::internal::routing::DestinationRouting,
+    types::{
+        internal::{NodeId, routing::DestinationRouting},
+        primitive::bounded::BoundedVec,
+    },
 };
 use hopr_crypto_packet::HoprShareResolution;
+use hopr_network_graph::FocusedLoopback;
 use rust_stream_ext_concurrent::then_concurrent::StreamThenConcurrentExt;
 
 lazy_static::lazy_static! {
@@ -183,6 +189,21 @@ lazy_static::lazy_static! {
         .unwrap();
 }
 
+#[cfg(all(feature = "telemetry", not(test)))]
+lazy_static::lazy_static! {
+    // Observability only, by design: several peers staying degraded at once makes this trigger
+    // inject confirming loopbacks indefinitely at the shared rate-limit floor, with no existing
+    // cap on the total sustained rate (see MIN_INJECTION_INTERVAL and MAX_ANOMALOUS_PEERS_PER_TICK
+    // below). A sustained rate pinned near 1 / MIN_INJECTION_INTERVAL is the signature to alert on;
+    // this counter does not itself cap or damp that rate.
+    static ref METRIC_SURB_RECOVERY_LOOPBACKS: hopr_api::types::telemetry::SimpleCounter =
+        hopr_api::types::telemetry::SimpleCounter::new(
+            "hopr_surb_recovery_loopbacks_total",
+            "Confirming loopbacks injected by the SURB-collapse recovery trigger, across both its sources. A rate sustained near the trigger's own rate-limit floor for a long time means several peers are staying degraded at once",
+        )
+        .unwrap();
+}
+
 /// Fraction of the SURB ring buffer a Session's balancer target may occupy.
 ///
 /// The remainder is headroom for balancer overshoot. The target used to be the ring buffer capacity
@@ -215,6 +236,21 @@ struct StoreSurbAdmission {
     store: MemorySurbStore,
     /// Its pending SURBs are written off when a new generation wipes the counterparty's stock.
     round_trips: protocol::surb_telemetry::SurbRoundTripRegistry,
+}
+
+/// Forwards the share-less SURBs the `store` takes in to `note` on `target`, which it holds only weakly: the
+/// manager already owns the store through [`StoreSurbAdmission`], so a strong reference would be a cycle.
+fn forward_shareless_surbs<T: Send + Sync + 'static>(
+    store: &MemorySurbStore,
+    target: &Arc<T>,
+    note: impl Fn(&T, &HoprPseudonym, u64) + Send + Sync + 'static,
+) -> bool {
+    let target = Arc::downgrade(target);
+    store.set_shareless_observer(Arc::new(move |pseudonym, count| {
+        if let Some(target) = target.upgrade() {
+            note(&target, pseudonym, count);
+        }
+    }))
 }
 
 impl SurbAdmissionControl for StoreSurbAdmission {
@@ -284,6 +320,837 @@ pub fn peer_id_to_public_key(peer_id: &PeerId) -> crate::errors::Result<Offchain
     })
 }
 
+/// `focused_loopback` ranks a loop `Forward` when some relay in it has a graph edge into one
+/// of the requested exits that is not already earlier in the same loop; everything else that
+/// still closes back to `me` over a return edge ranks `Return` -- and `Forward` candidates are
+/// sorted ahead of `Return` ones. With a single exit `opk`, this means: a loop where `opk` is
+/// the *first* relay can never be `Forward` (`opk` is already "earlier in the loop" at every
+/// position, including its own), so it is always `Return`; a loop where `opk` appears later is
+/// always `Forward` (the relay immediately before it necessarily has an edge into `opk` --
+/// that is the edge the search just walked). A `Forward` candidate need not even contain `opk`
+/// as a relay in the usual sense; `path.contains` cannot tell these apart. What matters here is
+/// whether `opk`'s own egress edge from `me` -- the one that just stalled -- is the edge this
+/// loop actually sends over, which is true only when `opk` is the first relay
+/// (`path.first() == Some(&opk)`).
+///
+/// A pure Forward-before-Return sort followed by truncation would let a crossing (`opk`-first)
+/// candidate -- always `Return` for a single exit -- be silenced by 8 or more unrelated `Forward`
+/// candidates ranked ahead of it, no matter how many exist. `hopr-network-graph` 0.18.0
+/// (hopr-impls#176) closes exactly this gap in `focused_loopback` itself: it partitions candidates
+/// into "crosses as first hop" and the rest, sorts each group Forward-before-Return independently,
+/// then fairly interleaves the two before truncating, so each group keeps at least `min(its own
+/// count, take_count / 2)` -- truncation can no longer let either side's sheer count crowd the
+/// other out. 8 is kept as-is: the one real-graph reproduction that motivated the discriminator fix
+/// above found only 2 total candidates, well within this floor either way.
+const LOOPBACK_CANDIDATES: usize = 8;
+
+/// Minimum spacing between loopback injections from either recovery trigger, across all peers. A
+/// single congestion episode (or a SURB-collapse recheck tick) plausibly flags several peers
+/// together, which would otherwise recover in a burst and fire that many unpaced probes back into
+/// a node still climbing out of its own overload. One probe every half second is frequent enough
+/// to still beat the background prober's own schedule by a wide margin while bounding the burst.
+///
+/// This serializes recovery confirmations: N peers recovering together take roughly
+/// `N * MIN_INJECTION_INTERVAL` to all get probed, since each one waits out the shared window
+/// before its injection fires. At 40 simultaneously-recovering peers that is about 20 s --
+/// comparable to, and potentially slower than, the ~19 s starvation window this trigger exists
+/// to beat. The window is not scaled by burst size; a future revision may need to.
+const MIN_INJECTION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The maximum number of peers drawn from a single `surb_anomalous_peers` recheck tick.
+///
+/// The snapshot scans every edge in the graph, and most peers it flags are exactly the ones
+/// `focused_loopback`'s own connected/funded-edge requirements then reject -- so a tick with many
+/// flagged peers could otherwise run that many synchronous searches back-to-back before this task
+/// next yields. Capping the batch bounds that work; a peer left over this tick is still anomalous
+/// and is reconsidered on the next one, since this is a live recheck, not a queue.
+///
+/// `watch_recovery_triggers` rotates which window of the snapshot this cap selects by a batch's
+/// worth on every tick, so "left over this tick, reconsidered next tick" holds regardless of
+/// `surb_anomalous_peers`'s own iteration order -- including an implementation that returns the
+/// exact same order every call, which a cap with no rotation of its own would starve past the
+/// first `MAX_ANOMALOUS_PEERS_PER_TICK` indefinitely.
+const MAX_ANOMALOUS_PEERS_PER_TICK: usize = 16;
+
+/// Watches two sources of peers worth a forced confirming loopback and triggers one through each,
+/// through a single shared rate limiter:
+///
+/// 1. [`protocol::stream::process_stream_protocol`]'s `recovered_peers`, fired once a peer's egress congestion clears
+///    -- the channel graph's starvation verdict on it can then clear from a genuine confirmation instead of waiting for
+///    the next scheduled background probe.
+/// 2. A recurring recheck of [`FocusedLoopback::surb_anomalous_peers`], fired on every tick of `surb_anomaly_ticks`.
+///    This covers the case the first source does not: a peer whose SURB round-trip delivery rate collapsed on its own,
+///    without this node ever stalling its own egress write pump, so no congestion-clear event for it exists at all.
+///
+/// Both sources feed one stream so `last_injected` below is genuinely shared state -- a burst from
+/// either or both sources is paced by the same clock, with no cross-task synchronization needed.
+///
+/// Fire-and-forget by design, matching [`Pinger::loopback`]: a peer this node has no loopback path
+/// to yet (e.g. too few funded channels nearby) is silently skipped, not retried — the next
+/// recovery event or recheck tick for the same peer (or the background prober, eventually) gets
+/// another chance. The rate limit, in contrast, defers rather than drops: every peer that already
+/// resolved a genuine, path-validated confirmation waits out the remaining window and still gets
+/// probed, so a burst of peers reported together is paced, not thinned out.
+///
+/// A peer legitimately keeps reappearing in `surb_anomalous_peers` across several ticks after its
+/// confirming loopback lands -- its delivery rate does not jump back above the healthy floor
+/// instantly. That is expected, not a bug to chase: the shared rate limiter is what keeps repeated
+/// reports from flooding it with probes, not a need to track "already confirmed" state here.
+///
+/// The same peer can be reported by both sources in close succession (its egress congestion
+/// clears right as a stale `surb_anomalous_peers` snapshot still names it) and fire two loopbacks
+/// for it. This is accepted as harmless duplicate work, not deduped: the second loopback just
+/// reconfirms an already-confirmed edge, paced the same as any other peer by the shared rate
+/// limiter. A dedupe window would need its own clock to define "close succession" across these two
+/// sources -- the egress-recovery channel is purely event-driven with no tick boundary of its own,
+/// so "already requested this tick" has no natural meaning for it -- which is new state and
+/// complexity for a purely cosmetic efficiency gain.
+async fn watch_recovery_triggers<Graph, Ticks>(
+    me: OffchainPublicKey,
+    graph: Graph,
+    ping: Pinger,
+    recovered_peers: crossfire::AsyncRx<crossfire::mpsc::Array<PeerId>>,
+    surb_anomaly_ticks: Ticks,
+) where
+    Graph: FocusedLoopback,
+    Ticks: futures::Stream<Item = ()> + Unpin,
+{
+    use futures::StreamExt as _;
+    let recovered_peers = recovered_peers.into_stream();
+
+    let mut last_injected: Option<std::time::Instant> = None;
+
+    // `futures::future::ready` rather than an `async move` block: `peer_id_to_public_key` is
+    // synchronous, and a `FilterMap` over an async block is never `Unpin` (the block is a
+    // self-referential generator), which `Merge::next()` below requires.
+    let recovered = recovered_peers.filter_map(|peer_id| {
+        futures::future::ready(match peer_id_to_public_key(&peer_id) {
+            Ok(opk) => Some(opk),
+            Err(error) => {
+                tracing::debug!(%peer_id, %error, "failed to resolve recovered peer's offchain public key");
+                None
+            }
+        })
+    });
+    // Advances by a batch's worth on every tick, wrapping around the *current* snapshot's length --
+    // not carried over between snapshots, which can differ in size as peers become or stop being
+    // anomalous. This makes the per-tick cap's fairness independent of `surb_anomalous_peers`'s own
+    // iteration order: even an implementation that returns the exact same order every call still has
+    // every peer fall inside the window within `ceil(len / MAX_ANOMALOUS_PEERS_PER_TICK)` ticks,
+    // instead of a stable ordering starving everything past the first batch indefinitely.
+    let mut anomaly_cursor = 0usize;
+    let anomalous = surb_anomaly_ticks.flat_map(|()| {
+        let peers = graph.surb_anomalous_peers();
+        let len = peers.len();
+        let window: Vec<_> = if len <= MAX_ANOMALOUS_PEERS_PER_TICK {
+            peers
+        } else {
+            let start = anomaly_cursor % len;
+            anomaly_cursor = anomaly_cursor.wrapping_add(MAX_ANOMALOUS_PEERS_PER_TICK);
+            peers
+                .into_iter()
+                .cycle()
+                .skip(start)
+                .take(MAX_ANOMALOUS_PEERS_PER_TICK)
+                .collect()
+        };
+        futures::stream::iter(window)
+    });
+
+    let mut triggered = recovered.merge(anomalous);
+    while let Some(opk) = triggered.next().await {
+        confirm_recovered_peer(me, &graph, &ping, opk, &mut last_injected).await;
+    }
+
+    tracing::debug!(
+        task = %HoprTransportProcess::SurbRecoveryProbe,
+        "long-running background task finished"
+    );
+}
+
+/// Finds a loopback path through `peer`, strips `me` from both ends, waits out the shared
+/// rate-limit window if one is already running, and fires the confirming probe.
+///
+/// Extracted so [`watch_recovery_triggers`]'s two trigger sources share one call site and,
+/// through `last_injected`, one rate limiter -- not two independently paced ones.
+///
+/// A successful reply to this loopback clears the graph's starvation verdict on `peer`
+/// immediately, even while this node's own egress congestion (the condition the first trigger
+/// source watches for) is still ongoing. This is intentional, not an oversight: a successful
+/// loopback through `peer` proves that relay itself is forwarding and replying correctly right
+/// now, which is true regardless of whatever this node's own write pump is doing concurrently --
+/// the two are different failure domains, and conflating them by waiting for this node's own
+/// congestion to clear first would only delay a confirmation that is already available.
+async fn confirm_recovered_peer<Graph>(
+    me: OffchainPublicKey,
+    graph: &Graph,
+    ping: &Pinger,
+    peer: OffchainPublicKey,
+    last_injected: &mut Option<std::time::Instant>,
+) where
+    Graph: FocusedLoopback,
+{
+    let exits = std::iter::once(peer).collect::<std::collections::HashSet<_>>();
+    // Exactly `MIN_LOOPBACK_HOPS`: the shortest loop that still proves `peer` forwards, so
+    // confirmation does not wait on a longer path than necessary.
+    let candidates = graph.focused_loopback(hopr_network_graph::MIN_LOOPBACK_HOPS, Some(LOOPBACK_CANDIDATES), &exits);
+    let Some((path, path_id, _relevance)) = candidates.into_iter().find(|(path, ..)| path.first() == Some(&peer))
+    else {
+        tracing::debug!(%peer, "no loopback path traversing the recovered peer is available yet");
+        return;
+    };
+
+    // `focused_loopback` returns the relays with `me` appended as the closing hop.
+    // `TaggedDestinationRouting::loopback` appends `me` again as the destination, so the raw
+    // path would otherwise contain `me` twice -- which path validation rejects on every
+    // single confirmation probe. Strip it first, the same way the other consumer of
+    // `focused_loopback` (hopr-ct-full-network's `strip_loopback_endpoints`) already has to.
+    // The leading-`me` strip below is defensive only: the current `focused_loopback`
+    // invariants never produce a path with `me` leading (confirmed by mutation testing --
+    // removing this branch still passes every existing test), but it's cheap insurance
+    // against a future change to how that path is constructed.
+    let mut path = path;
+    if path.last() == Some(&me) {
+        path.pop();
+    }
+    if path.first() == Some(&me) {
+        path.remove(0);
+    }
+
+    let path: Vec<NodeId> = path.into_iter().map(Into::into).collect();
+    let path: BoundedVec<NodeId, { hopr_api::types::internal::routing::RoutingOptions::MAX_INTERMEDIATE_HOPS }> =
+        match path.try_into() {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(%peer, %error, "recovered loopback path exceeds the max intermediate hops");
+                return;
+            }
+        };
+
+    // A single congestion episode (or a SURB-collapse recheck tick) plausibly flags several peers
+    // together. Each one already resolved a genuine, path-validated confirmation by this point, so
+    // deferring (not dropping) is what keeps every one of them eventually confirmed instead of
+    // losing all but the first to the rate limit.
+    if let Some(last) = *last_injected {
+        let elapsed = last.elapsed();
+        if elapsed < MIN_INJECTION_INTERVAL {
+            futures_timer::Delay::new(MIN_INJECTION_INTERVAL - elapsed).await;
+        }
+    }
+
+    let routing: DestinationRouting =
+        hopr_transport_probe::types::TaggedDestinationRouting::loopback(Box::new(me.into()), path).into();
+    // Only a successful hand-off consumes the rate-limit window -- a probe that was never
+    // enqueued never reaches the network, so it must not make the next peer wait for it too.
+    if ping.loopback(routing, path_id) {
+        *last_injected = Some(std::time::Instant::now());
+        #[cfg(all(feature = "telemetry", not(test)))]
+        METRIC_SURB_RECOVERY_LOOPBACKS.increment();
+    }
+}
+
+#[cfg(test)]
+mod recovery_trigger_tests {
+    use hopr_network_graph::FocusRelevance;
+
+    use super::*;
+
+    fn key(seed: u8) -> OffchainPublicKey {
+        *OffchainKeypair::from_secret(&[seed; 32])
+            .expect("valid secret")
+            .public()
+    }
+
+    /// A tick stream that never fires: the anomalous-peers source then contributes nothing,
+    /// isolating a test to the `recovered_peers` source alone.
+    fn no_ticks() -> futures::channel::mpsc::Receiver<()> {
+        let (tx, rx) = futures::channel::mpsc::channel(1);
+        drop(tx);
+        rx
+    }
+
+    /// A tick stream that fires `count` times, all already buffered, then closes.
+    fn ticks(count: usize) -> futures::channel::mpsc::Receiver<()> {
+        let (mut tx, rx) = futures::channel::mpsc::channel(count.max(1));
+        for _ in 0..count {
+            tx.try_send(()).expect("buffered enough capacity for every tick");
+        }
+        rx
+    }
+
+    #[derive(Clone, Default)]
+    struct StubGraph {
+        candidates: Vec<(Vec<OffchainPublicKey>, hopr_api::network::PathId, FocusRelevance)>,
+        anomalous_peers: Vec<OffchainPublicKey>,
+        /// Rotates `anomalous_peers`' starting offset by one on every `surb_anomalous_peers` call,
+        /// deterministically. Proves the per-tick cap's fairness without depending on (or baking
+        /// into the test) any particular iteration order -- the production `HashSet`-backed
+        /// implementation's order is unspecified and varies call to call, so a stub that always
+        /// returned the same order would make the cap's fairness argument pass for the wrong
+        /// reason. A rotation, unlike a shuffle, keeps the assertions deterministic.
+        ///
+        /// `Arc`-shared (not a bare atomic) so a test that clones the stub across more than one
+        /// `watch_recovery_triggers` call -- to inspect `attempted` in between -- keeps counting
+        /// from where the previous call left off, instead of every clone restarting at offset 0.
+        /// `Arc`, not `Rc`: a test that spawns the watcher (to measure inter-request timing
+        /// precisely) needs the stub to be `Send`.
+        rotate_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Every `exits` set `focused_loopback` was ever called with, flattened. Lets a test
+        /// observe which peers the per-tick cap actually let through without needing a successful
+        /// loopback injection (and the real rate-limit pacing that would come with one) for each.
+        attempted: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<OffchainPublicKey>>>,
+    }
+
+    impl FocusedLoopback for StubGraph {
+        fn focused_loopback(
+            &self,
+            _hops: usize,
+            take_count: Option<usize>,
+            exits: &std::collections::HashSet<OffchainPublicKey>,
+        ) -> Vec<(Vec<OffchainPublicKey>, hopr_api::network::PathId, FocusRelevance)> {
+            self.attempted
+                .lock()
+                .expect("not poisoned")
+                .extend(exits.iter().copied());
+            let candidates = self.candidates.clone();
+            match take_count {
+                Some(n) => candidates.into_iter().take(n).collect(),
+                None => candidates,
+            }
+        }
+
+        fn surb_anomalous_peers(&self) -> Vec<OffchainPublicKey> {
+            let peers = &self.anomalous_peers;
+            if peers.is_empty() {
+                return Vec::new();
+            }
+            let offset = self.rotate_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % peers.len();
+            peers[offset..].iter().chain(peers[..offset].iter()).copied().collect()
+        }
+    }
+
+    /// `focused_loopback` ranks `Forward` candidates -- any loop with a relay that has a graph
+    /// edge into the exit set, wherever that relay sits -- ahead of `Return` candidates, and
+    /// always appends `me` as the closing hop. Both candidates below genuinely contain `opk`, so
+    /// a `path.contains` check cannot distinguish them; only the second one actually sends over
+    /// `opk`'s own egress edge from `me` (the edge that stalled and just recovered), because `opk`
+    /// is its *first* relay. This proves two things at once: the emitted path picks the candidate
+    /// that crosses the recovered peer's own stalled edge (skipping the higher-ranked one that
+    /// merely passes through `opk` later), and it strips `me` before handing the path to
+    /// `Pinger::loopback` -- which otherwise appends `me` again as the destination and fails path
+    /// validation on every single confirmation probe.
+    #[tokio::test]
+    async fn emitted_loopback_crosses_the_recovered_peers_own_edge_and_excludes_me() -> anyhow::Result<()> {
+        let me = key(1);
+        let other_a = key(2);
+        let other_b = key(3);
+        let opk = key(4); // the peer that just recovered
+
+        let graph = StubGraph {
+            candidates: vec![
+                // Ranked first (Forward): `opk` is reached via `other_a`, so this loop never
+                // crosses `opk`'s own egress edge from `me` -- must be skipped despite ranking
+                // first.
+                (vec![other_a, opk, me], [1u64; 5], FocusRelevance::Forward),
+                // Ranked second (Return): `opk` is the first relay, so this loop's first leg is
+                // exactly the edge that stalled and recovered -- must be the one picked.
+                (vec![opk, other_b, me], [2u64; 5], FocusRelevance::Return),
+            ],
+            ..Default::default()
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
+        recovered_tx.try_send(PeerId::from(opk))?;
+        drop(recovered_tx);
+
+        watch_recovery_triggers(me, graph, ping, recovered_rx, no_ticks()).await;
+
+        let request = tokio::time::timeout(std::time::Duration::from_millis(200), rx.into_stream().next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no loopback request was sent"))?;
+
+        let routing = match request {
+            ManualProbeRequest::Loopback(routing, _path_id) => routing,
+            ManualProbeRequest::Neighbor(..) => anyhow::bail!("expected a Loopback request"),
+        };
+
+        let path = match routing {
+            DestinationRouting::Forward {
+                forward_options: RoutingOptions::IntermediatePath(path),
+                ..
+            } => path,
+            other => anyhow::bail!("expected an intermediate-path forward routing, got {other:?}"),
+        };
+
+        let relays: Vec<NodeId> = path.into_iter().collect();
+        assert_eq!(relays, vec![NodeId::from(opk), NodeId::from(other_b)]);
+
+        Ok(())
+    }
+
+    /// The crossing candidate is buried well past the first rank, proving the search actually
+    /// walks the requested `LOOPBACK_CANDIDATES` candidates rather than only inspecting the
+    /// first one -- a stub that ignored `take_count` (or production code that only looked at the
+    /// top-ranked candidate) would pass a test with the match in first place just as easily.
+    #[tokio::test]
+    async fn the_crossing_candidate_is_found_even_when_ranked_well_below_the_top() -> anyhow::Result<()> {
+        let me = key(1);
+        let opk = key(9); // the peer that just recovered
+
+        let mut candidates = Vec::new();
+        for i in 0..5 {
+            // None of these five have `opk` as their first relay.
+            candidates.push((
+                vec![key(100 + i), key(101 + i), me],
+                [i as u64; 5],
+                FocusRelevance::Forward,
+            ));
+        }
+        // The sixth candidate (index 5, well within LOOPBACK_CANDIDATES's search window) is the
+        // only one where `opk` is the first relay, i.e. the only one that crosses its own
+        // recovered egress edge.
+        candidates.push((vec![opk, key(2), me], [9u64; 5], FocusRelevance::Return));
+
+        let graph = StubGraph {
+            candidates,
+            ..Default::default()
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
+        recovered_tx.try_send(PeerId::from(opk))?;
+        drop(recovered_tx);
+
+        watch_recovery_triggers(me, graph, ping, recovered_rx, no_ticks()).await;
+
+        let request = tokio::time::timeout(std::time::Duration::from_millis(200), rx.into_stream().next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no loopback request was sent"))?;
+
+        let routing = match request {
+            ManualProbeRequest::Loopback(routing, _path_id) => routing,
+            ManualProbeRequest::Neighbor(..) => anyhow::bail!("expected a Loopback request"),
+        };
+
+        let path = match routing {
+            DestinationRouting::Forward {
+                forward_options: RoutingOptions::IntermediatePath(path),
+                ..
+            } => path,
+            other => anyhow::bail!("expected an intermediate-path forward routing, got {other:?}"),
+        };
+
+        let relays: Vec<NodeId> = path.into_iter().collect();
+        assert_eq!(relays, vec![NodeId::from(opk), NodeId::from(key(2))]);
+
+        Ok(())
+    }
+
+    /// If none of the ranked candidates actually cross the recovered peer's own egress edge, no
+    /// loopback must be sent at all -- sending one anyway would confirm the wrong relay. The second
+    /// candidate genuinely contains `opk`, just not as the first relay: a `path.contains` check
+    /// would wrongly accept it, which is exactly the defect this fix closes.
+    #[tokio::test]
+    async fn no_request_is_sent_when_no_candidate_crosses_the_recovered_peer() -> anyhow::Result<()> {
+        let me = key(1);
+        let other_a = key(2);
+        let other_b = key(3);
+        let opk = key(4);
+
+        let graph = StubGraph {
+            candidates: vec![
+                (vec![other_a, other_b, me], [1u64; 5], FocusRelevance::Forward),
+                (vec![other_a, opk, me], [2u64; 5], FocusRelevance::Forward),
+            ],
+            ..Default::default()
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
+        recovered_tx.try_send(PeerId::from(opk))?;
+        drop(recovered_tx);
+
+        watch_recovery_triggers(me, graph, ping, recovered_rx, no_ticks()).await;
+
+        // `watch_recovery_triggers` already ran to completion above (its one recovered-peer
+        // event was processed, then both streams closed): `ping`'s sender is already dropped, so
+        // the channel just closes with nothing in it rather than hanging -- a timeout here would
+        // indicate something unexpectedly blocking, which is itself worth surfacing as an error.
+        let request = tokio::time::timeout(std::time::Duration::from_millis(100), rx.into_stream().next()).await?;
+        assert!(
+            request.is_none(),
+            "no loopback request should be sent when no candidate traverses the recovered peer, got {request:?}"
+        );
+
+        Ok(())
+    }
+
+    /// A single congestion episode plausibly stalls several peers together, who then recover in
+    /// a burst. The rate limit must defer, not drop: both peers eventually get a loopback
+    /// request, the second only after the shared minimum-injection window elapses -- losing the
+    /// second peer entirely would defeat the feature in exactly the scenario it targets.
+    ///
+    /// Spawns the watcher so its internal rate-limit wait runs concurrently with this test reading
+    /// `rx`. Measuring total elapsed time after the watcher has *already finished* (awaiting it
+    /// first, as a naive version of this test would) can't actually tell the gap between the two
+    /// requests apart from unrelated work done before or after it -- it would pass even if the
+    /// 500 ms were spent somewhere that never gates consecutive requests, or if both injections
+    /// were (bug) for the *same* peer. The first-relay check below closes that second gap
+    /// directly.
+    ///
+    /// The elapsed-time clock starts *before* spawning the watcher, not after this test observes
+    /// the first request arrive: the watcher's own rate-limit window starts at its internal
+    /// `last_injected = Instant::now()`, set while processing the first event, strictly before
+    /// this test's `rx.next()` for that same request resolves. Starting the clock after that
+    /// point would only ever reduce the measured gap below the window actually enforced
+    /// (continuous scheduling/channel-hop time, not negative), as a flaky false failure, not a
+    /// false pass -- starting before makes the bound structurally exact in either direction.
+    #[tokio::test]
+    async fn a_second_peer_recovering_within_the_rate_limit_window_is_deferred_not_dropped() -> anyhow::Result<()> {
+        let me = key(1);
+        let other_a = key(2);
+        let other_b = key(3);
+        let opk_1 = key(4);
+        let opk_2 = key(5);
+
+        let graph = StubGraph {
+            candidates: vec![
+                (vec![opk_1, other_a, me], [1u64; 5], FocusRelevance::Return),
+                (vec![opk_2, other_b, me], [2u64; 5], FocusRelevance::Return),
+            ],
+            ..Default::default()
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
+        recovered_tx.try_send(PeerId::from(opk_1))?;
+        recovered_tx.try_send(PeerId::from(opk_2))?;
+        drop(recovered_tx);
+
+        let started = std::time::Instant::now();
+        let watcher = tokio::spawn(watch_recovery_triggers(me, graph, ping, recovered_rx, no_ticks()));
+
+        let mut rx = rx.into_stream();
+        let first = tokio::time::timeout(std::time::Duration::from_millis(200), rx.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("first loopback request was never sent"))?;
+
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), rx.next())
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("second loopback request was never sent -- the rate limit must defer, not drop")
+            })?;
+        let gap = started.elapsed();
+
+        watcher
+            .await
+            .map_err(|error| anyhow::anyhow!("congestion-recovery watcher task panicked: {error}"))?;
+
+        assert!(
+            gap >= std::time::Duration::from_millis(500),
+            "the second request must arrive at least one rate-limit window after the watcher started, measured gap \
+             was {gap:?}"
+        );
+
+        fn first_relay(request: ManualProbeRequest) -> anyhow::Result<NodeId> {
+            let routing = match request {
+                ManualProbeRequest::Loopback(routing, _path_id) => routing,
+                ManualProbeRequest::Neighbor(..) => anyhow::bail!("expected a Loopback request"),
+            };
+            let path = match routing {
+                DestinationRouting::Forward {
+                    forward_options: RoutingOptions::IntermediatePath(path),
+                    ..
+                } => path,
+                other => anyhow::bail!("expected an intermediate-path forward routing, got {other:?}"),
+            };
+            path.into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("loopback path has no relays"))
+        }
+
+        assert_eq!(
+            first_relay(first)?,
+            NodeId::from(opk_1),
+            "the first request must name the first peer that recovered"
+        );
+        assert_eq!(
+            first_relay(second)?,
+            NodeId::from(opk_2),
+            "the second request must name the second peer that recovered, in order -- not the same peer sent twice"
+        );
+
+        Ok(())
+    }
+
+    /// A peer reported only by `surb_anomalous_peers` -- no congestion-clear event for it at all --
+    /// must still get a confirming loopback. This is the trigger a SURB round-trip collapse needs:
+    /// the node's own egress write pump never stalled, so the congestion-clear source never fires.
+    #[tokio::test]
+    async fn a_peer_reported_only_by_surb_anomalous_peers_is_confirmed() -> anyhow::Result<()> {
+        let me = key(1);
+        let other_a = key(2);
+        let opk = key(4);
+
+        let graph = StubGraph {
+            candidates: vec![(vec![opk, other_a, me], [1u64; 5], FocusRelevance::Return)],
+            anomalous_peers: vec![opk],
+            ..Default::default()
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        // No recovery events, ever: the congestion-clear source closes immediately.
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
+        drop(recovered_tx);
+
+        watch_recovery_triggers(me, graph, ping, recovered_rx, ticks(1)).await;
+
+        let request = tokio::time::timeout(std::time::Duration::from_millis(200), rx.into_stream().next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no loopback request was sent"))?;
+        assert!(
+            matches!(request, ManualProbeRequest::Loopback(..)),
+            "expected a Loopback request, got {request:?}"
+        );
+
+        Ok(())
+    }
+
+    /// A peer recovers through the congestion-clear source and another is flagged anomalous at
+    /// nearly the same moment: the shared rate limiter must pace them as one burst, proving the
+    /// limiter is genuinely one piece of state rather than one tracker per source.
+    #[tokio::test]
+    async fn the_rate_limiter_paces_a_burst_spanning_both_trigger_sources() -> anyhow::Result<()> {
+        let me = key(1);
+        let other_a = key(2);
+        let other_b = key(3);
+        let recovered_opk = key(4);
+        let anomalous_opk = key(5);
+
+        let graph = StubGraph {
+            candidates: vec![
+                (vec![recovered_opk, other_a, me], [1u64; 5], FocusRelevance::Return),
+                (vec![anomalous_opk, other_b, me], [2u64; 5], FocusRelevance::Return),
+            ],
+            anomalous_peers: vec![anomalous_opk],
+            ..Default::default()
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(4);
+        recovered_tx.try_send(PeerId::from(recovered_opk))?;
+        drop(recovered_tx);
+
+        let started = std::time::Instant::now();
+        watch_recovery_triggers(me, graph, ping, recovered_rx, ticks(1)).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= std::time::Duration::from_millis(500),
+            "the second injection across sources must wait out the shared rate-limit window, took {elapsed:?}"
+        );
+
+        let mut rx = rx.into_stream();
+        let first = tokio::time::timeout(std::time::Duration::from_millis(100), rx.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("first loopback request was never sent"))?;
+        let second = tokio::time::timeout(std::time::Duration::from_millis(100), rx.next())
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("second loopback request was never sent -- the shared rate limit must defer, not drop")
+            })?;
+
+        for request in [first, second] {
+            assert!(
+                matches!(request, ManualProbeRequest::Loopback(..)),
+                "expected a Loopback request, got {request:?}"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// The same peer reappears on `surb_anomalous_peers` across several ticks -- expected, since
+    /// its delivery rate does not recover the instant one loopback lands. Each reappearance still
+    /// gets a confirming loopback, each at least `MIN_INJECTION_INTERVAL` apart: the rate limiter
+    /// is what keeps repeated reports from flooding the peer with probes, not a need to track
+    /// "already confirmed" state here.
+    #[tokio::test]
+    async fn a_peer_reported_on_every_tick_is_repaced_not_reinjected_early() -> anyhow::Result<()> {
+        let me = key(1);
+        let other_a = key(2);
+        let opk = key(4);
+
+        let graph = StubGraph {
+            candidates: vec![(vec![opk, other_a, me], [1u64; 5], FocusRelevance::Return)],
+            anomalous_peers: vec![opk],
+            ..Default::default()
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(1);
+        drop(recovered_tx);
+        // Three ticks, all already buffered before the task starts: the graph reports the same
+        // still-anomalous peer on every single one.
+        let surb_anomaly_ticks = ticks(3);
+
+        let started = std::time::Instant::now();
+        watch_recovery_triggers(me, graph, ping, recovered_rx, surb_anomaly_ticks).await;
+        let elapsed = started.elapsed();
+
+        // Three injections of the same peer, each a full window apart: two gaps outstanding.
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1000),
+            "three repeated reports of the same peer must still be paced a full window apart each, took {elapsed:?}"
+        );
+
+        let mut rx = rx.into_stream();
+        for _ in 0..3 {
+            let request = tokio::time::timeout(std::time::Duration::from_millis(100), rx.next())
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("expected three paced confirmations of the repeated anomalous peer"))?;
+            assert!(
+                matches!(request, ManualProbeRequest::Loopback(..)),
+                "expected a Loopback request, got {request:?}"
+            );
+        }
+
+        let extra = tokio::time::timeout(std::time::Duration::from_millis(50), rx.next()).await;
+        assert!(
+            matches!(extra, Err(_) | Ok(None)),
+            "no more than three confirmations should have been sent for three ticks, got {extra:?}"
+        );
+
+        Ok(())
+    }
+
+    /// Only the first `MAX_ANOMALOUS_PEERS_PER_TICK` peers of a single tick's snapshot are
+    /// considered. The peers within the cap have no loopback candidate at all, and the one peer
+    /// beyond it does -- so the cap's presence is directly observable: a request is sent only if
+    /// the excess peer was (wrongly) reached despite the cap.
+    ///
+    /// Relies on `StubGraph::surb_anomalous_peers` returning `anomalous_peers` starting at
+    /// rotation offset 0, true only because this is the first (and only) call on this freshly
+    /// constructed stub -- a second call, or driving more than one tick, would rotate `beyond_cap`
+    /// into the cap's window and invalidate the setup below.
+    #[tokio::test]
+    async fn only_the_batch_cap_worth_of_anomalous_peers_is_considered_per_tick() -> anyhow::Result<()> {
+        let me = key(1);
+        let other = key(2);
+        let beyond_cap = key(200); // has a candidate, but must never be reached
+
+        let mut anomalous_peers: Vec<OffchainPublicKey> =
+            (0..MAX_ANOMALOUS_PEERS_PER_TICK as u8).map(|i| key(10 + i)).collect();
+        anomalous_peers.push(beyond_cap);
+
+        let graph = StubGraph {
+            candidates: vec![(vec![beyond_cap, other, me], [1u64; 5], FocusRelevance::Return)],
+            anomalous_peers,
+            ..Default::default()
+        };
+
+        let (tx, rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+        let ping = Pinger::new(PingConfig::default(), tx);
+
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(1);
+        drop(recovered_tx);
+
+        watch_recovery_triggers(me, graph, ping, recovered_rx, ticks(1)).await;
+
+        let request = tokio::time::timeout(std::time::Duration::from_millis(100), rx.into_stream().next()).await?;
+        assert!(
+            request.is_none(),
+            "the peer beyond the per-tick cap must not be considered, got {request:?}"
+        );
+
+        Ok(())
+    }
+
+    /// The batch cap's fairness ("a peer left over this tick is still anomalous and is
+    /// reconsidered next tick") only holds if `surb_anomalous_peers`'s order is effectively random
+    /// across calls, as production's `HashSet`-backed implementation's is -- not because of any
+    /// stated ordering guarantee. `StubGraph` here rotates its peer list's starting offset by one
+    /// on every call (deterministic, not a real shuffle, so this stays reliable rather than flaky)
+    /// precisely to prove the cap doesn't secretly depend on a stable order: with no candidates at
+    /// all, `confirm_recovered_peer` returns immediately after consulting `focused_loopback` (never
+    /// touching the shared rate limiter), so every one of more than a cap's worth of peers can be
+    /// driven through many ticks fast, and every single one must eventually be attempted.
+    ///
+    /// Driven as two separate `watch_recovery_triggers` calls against clones of the same
+    /// (`Rc`-shared) stub, not one: a single combined run would prove "eventually everyone is
+    /// attempted", which would pass just as well with no cap at all. Checking `attempted`'s size
+    /// after exactly the first tick ties the assertion to the cap itself, not just to enough
+    /// ticks having elapsed.
+    #[tokio::test]
+    async fn every_peer_beyond_the_cap_is_eventually_reached_across_enough_ticks() -> anyhow::Result<()> {
+        let me = key(1);
+        let anomalous_peers: Vec<OffchainPublicKey> = (0..MAX_ANOMALOUS_PEERS_PER_TICK as u8 + 4)
+            .map(|i| key(10 + i))
+            .collect();
+
+        let graph = StubGraph {
+            // No candidates: every peer the cap lets through reaches `focused_loopback` (recorded
+            // in `attempted`) and then returns without a loopback, keeping this fast regardless of
+            // how many peers and ticks are involved.
+            anomalous_peers: anomalous_peers.clone(),
+            ..Default::default()
+        };
+        let attempted = graph.attempted.clone();
+
+        {
+            let (tx, _rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+            let ping = Pinger::new(PingConfig::default(), tx);
+            let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(1);
+            drop(recovered_tx);
+            watch_recovery_triggers(me, graph.clone(), ping, recovered_rx, ticks(1)).await;
+        }
+        assert_eq!(
+            attempted.lock().expect("not poisoned").len(),
+            MAX_ANOMALOUS_PEERS_PER_TICK,
+            "a single tick must attempt exactly the cap's worth of peers, no more"
+        );
+
+        // The remaining ticks, continuing the same (`Arc`-shared) rotation state: one tick per
+        // peer in total guarantees every rotation offset occurs at least once, so every peer
+        // excluded from the first tick's window falls inside one of these instead -- each is
+        // excluded from only `anomalous_peers.len() - MAX_ANOMALOUS_PEERS_PER_TICK` of the
+        // possible offsets, never all of them.
+        {
+            let (tx, _rx) = crossfire::mpsc::bounded_async::<ManualProbeRequest>(4);
+            let ping = Pinger::new(PingConfig::default(), tx);
+            let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(1);
+            drop(recovered_tx);
+            watch_recovery_triggers(me, graph.clone(), ping, recovered_rx, ticks(anomalous_peers.len() - 1)).await;
+        }
+
+        let attempted = attempted.lock().expect("not poisoned");
+        for peer in &anomalous_peers {
+            assert!(
+                attempted.contains(peer),
+                "peer {peer:?} was never reached across {} ticks -- the cap must rotate, not repeat the same subset",
+                anomalous_peers.len()
+            );
+        }
+
+        Ok(())
+    }
+}
+
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, strum::Display)]
 pub enum HoprTransportProcess {
     #[strum(to_string = "component responsible for the transport medium (libp2p swarm)")]
@@ -309,6 +1176,12 @@ pub enum HoprTransportProcess {
     AckSilence,
     #[strum(to_string = "mixer→wire forwarder")]
     MixerForwarder,
+    /// Watches both SURB-collapse recovery triggers -- a peer whose egress congestion just
+    /// cleared, and a recurring recheck of peers the graph still reports as SURB-anomalous -- and
+    /// fires a targeted confirming loopback through each, so the channel graph's starvation
+    /// verdict on it clears faster than the natural background-prober schedule would.
+    #[strum(to_string = "SURB-collapse recovery trigger")]
+    SurbRecoveryProbe,
     #[cfg(feature = "capture")]
     #[strum(to_string = "packet capture")]
     Capture,
@@ -585,8 +1458,6 @@ where
         let mut probing_tag_allocator = None;
         for (usage, alloc) in tag_allocators {
             match usage {
-                // TODO: cleanup of Session tag allocators needed * (#8199)
-                hopr_transport_tag_allocator::Usage::Session => {}
                 hopr_transport_tag_allocator::Usage::SessionTerminalTelemetry => {
                     session_telemetry_tag_allocator = Some(alloc)
                 }
@@ -680,6 +1551,11 @@ where
             surb_target_notify: cfg.session.surb_target_notify,
             refusal_reply_budget: cfg.session.refusal_reply_budget,
             maximum_sessions: cfg.session.maximum_managed_sessions,
+            reserved_outgoing_sessions: cfg.session.reserved_outgoing_sessions,
+            exit_egress_buffer_cap: cfg
+                .session
+                .exit_egress_buffer_cap
+                .unwrap_or(hopr_transport_session::DEFAULT_EXIT_EGRESS_BUFFER_CAP),
             pix_config: cfg.incoming_session_pix_config.clone(),
             max_ssas_per_ssa_request: cfg.pix.max_ssas_per_request,
             // Threaded rather than re-derived in the session crate: the deferred retire of a closing
@@ -698,6 +1574,12 @@ where
             store: path_planner.surb_store.clone(),
             round_trips: surb_round_trips.clone(),
         }));
+
+        // Every SURB is counted as the store takes it in, before it can be refused or evicted. The store is
+        // freshly constructed here, so nothing can have set its observer yet.
+        let _ = forward_shareless_surbs(&path_planner.surb_store, &smgr, |smgr, pseudonym, count| {
+            smgr.note_shareless_surbs(pseudonym, count)
+        });
 
         if let Some(forward) = surb_round_trips.forward() {
             let _ = smgr.set_forward_receipt_sink(forward.clone());
@@ -762,6 +1644,7 @@ where
         network: Net,
         network_process: BoxedProcessFn,
         ticket_events: T,
+        unacked_value_ledger: std::sync::Arc<hopr_protocol_hopr::UnackedValueLedger>,
         ticket_factory: TFact,
         exit_ack_share: Option<PixEvt>,
         on_incoming_session: Sender<IncomingSession>,
@@ -777,6 +1660,7 @@ where
         TFact: TicketFactory + Clone + Send + Sync + 'static,
         PixEvt: futures::Sink<PixEvent> + Clone + Unpin + Send + 'static,
         PixEvt::Error: std::error::Error + Clone + Sync + Send + 'static,
+        Graph: FocusedLoopback,
     {
         self.run_inner(
             protocol::NodeType::Relay,
@@ -784,6 +1668,7 @@ where
             network,
             network_process,
             ticket_events,
+            Some(unacked_value_ledger),
             ticket_factory,
             exit_ack_share,
             Some(on_incoming_session),
@@ -821,6 +1706,7 @@ where
         TFact: TicketFactory + Clone + Send + Sync + 'static,
         PixEvt: futures::Sink<PixEvent> + Clone + Unpin + Send + 'static,
         PixEvt::Error: std::error::Error + Clone + Sync + Send + 'static,
+        Graph: FocusedLoopback,
     {
         self.run_inner(
             protocol::NodeType::Exit,
@@ -828,6 +1714,7 @@ where
             network,
             network_process,
             futures::sink::drain(),
+            None,
             ticket_factory,
             pix_events,
             Some(on_incoming_session),
@@ -857,6 +1744,7 @@ where
         TFact: TicketFactory + Clone + Send + Sync + 'static,
         PixEvt: futures::Sink<PixEvent> + Clone + Unpin + Send + 'static,
         PixEvt::Error: std::error::Error + Clone + Sync + Send + 'static,
+        Graph: FocusedLoopback,
     {
         self.run_inner(
             protocol::NodeType::Entry,
@@ -864,6 +1752,7 @@ where
             network,
             network_process,
             futures::sink::drain(),
+            None,
             ticket_factory,
             pix_events,
             None,
@@ -886,6 +1775,7 @@ where
         network: Net,
         network_process: BoxedProcessFn,
         ticket_events: T,
+        unacked_value_ledger: Option<std::sync::Arc<hopr_protocol_hopr::UnackedValueLedger>>,
         ticket_factory: TFact,
         exit_ack_share: Option<PixEvt>,
         on_incoming_session: Option<Sender<IncomingSession>>,
@@ -901,6 +1791,10 @@ where
         TFact: TicketFactory + Clone + Send + Sync + 'static,
         PixEvt: futures::Sink<PixEvent> + Clone + Unpin + Send + 'static,
         PixEvt::Error: std::error::Error + Clone + Sync + Send + 'static,
+        // Scoped to this method rather than the whole impl block: only the congestion-clear
+        // recovery trigger needs a concrete loopback-path-generation capability, and a `Graph`
+        // mock used elsewhere for `HoprTransport<Chain, Graph, Net>` need not implement it.
+        Graph: FocusedLoopback,
     {
         let mut processes = AbortableList::<HoprTransportProcess>::default();
 
@@ -928,8 +1822,20 @@ where
         let transport_layer_process = network_process;
 
         let msg_codec = crate::protocol::HoprBinaryCodec {};
-        let (wire_msg_tx, wire_msg_rx) =
-            protocol::stream::process_stream_protocol(msg_codec, transport_network.clone(), self.cfg.stream).await?;
+        // Peers whose egress congestion just cleared, so a targeted loopback can confirm
+        // recovery immediately rather than waiting for the next scheduled background probe.
+        // Capacity 128 with `try_send` on the producer side: once 128 recovery events are queued
+        // without `watch_recovery_triggers` draining them, further ones are dropped for good (a
+        // debug log only, no retry -- the stall marker that would re-arm them is already consumed
+        // before the `try_send`) rather than applying backpressure to the egress write pump.
+        let (recovered_peers_tx, recovered_peers_rx) = crossfire::mpsc::bounded_async::<PeerId>(128);
+        let (wire_msg_tx, wire_msg_rx) = protocol::stream::process_stream_protocol(
+            msg_codec,
+            transport_network.clone(),
+            self.cfg.stream,
+            Some(recovered_peers_tx),
+        )
+        .await?;
 
         // Shared mixing channel: all per-destination clones of `mixing_channel_tx` push into one
         // heap, so cross-destination packets are mixed together rather than each destination
@@ -1172,7 +2078,7 @@ where
 
         let surb_round_trips = self.surb_round_trips.clone();
 
-        let pipeline_builder = HoprPacketPipelineBuilder::new()
+        let mut pipeline_builder = HoprPacketPipelineBuilder::new()
             .identity((&self.chain_key, &self.packet_key))
             .transport((mixing_channel_tx, wire_msg_rx))
             .api((tx_from_protocol, all_resolved_external_msg_rx))
@@ -1187,6 +2093,9 @@ where
                 protocol::surb_telemetry::path_slots_of(self.graph.clone()),
             )
             .with_config(self.cfg.packet);
+        if let Some(ledger) = unacked_value_ledger {
+            pipeline_builder = pipeline_builder.unacked_value_ledger(ledger);
+        }
 
         // ── PixToolbox for the SessionManager ────────────────────────────
         // The SessionManager needs a PixToolbox on all node types to handle
@@ -1456,7 +2365,7 @@ where
             .unwrap_or(128);
         debug!(capacity = manual_ping_channel_capacity, "Creating manual ping channel");
         let (manual_ping_tx, manual_ping_rx_raw) =
-            crossfire::mpsc::bounded_async::<(OffchainPublicKey, PingQueryReplier)>(manual_ping_channel_capacity);
+            crossfire::mpsc::bounded_async::<ManualProbeRequest>(manual_ping_channel_capacity);
         let manual_ping_rx = manual_ping_rx_raw.into_stream();
 
         // -- ack silence detector (shadow mode: logs and counts, acts on nothing)
@@ -1512,6 +2421,23 @@ where
                 manual_ping_tx,
             ))
             .map_err(|_| HoprTransportError::Api("must set the ticket aggregation writer only once".into()))?;
+
+        let surb_anomaly_ticks = futures_time::stream::interval(futures_time::time::Duration::from(
+            self.cfg.surb_collapse_recheck_interval,
+        ))
+        .map(|_| ());
+        #[cfg(all(feature = "telemetry", not(test)))]
+        lazy_static::initialize(&METRIC_SURB_RECOVERY_LOOPBACKS);
+        processes.insert(
+            HoprTransportProcess::SurbRecoveryProbe,
+            hopr_utils::spawn_as_abortable!(watch_recovery_triggers(
+                *self.packet_key.public(),
+                self.graph.clone(),
+                self.ping.get().expect("just set above").clone(),
+                recovered_peers_rx,
+                surb_anomaly_ticks,
+            )),
+        );
 
         // Wire incoming: cover-traffic-filtered stream → probe classify → (session dispatch).
         // This stage must run in a background task, so the pipeline drains even when the
@@ -1770,10 +2696,11 @@ where
 pub(crate) fn recovered_ssa_to_pix_event(
     rec: &RecoveredSsa<SimplePseudonym, <HoprPixSpec as PixSpec>::AddressPrivateKey>,
 ) -> PixEvent {
-    PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered {
-        id: PixAddressId::new(rec.ssa_id.pseudonym(), rec.ssa_id.ssa_index()),
-        secret: PixDepositSecret(rec.ssa.secret().clone()),
-    })
+    PixEvent::PrivateKeyRecovered(PixPrivateKeyRecovered::new(
+        rec.pool,
+        PixAddressId::new(rec.ssa_id.pseudonym(), rec.ssa_id.ssa_index()),
+        PixDepositSecret(rec.ssa.secret().clone()),
+    ))
 }
 
 /// How many PIX share resolutions may be dispatched into the [`SessionManager`] at once.
@@ -1793,15 +2720,16 @@ fn session_pix_event_to_pix_event(event: HoprSessionOutPixEvent) -> PixEvent {
             deposit_address,
             quota_per_ssa,
             deposit_data,
-        }) => PixEvent::NewDepositAddress(PixNewDepositAddress {
-            id: PixAddressId::new(ssa_id.pseudonym(), ssa_id.ssa_index()),
-            address: deposit_address.into(),
-            quota: quota_per_ssa,
+        }) => PixEvent::NewDepositAddress(PixNewDepositAddress::new(
+            PixAddressId::new(ssa_id.pseudonym(), ssa_id.ssa_index()),
+            deposit_address.into(),
+            quota_per_ssa,
             // What the Exit attached to this SSA in its `SsaRequest`, rebuilt by the Session layer
             // from the message. Empty when the Exit's pool produced none — `PixDepositData::is_empty`
-            // is what tells the two apart, so there is nothing to signal here.
+            // is what tells the two apart, so there is nothing to signal here. It names the
+            // Session's deposit pool.
             deposit_data,
-        }),
+        )),
         HoprSessionOutPixEvent::DepositNeeded(
             AgreedSsaQuota {
                 ssa_id,
@@ -1810,17 +2738,17 @@ fn session_pix_event_to_pix_event(event: HoprSessionOutPixEvent) -> PixEvent {
                 deposit_data,
             },
             notifier,
-        ) => PixEvent::DepositAddressReceived(PixDepositAddressReceived {
-            id: PixAddressId::new(ssa_id.pseudonym(), ssa_id.ssa_index()),
-            address: deposit_address.into(),
-            quota: quota_per_ssa,
+        ) => PixEvent::DepositAddressReceived(PixDepositAddressReceived::new(
+            PixAddressId::new(ssa_id.pseudonym(), ssa_id.ssa_index()),
+            deposit_address.into(),
+            quota_per_ssa,
             // This node's own data coming back to it: the pool produced it for this SSA before the
             // request went out, and gets it returned now that the address it pays for is known.
             deposit_data,
             // Not optional as of hopr-api 4.0.1: the Exit always has a channel to report the deposit
             // on, and every `DepositAddressReceived` this maps from carries one.
-            deposit_updated: notifier,
-        }),
+            notifier,
+        )),
         // Straight through: `PixDepositDataRequest` is the pool's own request type, and the Session
         // layer neither adds to it nor reads the answers off the channel it carries.
         HoprSessionOutPixEvent::DepositDataRequest(request) => PixEvent::DepositDataRequest(request),
@@ -2402,6 +3330,45 @@ mod tests {
         #[case] expected: Option<Duration>,
     ) {
         assert_eq!(expected, surb_degraded_notify_period_override(raw, configured));
+    }
+
+    /// A share-less SURB inserted into the store reaches the target the observer was wired to, and the wiring does
+    /// not keep that target alive.
+    #[test]
+    fn shareless_surbs_inserted_into_the_store_reach_the_session_manager() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use anyhow::Context;
+        use hopr_api::types::{crypto::crypto_traits::Randomizable, internal::prelude::HoprPseudonym};
+        use hopr_crypto_packet::prelude::HoprSurb;
+
+        use super::{MemorySurbStore, SurbStore, forward_shareless_surbs};
+
+        #[derive(Default)]
+        struct Target(AtomicU64);
+
+        let store = MemorySurbStore::default();
+        let target = Arc::new(Target::default());
+        let pseudonym = HoprPseudonym::random();
+        let surb = HoprSurb::try_from(vec![0u8; HoprSurb::SIZE].as_slice()).context("fixture SURB")?;
+
+        assert!(forward_shareless_surbs(
+            &store,
+            &target,
+            move |target, observed, count| {
+                assert_eq!(*observed, pseudonym);
+                target.0.fetch_add(count, Ordering::Relaxed);
+            }
+        ));
+        assert_eq!(1, Arc::strong_count(&target), "the wiring holds the target weakly");
+
+        store.insert_surbs(pseudonym, vec![([1u8; 8], surb.clone()), ([2u8; 8], surb.clone())]);
+        assert_eq!(2, target.0.load(Ordering::Relaxed));
+
+        // Once the target is gone, inserting is still fine.
+        drop(target);
+        store.insert_surbs(pseudonym, vec![([3u8; 8], surb)]);
+        Ok(())
     }
 
     /// `advance_generation` starts a new SURB generation in the store, once per call.

@@ -5,14 +5,30 @@ use hopr_api::{
     chain::*,
     types::{crypto::prelude::*, internal::prelude::*, primitive::prelude::*},
 };
-use hopr_crypto_packet::prelude::*;
+use hopr_crypto_packet::{
+    errors::{TicketValidationError, ValidationErrorKind},
+    prelude::*,
+};
 use hopr_utils::trace_timed;
 
 use crate::{
     AuxiliaryPacketInfo, HoprCodecConfig, IncomingAcknowledgementPacket, IncomingFinalPacket, IncomingForwardedPacket,
-    IncomingPacket, IncomingPacketError, PacketDecoder, SurbStore, errors::HoprProtocolError, peer_id_mapper,
+    IncomingPacket, IncomingPacketError, PacketDecoder, SurbStore,
+    errors::HoprProtocolError,
+    peer_id_mapper,
     replay_filter::TagReplayFilter,
+    unacked_value_ledger::{ReservationGuard, ReserveError},
 };
+
+/// The ticket's expected value, rounded down. Fails closed to the face value when the float conversion fails or
+/// truncates a nonzero probability to zero (e.g. a probability within 2^-52 of one).
+fn expected_value(amount: HoprBalance, win_prob: WinningProbability) -> HoprBalance {
+    match amount.mul_f64(win_prob.into()) {
+        Ok(value) if value.is_zero() && win_prob.as_luck() != 0 => amount,
+        Ok(value) => value,
+        Err(_) => amount,
+    }
+}
 
 /// Default [decoder](PacketDecoder) implementation for HOPR packets.
 pub struct HoprDecoder<Chain, S, T> {
@@ -24,6 +40,7 @@ pub struct HoprDecoder<Chain, S, T> {
     channels_dst: Hash,
     cfg: HoprCodecConfig,
     replay_filter: TagReplayFilter,
+    unacked_value_ledger: std::sync::Arc<crate::UnackedValueLedger>,
 }
 
 impl<Chain, S, T> HoprDecoder<Chain, S, T>
@@ -40,6 +57,7 @@ where
         ticket_factory: T,
         channels_dst: Hash,
         cfg: HoprCodecConfig,
+        unacked_value_ledger: std::sync::Arc<crate::UnackedValueLedger>,
     ) -> Self {
         Self {
             chain_api,
@@ -50,6 +68,7 @@ where
             cfg,
             ticket_factory,
             replay_filter: TagReplayFilter::new(&cfg.replay_filter),
+            unacked_value_ledger,
         }
     }
 
@@ -95,6 +114,8 @@ where
             .mul(U256::from(fwd.path_pos))
             .max(self.cfg.min_incoming_ticket_price.unwrap_or_default());
 
+        // The channel source is the issuer verified below. The handoff mark must be read before the stake.
+        let handoff_mark = self.unacked_value_ledger.handoff_mark(&incoming_channel.source);
         let remaining_balance = trace_timed!("unrealized_balance lookup", {
             self.ticket_factory
                 .remaining_incoming_channel_stake(&incoming_channel)
@@ -112,10 +133,47 @@ where
                 &incoming_channel,
                 minimum_ticket_price,
                 win_prob,
+                fwd.path_pos,
                 remaining_balance,
                 &self.channels_dst,
             )
         })?;
+
+        // Reserve the ticket's expected value, so that unacknowledged tickets count against the channel stake.
+        let (ticket_amount, ticket_win_prob, ticket_epoch, ticket_index) = {
+            let t = verified_incoming_ticket.verified_ticket();
+            (t.amount, verified_incoming_ticket.win_prob(), t.channel_epoch, t.index)
+        };
+        let expected_value = expected_value(ticket_amount, ticket_win_prob);
+        let issuer = *verified_incoming_ticket.verified_issuer();
+        match self.unacked_value_ledger.try_reserve(
+            &issuer,
+            ticket_epoch,
+            ticket_index,
+            expected_value,
+            ticket_amount,
+            remaining_balance,
+            handoff_mark,
+        ) {
+            Ok(()) => {}
+            Err(ReserveError::IndexUsed) => {
+                // A replayed index must not get an outgoing ticket either.
+                return Err(HoprProtocolError::ReservedTicketIndex(
+                    Box::new(*verified_incoming_ticket.verified_ticket()),
+                    issuer,
+                ));
+            }
+            Err(ReserveError::Insufficient(available)) => {
+                return Err(TicketValidationError {
+                    kind: ValidationErrorKind::InsufficientFunds(*incoming_channel.get_id(), available),
+                    ticket: (*verified_incoming_ticket.verified_ticket()).into(),
+                    issuer: Some(issuer),
+                }
+                .into());
+            }
+        }
+        // Any failure below releases the reservation again.
+        let reservation = ReservationGuard::new(&self.unacked_value_ledger, issuer, ticket_epoch, ticket_index);
 
         // The ticket is now validated:
         tracing::trace!(%verified_incoming_ticket, "successfully verified incoming ticket");
@@ -167,6 +225,7 @@ where
         });
 
         let unack_ticket = verified_incoming_ticket.into_unacknowledged(fwd.own_key);
+        reservation.disarm();
         Ok((fwd, unack_ticket))
     }
 }
@@ -290,8 +349,17 @@ where
                     }),
                 };
 
+                // Genuine acknowledgement packets carry no SURBs, and the Session's share-less count is only
+                // reported for data packets, so SURBs on a packet without an ack key are dropped unstored.
+                if incoming.ack_key.is_none() && !incoming.surbs.is_empty() {
+                    tracing::debug!(
+                        num_surbs = incoming.surbs.len(),
+                        "dropping SURBs carried by a packet without an acknowledgement key"
+                    );
+                }
+
                 // Store all incoming SURBs if any
-                if !incoming.surbs.is_empty() {
+                if incoming.ack_key.is_some() && !incoming.surbs.is_empty() {
                     let outcome = self.surb_store.insert_surbs(incoming.sender, incoming.surbs);
                     // `num_surbs` above counts every SURB the packet carried, so everything that did
                     // not stay in the store has to be booked as gone, or the Exit's level estimate
@@ -403,6 +471,9 @@ where
                         HoprProtocolError::TicketValidationError(e) => {
                             IncomingPacketError::InvalidTicket(previous_hop.into(), e)
                         }
+                        HoprProtocolError::ReservedTicketIndex(ticket, issuer) => {
+                            IncomingPacketError::DuplicateTicketIndex(previous_hop.into(), ticket, issuer)
+                        }
                         e => IncomingPacketError::ProcessingError(previous_hop.into(), e),
                     })?
                 });
@@ -441,5 +512,29 @@ where
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Context;
+
+    use super::*;
+
+    #[test]
+    fn expected_value_never_truncates_a_nonzero_probability_to_zero() -> anyhow::Result<()> {
+        let amount = HoprBalance::from(1_000_000_u64);
+        let near_one = WinningProbability::from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]);
+        let tiny = WinningProbability::from([0, 0, 0, 0, 0, 0, 0x01]);
+
+        assert_eq!(expected_value(amount, near_one), amount);
+        assert_eq!(expected_value(amount, tiny), amount);
+        assert_eq!(expected_value(amount, WinningProbability::ALWAYS), amount);
+        assert_eq!(expected_value(amount, WinningProbability::NEVER), HoprBalance::zero());
+
+        let half = WinningProbability::try_from_f64(0.5).context("valid probability")?;
+        let ev = expected_value(amount, half);
+        assert!(ev > HoprBalance::zero() && ev < amount, "{ev}");
+        Ok(())
     }
 }

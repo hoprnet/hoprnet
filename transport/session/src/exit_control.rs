@@ -131,6 +131,8 @@ pub(crate) enum ExitControlKind {
     RefusalNoPixSupport,
     /// Refused: unacceptable PIX parameters.
     RefusalUnacceptableParams,
+    /// Refused: a PIX deposit pool this node does not serve.
+    RefusalUnsupportedPool,
     /// Refused: the session server did not admit the target.
     RefusalTargetPolicy,
     /// Refused: the live-cycle budget cannot cover the Session.
@@ -166,6 +168,7 @@ impl From<PixAdmissionRejection> for ExitControlKind {
         match rejection {
             PixAdmissionRejection::NoPixSupport => Self::RefusalNoPixSupport,
             PixAdmissionRejection::UnacceptableParams => Self::RefusalUnacceptableParams,
+            PixAdmissionRejection::UnsupportedPool => Self::RefusalUnsupportedPool,
             PixAdmissionRejection::TargetPolicy => Self::RefusalTargetPolicy,
             PixAdmissionRejection::LiveCycleCapacity => Self::RefusalLiveCycleCapacity,
             PixAdmissionRejection::NoSessionSlot => Self::RefusalNoSessionSlot,

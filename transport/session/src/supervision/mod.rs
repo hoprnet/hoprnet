@@ -6,8 +6,8 @@
 //! (SSA) through a well-defined lifecycle, enforcing timeouts, deposit
 //! sufficiency, recovery progress, and fault tolerances.  Egress data
 //! packets are gated behind a concurrent `ServiceGate` that follows the
-//! front cycle: bounded predeposit service while it is unfunded and a
-//! ceiling-limited path after it funds.
+//! front cycle: bounded predeposit service while it is unfunded and, after
+//! it funds, service on the credit its returned shares earn.
 //!
 //! # Why supervision is needed
 //!
@@ -31,7 +31,7 @@
 //! | Component | File | Role |
 //! |---|---|---|
 //! | `SessionPixSupervisor` | `supervisor` | Pure state machine — no I/O, no async, no spawning.  Driven by explicit `Instant` timestamps and service-gate snapshots. |
-//! | `ServiceGate` | `gate` | Concurrent, lock-free egress gate.  Before the front funds: bounded predeposit budget.  After it funds: ceiling on packets served without that cycle's recovery progress.  Callers park on a generation-counter waker. |
+//! | `ServiceGate` | `gate` | Concurrent, lock-free egress gate.  Before the front funds: bounded predeposit budget.  After it funds: credit earned by that cycle's returned shares, plus a fixed slack, up to its quota.  Callers park on a generation-counter waker. |
 //! | `FillPlanner` | `fill` | Pure rate law for the Exit's own keep-alives.  Answers, once a second, how fast this node must send in order for the funded cycle to complete inside its deadline — and emits nothing when the answer has not meaningfully changed. |
 //! | Worker loop | `worker` | Per-session actor that bridges the pure supervisor to async reality.  Receives commands via a backpressured channel, manages the deadline and fill timers, applies gate actions synchronously, and forwards actions to the caller. |
 //!
@@ -101,6 +101,12 @@
 //!   packets were served since the last progress snapshot, the timer re-arms instead of closing (prevents a
 //!   slow-but-honest Entry from being disconnected). Deliberately not "useful progress": a conforming Entry emits a
 //!   whole window's surplus in one run, none of it useful, and treating that as silence closes honest Sessions.
+//! * **Recovery silence** — time without *any share arriving* at a funded front cycle, whether or not service is
+//!   consumed. Armed with the other recovery clocks and only while fill is enabled, refreshed only when `shares_seen`
+//!   advances, never re-armed.
+//! * **Share-less SURBs** — not a deadline but a count: once the Entry has supplied more than its share-less allowance
+//!   (`max_shareless_surbs`, or twice its largest announced SURB target if larger) without a share since the funded
+//!   front cycle's clocks armed, the Session closes. Applies with or without fill.
 //! * **Recovery hard deadline** — absolute per-SSA backstop, never extended. This is a resource guard (session slot +
 //!   reconstructor memory), not a liveliness mechanism.
 //!
@@ -239,7 +245,7 @@
 //!
 //! When the budget is exhausted, `acquire` parks the caller on a
 //! `SlotNotify` future. A concurrent `release_service`, `withhold_service`,
-//! `notify_progress`, or `poison`
+//! `credit_progress`, or `poison`
 //! wakes all parkers.
 //!
 //! ### Strict prepay (`max_predeposit_packets = 0`)
@@ -266,17 +272,24 @@
 //! deadline closes the Session and `poison` fails the parked writer rather
 //! than leaving it pending.
 //!
-//! ### Post-funding (ceiling)
+//! ### Post-funding (credit)
 //!
 //! Once the current front's deposit is confirmed and the supervisor emits `ReleaseService`, the
-//! gate flips to funded mode. It then enforces `max_served_without_progress`: a
-//! ceiling on how many packets may be served between SSA recovery progress
-//! events, as a defense-in-depth backstop even when the supervisor's
-//! service-gated idle timer is alive. Only progress from that funded front—or from its sole bounded
-//! recovered predecessor while the FIFO drains—emits `ProgressNotification` and resets the
-//! watermark; unfunded, off-front, older, or over-budget progress cannot buy service. A rotation to
+//! gate flips to funded mode. It then admits a packet only while the packets served for the front
+//! stay below its credit: the shares the Entry has returned, scaled to the cycle's emission quota,
+//! plus `max_served_without_progress` as slack, as a defense-in-depth backstop even when the
+//! supervisor's service-gated idle timer is alive. Only progress from that funded front—or from its
+//! sole bounded recovered predecessor while the FIFO drains—emits `ProgressNotification` and raises
+//! the credit; unfunded, off-front, older, or over-budget progress cannot buy service. A rotation to
 //! an unfunded successor emits `WithholdService` and restores the bounded allowance. A funded
-//! successor stays open, but another `ReleaseService` rebaselines its ceiling.
+//! successor stays open, but another `ReleaseService` starts its credit afresh at the slack.
+//!
+//! Packets that cannot bring back a share of the cycle count towards its quota but not towards the
+//! slack, or an honest Session could park with no share left to come. There are two kinds: those
+//! served in predeposit, which often spend SURBs from before the commitment, and those a successor
+//! spends on what its predecessor left queued. The second arises when a recovered predecessor has used
+//! up `quota + slack`: it then hands over at once, and `ReleaseService` reports how many of its shares
+//! never came back, honoured up to the predeposit budget.
 //!
 //! The gate is implemented with lock-free atomics and CAS loops.  It uses
 //! the generation-counter `SlotNotify` to avoid the two classic
@@ -304,8 +317,9 @@
 //! * any client that reads more than it writes returns fewer packets than it receives, by definition.
 //!
 //! Each of those leaves the Exit holding a cycle it was paid for and cannot complete.
-//! [`max_recovery_time`](SupervisorConfig::max_recovery_time) then closes the Session, and because
-//! the deposit address derives from the client's and the server's commitments *together*, the money
+//! [`max_recovery_time`](SupervisorConfig::max_recovery_time) then retires the cycle, which closes the Session
+//! once [`max_failed_cycles`](SupervisorConfig::max_failed_cycles) is exceeded or no live cycle is left, and
+//! because the deposit address derives from the client's and the server's commitments *together*, the money
 //! is stranded rather than refunded. At production geometry the boundary is about 32 return packets
 //! per second averaged over a whole cycle — which is not a light client, it is a saturated one.
 //!
@@ -348,14 +362,14 @@
 //! |---|---|
 //! | [`max_rate`](PixFillConfig::max_rate) | The instantaneous cost of one Session. Validated *upwards* too — `validate_incoming_session_pix_config` refuses a ceiling below the rate the widest accepted quota needs, because a filler that cannot finish is worse than none. |
 //! | [`min_surb_reserve`](PixFillConfig::min_surb_reserve) | Fill spending the SURBs the Session needs for its own replies. Not an optimisation: a return packet that finds no SURB holds every packet this node originates for `surb_resolution_wait`, so an over-eager filler stalls the Session it is saving. The SURB-level notification is exempt from the reserve, being the message that asks for more, but it still needs an Entry that refills and at least one SURB (see `PixFillControl::admit`). A ceiling rather than the figure used — the buffer it is measured against is the Entry's choice, so the effective reserve is never more than a quarter of the target the Entry announced. |
-//! | The stall rule | A doomed cycle, or a share-less SURB supply, burning `max_rate × max_recovery_time`. Once the target has not moved for [`max_recovery_idle`](SupervisorConfig::max_recovery_idle), fill drops to its heartbeat until the cycle moves again. |
+//! | The stall rule | A doomed cycle burning `max_rate × max_recovery_time`; a share-less SURB supply is ended by [`max_shareless_surbs`](SupervisorConfig::max_shareless_surbs). Once the target has not moved for [`max_recovery_idle`](SupervisorConfig::max_recovery_idle), fill drops to its heartbeat until the cycle moves again. |
 //! | The existing deadlines and the service gate | Unchanged. Fill is not a way around the backstop: an Exit with nothing to send strands exactly as it did before. |
 //!
 //! The stall rule cannot be delegated to `max_recovery_idle` itself, and that is worth being explicit
-//! about. The idle rule re-arms whenever no *gated* service was consumed since the last progress, and
-//! fill bypasses the gate exactly as the keep-alive stream it reuses does — so a Session whose only
-//! traffic is fill looks perfectly quiet to it and it never fires. The stall rule is the bound the
-//! gate-based one cannot supply.
+//! about (the share-less count closes a funded front cycle's Session at its allowance). The idle rule
+//! re-arms whenever no *gated* service was consumed since the last progress, and fill bypasses the gate exactly as the
+//! keep-alive stream it reuses does — so a Session whose only traffic is fill looks perfectly quiet to it and it never
+//! fires. The stall rule is the bound the gate-based one cannot supply.
 //!
 //! ### What it costs the client
 //!
@@ -495,7 +509,7 @@
 //!    | `ResendSsaRequest` | Sends the stored `SsaRequest` of the last `RequestSsa` again, byte for byte, via the Session's reply routing. Never goes through `send_ssa_request`, which would register a second Exit commitment and, on failure, close the Session. Reads the reconstructor's registration of every member first — which also keeps each from idling out — and reports a failed result, without sending, if the ids are not the last request's, a registration is gone, or every member's commitment is already complete (a member that is complete while another is not is no reason to stop: the batch is re-sent whole). A send error is logged and dropped; `SsaRequestSent` is never reported. |
 //!    | `ReleaseService` | Worker calls `gate.release_service()`; driver records funded telemetry. |
 //!    | `WithholdService` | Worker calls `gate.withhold_service()`; driver records unfunded telemetry. |
-//!    | `ProgressNotification` | Worker calls `gate.notify_progress()`; the driver refreshes the `hopr_pix_held_shares` gauge from the reconstructor, and does no other I/O. |
+//!    | `ProgressNotification` | Worker calls `gate.credit_progress()`; the driver refreshes the `hopr_pix_held_shares` gauge from the reconstructor, and does no other I/O. |
 //!    | `RefreshHeldShares` | Telemetry only: the driver refreshes the `hopr_pix_held_shares` gauge as for `ProgressNotification`; the worker leaves the gate alone. |
 //!    | `RetireSsa` | Calls `share_processor.retire_ssa`, aborts the deposit observer task. |
 //!    | `SetFillRate` | Applies the rate to the Session's shared keep-alive controller and records the gauge. |
@@ -546,7 +560,7 @@
 //! │  Packets → share_processor   → RecoveryProgress    │
 //! │  Action: ReleaseService       → gate.release_service│
 //! │  Action: WithholdService      → gate.withhold_service│
-//! │  Action: ProgressNotification → gate.notify_progress│
+//! │  Action: ProgressNotification → gate.credit_progress│
 //! │  Action: RequestSsa (next)   → send on wire        │
 //! │  Action: RetireSsa           → reconstructor.retire│
 //! │  Action: Close               → poison + teardown   │
@@ -572,11 +586,13 @@
 //! | `ssa_request_resend_interval` | 3 s | A *transient refusal* of a successor `SsaRequest` costing the whole Session. The Entry drops a request that is early or under-served by the returned packets it can see, without replying, and a request can also simply be lost on the return path; sent once, either ended in `CommitmentTimeout` although the Entry would have admitted the same request seconds later. While the batch is unanswered and behind the front, the identical request is re-sent on this interval and the commitment deadline pushed with it. Bounds nothing itself — the predecessor's clocks and one SURB per interval do. |
 //! | `max_deposit_wait` | 60 s | An Entry that commits but never deposits — typically after it has already drawn the predeposit budget. |
 //! | `max_recovery_idle` | 60 s | An Entry, or a colluding first return relayer, consuming service while returning no shares. Service-gated, so a Session that is merely quiet is never punished. |
+//! | `max_recovery_silence` | 360 s | A funded Entry supplying share-less SURBs, or none, while keeping the slot alive. Not service-gated and never re-armed; armed only with fill on, and must stay above the fill heartbeat. |
+//! | `max_shareless_surbs` | 20 000 | A funded Entry supplying SURBs that carry no share. The gate already caps the served packets that bring none at `max_served_without_progress`, so this mainly frees the slot of a stalled Session and ends ungated fill early. Counts what arrived since the front cycle's clocks armed, so the stock sent before the commitment is excluded. The effective allowance is the larger of this value and twice the largest SURB target the Entry has announced, raises during the Session included. That covers a pre-funding straggler burst and the exhaustion transient before a successor is committed. Applies with or without fill. |
 //! | `max_recovery_time` | 4 h | A cycle that dribbles just enough progress to refresh the idle timer forever. A resource backstop for the slot and the reconstructor state, *not* the anti-drip rule. It must leave a whole cycle at the widest dimensions the node accepts — 454 656 packets of *full emission* at the defaults, the quantity `quota_range` prices — time to complete, or it closes honest Sessions instead. `validate_incoming_session_pix_config` judges that at `fill.max_rate` when fill is enabled (~42 min at the defaults) and at `MAX_ASSUMED_SESSION_PACKET_RATE` when it is not (~1.5 min). With fill it also sets the idle tariff; see "why four hours" on [`SupervisorConfig::max_recovery_time`]. |
 //! | `max_off_front_share_fraction` | 0.25 | An Entry spreading a batch's shares across all of its cycles, taking `ssas_per_request` quotas of service while completing none of them — and a cycle short of completion pays nothing at all. |
 //! | `min_share_order_sample` | 16384 | Convicting on a thin sample: the shares that legitimately cross a cycle boundary out of order while in flight. |
 //! | `max_predeposit_packets` | 10000 | Bounds what an Entry can extract from an unfunded front. Restored only after a paid front handoff; `0` means strict prepay on every rotation. |
-//! | `max_served_without_progress` | 2048 | Packets served with no share of *any* kind coming back — in *packets*, so unlike the idle timer the bound does not move with the Session's rate. Counts `shares_seen`, so a conforming Entry's surplus resets it; see below. |
+//! | `max_served_without_progress` | 2048 | Packets served with no share of *any* kind coming back — in *packets*, so unlike the idle timer the bound does not move with the Session's rate. The slack on top of the share-earned credit, which counts `shares_seen`, so a conforming Entry's surplus earns credit; predeposit packets do not use it up. See below. |
 //! | `tombstone_retention_window` | 30 s | Bounds how long recovered-cycle diagnostics and observer ownership remain; the separately bounded FIFO-tail receipt may outlive it. |
 //! | `fill` | on | The one rule here that *sends* rather than stops: a funded cycle only recovers once its whole emission has ridden back to the Entry, so an idle Session strands the deposit it has already been paid. See [`PixFillConfig`]. |
 //! | `fill.drain_after_close` | on | A Session closed at the Exit mid-cycle stranding a deposit both sides have already paid for, while the Exit still holds the SURBs that would have completed it. Entered only when the estimated buffer covers the whole remainder, and bounded by everything `fill` is bounded by. |
@@ -660,7 +676,7 @@
 //! polynomial. Full cryptographic recovery no longer cuts that signal off: the reconstructor drops
 //! its heavy state but retains one shared per-polynomial remainder, and the supervisor keeps that
 //! recovered predecessor as the paid front until the tail is exhausted or successor progress proves
-//! the FIFO boundary. The run therefore resets the ceiling and refreshes the idle deadline exactly
+//! the FIFO boundary. The run therefore earns credit and refreshes the idle deadline exactly
 //! like the useful shares around it, even across recovery, so **neither parameter has to be sized
 //! against the dimensions any more.** What `max_served_without_progress` still bounds is genuine
 //! silence: packets served with no share of any kind coming back.
@@ -700,7 +716,7 @@
 //! | `ssa_request_resend_interval` | 3 s | Shipped value. Each re-send costs one SURB (and is skipped while the Session holds none) and a few hundred bytes, and the Entry answers a repeat of a request it has published in full with a no-op unless the batch went out more than 3 s before, when the bursts must have been lost and it sends them again (one whose publication was cut short it finishes instead), so the cadence only sets how soon after the Entry's bar is met the request is admitted, or a lost burst is sent again; 3 s of the 14 s runway above still leaves room for the 6 s of settlement and a commitment round trip |
 //! | `max_deposit_wait` | 30 s | 5× the 6 s settlement, leaving room for the Entry to notice `ReadyToDeposit`, submit, and the observer to see it |
 //! | `max_predeposit_packets` | 4096 | ~6.8 s of service, matching expected settlement rather than the deadline. This is the most exposed against an unfunded front after the initial grant or a paid handoff — 5.9 MB. Use `0` for strict prepay at every rotation; normal overlap usually funds the successor before it reaches the front |
-//! | `max_served_without_progress` | 2048 | Shipped value, and no longer dimension-dependent: the surplus run resets it like any other share, so this bounds genuine silence only |
+//! | `max_served_without_progress` | 2048 | Shipped value, and no longer dimension-dependent: the surplus run earns credit like any other share, so this bounds genuine silence only |
 //! | `max_recovery_idle` | 60 s | Shipped value. Satisfies `>= max_ack_await_time` and `< unused_verifier_lifetime`. It no longer has to cover the surplus run — that resets it — so what it now implies is only that a Session returning *nothing at all* for a minute is closed |
 //! | `max_recovery_time` | 2 h | Resource backstop only. A cycle needs 272 s at full rate, so 2 h implies a floor of ~23 packets/s (~0.27 Mbps) — deliberately far below the idle rule, which is the instrument that should bind |
 //! | `max_off_front_share_fraction` | 0.25 | Shipped value. A conforming Entry sits near 0; two-way spreading is 0.5 |
@@ -729,12 +745,12 @@
 //! | `SsaReconstructorConfig::unused_verifier_lifetime` | 1800 s | Must exceed `max_recovery_idle`, so the supervisor gives up on a stalled cycle before the reconstructor reclaims what it would need to finish |
 //! | `SsaReconstructorConfig::early_recovery_threshold` | 0.85 | Sets the pipelining runway derived for `ssas_per_request` above — 8 499 packets, 14 s. Bounded below by `MIN_EARLY_RECOVERY_THRESHOLD` and equal to it today: the Entry's successor gate is computed at that floor, so a lower value asks for the next batch before any conforming Entry admits the request. Raising it shortens the runway |
 //! | `PixGlobalConfig::max_ssas_per_request` (Entry) | 2 | Must be ≥ every peer Exit's `ssas_per_request`; not negotiated, and an over-cap batch is refused in full |
-//! | `IncomingSessionPixConfig::max_live_cycle_bytes` | 3 GiB | Shipped value. At `2048 × 64 + 16` a Session reserves ≈23.4 MiB, so this profile admits ≈131 concurrent PIX Sessions, where the default dimensions admit exactly 100. It is the ceiling on live reconstructor state; this profile's ≈131 sits above the default `maximum_managed_sessions` of 100, which is reached first unless raised, and past that it — not `maximum_managed_sessions` — is what decides how many PIX Sessions this Exit accepts |
+//! | `IncomingSessionPixConfig::max_live_cycle_bytes` | 3 GiB | Shipped value. At `2048 × 64 + 16` a Session reserves ≈23.4 MiB, so this profile admits ≈131 concurrent PIX Sessions, where the default dimensions admit exactly 100. It is the ceiling on live reconstructor state; this profile's ≈131 sits above the default incoming Session limit (90 of `maximum_managed_sessions` 100, after the outgoing reserve), which is reached first unless raised, and past that it — not `maximum_managed_sessions` — is what decides how many PIX Sessions this Exit accepts |
 
 use std::time::Duration;
 
 use hopr_api::{HoprBalance, OffchainPublicKey, types::internal::prelude::HoprPseudonym};
-use hopr_protocol_pix::{SsaId, SsaReconstructorConfig, SsaRecoveryProgress};
+use hopr_protocol_pix::{SsaId, SsaIndex, SsaReconstructorConfig, SsaRecoveryProgress};
 
 use crate::errors::TransportSessionError;
 
@@ -1051,10 +1067,43 @@ pub struct SupervisorConfig {
     #[serde(with = "humantime_serde")]
     pub max_recovery_idle: Duration,
 
+    /// Longest a funded front cycle may go without a single share arriving, whether or not service
+    /// is being consumed.
+    ///
+    /// Armed with the recovery clocks and refreshed only when `shares_seen` advances. Never re-armed
+    /// and not gated on service, so an Entry that supplies share-less SURBs, or no SURBs at all, cannot
+    /// hold the slot until [`max_recovery_time`](Self::max_recovery_time). Only armed when
+    /// [`fill`](Self::fill) is enabled, since without fill an honest idle Session receives no shares.
+    /// Must stay above [`max_recovery_idle`](Self::max_recovery_idle) and
+    /// [`PixFillConfig::heartbeat`], and below the reconstructor's `unused_verifier_lifetime`.
+    ///
+    /// Default: 360 s.
+    #[default(Duration::from_secs(360))]
+    #[serde(with = "humantime_serde")]
+    pub max_recovery_silence: Duration,
+
+    /// How many SURBs without a PIX share the Entry may supply, since the funded front cycle's recovery clocks
+    /// armed, before the Session is closed with `shareless_surbs`.
+    ///
+    /// A conforming Entry mints share-less SURBs only before its first commitment and after it has exhausted every
+    /// committed cycle, so none are expected while the front cycle is funded. The effective allowance is the larger
+    /// of this value and twice the largest SURB target the Entry has announced, which covers stock that straggles in
+    /// after the baseline and the exhaustion transient before a successor is committed. The announced target is capped
+    /// at the node's `maximum_surb_buffer_size` (66,666 under `HoprTransport`, so an allowance of up to 133,332), and
+    /// one raised during the Session raises the allowance. Applies whether or not fill is enabled.
+    ///
+    /// Must be non-zero.
+    ///
+    /// Default: 20 000.
+    #[default(20_000)]
+    pub max_shareless_surbs: u64,
+
     /// Absolute per-SSA recovery deadline (immutable once set).
     ///
     /// This is a **resource backstop** (session slot + reconstructor memory),
-    /// not the anti-drip mechanism. The service-gated idle rule is.
+    /// not the anti-drip mechanism. The service-gated idle rule is. `max_recovery_time` is the absolute bound
+    /// on a cycle. With fill on, [`max_recovery_silence`](Self::max_recovery_silence) also bounds the time
+    /// between two advancing shares.
     ///
     /// ## Why four hours
     ///
@@ -1185,30 +1234,27 @@ pub struct SupervisorConfig {
     /// The effective budget is `min(target_useful_shares - 1, max_predeposit_packets)`, so this value
     /// is the binding one at any realistic set of PIX dimensions.
     ///
+    /// These packets count towards the cycle's quota, yet those sent before its commitment arrived bring back no
+    /// shares. A first cycle with fewer spare shares (`polys x surplus`) than this budget less
+    /// [`max_served_without_progress`](Self::max_served_without_progress) may therefore not complete. Zero rules
+    /// that out.
+    ///
     /// Default: 10000 packets.
     #[default(10000)]
     pub max_predeposit_packets: u64,
 
-    /// Maximum packets served without a single share coming back, before the gate blocks further
-    /// service as a defence-in-depth backstop.
+    /// Pipeline slack of the egress credit: packets the gate serves for a front cycle beyond what its
+    /// returned shares have earned.
     ///
-    /// A ceiling enforced by `ServiceGate::acquire` while the current front is funded. A
-    /// [`crate::HoprSessionInPixEvent::RecoveryProgress`] snapshot resets it only for that funded
-    /// front. The sole recovered predecessor temporarily remains that paid front while its
-    /// per-polynomial negotiated remainder drains; progress on an unfunded, queued, older, or
-    /// over-budget cycle does not grant service.
+    /// The funded gate admits packets for the front cycle while the number served stays below
+    /// `min(quota, shares_seen x emitted / threshold + unproven) + slack`. `unproven` is the packets served
+    /// before funding, or spent on what a predecessor left queued; the slack covers shares in flight or lost
+    /// and share-less SURBs spent after funding. The key keeps its old name for configuration compatibility.
     ///
-    /// Those events now follow `shares_seen` rather than `useful_shares`, which is what makes a flat
-    /// 2048 safe at any dimensions. Keyed on useful shares, this had to exceed
-    /// `surplus x min(polys, SHARE_EMISSION_WINDOW)` — 40 448 at the shipped dimensions, nearly twenty
-    /// times this value — because a conforming Entry emits a whole window's surplus in one contiguous run
-    /// during which no share is useful. The gate parked the writer partway through, and a parked
-    /// writer spends no SURBs, so nothing could arrive to release it. See
-    /// [`SsaRecoveryProgress::shares_seen`](hopr_protocol_pix::SsaRecoveryProgress::shares_seen).
-    ///
-    /// What it bounds now is genuine silence, and that is rate-independent: it is a count of
-    /// *packets*, so unlike [`max_recovery_idle`](Self::max_recovery_idle) it implies no throughput
-    /// floor.
+    /// What a predecessor left queued counts as `unproven` only up to the predeposit budget, so under strict
+    /// prepay it uses the slack too. Either way it counts towards the successor's quota: with `C` such packets the
+    /// successor serves at most `quota + slack - C` of its own, so its spare shares have to cover what `C` exceeds the
+    /// slack by, on top of its loss.
     ///
     /// Default: 2048 packets.
     #[default(2048)]
@@ -1247,7 +1293,8 @@ pub struct SupervisorConfig {
 /// `polys × (threshold + surplus)` of them have gone out. That figure is 454 656 at the shipped
 /// dimensions. Nothing in the protocol makes the *application* send them: an idle VPN client, a
 /// tunnel between keystrokes, or a client that simply reads more than it writes all leave the Exit
-/// holding a funded cycle that will never complete. `max_recovery_time` then closes it, and because
+/// holding a funded cycle that will never complete. `max_recovery_time` then retires it, which closes the
+/// Session once `max_failed_cycles` is exceeded or no live cycle is left, and because
 /// the deposit address derives from client and server commitments together, the money is stranded
 /// rather than refunded.
 ///
@@ -1273,7 +1320,8 @@ pub struct SupervisorConfig {
 /// * [`min_surb_reserve`](Self::min_surb_reserve) stops fill from spending the SURBs the Session needs for its own
 ///   replies, as a ceiling on a reserve derived per Session from the Entry's announced buffer target.
 /// * The stall rule holds fill at the heartbeat once the target cycle stops making progress, so a doomed cycle or a
-///   share-less SURB supply cannot burn `max_rate × max_recovery_time` SURBs.
+///   doomed cycle cannot burn `max_rate × max_recovery_time` SURBs; a share-less SURB supply is ended by
+///   [`max_shareless_surbs`](SupervisorConfig::max_shareless_surbs).
 /// * The existing deadlines and the service gate are unchanged, and remain the backstop for a client that stops
 ///   supplying SURBs at all.
 #[derive(Debug, Clone, PartialEq, smart_default::SmartDefault, serde::Serialize, serde::Deserialize)]
@@ -1297,6 +1345,8 @@ pub struct PixFillConfig {
     /// and a Session whose Exit has gone quiet is one whose SURB balancer has no level report to act
     /// on. It is also what makes the ramp observable: a rate that is *only* ever the computed one
     /// cannot be told apart from a planner that has stopped planning.
+    ///
+    /// Must stay well below [`SupervisorConfig::max_recovery_silence`]: its shares are what refresh that clock.
     ///
     /// Expressed as a period rather than a rate because it is far below one packet per second and
     /// [`FillRate`] carries its own unit, so `1 / 60 s` is exact rather than a rounded fraction.
@@ -1535,6 +1585,8 @@ pub enum SessionPixEvent {
     DepositObserverClosed(SsaId<HoprPseudonym>),
     /// Recovery progress snapshot from the reconstructor.
     RecoveryProgress(SsaRecoveryProgress<HoprPseudonym>),
+    /// The Session's count of SURBs without a PIX share advanced; the supervisor reads the shared counter.
+    SharelessSurbs,
     /// Early-recovery threshold reached.
     AlmostRecovered(SsaId<HoprPseudonym>),
     /// Full SSA recovery completed.
@@ -1636,13 +1688,33 @@ pub enum SessionPixAction {
         ssa_id: SsaId<HoprPseudonym>,
         params: PixParams,
     },
-    /// Put the service gate in funded mode for the front cycle, or rebaseline a funded successor.
-    ReleaseService,
-    /// Return the service gate to an unfunded successor's predeposit allowance after a paid handoff.
-    WithholdService,
-    /// Notifies the gate that the funded front made recovery progress, resetting its
-    /// served-without-progress ceiling.
-    ProgressNotification,
+    /// Put the service gate in funded mode for the `front` cycle, or give a funded successor its own
+    /// credit window.
+    ReleaseService {
+        front: SsaIndex,
+        /// Packets the shares already accepted for `front` allow, as in
+        /// [`ProgressNotification`](Self::ProgressNotification).
+        earned: u64,
+        /// Shares of a predecessor that handed over with its quota spent that never came back: at most
+        /// this many of its SURBs are still ahead of the successor's.
+        carried: u64,
+    },
+    /// Put the service gate in predeposit mode for the unfunded `front` cycle.
+    WithholdService {
+        front: Option<SsaIndex>,
+        /// As in [`ReleaseService`](Self::ReleaseService), kept for when `front` is funded.
+        carried: u64,
+        /// Whether this follows a paid handoff, which restores the whole predeposit allowance. An
+        /// unfunded cycle that takes over from a failed unfunded one gets what that one left. The worker applies
+        /// either to the gate but forwards only a restoring one to the driver.
+        restore_allowance: bool,
+    },
+    /// Raises the gate's egress credit for the funded `front` cycle: its returned shares now allow
+    /// `earned` packets in total.
+    ///
+    /// Coalescible: `earned` is a high-water mark, so a later notification for the same cycle subsumes
+    /// an earlier one, and one for another cycle is ignored by the gate.
+    ProgressNotification { front: SsaIndex, earned: u64 },
     /// Shares were taken on a cycle whose progress tells the gate nothing: one behind the front, or one
     /// not recovering. Telemetry only: the driver refreshes the `hopr_pix_held_shares` gauge as it does
     /// on a [`ProgressNotification`](Self::ProgressNotification), and the gate is not touched.
@@ -1688,6 +1760,11 @@ pub enum SessionPixCloseReason {
     DepositObserverClosed,
     /// Service was consumed but no useful progress was made — service-gated idle.
     RecoveryIdle,
+    /// No share reached a funded front cycle for `max_recovery_silence`, regardless of service.
+    RecoverySilence,
+    /// The Entry supplied more than its share-less allowance (`max_shareless_surbs`, or twice the largest SURB
+    /// target it has announced if that is larger) without a share to a funded front cycle.
+    SharelessSurbs,
     /// The per-SSA hard recovery deadline expired.
     RecoveryDeadline,
     /// A polynomial's share set failed to open its commitment.
@@ -1742,6 +1819,7 @@ pub use gate::{GateBlockReason, GateClosed, GateVerdict, ServiceGate};
 /// Same gate as [`SessionManager::pre_populate_session`](crate::SessionManager::pre_populate_session).
 #[cfg(any(feature = "benchmark", test))]
 pub use supervisor::SessionPixSupervisor;
+pub use supervisor::SharelessTally;
 pub use worker::{ActionRx, SessionPixSupervisorHandle, spawn_supervisor_worker};
 
 // ---------------------------------------------------------------------------
@@ -1809,6 +1887,11 @@ pub fn validate_pix_supervision(
     if cfg.max_failed_cycles == 0 {
         return Err(TransportSessionError::InvalidConfig(
             "max_failed_cycles must be non-zero".into(),
+        ));
+    }
+    if cfg.max_shareless_surbs == 0 {
+        return Err(TransportSessionError::InvalidConfig(
+            "max_shareless_surbs must be non-zero".into(),
         ));
     }
     if cfg.max_ssa_delivery_time.is_zero() {
@@ -2016,6 +2099,27 @@ pub fn validate_pix_supervision(
             "max_recovery_idle must be < unused_verifier_lifetime".into(),
         ));
     }
+    // The share-silence bound is only useful between the idle rule and the reconstructor's reclaim: at or
+    // below `max_recovery_idle` it pre-empts the idle rule, and at or above `unused_verifier_lifetime`
+    // the reconstructor reclaims the cycle first (same reason as the idle bound above). With fill on,
+    // it must also clear the heartbeat, whose shares are what refresh it.
+    if cfg.max_recovery_silence <= cfg.max_recovery_idle {
+        return Err(TransportSessionError::InvalidConfig(format!(
+            "max_recovery_silence ({:?}) must be > max_recovery_idle ({:?})",
+            cfg.max_recovery_silence, cfg.max_recovery_idle
+        )));
+    }
+    if cfg.max_recovery_silence >= reconstructor_cfg.unused_verifier_lifetime {
+        return Err(TransportSessionError::InvalidConfig(
+            "max_recovery_silence must be < unused_verifier_lifetime".into(),
+        ));
+    }
+    if cfg.fill.enabled && cfg.max_recovery_silence <= cfg.fill.heartbeat {
+        return Err(TransportSessionError::InvalidConfig(format!(
+            "max_recovery_silence ({:?}) must be > fill.heartbeat ({:?}); the heartbeat's shares are what refresh it",
+            cfg.max_recovery_silence, cfg.fill.heartbeat
+        )));
+    }
     // Reject durations that would overflow the monotonic clock when used as
     // deadlines. See `MAX_SUPERVISOR_DURATION`.
     //
@@ -2040,6 +2144,7 @@ pub fn validate_pix_supervision(
             true,
         ),
         ("max_recovery_idle", cfg.max_recovery_idle, false),
+        ("max_recovery_silence", cfg.max_recovery_silence, false),
         ("max_recovery_time", cfg.max_recovery_time, false),
         ("tombstone_retention_window", cfg.tombstone_retention_window, false),
         ("fill.heartbeat", cfg.fill.heartbeat, false),
@@ -2191,6 +2296,8 @@ mod tests {
             max_opening_ssa_request_resends: 2,
             max_deposit_wait: Duration::from_secs(60),
             max_recovery_idle: Duration::from_secs(60),
+            max_recovery_silence: Duration::from_secs(360),
+            max_shareless_surbs: 20_000,
             max_recovery_time: Duration::from_secs(3600),
             max_predeposit_packets: 1024,
             max_served_without_progress: 256,
@@ -2493,6 +2600,13 @@ mod tests {
         assert!(validate_pix_supervision(&cfg, &valid_rcn_cfg()).is_err());
     }
 
+    #[test]
+    fn validation_rejects_zero_max_shareless_surbs() {
+        let mut cfg = valid_cfg();
+        cfg.max_shareless_surbs = 0;
+        assert!(validate_pix_supervision(&cfg, &valid_rcn_cfg()).is_err());
+    }
+
     /// The off-front fraction is a ratio, and a value outside `0.0..=1.0` is unreachable rather than
     /// strict — so a typo silently disables the check instead of tightening it.
     ///
@@ -2592,8 +2706,49 @@ mod tests {
             validate_pix_supervision(&cfg, &rcn).is_err(),
             "equal must reject too — the supervisor has to act first, not at the same instant"
         );
-        cfg.max_recovery_idle = Duration::from_secs(599);
-        assert!(validate_pix_supervision(&cfg, &rcn).is_ok(), "599 < 600 must accept");
+        // The silence bound has to fit between the idle bound and the lifetime as well.
+        cfg.max_recovery_idle = Duration::from_secs(598);
+        cfg.max_recovery_silence = Duration::from_secs(599);
+        assert!(validate_pix_supervision(&cfg, &rcn).is_ok(), "598 < 600 must accept");
+    }
+
+    /// The silence bound has to sit above the idle rule, below the reconstructor's reclaim, and, with fill
+    /// on, above the heartbeat whose shares refresh it.
+    #[test]
+    fn validation_rejects_a_silence_bound_outside_its_window() {
+        let message_of = |cfg: &SupervisorConfig| match validate_pix_supervision(cfg, &valid_rcn_cfg()) {
+            Err(TransportSessionError::InvalidConfig(message)) => message,
+            other => panic!("expected an invalid-config error, got {other:?}"),
+        };
+
+        let mut cfg = valid_cfg();
+        cfg.max_recovery_silence = cfg.max_recovery_idle;
+        assert!(message_of(&cfg).contains("max_recovery_silence"), "at the idle bound");
+        cfg.max_recovery_silence = cfg.max_recovery_idle - Duration::from_secs(1);
+        assert!(
+            message_of(&cfg).contains("max_recovery_silence"),
+            "below the idle bound"
+        );
+
+        let mut cfg = valid_cfg();
+        cfg.max_recovery_silence = valid_rcn_cfg().unused_verifier_lifetime;
+        assert!(
+            message_of(&cfg).contains("max_recovery_silence must be < unused_verifier_lifetime"),
+            "at the reconstructor lifetime"
+        );
+
+        let mut cfg = valid_cfg();
+        cfg.fill.heartbeat = Duration::from_secs(120);
+        cfg.max_recovery_silence = Duration::from_secs(120);
+        assert!(
+            message_of(&cfg).contains("fill.heartbeat"),
+            "at the heartbeat with fill on"
+        );
+        cfg.fill.enabled = false;
+        assert!(
+            validate_pix_supervision(&cfg, &valid_rcn_cfg()).is_ok(),
+            "the heartbeat does not bind with fill off"
+        );
     }
 
     /// Durations are used as `Instant` offsets, so an absurd one would be silently lost to
@@ -2789,6 +2944,8 @@ mod tests {
             SessionPixCloseReason::DepositTimeout,
             SessionPixCloseReason::DepositObserverClosed,
             SessionPixCloseReason::RecoveryIdle,
+            SessionPixCloseReason::RecoverySilence,
+            SessionPixCloseReason::SharelessSurbs,
             SessionPixCloseReason::RecoveryDeadline,
             SessionPixCloseReason::UnverifiableShares,
             SessionPixCloseReason::BatchServedOutOfOrder,
@@ -2806,6 +2963,8 @@ mod tests {
                 | SessionPixCloseReason::DepositTimeout
                 | SessionPixCloseReason::DepositObserverClosed
                 | SessionPixCloseReason::RecoveryIdle
+                | SessionPixCloseReason::RecoverySilence
+                | SessionPixCloseReason::SharelessSurbs
                 | SessionPixCloseReason::RecoveryDeadline
                 | SessionPixCloseReason::UnverifiableShares
                 | SessionPixCloseReason::BatchServedOutOfOrder

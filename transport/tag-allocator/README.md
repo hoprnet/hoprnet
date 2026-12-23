@@ -1,6 +1,6 @@
 # hopr-transport-tag-allocator
 
-Partitioned tag allocator for session and telemetry components
+Partitioned tag allocator for telemetry components
 
 Part of the [HOPR](https://hoprnet.org/) protocol implementation.
 

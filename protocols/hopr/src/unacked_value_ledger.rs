@@ -1,0 +1,773 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use hopr_api::types::primitive::prelude::{Address, HoprBalance};
+use parking_lot::{Mutex, RwLock};
+
+/// Number of most recent ticket indices of the current epoch that [`ReplayWindow`] is guaranteed to remember.
+const REPLAY_WINDOW: u64 = 4096;
+/// Words of the ring bitmap: the window plus one spare word, so that the oldest index of the window stays in the ring.
+const REPLAY_WORDS: usize = (REPLAY_WINDOW / 64) as usize + 1;
+
+/// Sliding window of the ticket indices accepted in the current channel epoch, as a ring bitmap without a timer.
+///
+/// An index whose word has left the ring is refused, because it can no longer be told apart from a replay.
+struct ReplayWindow {
+    epoch: u32,
+    highest: u64,
+    words: [u64; REPLAY_WORDS],
+}
+
+impl ReplayWindow {
+    fn slot_of(index: u64) -> (usize, u64) {
+        ((index / 64 % REPLAY_WORDS as u64) as usize, 1 << (index % 64))
+    }
+
+    /// Whether the ticket was not accepted yet and is not too old to be told apart from a replay.
+    fn is_fresh(&self, epoch: u32, index: u64) -> bool {
+        if epoch != self.epoch {
+            return epoch > self.epoch;
+        }
+        if index > self.highest {
+            return true;
+        }
+        if (self.highest / 64 - index / 64) >= REPLAY_WORDS as u64 {
+            return false;
+        }
+        let (word, bit) = Self::slot_of(index);
+        self.words[word] & bit == 0
+    }
+
+    /// Marks a [fresh](Self::is_fresh) ticket as accepted; a higher epoch starts a new window.
+    fn record(&mut self, epoch: u32, index: u64) {
+        if epoch > self.epoch {
+            *self = Self::new(epoch, index);
+            return;
+        }
+        if index > self.highest {
+            let advanced = index / 64 - self.highest / 64;
+            if advanced >= REPLAY_WORDS as u64 {
+                self.words = [0; REPLAY_WORDS];
+            } else {
+                for word in self.highest / 64 + 1..=index / 64 {
+                    self.words[(word % REPLAY_WORDS as u64) as usize] = 0;
+                }
+            }
+            self.highest = index;
+        }
+        let (word, bit) = Self::slot_of(index);
+        self.words[word] |= bit;
+    }
+
+    fn new(epoch: u32, index: u64) -> Self {
+        let mut window = Self {
+            epoch,
+            highest: index,
+            words: [0; REPLAY_WORDS],
+        };
+        let (word, bit) = Self::slot_of(index);
+        window.words[word] |= bit;
+        window
+    }
+}
+
+/// Reservations of one issuer: lookup by `(epoch, index)` plus insertion order for lazy expiry.
+#[derive(Default)]
+struct IssuerReservations {
+    entries: HashMap<(u32, u64), HoprBalance>,
+    order: VecDeque<(Instant, (u32, u64))>,
+    reserved: HoprBalance,
+    /// Cumulative face value handed over to the ticket manager; monotonic, as slots are never removed.
+    handed_over: HoprBalance,
+    /// Indices accepted so far; `None` until the first ticket.
+    window: Option<ReplayWindow>,
+}
+
+impl IssuerReservations {
+    fn prune(&mut self, now: Instant, ttl: Duration) {
+        while let Some(&(inserted, key)) = self.order.front() {
+            if now.saturating_duration_since(inserted) < ttl {
+                break;
+            }
+            self.order.pop_front();
+            // Released reservations have no entry anymore.
+            if let Some(value) = self.entries.remove(&key) {
+                self.reserved -= value;
+            }
+        }
+    }
+}
+
+/// Why [`UnackedValueLedger::try_reserve`] refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReserveError {
+    /// The ticket index was already used, is too old to be told apart from a used one, or belongs to a past epoch.
+    IndexUsed,
+    /// The face value does not fit; carries the net available stake (`stake - reserved`).
+    Insufficient(HoprBalance),
+}
+
+/// Releases a reservation on drop unless [disarmed](Self::disarm), so a failed decode leaves nothing reserved.
+pub(crate) struct ReservationGuard<'a> {
+    ledger: &'a UnackedValueLedger,
+    key: (Address, u32, u64),
+    armed: bool,
+}
+
+impl<'a> ReservationGuard<'a> {
+    pub(crate) fn new(ledger: &'a UnackedValueLedger, issuer: Address, epoch: u32, index: u64) -> Self {
+        Self {
+            ledger,
+            key: (issuer, epoch, index),
+            armed: true,
+        }
+    }
+
+    /// Keeps the reservation.
+    pub(crate) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ledger.release(&self.key.0, self.key.1, self.key.2);
+        }
+    }
+}
+
+/// Tracks the expected value (`amount * win_prob`) of accepted but not yet acknowledged incoming tickets
+/// per issuer, so that the funds check of a relay counts them against the channel stake.
+///
+/// A reservation is released on acknowledgement or expires lazily after the given time-to-live.
+///
+/// It also refuses ticket indices that were already used, with a per-issuer window of the last 4096 indices of the
+/// current epoch (about 0.5 KiB per issuer). The window is kept in memory only and does not outlive a restart.
+pub struct UnackedValueLedger {
+    ttl: Duration,
+    /// One slot per issuer; bounded by the number of signature-verified incoming channel issuers.
+    issuers: RwLock<HashMap<Address, Arc<Mutex<IssuerReservations>>>>,
+}
+
+impl UnackedValueLedger {
+    /// Creates a ledger whose reservations expire after `ttl`.
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            issuers: RwLock::default(),
+        }
+    }
+
+    fn slot(&self, issuer: &Address) -> Arc<Mutex<IssuerReservations>> {
+        let existing = self.issuers.read().get(issuer).cloned();
+        match existing {
+            Some(slot) => slot,
+            None => self.issuers.write().entry(*issuer).or_default().clone(),
+        }
+    }
+
+    /// The cumulative face value handed over for the issuer; read it before the stake it guards.
+    pub fn handoff_mark(&self, issuer: &Address) -> HoprBalance {
+        self.issuers
+            .read()
+            .get(issuer)
+            .map_or_else(HoprBalance::zero, |slot| slot.lock().handed_over)
+    }
+
+    /// Releases the reservation of the ticket and adds its `face_amount` to the handoff mark, once it was queued.
+    pub fn hand_over(&self, issuer: &Address, epoch: u32, index: u64, face_amount: HoprBalance) {
+        let slot = self.slot(issuer);
+        let mut slot = slot.lock();
+        if let Some(value) = slot.entries.remove(&(epoch, index)) {
+            slot.reserved -= value;
+        }
+        slot.handed_over += face_amount;
+    }
+
+    /// Atomically reserves `expected_value` for the ticket `(issuer, epoch, index)`.
+    ///
+    /// Succeeds iff the index was not used yet, which a later release or expiry does not undo, and `face_amount` fits
+    /// into `stake` minus what is already reserved and minus what was handed over since `mark`
+    /// ([`Self::handoff_mark`], read before `stake`), which `stake` may or may not already include; counting it
+    /// twice is the conservative direction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_reserve(
+        &self,
+        issuer: &Address,
+        epoch: u32,
+        index: u64,
+        expected_value: HoprBalance,
+        face_amount: HoprBalance,
+        stake: HoprBalance,
+        mark: HoprBalance,
+    ) -> Result<(), ReserveError> {
+        let slot = self.slot(issuer);
+        let mut slot = slot.lock();
+        // Taken under the lock, so that `order` stays time-ordered and the lock wait does not eat into the TTL.
+        let now = Instant::now();
+        slot.prune(now, self.ttl);
+
+        if slot.window.as_ref().is_some_and(|w| !w.is_fresh(epoch, index)) {
+            return Err(ReserveError::IndexUsed);
+        }
+
+        let available = stake - slot.reserved - (slot.handed_over - mark);
+        if face_amount > available {
+            return Err(ReserveError::Insufficient(available));
+        }
+
+        let key = (epoch, index);
+        match slot.window.as_mut() {
+            Some(window) => window.record(epoch, index),
+            None => slot.window = Some(ReplayWindow::new(epoch, index)),
+        }
+        slot.entries.insert(key, expected_value);
+        slot.order.push_back((now, key));
+        slot.reserved += expected_value;
+        Ok(())
+    }
+
+    /// Releases the reservation of the ticket `(issuer, epoch, index)`, if any.
+    pub fn release(&self, issuer: &Address, epoch: u32, index: u64) {
+        if let Some(slot) = self.issuers.read().get(issuer).cloned() {
+            let mut slot = slot.lock();
+            if let Some(value) = slot.entries.remove(&(epoch, index)) {
+                slot.reserved -= value;
+            }
+        }
+    }
+
+    /// The currently reserved value of the issuer (expired reservations are pruned first).
+    pub fn reserved(&self, issuer: &Address) -> HoprBalance {
+        self.issuers
+            .read()
+            .get(issuer)
+            .cloned()
+            .map_or_else(HoprBalance::zero, |slot| {
+                let mut slot = slot.lock();
+                slot.prune(Instant::now(), self.ttl);
+                slot.reserved
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use std::collections::HashSet;
+
+    use rstest::rstest;
+
+    use super::*;
+
+    fn bal(v: u64) -> HoprBalance {
+        HoprBalance::from(v)
+    }
+
+    /// Reserves a zero-value ticket against a large stake, so that only the replay window decides.
+    fn reserve(ledger: &UnackedValueLedger, issuer: &Address, epoch: u32, index: u64) -> Result<(), ReserveError> {
+        ledger.try_reserve(issuer, epoch, index, bal(0), bal(0), bal(100), bal(0))
+    }
+
+    #[test]
+    fn reserve_accumulates_and_rejects_when_face_value_does_not_fit() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(40), bal(100), bal(100), bal(0))
+                .is_ok()
+        );
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 2, bal(40), bal(60), bal(100), bal(0))
+                .is_ok()
+        );
+        assert_eq!(ledger.reserved(&issuer), bal(80));
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 3, bal(40), bal(21), bal(100), bal(0)),
+            Err(ReserveError::Insufficient(bal(20)))
+        );
+        assert_eq!(ledger.reserved(&issuer), bal(80));
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 3, bal(10), bal(20), bal(100), bal(0))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn release_frees_the_reservation() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(100), bal(100), bal(100), bal(0))
+                .is_ok()
+        );
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100), bal(0)),
+            Err(ReserveError::Insufficient(bal(0)))
+        );
+        ledger.release(&issuer, 1, 1);
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100), bal(0))
+                .is_ok()
+        );
+        // Releasing an unknown key is a no-op.
+        ledger.release(&issuer, 1, 99);
+        ledger.release(&Address::from([9u8; 20]), 1, 1);
+        assert_eq!(ledger.reserved(&issuer), bal(10));
+    }
+
+    #[test]
+    fn reservations_expire_lazily_after_the_ttl() {
+        let ledger = UnackedValueLedger::new(Duration::from_millis(100));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(100), bal(100), bal(100), bal(0))
+                .is_ok()
+        );
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100), bal(0)),
+            Err(ReserveError::Insufficient(bal(0)))
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100), bal(0))
+                .is_ok()
+        );
+        assert_eq!(ledger.reserved(&issuer), bal(10));
+    }
+
+    #[test]
+    fn used_index_is_refused_and_adds_nothing() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(30), bal(30), bal(100), bal(0))
+                .is_ok()
+        );
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 1, bal(30), bal(30), bal(100), bal(0)),
+            Err(ReserveError::IndexUsed)
+        );
+        assert_eq!(ledger.reserved(&issuer), bal(30));
+    }
+
+    #[test]
+    fn dropped_guard_releases_and_disarmed_guard_keeps() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(30), bal(30), bal(100), bal(0))
+                .is_ok()
+        );
+        drop(ReservationGuard::new(&ledger, issuer, 1, 1));
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 2, bal(30), bal(30), bal(100), bal(0))
+                .is_ok()
+        );
+        ReservationGuard::new(&ledger, issuer, 1, 2).disarm();
+        assert_eq!(ledger.reserved(&issuer), bal(30));
+    }
+
+    #[test]
+    fn concurrent_reservations_never_exceed_the_stake() {
+        let ledger = Arc::new(UnackedValueLedger::new(Duration::from_secs(60)));
+        let issuer = Address::from([1u8; 20]);
+
+        // 8 threads x 50 distinct keys of value 1 against a stake of 100
+        let accepted: usize = (0..8u64)
+            .map(|t| {
+                let ledger = ledger.clone();
+                std::thread::spawn(move || {
+                    (0..50u64)
+                        .filter(|i| {
+                            ledger
+                                .try_reserve(&issuer, 1, t * 50 + i, bal(1), bal(1), bal(100), bal(0))
+                                .is_ok()
+                        })
+                        .count()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .sum();
+
+        assert_eq!(accepted, 100);
+        assert_eq!(ledger.reserved(&issuer), bal(100));
+    }
+
+    #[test]
+    fn issuers_are_isolated() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let a = Address::from([1u8; 20]);
+        let b = Address::from([2u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&a, 1, 1, bal(100), bal(100), bal(100), bal(0))
+                .is_ok()
+        );
+        assert_eq!(
+            ledger.try_reserve(&a, 1, 2, bal(1), bal(1), bal(100), bal(0)),
+            Err(ReserveError::Insufficient(bal(0)))
+        );
+        assert!(
+            ledger
+                .try_reserve(&b, 1, 1, bal(100), bal(100), bal(100), bal(0))
+                .is_ok()
+        );
+        assert_eq!(ledger.reserved(&a), bal(100));
+        assert_eq!(ledger.reserved(&b), bal(100));
+    }
+
+    #[test]
+    fn stake_read_after_insert_still_sees_the_reservation() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(60), bal(60), bal(100), bal(0))
+                .is_ok()
+        );
+        // W is queued (stake reduced to 40) but not yet handed over: it is counted twice, never zero times.
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(40), bal(0)),
+            Err(ReserveError::Insufficient(bal(0)))
+        );
+        assert_eq!(ledger.handoff_mark(&issuer), bal(0));
+    }
+
+    #[test]
+    fn release_does_not_bump_the_handoff_counter() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(10), bal(10), bal(100), bal(0))
+                .is_ok()
+        );
+        ledger.release(&issuer, 1, 1);
+        assert_eq!(ledger.handoff_mark(&issuer), bal(0));
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100), bal(0))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn handoffs_since_the_mark_are_subtracted_from_the_stake() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        let mark = ledger.handoff_mark(&issuer);
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(60), bal(60), bal(100), mark)
+                .is_ok()
+        );
+        ledger.hand_over(&issuer, 1, 1, bal(60));
+        assert_eq!(ledger.handoff_mark(&issuer), bal(60));
+
+        // Stale stake 100 with the old mark.
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 2, bal(60), bal(60), bal(100), mark),
+            Err(ReserveError::Insufficient(bal(40)))
+        );
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 2, bal(30), bal(30), bal(100), mark)
+                .is_ok()
+        );
+        ledger.release(&issuer, 1, 2);
+        // Fresh stake 40 with the current mark gives the same verdict.
+        let mark = ledger.handoff_mark(&issuer);
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 3, bal(60), bal(60), bal(40), mark),
+            Err(ReserveError::Insufficient(bal(40)))
+        );
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 3, bal(30), bal(30), bal(40), mark)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn several_handoffs_since_the_mark_are_all_subtracted_without_underflow() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        let mark = ledger.handoff_mark(&issuer);
+        for index in 0..3 {
+            ledger.hand_over(&issuer, 1, index, bal(20));
+        }
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 9, bal(41), bal(41), bal(100), mark),
+            Err(ReserveError::Insufficient(bal(40)))
+        );
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 9, bal(1), bal(1), bal(50), mark),
+            Err(ReserveError::Insufficient(bal(0)))
+        );
+    }
+
+    #[test]
+    fn hand_over_of_an_unknown_reservation_still_advances_the_mark() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        ledger.hand_over(&issuer, 1, 1, bal(25));
+        assert_eq!(ledger.handoff_mark(&issuer), bal(25));
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+    }
+
+    #[test]
+    fn release_does_not_advance_the_handoff_mark() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(10), bal(10), bal(100), bal(0))
+                .is_ok()
+        );
+        ledger.release(&issuer, 1, 1);
+        assert_eq!(ledger.handoff_mark(&issuer), bal(0));
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100), bal(0))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn used_index_stays_refused_after_release_hand_over_and_ttl() {
+        let ledger = UnackedValueLedger::new(Duration::from_millis(50));
+        let issuer = Address::from([1u8; 20]);
+
+        for index in [1, 2, 3] {
+            assert_eq!(reserve(&ledger, &issuer, 1, index), Ok(()));
+        }
+        ledger.release(&issuer, 1, 1);
+        ledger.hand_over(&issuer, 1, 2, bal(0));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+
+        for index in [1, 2, 3] {
+            assert_eq!(reserve(&ledger, &issuer, 1, index), Err(ReserveError::IndexUsed));
+        }
+    }
+
+    #[rstest]
+    #[case::inside_one_word(&[5, 3, 4, 0, 63, 1])]
+    #[case::across_words(&[130, 63, 64, 65, 127, 128, 129, 0])]
+    #[case::across_the_ring_seam(&[4160, 4159, 4096, 4095, 4161, 3200])]
+    fn reordered_indices_are_accepted_once_each(#[case] indices: &[u64]) {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        for &index in indices {
+            assert_eq!(reserve(&ledger, &issuer, 1, index), Ok(()), "index {index}");
+        }
+        for &index in indices {
+            assert_eq!(
+                reserve(&ledger, &issuer, 1, index),
+                Err(ReserveError::IndexUsed),
+                "index {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn oldest_index_in_the_ring_is_accepted_and_the_first_outside_is_refused() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        // The ring holds the words 1..=65 of the highest index 4160 (word 65): indices 64.. are in, 63 is out.
+        assert_eq!(reserve(&ledger, &issuer, 1, 4160), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, 1, 63), Err(ReserveError::IndexUsed));
+        assert_eq!(reserve(&ledger, &issuer, 1, 64), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, 1, 64), Err(ReserveError::IndexUsed));
+    }
+
+    #[test]
+    fn a_jump_beyond_the_window_clears_it_without_false_duplicates() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        for index in 0..200 {
+            assert_eq!(reserve(&ledger, &issuer, 1, index), Ok(()));
+        }
+        let far = 100_000;
+        assert_eq!(reserve(&ledger, &issuer, 1, far), Ok(()));
+        // Indices of the ring that the old bits would have occupied are still free.
+        for index in far - 199..far {
+            assert_eq!(reserve(&ledger, &issuer, 1, index), Ok(()), "index {index}");
+        }
+        assert_eq!(reserve(&ledger, &issuer, 1, 5), Err(ReserveError::IndexUsed));
+    }
+
+    #[test]
+    fn an_advance_clears_the_words_it_skips_and_keeps_the_others() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert_eq!(reserve(&ledger, &issuer, 1, 5), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, 1, 100), Ok(()));
+        // Word 65 shares its ring slot with word 0, which held index 5.
+        assert_eq!(reserve(&ledger, &issuer, 1, 4200), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, 1, 4165), Ok(()));
+        // Word 1 is still in the ring and still remembers index 100 but not its neighbour.
+        assert_eq!(reserve(&ledger, &issuer, 1, 100), Err(ReserveError::IndexUsed));
+        assert_eq!(reserve(&ledger, &issuer, 1, 99), Ok(()));
+    }
+
+    #[test]
+    fn an_epoch_bump_resets_the_window_and_the_old_epoch_is_refused() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert_eq!(reserve(&ledger, &issuer, 1, 10), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, 2, 10), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, 2, 10), Err(ReserveError::IndexUsed));
+        assert_eq!(reserve(&ledger, &issuer, 2, 3), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, 1, 11), Err(ReserveError::IndexUsed));
+        assert_eq!(reserve(&ledger, &issuer, 1, 10), Err(ReserveError::IndexUsed));
+    }
+
+    #[test]
+    fn extreme_epochs_and_indices_do_not_panic() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert_eq!(reserve(&ledger, &issuer, 0, u64::MAX), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, 0, u64::MAX), Err(ReserveError::IndexUsed));
+        assert_eq!(reserve(&ledger, &issuer, 0, u64::MAX - 1), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, 0, 0), Err(ReserveError::IndexUsed));
+        assert_eq!(reserve(&ledger, &issuer, u32::MAX, 0), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, u32::MAX, u64::MAX), Ok(()));
+        assert_eq!(reserve(&ledger, &issuer, 0, 1), Err(ReserveError::IndexUsed));
+    }
+
+    #[test]
+    fn windows_of_different_issuers_are_independent() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let a = Address::from([1u8; 20]);
+        let b = Address::from([2u8; 20]);
+
+        assert_eq!(reserve(&ledger, &a, 5, 1_000_000), Ok(()));
+        assert_eq!(reserve(&ledger, &b, 1, 7), Ok(()));
+        assert_eq!(reserve(&ledger, &a, 5, 7), Err(ReserveError::IndexUsed));
+        assert_eq!(reserve(&ledger, &b, 1, 7), Err(ReserveError::IndexUsed));
+    }
+
+    #[test]
+    fn insufficient_funds_does_not_use_up_the_index() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 1, bal(10), bal(200), bal(100), bal(0)),
+            Err(ReserveError::Insufficient(bal(100)))
+        );
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 1, bal(10), bal(10), bal(100), bal(0)),
+            Ok(())
+        );
+        // A refused ticket must not advance the window either.
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 1_000_000, bal(10), bal(200), bal(100), bal(0)),
+            Err(ReserveError::Insufficient(bal(90)))
+        );
+        assert_eq!(reserve(&ledger, &issuer, 1, 2), Ok(()));
+    }
+
+    #[test]
+    fn concurrent_reservations_of_one_key_succeed_exactly_once() {
+        let ledger = Arc::new(UnackedValueLedger::new(Duration::from_secs(60)));
+        let issuer = Address::from([1u8; 20]);
+
+        let accepted: usize = (0..16)
+            .map(|_| {
+                let ledger = ledger.clone();
+                std::thread::spawn(move || reserve(&ledger, &issuer, 1, 42).is_ok())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap()))
+            .sum();
+
+        assert_eq!(accepted, 1);
+    }
+
+    /// Compares the window with a set of every accepted index over pseudo-random, mostly nearby indices.
+    #[test]
+    fn window_agrees_with_a_naive_set_model() {
+        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let issuer = Address::from([1u8; 20]);
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            // splitmix64
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut model = HashSet::new();
+        let mut highest = 0u64;
+        for step in 0..5000 {
+            let index = match next() % 10 {
+                // a rare large jump
+                0 if step % 500 == 0 => highest + 5_000 + next() % 20_000,
+                // mostly close to the highest index, on both sides
+                0..=8 => (highest + 300).saturating_sub(next() % 600),
+                // sometimes far in the past
+                _ => next() % (highest + 1),
+            };
+            let used = model.contains(&index);
+            let guaranteed = index + REPLAY_WINDOW > highest;
+            let result = reserve(&ledger, &issuer, 1, index);
+            if used {
+                assert_eq!(result, Err(ReserveError::IndexUsed), "step {step}: replayed {index}");
+            } else if guaranteed {
+                assert_eq!(
+                    result,
+                    Ok(()),
+                    "step {step}: fresh {index} refused with highest {highest}"
+                );
+            }
+            if result.is_ok() {
+                model.insert(index);
+                highest = highest.max(index);
+            }
+        }
+        assert!(model.len() > 1000);
+    }
+}

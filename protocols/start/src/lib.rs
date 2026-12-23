@@ -1,13 +1,14 @@
 //! This crate defines the Start sub-protocol used for HOPR Session initiation and management.
 //!
 //! The Start protocol is used to establish Session as described in HOPR
-//! [`RFC-0012`](https://github.com/hoprnet/rfc/tree/main/rfcs/RFC-0012-session-start-protocol).
+//! [`RFC-0009`](https://github.com/hoprnet/rfc/tree/main/rfcs/RFC-0009-session-start-protocol)
 //! and is implemented via the [`StartProtocol`] enum.
 //!
 //! The protocol is defined via generic arguments `I` (for Session ID), `T` (for Session Target),
-//! `C` (for Session capabilities) and `G` (for Session Stealth Address commitment representation).
+//! `C` (for Session capabilities), `G` (for Session Stealth Address commitment representation), `K` (for the
+//! commitment proof) and `D` (for the deposit payload).
 //!
-//! Per `RFC-0012`, the types `I` and `T` are serialized/deserialized to the CBOR binary format
+//! Per `RFC-0009`, the types `I` and `T` are serialized/deserialized to the CBOR binary format
 //! (see [`RFC7049`](https://datatracker.ietf.org/doc/html/rfc7049)) and therefore must implement
 //! `serde::Serialize + serde::Deserialize`.
 //! The capability type `C` must be expressible as a single unsigned byte.
@@ -31,6 +32,7 @@ pub type StartChallenge = u64;
 
 /// Lists all Start protocol error reasons.
 #[repr(u8)]
+#[non_exhaustive]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, strum::Display, strum::FromRepr)]
 pub enum StartErrorReason {
     /// Unknown error.
@@ -49,9 +51,11 @@ pub enum StartErrorReason {
     /// will not be served by this recipient however the request is phrased. Distinct from
     /// [`Busy`](Self::Busy) because that one is transient and worth retrying.
     TargetNotAdmitted = 4,
-    /// The recipient cannot resume the Session under this pseudonym; open a new one under a fresh
-    /// pseudonym.
+    /// The recipient cannot resume the Session under this pseudonym, or holds one under it in another
+    /// PIX deposit pool; open a new one under a fresh pseudonym.
     NotResumable = 5,
+    /// The Session was closed because a deposit the Entry owed for a PIX cycle was not received in time.
+    DepositNotReceived = 6,
 }
 
 impl StartErrorReason {
@@ -116,9 +120,10 @@ pub struct StartInitiation<T, C> {
     /// The least significant 64 bits are reserved: the lowest 32 carry the sender's session idle timeout in
     /// whole seconds (`0` if not announced), bit 32 asks the Exit for forward receipts (see
     /// [`StartProtocol::ForwardReceipts`]), and bit 33 marks an attempt to resume a Session (answered by
-    /// [`StartProtocol::SessionResumed`]). Bits 34 to 63 stay reserved (for a resume secret, see hoprnet#8723).
-    /// Senders set unused bits to `0` and receivers ignore them, so that they can be allocated later without
-    /// breaking older decoders.
+    /// [`StartProtocol::SessionResumed`]). Bits 34 to 41 carry the id of the PIX deposit pool the Entry offers,
+    /// `0` being the network's original pool; an Exit refuses a PIX Session for a pool it does not serve (see
+    /// hoprnet#8872). Bits 42 to 63 stay reserved. Senders set unused bits to `0` and receivers ignore them, so
+    /// that they can be allocated later without breaking older decoders.
     pub additional_data: u128,
 }
 
@@ -1632,6 +1637,7 @@ mod tests {
             StartErrorReason::UnacceptablePixParams,
             StartErrorReason::TargetNotAdmitted,
             StartErrorReason::NotResumable,
+            StartErrorReason::DepositNotReceived,
         ] {
             let sent = StartProtocol::SessionError(StartErrorType {
                 identifier: ErrorIdentifier::Challenge(10),
@@ -1662,9 +1668,30 @@ mod tests {
             StartErrorReason::Unknown,
             StartErrorReason::NoSlotsAvailable,
             StartErrorReason::Busy,
+            StartErrorReason::DepositNotReceived,
         ] {
             assert!(!reason.is_permanent(), "{reason}");
         }
+    }
+
+    /// The wire value of every reason is fixed. An unknown byte is read back as `Unknown` by
+    /// `a_session_error_reason_this_build_does_not_know_decodes_as_unknown`.
+    #[rstest::rstest]
+    #[case::unknown(StartErrorReason::Unknown, 0)]
+    #[case::no_slots_available(StartErrorReason::NoSlotsAvailable, 1)]
+    #[case::busy(StartErrorReason::Busy, 2)]
+    #[case::unacceptable_pix_params(StartErrorReason::UnacceptablePixParams, 3)]
+    #[case::target_not_admitted(StartErrorReason::TargetNotAdmitted, 4)]
+    #[case::not_resumable(StartErrorReason::NotResumable, 5)]
+    #[case::deposit_not_received(StartErrorReason::DepositNotReceived, 6)]
+    fn every_error_reason_has_a_stable_wire_value(#[case] reason: StartErrorReason, #[case] wire: u8) {
+        assert_eq!(reason as u8, wire);
+        assert_eq!(StartErrorReason::from_repr(wire), Some(reason));
+    }
+
+    #[test]
+    fn a_byte_past_the_last_error_reason_is_not_a_reason() {
+        assert_eq!(None, StartErrorReason::from_repr(7));
     }
 
     /// A reason byte this build does not know must still decode, as `Unknown`.

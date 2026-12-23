@@ -71,7 +71,8 @@ impl Default for ProbeControl {
 }
 
 impl ProbeControl {
-    /// Sets the dial. `None` stops generated probing; manual pings are not affected.
+    /// Sets the dial. `None` stops generated probing; manually injected probes (neighbor pings
+    /// and loopbacks alike) are not affected.
     pub fn set_dial(&self, dial: Option<Dial>) {
         self.dial.send_if_modified(|d| std::mem::replace(d, dial) != dial);
     }

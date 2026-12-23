@@ -1,6 +1,20 @@
 use serde::{Deserialize, Serialize};
 use validator::Validate;
 
+/// The lowest accepted `ProbeConfig::timeout`.
+///
+/// `timeout` drives `tokio::time::interval(timeout)` for the probe-cache maintenance task
+/// (`continuously_scan`); tokio panics if given a zero period, and this workspace's release
+/// profile runs `panic = "abort"`, so a zero timeout would abort the running node. Reject it here.
+const MIN_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1);
+
+fn validate_timeout(value: &std::time::Duration) -> Result<(), validator::ValidationError> {
+    if *value < MIN_PROBE_TIMEOUT {
+        return Err(validator::ValidationError::new("probe timeout must be at least 1 ms"));
+    }
+    Ok(())
+}
+
 fn validate_interval_ge_timeout(config: &ProbeConfig) -> Result<(), validator::ValidationError> {
     if config.interval < config.timeout {
         let mut err = validator::ValidationError::new("interval_less_than_timeout");
@@ -22,6 +36,10 @@ fn validate_interval_ge_timeout(config: &ProbeConfig) -> Result<(), validator::V
 #[validate(schema(function = "validate_interval_ge_timeout"))]
 pub struct ProbeConfig {
     /// The waiting time for a reply from the probe.
+    ///
+    /// Must be at least 1 ms: it also sets the period of the probe-cache maintenance timer, and
+    /// a zero period there panics.
+    #[validate(custom(function = "validate_timeout"))]
     #[default(default_max_probe_timeout())]
     #[serde(default = "default_max_probe_timeout", with = "humantime_serde")]
     pub timeout: std::time::Duration,
@@ -153,5 +171,23 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn probe_config_zero_timeout_is_rejected() -> anyhow::Result<()> {
+        // A zero timeout flows unchanged into `continuously_scan`'s cache-maintenance task, which
+        // builds a `tokio::time::interval(timeout)` -- tokio panics for a zero period, and this
+        // workspace's release profile runs `panic = "abort"`. Reject it here, before it can ever
+        // reach that task.
+        let cfg = ProbeConfig {
+            timeout: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+        let err = cfg.validate().err().context("zero timeout must be rejected")?;
+        anyhow::ensure!(
+            err.field_errors().contains_key("timeout"),
+            "expected timeout field error, got: {err}"
+        );
+        Ok(())
     }
 }

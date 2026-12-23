@@ -1,15 +1,17 @@
 //! [`ServiceGate`] — bounded predeposit egress gate for PIX sessions.
 //!
 //! While the current front cycle is unfunded, the gate enforces a provisional packet budget from
-//! Exit to Entry. Once that cycle is funded, it enforces a ceiling on packets served without its
-//! recovery progress as a defense-in-depth backstop. A paid handoff restores the allowance for an
-//! unfunded successor.
-//! On poisoning, all acquires fail permanently.
+//! Exit to Entry. Once that cycle is funded, it admits packets only while those served for the front
+//! cycle stay below a monotone credit that the supervisor derives from the shares the Entry has
+//! returned (bounded by the cycle's quota, plus the pipeline slack for packets carrying none of them). A paid handoff
+//! restores the allowance for an unfunded successor. On poisoning, all acquires fail permanently.
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
+
+use hopr_protocol_pix::SsaIndex;
 
 use crate::utils::SlotNotify;
 
@@ -31,8 +33,8 @@ pub enum GateBlockReason {
     /// Unfunded, and the current front has spent its whole predeposit allowance. Service resumes
     /// when the deposit confirms, or when a paid handoff restores the allowance for a successor.
     PredepositExhausted,
-    /// Funded, but service has run `max_served_without_progress` packets ahead of the shares coming
-    /// back. Service resumes on the next validated progress notification for the front cycle.
+    /// Funded, but the front cycle has been served up to its credit: the shares that came back plus
+    /// the pipeline slack. Service resumes when a progress notification for that cycle raises it.
     ShareLag,
 }
 
@@ -54,9 +56,9 @@ pub enum GateVerdict {
 /// # Parking
 ///
 /// While the front is unfunded, exhausting its predeposit budget parks [`acquire`](Self::acquire).
-/// Once funded, exceeding the served-without-progress ceiling parks on the same mechanism. On
+/// Once funded, exhausting the front cycle's credit parks on the same mechanism. On
 /// [`release_service`](Self::release_service), [`withhold_service`](Self::withhold_service),
-/// [`notify_progress`](Self::notify_progress), or [`poison`](Self::poison), all parked callers are
+/// [`credit_progress`](Self::credit_progress), or [`poison`](Self::poison), all parked callers are
 /// woken.
 pub struct ServiceGate {
     /// Monotonic number of packets served.
@@ -96,15 +98,33 @@ pub struct ServiceGate {
     poisoned: AtomicBool,
     /// Waker for parked writers.
     notify: SlotNotify,
-    /// Ceiling on packets served since last progress notification.
-    ceiling: AtomicU64,
-    /// Snapshot of `served` at last progress notification.
-    served_at_last_progress: AtomicU64,
+    /// Pipeline slack: the credit a front starts with, before any of its shares have come back.
+    slack: u64,
+    /// Cap on the credit earned by one cycle's shares: the shares the Entry may emit for it. The
+    /// slack comes on top, so service per cycle is bounded by `quota + slack`.
+    quota: u64,
+    /// The cycle the accounting below belongs to (`SsaIndex`), starting with a Session's first. `0` after a
+    /// paid handoff with no successor yet: the next cycle to be funded takes that window over.
+    front: AtomicU32,
+    /// Value of `served` when the front's accounting window started.
+    base: AtomicU64,
+    /// Packets of the window that could not bring back a share of the front: those served before it was
+    /// funded, and those that spend what its predecessor left in the SURB store. They count towards the
+    /// quota but not towards the slack. Written only by the gate transitions.
+    unproven: AtomicU64,
+    /// Packets that may be served for the front since `base`; raised monotonically within a front.
+    credit: AtomicU64,
 }
 
 impl ServiceGate {
-    /// Create a new gate with the given predeposit budget and progress ceiling.
-    pub fn new(predeposit_budget: u64, max_served_without_progress: u64) -> Arc<Self> {
+    /// Create a new gate with the given predeposit budget and pipeline slack, and no credit cap.
+    #[cfg(any(test, feature = "benchmark"))]
+    pub fn new(predeposit_budget: u64, slack: u64) -> Arc<Self> {
+        Self::with_quota(predeposit_budget, slack, u64::MAX)
+    }
+
+    /// Create a new gate whose per-cycle service is bounded by `quota + slack`.
+    pub fn with_quota(predeposit_budget: u64, slack: u64, quota: u64) -> Arc<Self> {
         Arc::new(Self {
             served: AtomicU64::new(0),
             served_predeposit: AtomicU64::new(0),
@@ -116,16 +136,70 @@ impl ServiceGate {
             data_plane_detached: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             notify: SlotNotify::new(),
-            ceiling: AtomicU64::new(max_served_without_progress),
-            served_at_last_progress: AtomicU64::new(0),
+            slack,
+            quota,
+            front: AtomicU32::new(SsaIndex::MIN.get()),
+            base: AtomicU64::new(0),
+            unproven: AtomicU64::new(0),
+            credit: AtomicU64::new(slack),
         })
+    }
+
+    /// Whether the front cycle may be served one more packet, given the `served` count just read.
+    #[inline]
+    fn within_credit(&self, served: u64) -> bool {
+        served.saturating_sub(self.base.load(Ordering::Acquire)) < self.credit.load(Ordering::Acquire)
+    }
+
+    /// Start a new accounting window for `front` counting from the `served` snapshot `base`.
+    ///
+    /// The credit is lowered before the base moves, so a reader that sees only one of the two stores
+    /// refuses rather than over-admits; the caller publishes the epoch after.
+    fn start_window(&self, front: u32, base: u64) {
+        self.credit.store(self.slack, Ordering::Release);
+        self.base.store(base, Ordering::Release);
+        self.unproven.store(0, Ordering::Release);
+        self.front.store(front, Ordering::Release);
+    }
+
+    /// What an unfunded front has not yet spent of the packets carried over to it, given the `served` count
+    /// just read. Those SURBs stay queued when the front fails, so the next one inherits them.
+    fn unspent_carry(&self, served: u64) -> u64 {
+        if self.funded.load(Ordering::Acquire) {
+            return 0;
+        }
+        let spent = served.saturating_sub(self.base.load(Ordering::Acquire));
+        self.unproven.load(Ordering::Acquire).saturating_sub(spent)
+    }
+
+    /// Raise the credit to what `earned` packets of returned shares allow, returning whether it rose.
+    fn raise_credit(&self, earned: u64) -> bool {
+        let credit = earned
+            .saturating_add(self.unproven.load(Ordering::Acquire))
+            .min(self.quota)
+            .saturating_add(self.slack);
+        self.credit.fetch_max(credit, Ordering::AcqRel) < credit
+    }
+
+    /// Whether `front` is the funded front and has been served all it can ever be charged for,
+    /// `quota + slack`.
+    ///
+    /// No share raises its credit any further, so only a handoff to another cycle resumes service.
+    pub fn quota_spent(&self, front: SsaIndex) -> bool {
+        self.funded.load(Ordering::Acquire)
+            && self.front.load(Ordering::Acquire) == front.get()
+            && self
+                .served
+                .load(Ordering::Acquire)
+                .saturating_sub(self.base.load(Ordering::Acquire))
+                >= self.quota.saturating_add(self.slack)
     }
 
     /// Acquire a service permit.
     ///
-    /// After funding, enforces a ceiling on packets served without SSA recovery
-    /// progress (see the `ceiling` field). Parks on `SlotNotify` when the ceiling or predeposit
-    /// budget is exceeded.
+    /// After funding, admits packets while those served for the front cycle stay below its credit
+    /// (see [`credit_progress`](Self::credit_progress)). Parks on `SlotNotify` when the credit or the
+    /// predeposit budget is exhausted.
     pub async fn acquire(self: &Arc<Self>) -> Result<(), GateClosed> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(GateClosed);
@@ -138,11 +212,10 @@ impl ServiceGate {
 
             let mode_epoch = self.mode_epoch.load(Ordering::Acquire);
             if self.funded.load(Ordering::Acquire) {
-                // Funded path: ceiling-checking CAS loop.
+                // Funded path: credit-checking CAS loop.
                 let served = self.served.load(Ordering::Acquire);
-                let base = self.served_at_last_progress.load(Ordering::Acquire);
-                if served.saturating_sub(base) >= self.ceiling.load(Ordering::Acquire) {
-                    // Ceiling exceeded — park.
+                if !self.within_credit(served) {
+                    // Credit exhausted — park.
                     let notified = self.notify.notified();
 
                     // Double-check after registering interest.
@@ -152,10 +225,8 @@ impl ServiceGate {
                     if self.mode_epoch.load(Ordering::Acquire) != mode_epoch || !self.funded.load(Ordering::Acquire) {
                         continue;
                     }
-                    let served2 = self.served.load(Ordering::Acquire);
-                    let base2 = self.served_at_last_progress.load(Ordering::Acquire);
-                    if served2.saturating_sub(base2) < self.ceiling.load(Ordering::Acquire) {
-                        // Progress happened while registering — retry.
+                    if self.within_credit(self.served.load(Ordering::Acquire)) {
+                        // Credit was raised while registering — retry.
                         continue;
                     }
 
@@ -233,7 +304,7 @@ impl ServiceGate {
                 return Err(GateClosed);
             }
             if self.mode_epoch.load(Ordering::Acquire) != mode_epoch || self.funded.load(Ordering::Acquire) {
-                // Re-enter the loop — the funded path handles ceiling checks.
+                // Re-enter the loop — the funded path handles credit checks.
                 continue;
             }
             if self.remaining.load(Ordering::Acquire) > 0 {
@@ -268,6 +339,27 @@ impl ServiceGate {
             .saturating_sub(self.remaining.load(Ordering::Acquire))
     }
 
+    /// Packets served for a funded front beyond what its shares and unproven packets have earned.
+    ///
+    /// That is `served - base - (credit - slack)`, so it is at most the slack and zero while unfunded
+    /// (where [`predeposit_exposure`](Self::predeposit_exposure) applies). Read once per supervisor
+    /// turn, never per packet.
+    pub fn share_debt(&self) -> u64 {
+        if !self.funded.load(Ordering::Acquire) {
+            return 0;
+        }
+        let served = self.served.load(Ordering::Acquire);
+        let base = self.base.load(Ordering::Acquire);
+        let credit = self.credit.load(Ordering::Acquire);
+        if credit == u64::MAX {
+            // Saturated by an enormous slack: the gate cannot block, and what was earned is no longer known.
+            return 0;
+        }
+        let earned = credit.saturating_sub(self.slack);
+        // Capped, since a read across a window change can pair the old base with the new credit.
+        served.saturating_sub(base).saturating_sub(earned).min(self.slack)
+    }
+
     /// Whether any front of this gate has ever been funded. Monotone; see the field.
     pub fn ever_funded(&self) -> bool {
         self.ever_funded.load(Ordering::Acquire)
@@ -300,53 +392,80 @@ impl ServiceGate {
             .is_ok()
     }
 
-    /// Publish funded mode for the current front and wake all parked writers.
+    /// Publish funded mode for `front` and wake all parked writers.
     ///
-    /// `acquire` then enforces the served-without-progress ceiling instead of the predeposit budget.
-    /// Calling this while already funded represents a funded-to-funded front handoff and starts the
-    /// new front with a fresh ceiling window.
+    /// Funding the front the gate already accounts for keeps its base, so packets served for it in
+    /// predeposit stay charged to its quota, but as [`unproven`](Self::unproven) they leave it the
+    /// slack. Any other front starts a fresh window, so it never pays for the cycle before it.
     ///
-    /// Snapshots `served_total` into `served_at_last_progress` so the ceiling
-    /// check starts from the moment of funding and does not count predeposit
-    /// packets against the post-funding budget.
-    pub fn release_service(self: &Arc<Self>) {
-        // Snapshot the served counter at the moment of funding so the ceiling
-        // check does not count predeposit traffic against the post-funding
-        // max_served_without_progress budget.
-        self.served_at_last_progress
-            .store(self.served.load(Ordering::Acquire), Ordering::Release);
-        // Published *after* the watermark, so a caller that observes `funded` observes the snapshot
-        // too — the release store orders everything sequenced before it. The other way round leaves
-        // a window in which the funded branch judges the whole predeposit-era `served` count against
-        // the ceiling and refuses service that is in fact available. The window is self-clearing,
-        // since the wake below releases whoever parked in it, but it costs a spurious refusal on
-        // every funding event for nothing.
+    /// `earned` is what the shares already accepted for `front` allow (see
+    /// [`credit_progress`](Self::credit_progress)). `carried` is how many SURBs its predecessor left
+    /// ahead of it; packets on them count as unproven too, up to the predeposit budget. They also count towards
+    /// the quota, so they shrink the room left for `front`'s own packets.
+    pub fn release_service(self: &Arc<Self>, front: SsaIndex, earned: u64, carried: u64) {
+        let served = self.served.load(Ordering::Acquire);
+        let funded = self.funded.load(Ordering::Acquire);
+        match self.front.load(Ordering::Acquire) {
+            // `0`: the window started before its cycle was known.
+            current if current == front.get() || (current == 0 && !funded) => {
+                if !funded {
+                    // Predeposit packets spend what the predecessor left queued first.
+                    let predeposit = served.saturating_sub(self.base.load(Ordering::Acquire));
+                    self.unproven.fetch_max(predeposit, Ordering::AcqRel);
+                }
+                self.front.store(front.get(), Ordering::Release);
+            }
+            _ => {
+                let carried = carried.saturating_add(self.unspent_carry(served));
+                self.start_window(front.get(), served);
+                self.unproven
+                    .store(carried.min(self.predeposit_budget), Ordering::Release);
+            }
+        }
+        self.raise_credit(earned);
+        // Published after the window, so a caller that observes `funded` and the new epoch observes
+        // the window too.
         self.funded.store(true, Ordering::Release);
         self.ever_funded.store(true, Ordering::Release);
         self.mode_epoch.fetch_add(1, Ordering::Release);
-        // Wake all parkers — predeposit-parked writers re-enter and take the
-        // funded path, which checks the ceiling.
+        // Wake all parkers — predeposit-parked writers re-enter and take the funded path.
         self.notify.notify_waiters();
     }
 
-    /// Return to predeposit mode for the next unfunded front cycle.
+    /// Return to predeposit mode for the next unfunded front cycle, `front`, with `carried` as in
+    /// [`release_service`](Self::release_service), for when it is funded.
     ///
-    /// The allowance is restored before the mode is published, so a permit that observes the new
-    /// epoch also observes the complete budget. Parked ceiling waiters are woken to re-evaluate the
-    /// predeposit branch; with a zero allowance they correctly park again.
-    pub fn withhold_service(self: &Arc<Self>) {
-        self.remaining.store(self.predeposit_budget, Ordering::Release);
+    /// `restore_allowance` grants the whole predeposit budget again. Without it, `front` gets what its
+    /// predecessor left of it.
+    ///
+    /// The window base is snapshotted before predeposit mode opens, so every successor packet counts,
+    /// and the window is published after the epoch, so an acquirer that sees it also sees the new
+    /// epoch. An old-window permit landing after the snapshot is charged to the successor (strict).
+    /// Parked credit waiters are woken to re-evaluate the predeposit branch.
+    pub fn withhold_service(self: &Arc<Self>, front: Option<SsaIndex>, carried: u64, restore_allowance: bool) {
+        let base = self.served.load(Ordering::Acquire);
+        let carried = carried.saturating_add(self.unspent_carry(base));
+        if restore_allowance {
+            self.remaining.store(self.predeposit_budget, Ordering::Release);
+        }
         self.funded.store(false, Ordering::Release);
         self.mode_epoch.fetch_add(1, Ordering::Release);
+        // After the epoch: an acquirer that sees the new window also sees the new epoch, so its
+        // `mode_is_current` fails and it retries into the predeposit path.
+        self.start_window(front.map_or(0, SsaIndex::get), base);
+        self.unproven
+            .store(carried.min(self.predeposit_budget), Ordering::Release);
         self.notify.notify_waiters();
     }
 
-    /// Record SSA recovery progress: snapshots the served counter so the
-    /// ceiling reopens, and wakes any writers parked on the ceiling.
-    pub fn notify_progress(self: &Arc<Self>) {
-        self.served_at_last_progress
-            .store(self.served.load(Ordering::Acquire), Ordering::Release);
-        self.notify.notify_waiters();
+    /// Raise the credit of `front` to `min(quota, earned + unproven) + slack` and wake writers parked on
+    /// it, where `earned` is the absolute number of packets its returned shares allow.
+    ///
+    /// A call for any other cycle, and one that does not raise the credit, change nothing.
+    pub fn credit_progress(self: &Arc<Self>, front: SsaIndex, earned: u64) {
+        if self.front.load(Ordering::Acquire) == front.get() && self.raise_credit(earned) {
+            self.notify.notify_waiters();
+        }
     }
 
     /// Poison the gate: prevent all further acquires.
@@ -366,7 +485,7 @@ impl ServiceGate {
     /// Non-blocking try-acquire — the egress fast path.
     ///
     /// Returns [`GateVerdict::Admitted`] on success, [`GateVerdict::Blocked`] with the reason if the
-    /// predeposit budget is exhausted (and the gate not yet funded) or the ceiling is exceeded (gate
+    /// predeposit budget is exhausted (and the gate not yet funded) or the front's credit is spent (gate
     /// funded), or [`GateClosed`] if poisoned.
     ///
     /// `Blocked` means *the gate refused*, and only ever that: both branches retry a lost
@@ -390,8 +509,7 @@ impl ServiceGate {
             let mode_epoch = self.mode_epoch.load(Ordering::Acquire);
             if self.funded.load(Ordering::Acquire) {
                 let served = self.served.load(Ordering::Acquire);
-                let base = self.served_at_last_progress.load(Ordering::Acquire);
-                if served.saturating_sub(base) >= self.ceiling.load(Ordering::Acquire) {
+                if !self.within_credit(served) {
                     if !self.mode_is_current(mode_epoch) {
                         continue;
                     }
@@ -483,12 +601,26 @@ impl ServiceGate {
 mod tests {
     use std::time::Duration;
 
+    use anyhow::Context;
+
     use super::*;
+
+    fn idx(n: u32) -> SsaIndex {
+        SsaIndex::new(n).expect("test indices are non-zero")
+    }
 
     /// Helper: create a gate with a generous ceiling for tests that don't
     /// care about the ceiling behavior.
     fn gate_with_ceiling(predeposit: u64) -> Arc<ServiceGate> {
         ServiceGate::new(predeposit, u64::MAX)
+    }
+
+    fn admitted_until_blocked(gate: &ServiceGate) -> anyhow::Result<u64> {
+        let mut admitted = 0;
+        while gate.try_acquire_sync()? == GateVerdict::Admitted {
+            admitted += 1;
+        }
+        Ok(admitted)
     }
 
     /// `new` stores what it is given and starts both flags clear.
@@ -498,10 +630,11 @@ mod tests {
     /// cannot observe it — and is covered there by `zero_predeposit_config_reaches_the_gate_as_strict_prepay`
     /// and `predeposit_budget_is_bounded_by_the_ssa_dimensions`.
     #[tokio::test]
-    async fn new_stores_its_budget_and_ceiling_and_starts_unfunded() {
+    async fn new_stores_its_budget_and_slack_and_starts_unfunded() {
         let gate = ServiceGate::new(100, 256);
         assert_eq!(gate.remaining.load(Ordering::Acquire), 100);
-        assert_eq!(gate.ceiling.load(Ordering::Acquire), 256);
+        assert_eq!(gate.slack, 256);
+        assert_eq!(gate.credit.load(Ordering::Acquire), 256);
         assert!(!gate.funded.load(Ordering::Acquire));
         assert!(!gate.poisoned.load(Ordering::Acquire));
     }
@@ -539,7 +672,7 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_millis(20)).await;
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
 
         let result = parked.await.unwrap();
         assert_eq!(result, 42);
@@ -576,7 +709,7 @@ mod tests {
             tokio::spawn(async move { gate.acquire().await })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
         parked
             .await
             .unwrap()
@@ -594,7 +727,7 @@ mod tests {
     #[tokio::test]
     async fn funded_gate_surrenders_at_ceiling() {
         let gate = ServiceGate::new(0, 10); // Ceiling of 10.
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
 
         // Serve up to the ceiling.
         for _ in 0..10 {
@@ -612,45 +745,261 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notify_progress_resets_ceiling() {
+    async fn credit_progress_reopens_exactly_the_credit_it_adds() -> anyhow::Result<()> {
         let gate = ServiceGate::new(0, 10);
-        gate.release_service();
-
+        gate.release_service(idx(1), 0, 0);
         for _ in 0..10 {
-            gate.acquire().await.unwrap();
+            gate.acquire().await.context("slack must be served")?;
         }
+        assert_eq!(
+            GateVerdict::Blocked(GateBlockReason::ShareLag),
+            gate.try_acquire_sync()?
+        );
 
-        // Progress resets the ceiling.
-        gate.notify_progress();
-
-        // Now serve another 10.
-        for _ in 0..10 {
-            gate.acquire().await.unwrap();
+        // Four earned packets buy four more packets, not a fresh window of ten.
+        gate.credit_progress(idx(1), 4);
+        for _ in 0..4 {
+            gate.acquire().await.context("credited packets must be served")?;
         }
-        assert_eq!(gate.served_total(), 20);
+        assert_eq!(gate.served_total(), 14);
+        assert_eq!(
+            GateVerdict::Blocked(GateBlockReason::ShareLag),
+            gate.try_acquire_sync()?
+        );
+        Ok(())
     }
 
     #[tokio::test]
-    async fn notify_progress_wakes_ceiling_parked_writer() {
+    async fn credit_progress_wakes_credit_parked_writer() -> anyhow::Result<()> {
         let gate = ServiceGate::new(0, 5);
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
 
         for _ in 0..5 {
-            gate.acquire().await.unwrap();
+            gate.acquire().await?;
         }
 
-        let gate_clone = gate.clone();
-        let parked = tokio::spawn(async move {
-            gate_clone.acquire().await.unwrap();
-            42u32
-        });
+        let parked = {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.acquire().await })
+        };
 
         tokio::time::sleep(Duration::from_millis(20)).await;
-        gate.notify_progress();
+        gate.credit_progress(idx(1), 1);
 
-        let result = parked.await.unwrap();
-        assert_eq!(result, 42);
+        tokio::time::timeout(Duration::from_secs(1), parked)
+            .await
+            .context("the raised credit must wake the writer")???;
         assert_eq!(gate.served_total(), 6);
+        Ok(())
+    }
+
+    /// A lower, equal or other-cycle credit mints nothing, and `quota + slack` caps the rest.
+    #[tokio::test]
+    async fn stale_foreign_and_over_quota_credits_mint_nothing() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(0, 4, 4);
+        gate.release_service(idx(1), 0, 0);
+        gate.credit_progress(idx(1), 2);
+
+        gate.credit_progress(idx(1), 1); // stale
+        gate.credit_progress(idx(1), 2); // duplicate
+        gate.credit_progress(idx(2), 100); // another cycle
+        let mut admitted = 0;
+        while gate.try_acquire_sync()? == GateVerdict::Admitted {
+            admitted += 1;
+        }
+        assert_eq!(6, admitted);
+
+        gate.credit_progress(idx(1), u64::MAX);
+        while gate.try_acquire_sync()? == GateVerdict::Admitted {
+            admitted += 1;
+        }
+        assert_eq!(8, admitted, "credit must never exceed quota + slack");
+        Ok(())
+    }
+
+    /// Packets carrying none of the cycle's shares use the slack up front; the shares' credit then
+    /// raises the bound to `quota + slack` and no further.
+    #[tokio::test]
+    async fn slack_is_admitted_without_credit_and_credit_stops_at_quota_plus_slack() -> anyhow::Result<()> {
+        let (quota, slack) = (32_u64, 64_u64);
+        let gate = ServiceGate::with_quota(0, slack, quota);
+        gate.release_service(idx(1), 0, 0);
+        let mut admitted = 0;
+        while gate.try_acquire_sync()? == GateVerdict::Admitted {
+            admitted += 1;
+        }
+        assert_eq!(slack, admitted, "share-less packets are covered by the slack alone");
+
+        gate.credit_progress(idx(1), quota);
+        while gate.try_acquire_sync()? == GateVerdict::Admitted {
+            admitted += 1;
+        }
+        assert_eq!(slack + quota, admitted);
+
+        gate.credit_progress(idx(1), u64::MAX);
+        assert_eq!(
+            GateVerdict::Blocked(GateBlockReason::ShareLag),
+            gate.try_acquire_sync()?
+        );
+        Ok(())
+    }
+
+    /// One accepted share buys at most `ceil(emitted / threshold)` packets, however often it is repeated.
+    #[tokio::test]
+    async fn one_accepted_share_buys_at_most_its_scaled_packets() -> anyhow::Result<()> {
+        // threshold 3, emitted 4: a share is worth 4/3 packets, so one share buys ceil(4/3) = 2.
+        let (slack, per_share_num, per_share_den) = (2_u64, 4_u64, 3_u64);
+        let gate = ServiceGate::new(0, slack);
+        gate.release_service(idx(1), 0, 0);
+        while gate.try_acquire_sync()? == GateVerdict::Admitted {}
+
+        let earned_by = |shares: u64| shares * per_share_num / per_share_den;
+        for _ in 0..3 {
+            gate.credit_progress(idx(1), earned_by(1));
+        }
+        let before = gate.served_total();
+        while gate.try_acquire_sync()? == GateVerdict::Admitted {}
+        assert!(gate.served_total() - before <= per_share_num.div_ceil(per_share_den));
+        Ok(())
+    }
+
+    /// Packets served for a cycle in predeposit count towards its quota once its deposit lands, but leave it
+    /// the slack: none of them may have brought back a share that could pay them off.
+    #[tokio::test]
+    async fn predeposit_packets_count_towards_the_quota_but_not_the_slack() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(30, 10, 35);
+        assert_eq!(30, admitted_until_blocked(&gate)?);
+
+        gate.release_service(idx(1), 0, 0);
+        assert_eq!(10, admitted_until_blocked(&gate)?, "the slack is untouched");
+
+        gate.credit_progress(idx(1), u64::MAX);
+        assert_eq!(
+            5,
+            admitted_until_blocked(&gate)?,
+            "the 30 predeposit packets leave 5 of a quota of 35"
+        );
+        assert!(gate.quota_spent(idx(1)));
+        Ok(())
+    }
+
+    /// Shares accepted before the deposit landed are credited as it lands.
+    #[tokio::test]
+    async fn funding_credits_what_the_front_already_earned() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(0, 10, 100);
+        gate.release_service(idx(1), 7, 0);
+        assert_eq!(17, admitted_until_blocked(&gate)?);
+        assert!(!gate.quota_spent(idx(1)), "parked on its credit, with quota left");
+        Ok(())
+    }
+
+    /// A funded cycle that takes over from an unfunded one does not pay for what that one was served.
+    #[tokio::test]
+    async fn a_funded_front_is_not_charged_for_an_unfunded_predecessor() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(50, 10, 100);
+        gate.withhold_service(Some(idx(1)), 0, true);
+        assert_eq!(50, admitted_until_blocked(&gate)?);
+
+        gate.release_service(idx(2), 0, 0);
+        assert_eq!(
+            10,
+            admitted_until_blocked(&gate)?,
+            "the slack only, on a window of its own"
+        );
+        gate.credit_progress(idx(2), 100);
+        assert_eq!(100, admitted_until_blocked(&gate)?, "and its whole quota is left");
+        Ok(())
+    }
+
+    /// A window opened before its cycle was known belongs to the first cycle funded on it.
+    #[tokio::test]
+    async fn the_first_funded_cycle_adopts_a_window_without_a_front() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(5, 10, 100);
+        gate.release_service(idx(1), 0, 0);
+        gate.withhold_service(None, 0, true);
+        assert_eq!(5, admitted_until_blocked(&gate)?);
+
+        gate.release_service(idx(2), 100, 0);
+        assert_eq!(
+            105,
+            admitted_until_blocked(&gate)?,
+            "quota + slack, less the 5 served before"
+        );
+        Ok(())
+    }
+
+    /// The carried SURBs outlive an unfunded successor that fails, less those it already spent.
+    #[rstest::rstest]
+    #[case::next_unfunded(false)]
+    #[case::next_funded(true)]
+    fn unspent_carry_passes_on_when_an_unfunded_successor_fails(#[case] funded: bool) -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(20, 4, 100);
+        gate.release_service(idx(1), 0, 0);
+        gate.withhold_service(Some(idx(2)), 9, true);
+        for _ in 0..2 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        }
+        if !funded {
+            gate.withhold_service(Some(idx(3)), 0, false);
+        }
+        gate.release_service(idx(3), 0, 0);
+        assert_eq!(7 + 4, admitted_until_blocked(&gate)?);
+        Ok(())
+    }
+
+    /// What a predecessor left queued outlives the wait for the successor's deposit, less what the wait spent.
+    #[tokio::test]
+    async fn carried_packets_survive_until_the_successor_is_funded() -> anyhow::Result<()> {
+        for (served_unfunded, expected) in [(0_u64, 8 + 10), (3, 5 + 10), (12, 10)] {
+            let gate = ServiceGate::with_quota(20, 10, 100);
+            gate.release_service(idx(1), 0, 0);
+            gate.withhold_service(Some(idx(2)), 8, true);
+            for _ in 0..served_unfunded {
+                assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+            }
+            gate.release_service(idx(2), 0, 0);
+            assert_eq!(
+                expected,
+                admitted_until_blocked(&gate)?,
+                "{served_unfunded} served unfunded"
+            );
+        }
+        Ok(())
+    }
+
+    /// An unfunded cycle that takes over from another gets no new allowance, but a window of its own.
+    #[tokio::test]
+    async fn an_unfunded_successor_of_an_unfunded_front_keeps_the_rest_of_its_allowance() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(30, 10, 100);
+        for _ in 0..12 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        }
+        gate.withhold_service(Some(idx(2)), 0, false);
+        assert_eq!(18, admitted_until_blocked(&gate)?);
+
+        gate.release_service(idx(2), 100, 0);
+        assert_eq!(
+            100 + 10 - 18,
+            admitted_until_blocked(&gate)?,
+            "only its own 18 predeposit packets are charged to its quota"
+        );
+        Ok(())
+    }
+
+    /// What a predecessor left queued is allowed for up to the predeposit budget, within the quota.
+    #[tokio::test]
+    async fn carried_packets_are_bounded_by_the_predeposit_budget_and_the_quota() -> anyhow::Result<()> {
+        for (budget, quota, carried, expected) in [(20, 100, 5, 15), (20, 100, 1_000, 30), (20, 12, 1_000, 22)] {
+            let gate = ServiceGate::with_quota(budget, 10, quota);
+            gate.release_service(idx(1), 0, 0);
+            gate.release_service(idx(2), 0, carried);
+            assert_eq!(
+                expected,
+                admitted_until_blocked(&gate)?,
+                "budget {budget}, quota {quota}, carried {carried}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -722,15 +1071,15 @@ mod tests {
             GateVerdict::Blocked(GateBlockReason::PredepositExhausted),
             gate.try_acquire_sync().unwrap()
         );
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync().unwrap());
         assert_eq!(gate.served_total(), 1);
     }
 
     #[tokio::test]
-    async fn try_acquire_sync_honors_ceiling_after_funding() {
+    async fn try_acquire_sync_honors_credit_after_funding() {
         let gate = ServiceGate::new(0, 5);
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
 
         for _ in 0..5 {
             assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync().unwrap());
@@ -741,8 +1090,7 @@ mod tests {
             gate.try_acquire_sync().unwrap()
         );
 
-        // Progress resets it.
-        gate.notify_progress();
+        gate.credit_progress(idx(1), 1);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync().unwrap());
     }
 
@@ -753,66 +1101,42 @@ mod tests {
         assert!(gate.try_acquire_sync().is_err());
     }
 
+    /// Funding the front the gate already accounts for keeps its base: nothing served is forgotten.
     #[tokio::test]
-    async fn ceiling_check_uses_saturating_sub_from_watermark() {
-        // Pre-serve some packets via predeposit, then fund and check ceiling
-        // starts fresh from the watermark, not from 0.
-        let gate = ServiceGate::new(50, 10);
-        for _ in 0..30 {
-            gate.acquire().await.unwrap();
-        }
-        assert_eq!(gate.served_total(), 30);
-
-        gate.release_service();
-        gate.notify_progress(); // Watermark = 30, ceiling = 10.
-        assert_eq!(gate.served_at_last_progress.load(Ordering::Acquire), 30);
-
-        for _ in 0..10 {
-            gate.acquire().await.unwrap();
-        }
-        assert_eq!(gate.served_total(), 40);
-
-        // 41st should hit ceiling (40 - 30 >= 10).
-        let gate_clone = gate.clone();
-        let parked =
-            tokio::spawn(async move { tokio::time::timeout(Duration::from_millis(50), gate_clone.acquire()).await });
-        let result = parked.await.unwrap();
-        assert!(result.is_err(), "expected timeout due to ceiling");
-    }
-
-    // -------------------------------------------------------------------
-    // M-05: Funding watermark
-    // -------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn release_service_snapshots_served_total_as_watermark() {
+    async fn funding_the_same_front_keeps_its_base() -> anyhow::Result<()> {
         let gate = ServiceGate::new(50, 5);
+        gate.withhold_service(Some(idx(1)), 0, true);
         for _ in 0..10 {
-            gate.acquire().await.unwrap();
+            gate.acquire().await.context("predeposit allowance")?;
         }
-        assert_eq!(gate.served_total(), 10);
+        let base = gate.base.load(Ordering::Acquire);
 
-        // release_service must snapshot served_total into served_at_last_progress.
-        gate.release_service();
-        assert_eq!(gate.served_at_last_progress.load(Ordering::Acquire), 10);
+        gate.release_service(idx(1), 0, 0);
+        assert_eq!(gate.base.load(Ordering::Acquire), base);
+        assert_eq!(gate.credit.load(Ordering::Acquire), 10 + 5);
+        Ok(())
     }
 
+    /// Withholding under strict prepay refuses service even when the old window was exhausted and
+    /// the new window's slack would admit. A true interleaving is not deterministic, so this checks
+    /// the end state.
     #[tokio::test]
-    async fn release_service_after_ceiling_predeposit_unblocks_waiter() {
-        // predeposit = 100, ceiling = 10.
-        let gate = ServiceGate::new(100, 10);
+    async fn withhold_with_exhausted_window_refuses_under_strict_prepay() -> anyhow::Result<()> {
+        let gate = ServiceGate::new(0, 2);
+        gate.release_service(idx(1), 0, 0);
+        assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        assert_eq!(
+            GateVerdict::Blocked(GateBlockReason::ShareLag),
+            gate.try_acquire_sync()?
+        );
 
-        // Consume 30 predeposit packets — more than the ceiling.
-        for _ in 0..30 {
-            gate.acquire().await.unwrap();
-        }
-        assert_eq!(gate.served_total(), 30);
-
-        // Funding snapshots served=30 into the watermark. The ceiling check
-        // then sees 30 - 30 = 0 < 10, so the waiter is unblocked.
-        gate.release_service();
-        gate.acquire().await.unwrap();
-        assert_eq!(gate.served_total(), 31);
+        gate.withhold_service(Some(idx(2)), 0, true);
+        assert_eq!(
+            GateVerdict::Blocked(GateBlockReason::PredepositExhausted),
+            gate.try_acquire_sync()?
+        );
+        Ok(())
     }
 
     #[tokio::test]
@@ -820,10 +1144,10 @@ mod tests {
         let gate = ServiceGate::new(2, 10);
 
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
 
-        gate.withhold_service();
+        gate.withhold_service(None, 0, true);
         assert!(!gate.funded());
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
@@ -837,10 +1161,10 @@ mod tests {
     #[tokio::test]
     async fn strict_prepay_is_restored_when_service_is_withheld() -> anyhow::Result<()> {
         let gate = ServiceGate::new(0, 10);
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
 
-        gate.withhold_service();
+        gate.withhold_service(None, 0, true);
         assert_eq!(
             GateVerdict::Blocked(GateBlockReason::PredepositExhausted),
             gate.try_acquire_sync()?
@@ -857,7 +1181,7 @@ mod tests {
     #[tokio::test]
     async fn withholding_wakes_a_ceiling_parked_writer_into_the_new_allowance() -> anyhow::Result<()> {
         let gate = ServiceGate::new(1, 1);
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
 
         let mut parked = {
@@ -871,7 +1195,7 @@ mod tests {
             "the writer must first park on the funded ceiling"
         );
 
-        gate.withhold_service();
+        gate.withhold_service(None, 0, true);
         tokio::time::timeout(Duration::from_secs(1), parked).await???;
         assert_eq!(gate.served_total(), 2);
         Ok(())
@@ -891,7 +1215,7 @@ mod tests {
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         assert_eq!(2, gate.predeposit_exposure());
 
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
         assert_eq!(
             0,
             gate.predeposit_exposure(),
@@ -904,7 +1228,7 @@ mod tests {
 
         // A paid handoff restores the whole allowance for an unfunded successor, and the successor's
         // own exposure starts again from nothing rather than inheriting its predecessor's.
-        gate.withhold_service();
+        gate.withhold_service(None, 0, true);
         assert_eq!(0, gate.predeposit_exposure());
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         assert_eq!(1, gate.predeposit_exposure());
@@ -933,14 +1257,14 @@ mod tests {
 
         // Funding moves the accounting without rewriting history: the three already served stay
         // charged to the allowance.
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
         for _ in 0..5 {
             assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         }
         assert_eq!((3, 5), gate.served_split());
 
         // A paid handoff restores the allowance, and the next packets are unpaid again.
-        gate.withhold_service();
+        gate.withhold_service(None, 0, true);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         assert_eq!((4, 5), gate.served_split());
 
@@ -1018,16 +1342,152 @@ mod tests {
         );
         assert_eq!(0, gate.predeposit_exposure());
 
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         assert_eq!(0, gate.predeposit_exposure());
         Ok(())
     }
 
+    /// Share debt is the slack in use: zero unfunded, zero for unproven packets, bounded by the slack.
     #[tokio::test]
-    async fn a_new_funded_front_gets_a_fresh_progress_ceiling() -> anyhow::Result<()> {
+    async fn share_debt_is_the_slack_in_use_and_never_exceeds_it() -> anyhow::Result<()> {
+        // Unfunded: the predeposit exposure applies, the share debt does not.
+        let gate = ServiceGate::with_quota(3, 4, 6);
+        gate.try_acquire_sync()?;
+        gate.try_acquire_sync()?;
+        assert_eq!(0, gate.share_debt());
+
+        // Funded with the two predeposit packets unproven: they are not debt.
+        gate.release_service(idx(1), 0, 0);
+        assert_eq!(0, gate.share_debt());
+        for expected in 1..=4 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+            assert_eq!(expected, gate.share_debt());
+        }
+        assert_eq!(
+            GateVerdict::Blocked(GateBlockReason::ShareLag),
+            gate.try_acquire_sync()?
+        );
+        assert_eq!(4, gate.share_debt(), "at the slack, and no further");
+
+        // Earned packets pay the debt down; the cap at the quota keeps it at the slack.
+        gate.credit_progress(idx(1), 3);
+        assert_eq!(1, gate.share_debt());
+        gate.credit_progress(idx(1), 100);
+        for _ in 0..4 {
+            gate.try_acquire_sync()?;
+        }
+        assert_eq!(4, gate.share_debt());
+        Ok(())
+    }
+
+    /// A slack so large that the credit saturates reports no debt, rather than counting unproven packets.
+    #[tokio::test]
+    async fn a_saturated_credit_reports_no_share_debt() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(3, u64::MAX, 6);
+        gate.try_acquire_sync()?;
+        gate.try_acquire_sync()?;
+        gate.release_service(idx(1), 0, 0);
+        assert_eq!(0, gate.share_debt());
+        Ok(())
+    }
+
+    /// Share debt starts from zero in a new window, and a strict-prepay front has none until it serves.
+    #[tokio::test]
+    async fn share_debt_restarts_with_each_window() -> anyhow::Result<()> {
+        let gate = ServiceGate::new(0, 3);
+        assert_eq!(0, gate.share_debt());
+        gate.release_service(idx(1), 0, 0);
+        gate.try_acquire_sync()?;
+        gate.try_acquire_sync()?;
+        assert_eq!(2, gate.share_debt());
+
+        gate.release_service(idx(2), 0, 0);
+        assert_eq!(0, gate.share_debt());
+        gate.try_acquire_sync()?;
+        assert_eq!(1, gate.share_debt());
+        Ok(())
+    }
+
+    /// A read between `start_window`'s two stores pairs the new credit with the old base; the debt stays at the slack.
+    #[tokio::test]
+    async fn a_read_inside_a_window_change_reports_at_most_the_slack() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(0, 4, 32);
+        gate.release_service(idx(1), 32, 0);
+        for _ in 0..30 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        }
+        // `start_window` lowers the credit first; the base has not moved yet.
+        gate.credit.store(gate.slack, Ordering::Release);
+        assert_eq!(4, gate.share_debt());
+        Ok(())
+    }
+
+    /// Carried packets count towards the quota, so after a handoff the debt reaches the slack once the quota is
+    /// spent, though every share of the cycle came back.
+    #[tokio::test]
+    async fn share_debt_reaches_the_slack_at_the_quota_after_a_handoff_with_carried_packets() -> anyhow::Result<()> {
+        let gate = ServiceGate::with_quota(16, 4, 32);
+        gate.release_service(idx(1), 0, 0);
+        gate.release_service(idx(2), 0, 11);
+        for _ in 0..11 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+            assert_eq!(0, gate.share_debt(), "carried packets are unproven, not debt");
+        }
+        gate.credit_progress(idx(2), 32);
+        for _ in 0..21 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+        }
+        assert_eq!(0, gate.share_debt());
+        for expected in 1..=4 {
+            assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
+            assert_eq!(expected, gate.share_debt());
+        }
+        assert!(gate.quota_spent(idx(2)), "25 packets of its own and 11 carried");
+        assert_eq!(
+            GateVerdict::Blocked(GateBlockReason::ShareLag),
+            gate.try_acquire_sync()?
+        );
+        Ok(())
+    }
+
+    /// Whatever a reader catches while writers serve and the window changes, the debt is never above the slack.
+    #[tokio::test]
+    async fn a_concurrent_share_debt_never_exceeds_the_slack() -> anyhow::Result<()> {
+        const SLACK: u64 = 4;
+        const QUOTA: u64 = 1_000;
+        let gate = ServiceGate::with_quota(0, SLACK, QUOTA);
+        gate.release_service(idx(1), QUOTA, 0);
+        let mut writers: Vec<_> = (0..3)
+            .map(|_| {
+                let gate = gate.clone();
+                tokio::task::spawn_blocking(move || {
+                    for _ in 0..20_000 {
+                        let _ = gate.try_acquire_sync();
+                    }
+                })
+            })
+            .collect();
+        let switcher = gate.clone();
+        writers.push(tokio::task::spawn_blocking(move || {
+            for front in 2..2_000 {
+                switcher.release_service(idx(front), QUOTA, 0);
+                std::thread::yield_now();
+            }
+        }));
+        while !writers.iter().all(|w| w.is_finished()) {
+            assert!(gate.share_debt() <= SLACK);
+        }
+        for writer in writers {
+            writer.await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_new_funded_front_gets_a_fresh_credit_window() -> anyhow::Result<()> {
         let gate = ServiceGate::new(0, 2);
-        gate.release_service();
+        gate.release_service(idx(1), 0, 0);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         assert_eq!(
@@ -1035,8 +1495,10 @@ mod tests {
             gate.try_acquire_sync()?
         );
 
-        // A funded-to-funded front handoff stays open but starts a new ceiling window.
-        gate.release_service();
+        // A funded-to-funded front handoff stays open but starts a new window at the slack: the
+        // predecessor's raised credit does not carry over, and neither does a late notification for it.
+        gate.release_service(idx(2), 0, 0);
+        gate.credit_progress(idx(1), 100);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         assert_eq!(

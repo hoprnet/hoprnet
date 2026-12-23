@@ -32,10 +32,11 @@ use hopr_api::types::internal::routing::RoutingOptions;
 pub use hopr_protocol_session::{AcknowledgementMode, flow_control::FlowControlConfig};
 pub use hopr_utils::network_types::types::*;
 pub use manager::{
-    DEFAULT_MAX_SSAS_PER_SSA_REQUEST, DEFAULT_SSAS_PER_SSA_REQUEST, DEPOSIT_DATA_REQUEST_TIMEOUT, DispatchResult,
-    DropReason, IncomingSessionPixConfig, MAX_ASSUMED_SESSION_PACKET_RATE, MAX_OVERLAPPING_BATCHES, MAX_SSA_BATCH_SIZE,
-    MIN_SURB_BUFFER_DURATION, PixToolbox, START_SESSION_ADMISSION_CONCURRENCY, SessionManager, SessionManagerConfig,
-    cycle_budget_for, max_cycle_budget_for_quota, validate_incoming_session_pix_config,
+    DEFAULT_EXIT_EGRESS_BUFFER_CAP, DEFAULT_MAX_SSAS_PER_SSA_REQUEST, DEFAULT_SSAS_PER_SSA_REQUEST,
+    DEPOSIT_DATA_REQUEST_TIMEOUT, DispatchResult, DropReason, IncomingPixPoolConfig, IncomingSessionPixConfig,
+    MAX_ASSUMED_SESSION_PACKET_RATE, MAX_OVERLAPPING_BATCHES, MAX_SSA_BATCH_SIZE, MIN_SURB_BUFFER_DURATION, PixToolbox,
+    START_SESSION_ADMISSION_CONCURRENCY, SessionManager, SessionManagerConfig, cycle_budget_for,
+    max_cycle_budget_for_quota, validate_incoming_session_pix_config,
 };
 pub use supervision::{FillRate, PixFillConfig, SupervisorConfig, validate_pix_supervision};
 /// The supervisor state machine and its event/action vocabulary, for `benches/supervisor_bench.rs`,
@@ -119,7 +120,7 @@ flagset::flags! {
         ///
         /// This applies only to the recipient of the Session (Exit).
         ///
-        /// If not set, the lower half of additional data may contain information about the desired SURB buffer size.
+        /// If not set, the lower 32 bits of the upper half of `additional_data` can carry the desired SURB buffer size.
         NoRateControl = 0b0001_0000,
         /// Indicates to the Session recipient (Exit) that this Session should use the PIX protocol.
         ///
@@ -172,6 +173,14 @@ pub struct SessionClientConfig {
     /// openers and the SURB generation are all held in memory.
     #[default(None)]
     pub pseudonym: Option<hopr_api::types::internal::protocol::HoprPseudonym>,
+    /// The deposit pool a PIX Session settles in. An Exit that does not serve it refuses the Session
+    /// with `UnacceptablePixParams`. Ignored without [`Capability::UsePIX`].
+    ///
+    /// The pool is fixed for a pseudonym while this node holds PIX state for it: opening a Session under
+    /// it in another pool fails with `NotResumable`, and the caller continues under a fresh pseudonym.
+    ///
+    /// Default is the original pool.
+    pub pix_pool: hopr_api::node::PixPoolId,
     /// Enable automatic SURB management for the Session.
     #[default(Some(SurbBalancerConfig::default()))]
     pub surb_management: Option<SurbBalancerConfig>,
@@ -194,14 +203,30 @@ pub struct SessionClientConfig {
     /// Default is `1`.
     #[default(1)]
     pub max_surbs_per_data_packet: usize,
-    /// Opt-in client-side send-window flow control for this session.
+    /// Opt-in client-side send-window flow control for reliable sessions.
     ///
-    /// `None` (the default) leaves the session unpaced — today's behaviour. `Some(..)` enables the
-    /// adaptive AIMD window on the entry (sending) side; use [`FlowControlConfig::default`] for the
-    /// verified clean profile or [`FlowControlConfig::robust`] for the tail-tolerance bundle. This is
-    /// the client's explicit dial (only meaningful on a reliable / `RetransmissionAck` session).
+    /// `None` (the default) leaves the session unpaced. `Some(..)` enables the adaptive AIMD
+    /// window on the entry (sending) side; use [`FlowControlConfig::default`] for the clean
+    /// profile or [`FlowControlConfig::robust`] for the tail-tolerance bundle.
+    ///
+    /// Requires [`Capability::Segmentation`] and [`Capability::RetransmissionAck`]; setting
+    /// `Some(..)` on stateless, raw, or NACK-only sessions fails with
+    /// [`TransportSessionError::InvalidConfig`](crate::errors::TransportSessionError::InvalidConfig).
     #[default(None)]
     pub flow_control: Option<FlowControlConfig>,
+    /// Maximum age of a data-path frame before it is dropped rather than delivered or retransmitted
+    /// late.
+    ///
+    /// Bounds staleness on both stateless and reliable sessions (on the sequencer ordering buffer,
+    /// and on outgoing retransmissions for reliable sockets) so a transport stall surfaces as loss
+    /// instead of a multi-second latency tail. Distinct from `frame_timeout`, which bounds how
+    /// long a missing frame is waited for; on the receive sequencer positive values are clamped to
+    /// at least `frame_timeout`.
+    ///
+    /// Requires [`Capability::Segmentation`] when positive. `None` and `Some(Duration::ZERO)`
+    /// disable the bound.
+    #[default(None)]
+    pub max_frame_age: Option<std::time::Duration>,
     /// Abandon the frame due next once the sequence has advanced this far past it, instead of
     /// holding everything already received for the whole frame timeout.
     ///
