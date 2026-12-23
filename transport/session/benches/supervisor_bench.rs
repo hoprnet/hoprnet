@@ -257,7 +257,7 @@ fn bench_handle_event(c: &mut Criterion) {
                 .handle_event(&progress(ssa_id, useful, seen, target), probe.now, seen);
             let notified = actions
                 .iter()
-                .any(|action| matches!(action, SessionPixAction::ProgressNotification));
+                .any(|action| matches!(action, SessionPixAction::ProgressNotification { .. }));
             assert_eq!(
                 notified,
                 shape.expects_notification(),

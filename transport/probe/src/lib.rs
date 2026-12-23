@@ -43,4 +43,6 @@ pub use crate::{
 pub enum HoprProbeProcess {
     #[strum(to_string = "probe emission")]
     Emit,
+    #[strum(to_string = "probe cache maintenance")]
+    CacheMaintenance,
 }

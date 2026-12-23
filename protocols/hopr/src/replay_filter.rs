@@ -148,6 +148,13 @@ const DEFAULT_MAX_TRACKED_PACKETS: usize = 10_000_000;
 /// longer zero.
 const GENERATION_FALSE_POSITIVE_RATE: f64 = 0.000_005;
 
+/// Fewest tokens a generation's bitmap is sized for, whatever its capacity.
+///
+/// `bloomfilter` derives all hash positions from two hashes, which gives a false-positive floor of about 0.15 / bits
+/// that more hash functions do not lower. Sized for 64 tokens (1632 bits), a full generation measured 1e-4 instead of
+/// [`GENERATION_FALSE_POSITIVE_RATE`] (hoprnet#8868); sized for this many, the floor is below the designed rate.
+const MIN_SIZED_TOKENS_PER_GENERATION: usize = 4096;
+
 /// Keyed hash over `token`, used to pick a shard.
 ///
 /// `SipHasher13` with an explicit key, not `std::hash::DefaultHasher`: the latter's keys are fixed, so a sender who
@@ -255,10 +262,14 @@ impl ReplayShard {
         }
     }
 
-    /// Allocates one generation sized for `capacity` tokens.
+    /// Allocates one generation sized for `capacity` tokens, and at least [`MIN_SIZED_TOKENS_PER_GENERATION`].
     fn generation(capacity: usize) -> bloomfilter::Bloom<ReplayToken> {
-        bloomfilter::Bloom::new_for_fp_rate_with_seed(capacity, GENERATION_FALSE_POSITIVE_RATE, &random_bytes())
-            .expect("bloom filter with the specified capacity is constructible")
+        bloomfilter::Bloom::new_for_fp_rate_with_seed(
+            capacity.max(MIN_SIZED_TOKENS_PER_GENERATION),
+            GENERATION_FALSE_POSITIVE_RATE,
+            &random_bytes(),
+        )
+        .expect("bloom filter with the specified capacity is constructible")
     }
 
     /// Whether either generation holds `token`.
@@ -462,6 +473,24 @@ mod tests {
             *byte = ((value >> (i % 8 * 8)) as u8).wrapping_add((i as u8).wrapping_mul(31));
         }
         token
+    }
+
+    /// The smallest filter a configuration allows must keep the designed false-positive rate (hoprnet#8868).
+    ///
+    /// Its generations hold 64 tokens per shard; before their bitmaps had a size floor, fresh tokens were rejected
+    /// at about 1.3e-4 rather than the 1e-5 of two generations. Every shard rotates many times before the probes.
+    #[test]
+    fn the_smallest_filter_should_keep_the_designed_false_positive_rate() -> anyhow::Result<()> {
+        const PROBES: u64 = 1_000_000;
+        let filter = TagReplayFilter::new(&config(MIN_TRACKED_PACKETS, DEFAULT_SHARDS));
+        for value in 0..100_000 {
+            filter.commit(&token(value));
+        }
+
+        let hits = (0..PROBES).filter(|i| filter.contains(&token(u64::MAX - i))).count();
+        // About 10 at the designed rate, and about 130 without the floor.
+        anyhow::ensure!(hits <= 30, "{hits} of {PROBES} fresh tokens were taken for replays");
+        Ok(())
     }
 
     #[test]

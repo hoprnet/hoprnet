@@ -2,7 +2,7 @@ use hopr_api::{
     Address,
     types::{
         crypto::{prelude::HalfKeyChallenge, types::OffchainPublicKey},
-        internal::prelude::ChannelId,
+        internal::prelude::{ChannelId, Ticket},
         primitive::balance::HoprBalance,
     },
 };
@@ -25,6 +25,12 @@ pub enum IncomingPacketError<E: std::error::Error> {
     /// Packet is decodable, but the ticket is invalid.
     #[error("packet from {0} is decodable, but the ticket is invalid: {1}")]
     InvalidTicket(Box<OffchainPublicKey>, TicketValidationError),
+    /// Packet is decodable, but its issuer already used the ticket index, or the index is too old to tell or of a
+    /// past epoch.
+    ///
+    /// Carries the rejected ticket and its issuer, so that the rejection can be reported.
+    #[error("packet from {0} is decodable, but its ticket index is already used, too old or of a past epoch")]
+    DuplicateTicketIndex(Box<OffchainPublicKey>, Box<Ticket>, Address),
     /// Packet is a replay of one already seen.
     ///
     /// Unlike [`IncomingPacketError::ProcessingError`], this comes from the replay token: usually detected before
@@ -64,10 +70,10 @@ pub enum HoprProtocolError {
     #[error("could not find unacknowledged ticket for challenge {0}")]
     UnacknowledgedTicketNotFound(HalfKeyChallenge),
 
-    /// A ticket with this index (channel id, epoch, index) was already accepted and is still remembered
-    /// by the replay tracker.
-    #[error("ticket index {2} in channel {0} epoch {1} was already accepted")]
-    DuplicateTicketIndex(ChannelId, u32, u64),
+    /// The incoming ticket's index was already used, is too old to be told apart from a used one, or belongs to a
+    /// past epoch; internal to the decoder, which turns it into [`IncomingPacketError::DuplicateTicketIndex`].
+    #[error("ticket index is already used")]
+    ReservedTicketIndex(Box<Ticket>, Address),
 
     #[error("chain resolver error: {0}")]
     ResolverError(#[source] anyhow::Error),

@@ -163,6 +163,8 @@ pub trait ExitAcknowledgementShareProcessor<S: PixSpec> {
     /// Takes the negotiated triple whole. The surplus is not needed to *reconstruct* anything, but
     /// it bounds how much post-reconstruction traffic the cycle will credit as evidence that the
     /// peer is still working — so dropping it here is what previously left that unbounded.
+    ///
+    /// The SSA is registered for the original deposit pool.
     fn new_exit_commitment(&self, id: SsaId<S::Pseudonym>, params: PixParams) -> Result<PixGroup<S>, Self::Error>;
 
     /// Adds the client commitment data.
@@ -189,6 +191,9 @@ pub trait ExitAcknowledgementShareProcessor<S: PixSpec> {
     ///
     /// The `challenge` is the acknowledgement challenge that must correspond to the
     /// acknowledgement that will be awaited.
+    ///
+    /// Calls should be serialized: an implementation may drop a peer that holds no shares, and a share
+    /// inserted concurrently for that peer can then be lost. The packet pipeline calls this from one task.
     fn insert_encrypted_share(
         &self,
         peer: &OffchainPublicKey,
@@ -312,6 +317,7 @@ mod tests {
             Resolution::RecoveredSsa(RecoveredSsa {
                 ssa_id: id,
                 ssa: ChainKeypair::random(),
+                pool: Default::default(),
             })
         };
         assert_eq!(recovered(id), recovered(id));
@@ -360,6 +366,7 @@ mod tests {
             Resolution::RecoveredSsa(RecoveredSsa {
                 ssa_id: id,
                 ssa: ChainKeypair::random(),
+                pool: Default::default(),
             }),
             Resolution::AlmostRecoveredSsa(id),
             Resolution::Progress(progress(id, 10)),
@@ -416,10 +423,12 @@ mod tests {
             hash_of(&Resolution::RecoveredSsa(RecoveredSsa {
                 ssa_id: id,
                 ssa: ChainKeypair::random(),
+                pool: Default::default(),
             })),
             hash_of(&Resolution::RecoveredSsa(RecoveredSsa {
                 ssa_id: id,
                 ssa: ChainKeypair::random(),
+                pool: Default::default(),
             })),
             "RecoveredSsa hashes the id only, so the key must not perturb it"
         );
@@ -430,6 +439,7 @@ mod tests {
             hash_of(&Resolution::RecoveredSsa(RecoveredSsa {
                 ssa_id: id,
                 ssa: ChainKeypair::random(),
+                pool: Default::default(),
             })),
             "the discriminant must be hashed, or same-id variants collide"
         );
@@ -517,7 +527,11 @@ mod tests {
         let pseudonym = SimplePseudonym::random();
         let ssa_id = SsaId::new(pseudonym, 1.try_into().unwrap());
         let dummy_key = ChainKeypair::random();
-        let recovered = RecoveredSsa { ssa_id, ssa: dummy_key };
+        let recovered = RecoveredSsa {
+            ssa_id,
+            ssa: dummy_key,
+            pool: Default::default(),
+        };
         let recovered_debug = format!("{:?}", recovered);
         let resolution = ShareResolution::RecoveredSsa(recovered);
         let debug = format!("{:?}", resolution);

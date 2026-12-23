@@ -161,7 +161,7 @@ impl PixCycleEvent {
 pub enum PixGateBlock {
     /// The unfunded front has spent its whole predeposit allowance.
     PredepositExhausted,
-    /// Funded service has run its full ceiling ahead of the shares coming back.
+    /// Funded service has used up the credit of the shares that came back, slack included.
     ShareLag,
     /// The gate was poisoned: the Session is being torn down and will serve nothing further.
     Closed,
@@ -276,15 +276,20 @@ pub enum PixAdmissionRejection {
     NoPixSupport,
     /// The offer could not be decoded, or fell outside the accepted quota range.
     UnacceptableParams,
+    /// The offer named a deposit pool this node does not serve. `UnacceptablePixParams` on the wire,
+    /// like [`UnacceptableParams`](Self::UnacceptableParams).
+    UnsupportedPool,
     /// The session server refused this target, or refused it on the offered terms.
     TargetPolicy,
     /// The node's `max_live_cycle_bytes` budget could not cover this Session's reconstructor state.
     LiveCycleCapacity,
-    /// The node is already managing `maximum_sessions`, or this pseudonym already holds a slot.
+    /// The node is already at its incoming Session limit (`maximum_sessions` minus the outgoing reserve), or this
+    /// pseudonym already holds a slot.
     NoSessionSlot,
     /// This pseudonym holds a PIX Session slot that a resume request may not take over: it is not
     /// established, is an older attempt, is draining or poisoned, was never paid for, or was
-    /// negotiated on other terms. Answered `NotResumable`, unlike [`NoSessionSlot`](Self::NoSessionSlot).
+    /// negotiated on other terms. Also a fresh request that offers another deposit pool than the held
+    /// Session's. Answered `NotResumable`, unlike [`NoSessionSlot`](Self::NoSessionSlot).
     TakeoverIneligible,
     /// This node could not decide right now — the session server did not answer in time, or its
     /// request channel was full.
@@ -341,6 +346,10 @@ pub struct PixSessionSnapshot {
     /// Packets this Session has been served against an unfunded front's predeposit allowance and
     /// which no deposit has yet converted into paid service.
     pub predeposit_exposure_packets: u64,
+    /// Packets this Session's funded front has been served beyond what its shares and unproven packets have earned.
+    ///
+    /// Set by the worker from the gate, not by the supervisor. At most `max_served_without_progress`.
+    pub share_debt_packets: u64,
     /// Whether this Session's fill has fallen back because its cycle stopped advancing (0 or 1).
     ///
     /// A census field rather than an edge the worker latches, so that
@@ -735,6 +744,12 @@ fn apply_delta(from: Option<&PixSessionSnapshot>, to: Option<&PixSessionSnapshot
         emit_predeposit_exposure(exposure);
     }
 
+    let debt = i128::from(to.map(|s| s.share_debt_packets).unwrap_or(0))
+        - i128::from(from.map(|s| s.share_debt_packets).unwrap_or(0));
+    if debt != 0 {
+        emit_share_debt(debt);
+    }
+
     let stalled =
         i64::from(to.map(|s| s.stalled_share).unwrap_or(0)) - i64::from(from.map(|s| s.stalled_share).unwrap_or(0));
     if stalled != 0 {
@@ -851,6 +866,44 @@ fn emit_predeposit_exposure(delta: i128) {
     let _ = delta;
 }
 
+/// The node's aggregate share debt and its high-water mark.
+///
+/// The peak is raised inside the lock that applies the delta, so the published gauge never goes
+/// backwards when two Sessions publish at once.
+#[cfg(any(feature = "telemetry", test))]
+#[derive(Default)]
+struct ShareDebtTracker {
+    state: parking_lot::Mutex<(i128, u64)>,
+}
+
+#[cfg(any(feature = "telemetry", test))]
+impl ShareDebtTracker {
+    /// Applies `delta` to the aggregate, raises the peak if it was exceeded, and hands `(delta, peak)`
+    /// to `publish` while still holding the lock. Returns the peak.
+    fn apply(&self, delta: i128, publish: impl FnOnce(i128, u64)) -> u64 {
+        let mut state = self.state.lock();
+        state.0 += delta;
+        state.1 = state.1.max(u64::try_from(state.0).unwrap_or(0));
+        publish(delta, state.1);
+        state.1
+    }
+}
+
+fn emit_share_debt(delta: i128) {
+    #[cfg(feature = "telemetry")]
+    {
+        static TRACKER: std::sync::LazyLock<ShareDebtTracker> = std::sync::LazyLock::new(Default::default);
+        TRACKER.apply(delta, |delta, peak| {
+            crate::telemetry::pix::add_share_debt(delta);
+            crate::telemetry::pix::set_share_debt_max(peak);
+        });
+    }
+    #[cfg(test)]
+    probe::add("share_debt", delta as i64);
+    #[cfg(not(any(feature = "telemetry", test)))]
+    let _ = delta;
+}
+
 fn emit_cycles_total(event: PixCycleEvent, count: u64) {
     #[cfg(feature = "telemetry")]
     crate::telemetry::pix::add_cycles_total(event, count);
@@ -916,6 +969,16 @@ pub(crate) fn emit_sessions_stalled(cause: PixStallCause, delta: i64) {
     probe::add(&format!("sessions_stalled/{cause}"), delta);
     #[cfg(not(any(feature = "telemetry", test)))]
     let _ = (cause, delta);
+}
+
+/// The one emission point of the closure counter, so a test can assert why the supervisor closed a Session.
+pub(crate) fn emit_pix_closure(reason: super::SessionPixCloseReason) {
+    #[cfg(feature = "telemetry")]
+    crate::telemetry::pix::record_pix_closure(reason);
+    #[cfg(test)]
+    probe::add(&format!("closures/{reason}"), 1);
+    #[cfg(not(any(feature = "telemetry", test)))]
+    let _ = reason;
 }
 
 fn emit_cycle_phase_duration(phase: PixCyclePhase, seconds: f64) {
@@ -1395,6 +1458,7 @@ mod tests {
             recovering: 4,
             paid_tail: 1,
             predeposit_exposure_packets: 17,
+            share_debt_packets: 0,
             stalled_share: 0,
         };
         assert_eq!(9, snapshot.live_cycles());
@@ -1424,6 +1488,7 @@ mod tests {
             PixAdmissionRejection::DirectReturnPath.to_string()
         );
         assert_eq!("not_resumable", PixAdmissionRejection::NotResumable.to_string());
+        assert_eq!("unsupported_pool", PixAdmissionRejection::UnsupportedPool.to_string());
     }
 
     /// A refusal is only a PIX admission refusal if the peer was asking for PIX.
@@ -1440,6 +1505,7 @@ mod tests {
         for reason in [
             PixAdmissionRejection::NoPixSupport,
             PixAdmissionRejection::UnacceptableParams,
+            PixAdmissionRejection::UnsupportedPool,
             PixAdmissionRejection::TargetPolicy,
             PixAdmissionRejection::LiveCycleCapacity,
             PixAdmissionRejection::NoSessionSlot,
@@ -1586,6 +1652,41 @@ mod tests {
         assert_eq!(0, probe::get("sessions_active/funded"));
     }
 
+    /// The share debt is an absolute census value, the aggregate sums Sessions, and `release` takes a
+    /// Session's part back out.
+    #[test]
+    fn share_debt_is_a_census_that_sums_across_sessions_and_drains() {
+        probe::reset();
+        let (a, b) = (handle(), handle());
+        let debt = |packets| PixSessionSnapshot {
+            share_debt_packets: packets,
+            ..Default::default()
+        };
+
+        a.publish(debt(10), PixTurnEvents::default());
+        b.publish(debt(5), PixTurnEvents::default());
+        assert_eq!(15, probe::get("share_debt"));
+        a.publish(debt(4), PixTurnEvents::default());
+        assert_eq!(9, probe::get("share_debt"), "absolute, not 10 + 4");
+
+        a.release();
+        assert_eq!(5, probe::get("share_debt"));
+        b.release();
+        assert_eq!(0, probe::get("share_debt"));
+    }
+
+    /// The peak follows the aggregate up and stays where it was when the aggregate falls, including on release.
+    #[test]
+    fn the_share_debt_peak_is_monotonic() {
+        let tracker = ShareDebtTracker::default();
+        let mut published = Vec::new();
+        for delta in [10, 5, -12, 4, -7] {
+            tracker.apply(delta, |_, peak| published.push(peak));
+        }
+        assert_eq!(vec![10, 15, 15, 15, 15], published);
+        assert_eq!(15, tracker.apply(-100, |_, _| {}), "draining never lowers the peak");
+    }
+
     /// `release` returns every gauge to zero and charges what was still live.
     #[test]
     fn release_zeroes_the_gauges_and_charges_the_live_cycles() {
@@ -1600,6 +1701,7 @@ mod tests {
                 recovering: 3,
                 paid_tail: 1,
                 predeposit_exposure_packets: 64,
+                share_debt_packets: 9,
                 stalled_share: 1,
             },
             PixTurnEvents {
@@ -1766,7 +1868,7 @@ mod tests {
         );
 
         // Funded service lands in the other bucket, and the allowance total is untouched.
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
         for _ in 0..3 {
             assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);
         }
@@ -1825,7 +1927,7 @@ mod tests {
         probe::reset();
         let gate = ServiceGate::new(0, 100);
         let telemetry = PixSessionTelemetry::new(gate.clone());
-        gate.release_service();
+        gate.release_service(hopr_protocol_pix::SsaIndex::MIN, 0, 0);
 
         for _ in 0..6 {
             assert_eq!(GateVerdict::Admitted, gate.try_acquire_sync()?);

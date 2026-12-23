@@ -209,8 +209,14 @@ impl PartialHoprPacket {
                     .build_signed(chain_keypair, domain_separator)?
                     .leak();
 
-                // Extract the encrypted partial SSA share from the SURB
-                let partial_share = surb.additional_data_receiver.encrypted_partial_ssa_share();
+                // Extract the encrypted partial SSA share from the SURB. PIX is not supported on 0-hop paths, so a
+                // direct SURB (chain length 1) is never expected to carry a share; one that does is ignored.
+                let partial_share = if surb_por_values.chain_length() > 1 {
+                    surb.additional_data_receiver.encrypted_partial_ssa_share()
+                } else {
+                    tracing::trace!("ignoring the PIX share of a direct SURB");
+                    Default::default()
+                };
 
                 Ok(Self {
                     ticket,
@@ -1605,6 +1611,32 @@ mod tests {
             FLAGS,
         )?;
         assert_eq!(None, outgoing_tag(&no_ack)?);
+        Ok(())
+    }
+
+    /// A SURB over a direct return path has no relay to acknowledge it, so a share it carries is not surfaced;
+    /// one over a relayed path still surfaces it.
+    #[parameterized(return_hops = { 0, 1 }, surfaced = { false, true })]
+    fn a_direct_surb_should_not_surface_its_pix_share(return_hops: usize, surfaced: bool) -> anyhow::Result<()> {
+        let pseudonym = SimplePseudonym::random();
+        let (packet, _) = create_packet(0, pseudonym, vec![return_hops], b"with a surb")?;
+        let HoprPacket::Final(incoming) = process_packet_at_node(1, 1, false, packet, |_| None)? else {
+            bail!("expected the final packet");
+        };
+        let (surb_id, mut surb) = incoming.surbs[0].clone();
+
+        // Whatever an honest creator attached, a hostile one may attach a share to any SURB.
+        let share = HoprEncryptedPartialSsaShare::try_from([1u8; HoprEncryptedPartialSsaShare::SIZE].as_slice())
+            .context("share")?;
+        anyhow::ensure!(!share.is_empty(), "the test share must be non-empty");
+        let info = &surb.additional_data_receiver;
+        surb.additional_data_receiver = SurbReceiverInfo::new(info.proof_of_relay_values(), share, 0);
+
+        let reply = create_packet_from_surb(1, surb_id, surb, &pseudonym, b"reply")?;
+        let HoprPacket::Outgoing(out) = reply else {
+            bail!("expected an outgoing packet");
+        };
+        assert_eq!(surfaced, out.encrypted_pix_share.is_some());
         Ok(())
     }
 

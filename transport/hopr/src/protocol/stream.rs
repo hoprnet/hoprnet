@@ -216,6 +216,7 @@ async fn pump_coalesced_writes<St, T, S>(
     mut frame_writer: S,
     coalesce_target_bytes: usize,
     coalesce_delay: Duration,
+    mut on_write_confirmed: impl FnMut() + Send,
 ) -> Result<(), S::Error>
 where
     St: Stream<Item = T> + Unpin,
@@ -225,6 +226,24 @@ where
     let mut batch = BatchState::Idle;
     let mut timer = Delay::new(Duration::ZERO);
     let mut last_arrival: Option<Instant> = None;
+    // Invoked after every write that actually lands on the wire, not only this pump's first --
+    // the signal a caller needs to tell "this peer's egress made forward progress" apart from "a
+    // fresh pump merely started" (opening a new stream does not prove the remote resumed
+    // reading; a write actually landing does). Called on every successful flush rather than
+    // once, because the stall mark a caller checks on each call may be set by a *different*,
+    // older writer instance for the same peer after this pump's own first write already landed
+    // (see `StreamPumpContext::recovered_peers`'s doc); a one-shot-per-pump guard would
+    // permanently miss that mark. The callback itself must be idempotent under repeated calls
+    // with nothing new to report.
+    //
+    // `feed()` only enqueues into the sink's internal buffer and returns without touching the IO
+    // whenever that buffer is under its backpressure boundary. The write only reaches the wire at
+    // the next successful `flush()`, which may be the one later in this same iteration, or a
+    // deferred one once the batch's coalescing deadline or the next item's catch-up flush fires.
+    // `pending_write_confirmation` tracks "a feed since the last call is still unconfirmed"; it
+    // is set after a feed and only turned into the actual call once a flush that follows it
+    // actually succeeds.
+    let mut pending_write_confirmation = false;
 
     loop {
         let event = match batch {
@@ -250,11 +269,24 @@ where
         match event {
             WritePumpEvent::FlushTimer => {
                 frame_writer.flush().await?;
+                if pending_write_confirmation {
+                    pending_write_confirmation = false;
+                    on_write_confirmed();
+                }
                 batch = BatchState::Idle;
             }
             WritePumpEvent::Closed => {
                 if matches!(batch, BatchState::Pending { .. }) {
                     frame_writer.flush().await?;
+                    // Unlike the two call sites that do clear `pending_write_confirmation`
+                    // (`FlushTimer` above and the end-of-item flush below), this one doesn't: the
+                    // function returns unconditionally right below, so there is no later read
+                    // left to guard against, and clippy's dataflow analysis (correctly) rejects
+                    // the dead assignment. If this branch ever stops returning immediately, add
+                    // that update back.
+                    if pending_write_confirmation {
+                        on_write_confirmed();
+                    }
                 }
                 return frame_writer.close().await;
             }
@@ -264,6 +296,14 @@ where
                     && now >= deadline
                 {
                     frame_writer.flush().await?;
+                    // Does not clear `pending_write_confirmation` here (unlike the other two
+                    // mid-loop call sites): the feed below unconditionally sets it `true` again
+                    // for the new item being fed in this same iteration, so clearing it first
+                    // would only be overwritten -- clippy's dataflow analysis (correctly) rejects
+                    // that dead store.
+                    if pending_write_confirmation {
+                        on_write_confirmed();
+                    }
                     batch = BatchState::Idle;
                 }
 
@@ -280,9 +320,15 @@ where
 
                 frame_writer.feed(item).await?;
 
+                pending_write_confirmation = true;
+
                 let isolated = !in_burst && was_idle;
                 if coalesce_delay.is_zero() || isolated || next_bytes >= coalesce_target_bytes {
                     frame_writer.flush().await?;
+                    if pending_write_confirmation {
+                        pending_write_confirmation = false;
+                        on_write_confirmed();
+                    }
                     batch = BatchState::Idle;
                 } else {
                     batch = match batch {
@@ -312,6 +358,28 @@ where
     cache: PeerStreamCache<C::Item>,
     codec: C,
     ingress_from_peers: Sender<(PeerId, C::Item)>,
+    /// Peers whose write pump most recently ended in `EgressWriteError::Stalled` and have not
+    /// since had a write succeed. Short-TTL: a peer that never recovers must not stay marked
+    /// forever, and a stale mark could otherwise pair with an unrelated, much-later success.
+    stalled_peers: moka::sync::Cache<PeerId, ()>,
+    /// Emits a peer at most once per stall episode, the moment *any* writer instance currently
+    /// serving it lands a successful write while the peer's stall mark is still set -- i.e. local
+    /// congestion to that peer has genuinely cleared, not merely that a reconnect was attempted.
+    /// Checked on every successful flush, not only a pump's first: the mark may have been set by
+    /// a *different*, older writer instance for the same peer (its read half died and was
+    /// replaced before its write half later timed out), so a one-shot-per-pump guard would
+    /// permanently miss a mark that appears after this pump's own first write already landed. A
+    /// full or dropped receiver silently drops the event (logged at debug) rather than retrying.
+    /// `None` when nothing consumes recovery events (e.g. most tests).
+    ///
+    /// `crossfire::MAsyncTx` rather than `futures::channel::mpsc::Sender`: a cloned `futures`
+    /// sender starts fully unparked (it has never been told the channel is full), so `try_send`
+    /// on a freshly-cloned handle bypasses whatever backpressure every other live handle already
+    /// accumulated, defeating the receiver's bound entirely. `MAsyncTx` clones share one
+    /// `Arc`-backed channel state instead, so the full-channel case is actually reachable without
+    /// wrapping it in a mutex: every writer-pump task across every peer shares the exact same
+    /// backpressure state.
+    recovered_peers: Option<crossfire::MAsyncTx<mpsc::Array<PeerId>>>,
 }
 
 /// Spawn the write and read pump tasks for an open peer stream.
@@ -341,6 +409,9 @@ fn spawn_stream_pumps<S, C>(
     let token_write = token.clone();
     let codec = ctx.codec.clone();
     let ingress_from_peers = ctx.ingress_from_peers.clone();
+    let stalled_peers_for_inspect = ctx.stalled_peers.clone();
+    let stalled_peers_for_recovery = ctx.stalled_peers.clone();
+    let recovered_peers = ctx.recovered_peers.clone();
 
     let mut frame_writer = FramedWrite::new(stream_tx.compat_write(), codec.clone());
 
@@ -374,10 +445,32 @@ fn spawn_stream_pumps<S, C>(
                 frame_writer,
                 coalesce_target_bytes,
                 stream_cfg.egress_coalesce_delay,
+                move || {
+                    // Checked on every successful write, not only this pump's first: the stall
+                    // mark may have been set by a *different* writer instance for the same peer
+                    // (see `StreamPumpContext::recovered_peers`'s doc). The cheap `Option` check
+                    // comes first so nothing consuming recovery events (most tests) skips the
+                    // moka lookup-and-removal entirely; when something is consuming them, `remove`
+                    // is a single shard lookup-and-removal -- cheap enough to run on every flush --
+                    // and returns `Some` only the first time after a mark exists, so a pump that
+                    // never stalled, or one that already cleared this episode's mark, is a no-op.
+                    if let Some(recovered_peers) = &recovered_peers
+                        && stalled_peers_for_recovery.remove(&peer).is_some()
+                        && let Err(error) = recovered_peers.try_send(peer)
+                    {
+                        // A full or dropped receiver is logged at debug and otherwise ignored:
+                        // the stall mark above is already cleared, and retrying would just
+                        // re-contend the same full channel.
+                        tracing::debug!(%peer, %error, "failed to notify egress recovery; receiver full or dropped");
+                    }
+                },
             )
         })
         .inspect(move |res| {
             tracing::debug!(%peer, ?res, component = "stream", "writing stream with peer finished");
+            if matches!(res, Err(EgressWriteError::Stalled { .. })) {
+                stalled_peers_for_inspect.insert(peer, ());
+            }
         })
         .then(move |_| async move {
             if cache_for_write
@@ -426,6 +519,7 @@ pub async fn process_stream_protocol<C, V>(
     codec: C,
     control: V,
     stream_cfg: crate::config::StreamProtocolConfig,
+    recovered_peers: Option<crossfire::MAsyncTx<mpsc::Array<PeerId>>>,
 ) -> super::errors::Result<(
     Sender<(PeerId, <C as Decoder>::Item)>, // impl Sink<(PeerId, <C as Decoder>::Item)>,
     Receiver<(PeerId, <C as Decoder>::Item)>, // impl Stream<Item = (PeerId, <C as Decoder>::Item)>,
@@ -461,6 +555,15 @@ where
         cache: cache_out.clone(),
         codec,
         ingress_from_peers: tx_in,
+        // Bounded TTL: a mark from a peer that never recovers must age out rather than pair
+        // with an unrelated success much later. 300s is two orders of magnitude past the
+        // default `egress_backpressure_timeout` (2s) -- generous enough that a reconnect still
+        // in flight is never mistaken for an expired mark, while still bounding memory.
+        stalled_peers: moka::sync::Cache::builder()
+            .max_capacity(2000)
+            .time_to_live(Duration::from_secs(300))
+            .build(),
+        recovered_peers,
     });
 
     let pump_ctx_ingress = pump_ctx.clone();
@@ -677,6 +780,89 @@ mod tests {
         }
     }
 
+    /// Stalls permanently on its first `recovers_after_open` opens, then returns a healthy IO —
+    /// simulating a peer whose egress recovers once its connection is reopened after a stall.
+    ///
+    /// `recovers_after_open` is evaluated per peer (`per_peer_calls`), not globally: with a
+    /// single peer in play (every existing test below) this is indistinguishable from a global
+    /// counter, but it also lets a test drive several distinct peers through their own
+    /// independent stall→recover cycle within one shared `process_stream_protocol` call.
+    /// `open_calls` stays a plain global total, unaffected by this, for existing assertions.
+    #[derive(Clone, Default, Debug)]
+    struct IntermittentControl {
+        open_calls: Arc<AtomicUsize>,
+        per_peer_calls: Arc<dashmap::DashMap<PeerId, usize>>,
+        recovers_after_open: usize,
+    }
+
+    impl IntermittentControl {
+        fn open_calls(&self) -> usize {
+            self.open_calls.load(Ordering::Relaxed)
+        }
+    }
+
+    enum IntermittentIo {
+        Stalled(StalledWriteIo),
+        Healthy(AsyncBinaryStreamChannel),
+    }
+
+    impl AsyncRead for IntermittentIo {
+        fn poll_read(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+            match self.get_mut() {
+                IntermittentIo::Stalled(io) => Pin::new(io).poll_read(cx, buf),
+                IntermittentIo::Healthy(io) => Pin::new(io).poll_read(cx, buf),
+            }
+        }
+    }
+
+    impl AsyncWrite for IntermittentIo {
+        fn poll_write(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            match self.get_mut() {
+                IntermittentIo::Stalled(io) => Pin::new(io).poll_write(cx, buf),
+                IntermittentIo::Healthy(io) => Pin::new(io).poll_write(cx, buf),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                IntermittentIo::Stalled(io) => Pin::new(io).poll_flush(cx),
+                IntermittentIo::Healthy(io) => Pin::new(io).poll_flush(cx),
+            }
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                IntermittentIo::Stalled(io) => Pin::new(io).poll_close(cx),
+                IntermittentIo::Healthy(io) => Pin::new(io).poll_close(cx),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl hopr_api::network::traits::NetworkStreamControl for IntermittentControl {
+        fn accept(
+            self,
+        ) -> Result<impl Stream<Item = (PeerId, impl AsyncRead + AsyncWrite + Send)> + Send, impl std::error::Error>
+        {
+            Ok::<_, std::io::Error>(futures::stream::empty::<(PeerId, IntermittentIo)>())
+        }
+
+        async fn open(self, peer: PeerId) -> Result<impl AsyncRead + AsyncWrite + Send, impl std::error::Error> {
+            self.open_calls.fetch_add(1, Ordering::Relaxed);
+            let call = {
+                let mut entry = self.per_peer_calls.entry(peer).or_insert(0);
+                let prev = *entry;
+                *entry += 1;
+                prev
+            };
+            Ok::<_, std::io::Error>(if call < self.recovers_after_open {
+                IntermittentIo::Stalled(StalledWriteIo)
+            } else {
+                IntermittentIo::Healthy(AsyncBinaryStreamChannel::new())
+            })
+        }
+    }
+
     struct AsyncBinaryStreamChannel {
         read: async_channel_io::ChannelReader,
         write: async_channel_io::ChannelWriter,
@@ -724,6 +910,104 @@ mod tests {
         ) -> std::task::Poll<std::io::Result<()>> {
             let pinned = std::pin::pin!(&mut self.get_mut().write);
             pinned.poll_close(cx)
+        }
+    }
+
+    /// Read side returns EOF the instant it is polled; write side never makes progress. Models a
+    /// writer whose substream's read direction has already closed (e.g. the remote closed it)
+    /// while the write direction is simply slow/stuck -- the two directions fail independently.
+    #[derive(Default)]
+    struct ReadDiesWriteStallsIo;
+
+    impl AsyncRead for ReadDiesWriteStallsIo {
+        fn poll_read(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>, _buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+    }
+
+    impl AsyncWrite for ReadDiesWriteStallsIo {
+        fn poll_write(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>, _buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    enum TwoPhaseIo {
+        ReadDiesWriteStalls(ReadDiesWriteStallsIo),
+        Healthy(AsyncBinaryStreamChannel),
+    }
+
+    impl AsyncRead for TwoPhaseIo {
+        fn poll_read(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+            match self.get_mut() {
+                TwoPhaseIo::ReadDiesWriteStalls(io) => Pin::new(io).poll_read(cx, buf),
+                TwoPhaseIo::Healthy(io) => Pin::new(io).poll_read(cx, buf),
+            }
+        }
+    }
+
+    impl AsyncWrite for TwoPhaseIo {
+        fn poll_write(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            match self.get_mut() {
+                TwoPhaseIo::ReadDiesWriteStalls(io) => Pin::new(io).poll_write(cx, buf),
+                TwoPhaseIo::Healthy(io) => Pin::new(io).poll_write(cx, buf),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                TwoPhaseIo::ReadDiesWriteStalls(io) => Pin::new(io).poll_flush(cx),
+                TwoPhaseIo::Healthy(io) => Pin::new(io).poll_flush(cx),
+            }
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+            match self.get_mut() {
+                TwoPhaseIo::ReadDiesWriteStalls(io) => Pin::new(io).poll_close(cx),
+                TwoPhaseIo::Healthy(io) => Pin::new(io).poll_close(cx),
+            }
+        }
+    }
+
+    /// First open returns a writer whose read half dies instantly and whose write half stalls
+    /// permanently; every later open returns a fully healthy connection. Lets a test force two
+    /// writer instances to coexist for the same peer: the first stays alive (its write half never
+    /// completes on its own) while the second takes over once the first's read death invalidates
+    /// the cache.
+    #[derive(Clone, Default, Debug)]
+    struct TwoPhaseControl {
+        open_calls: Arc<AtomicUsize>,
+    }
+
+    impl TwoPhaseControl {
+        fn open_calls(&self) -> usize {
+            self.open_calls.load(Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl hopr_api::network::traits::NetworkStreamControl for TwoPhaseControl {
+        fn accept(
+            self,
+        ) -> Result<impl Stream<Item = (PeerId, impl AsyncRead + AsyncWrite + Send)> + Send, impl std::error::Error>
+        {
+            Ok::<_, std::io::Error>(futures::stream::empty::<(PeerId, TwoPhaseIo)>())
+        }
+
+        async fn open(self, _peer: PeerId) -> Result<impl AsyncRead + AsyncWrite + Send, impl std::error::Error> {
+            let call = self.open_calls.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, std::io::Error>(if call == 0 {
+                TwoPhaseIo::ReadDiesWriteStalls(ReadDiesWriteStallsIo)
+            } else {
+                TwoPhaseIo::Healthy(AsyncBinaryStreamChannel::new())
+            })
         }
     }
 
@@ -885,6 +1169,7 @@ mod tests {
                 per_peer_channel_capacity: 64,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -929,6 +1214,7 @@ mod tests {
                 per_peer_channel_capacity: 128,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -983,6 +1269,7 @@ mod tests {
                 egress_backpressure_timeout: STALL_TIMEOUT,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1048,6 +1335,7 @@ mod tests {
                 egress_backpressure_timeout: STALL_TIMEOUT,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1084,6 +1372,403 @@ mod tests {
              — the pump parked forever and the peer became a permanent silent black hole, exactly the field failure \
              mode",
             control.open_calls(),
+        );
+
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Congestion-clear recovery signal — a peer whose egress pump stalled and
+    // was evicted must fire exactly one recovery event the first time a write
+    // to it succeeds again (not merely on reconnect, and not more than once
+    // per stall episode). An ordinary peer that never stalled must fire none.
+    // -----------------------------------------------------------------------
+
+    /// A peer whose pump stalls, gets evicted, and whose reopened connection then accepts
+    /// writes must fire exactly one recovery event — not on the reopen itself (which only
+    /// proves a fresh QUIC stream exists, not that the remote resumed reading), and not
+    /// again for every subsequent successful send on the same, now-healthy connection.
+    #[tokio::test]
+    async fn stalled_peer_egress_recovery_fires_exactly_once_after_a_genuine_stall() -> anyhow::Result<()> {
+        const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+        let control = IntermittentControl {
+            open_calls: Arc::new(AtomicUsize::new(0)),
+            per_peer_calls: Arc::new(dashmap::DashMap::new()),
+            // First open stalls permanently; the second (post-eviction reopen) is healthy.
+            recovers_after_open: 1,
+        };
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(8);
+        let (mut tx_out, _rx_in) = process_stream_protocol(
+            BytesCodec::new(),
+            control.clone(),
+            crate::config::StreamProtocolConfig {
+                per_peer_channel_capacity: 4,
+                frame_writer_backpressure_bytes: 1,
+                egress_backpressure_timeout: STALL_TIMEOUT,
+                ..Default::default()
+            },
+            Some(recovered_tx.clone()),
+        )
+        .await?;
+
+        let peer = PeerId::random();
+        let msg = BytesMut::from(&b"payload"[..]);
+
+        tx_out.send((peer, msg.clone())).await.context("first send")?;
+        assert!(
+            wait_for(2, || control.open_calls() >= 1).await,
+            "stream was never opened"
+        );
+
+        // Nothing has stalled yet — the reopen that follows must not, on its own, fire a recovery.
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "a reopen must not be reported as recovery before any stall happened"
+        );
+
+        // Keep sending past the stall timeout so the pump terminates and the next send reopens
+        // onto the now-healthy IO.
+        let mut sends = 0;
+        while control.open_calls() < 2 && sends < 200 {
+            let _ = tx_out.send((peer, msg.clone())).await;
+            sends += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            wait_for(3, || control.open_calls() >= 2).await,
+            "stalled write pump never reopened (open_calls={})",
+            control.open_calls()
+        );
+
+        // The reopened connection is healthy; the next send must succeed and fire recovery exactly once.
+        tx_out
+            .send((peer, msg.clone()))
+            .await
+            .context("send on reopened connection")?;
+        let recovered = tokio::time::timeout(Duration::from_secs(2), recovered_rx.recv())
+            .await
+            .context("no recovery event within 2s of the genuine stall clearing")?;
+        assert_eq!(recovered, Ok(peer), "recovery event must name the peer that recovered");
+
+        // Further successful sends on the same, still-healthy connection must not re-fire.
+        for _ in 0..5 {
+            tx_out.send((peer, msg.clone())).await.context("further healthy send")?;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "recovery must fire once per stall episode, not once per successful send"
+        );
+
+        drop(recovered_tx);
+        Ok(())
+    }
+
+    /// A reopen is not a recovery: if the reopened connection stalls again just as hard as the
+    /// first one, no write ever actually reaches the wire, so no recovery event may fire — even
+    /// though `feed()` can still enqueue into the sink's buffer before the stall is detected.
+    /// This is the case the naive "notify right after `feed()`" approach gets wrong: a feed
+    /// succeeding is not proof a write landed.
+    #[tokio::test]
+    async fn a_reopen_that_stalls_again_never_fires_a_recovery_event() -> anyhow::Result<()> {
+        const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+        let control = IntermittentControl {
+            open_calls: Arc::new(AtomicUsize::new(0)),
+            per_peer_calls: Arc::new(dashmap::DashMap::new()),
+            // Both the first open and the post-eviction reopen stall permanently.
+            recovers_after_open: 2,
+        };
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(8);
+        let (mut tx_out, _rx_in) = process_stream_protocol(
+            BytesCodec::new(),
+            control.clone(),
+            crate::config::StreamProtocolConfig {
+                per_peer_channel_capacity: 4,
+                frame_writer_backpressure_bytes: 1,
+                egress_backpressure_timeout: STALL_TIMEOUT,
+                ..Default::default()
+            },
+            Some(recovered_tx.clone()),
+        )
+        .await?;
+
+        let peer = PeerId::random();
+        let msg = BytesMut::from(&b"payload"[..]);
+
+        tx_out.send((peer, msg.clone())).await.context("first send")?;
+        assert!(
+            wait_for(2, || control.open_calls() >= 1).await,
+            "stream was never opened"
+        );
+
+        // Keep sending past the stall timeout so the first pump terminates and the next send
+        // reopens onto a connection that is, per `recovers_after_open: 2`, still stalled.
+        let mut sends = 0;
+        while control.open_calls() < 2 && sends < 200 {
+            let _ = tx_out.send((peer, msg.clone())).await;
+            sends += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            wait_for(3, || control.open_calls() >= 2).await,
+            "stalled write pump never reopened (open_calls={})",
+            control.open_calls()
+        );
+
+        // Send into the reopened-but-still-stalled connection and check well before the stall
+        // timeout would evict it into a third (per `recovers_after_open: 2`, healthy) open.
+        // Under the broken "notify on feed" behaviour this would already have fired after the
+        // reopen's first successful enqueue; under the fix it must not, because no flush
+        // following that feed ever actually succeeds.
+        for _ in 0..3 {
+            let _ = tx_out.send((peer, msg.clone())).await;
+        }
+        tokio::time::sleep(STALL_TIMEOUT / 2).await;
+
+        assert_eq!(
+            control.open_calls(),
+            2,
+            "test invariant: must still be on the second (stalled) connection, not a third (healthy) one"
+        );
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "a reopened connection that stalls again must not be reported as recovered"
+        );
+
+        drop(recovered_tx);
+        Ok(())
+    }
+
+    /// A peer that is simply healthy from the start — never stalled, never evicted — must never
+    /// fire a recovery event. There is nothing to recover from.
+    #[tokio::test]
+    async fn healthy_peer_without_any_stall_never_fires_a_recovery_event() -> anyhow::Result<()> {
+        let control = IntermittentControl {
+            open_calls: Arc::new(AtomicUsize::new(0)),
+            per_peer_calls: Arc::new(dashmap::DashMap::new()),
+            // Healthy from the very first open.
+            recovers_after_open: 0,
+        };
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(8);
+        let (mut tx_out, _rx_in) = process_stream_protocol(
+            BytesCodec::new(),
+            control,
+            crate::config::StreamProtocolConfig {
+                per_peer_channel_capacity: 64,
+                ..Default::default()
+            },
+            Some(recovered_tx),
+        )
+        .await?;
+
+        let peer = PeerId::random();
+        let msg = BytesMut::from(&b"payload"[..]);
+        for _ in 0..10 {
+            tx_out.send((peer, msg.clone())).await.context("healthy send")?;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "a peer that never stalled must never fire a recovery event"
+        );
+        Ok(())
+    }
+
+    /// Drives `PEERS` distinct peers, one at a time, through their own stall→reopen→healthy-write
+    /// cycle under one shared `process_stream_protocol` call whose `recovered_peers` channel has
+    /// the given `buffer` capacity and is never drained. Returns how many notifications the
+    /// receiver ends up holding.
+    async fn drive_peers_through_stall_recovery_without_draining(buffer: usize, peers: usize) -> anyhow::Result<usize> {
+        const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+        let control = IntermittentControl {
+            open_calls: Arc::new(AtomicUsize::new(0)),
+            per_peer_calls: Arc::new(dashmap::DashMap::new()),
+            // Every peer's first open stalls permanently; its post-eviction reopen is healthy.
+            recovers_after_open: 1,
+        };
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(buffer);
+        let (mut tx_out, _rx_in) = process_stream_protocol(
+            BytesCodec::new(),
+            control.clone(),
+            crate::config::StreamProtocolConfig {
+                per_peer_channel_capacity: 4,
+                frame_writer_backpressure_bytes: 1,
+                egress_backpressure_timeout: STALL_TIMEOUT,
+                ..Default::default()
+            },
+            Some(recovered_tx),
+        )
+        .await?;
+
+        let peer_ids: Vec<PeerId> = (0..peers).map(|_| PeerId::random()).collect();
+        let msg = BytesMut::from(&b"payload"[..]);
+
+        // Drive every peer, one at a time, through its own stall→reopen→healthy-write cycle,
+        // without ever draining `recovered_rx` -- so whatever the real channel capacity allows
+        // stays queued throughout the whole run.
+        for (i, peer) in peer_ids.iter().enumerate() {
+            tx_out.send((*peer, msg.clone())).await.context("first send")?;
+            assert!(
+                wait_for(2, || control.open_calls() > 2 * i).await,
+                "peer {i}: stream was never opened"
+            );
+
+            let mut sends = 0;
+            while control.open_calls() < 2 * i + 2 && sends < 200 {
+                let _ = tx_out.send((*peer, msg.clone())).await;
+                sends += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                wait_for(3, || control.open_calls() >= 2 * i + 2).await,
+                "peer {i}: stalled write pump never reopened (open_calls={})",
+                control.open_calls()
+            );
+        }
+        // Let the last peer's reopened (healthy) connection land its first write and attempt its
+        // notification.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let mut received = 0;
+        while recovered_rx.try_recv().is_ok() {
+            received += 1;
+        }
+        Ok(received)
+    }
+
+    /// A full `recovered_peers` receiver that is never drained must bound how many notifications
+    /// it ever accumulates to its own capacity -- the same guarantee any other bounded channel
+    /// gives -- regardless of how many distinct peers recover while it stays full.
+    ///
+    /// Run twice, against the *same* drive logic, with only the channel's buffer changed: with
+    /// ample capacity (`channel::<PeerId>(8)`) every one of the 4 peers' notifications must get
+    /// through, which proves the scenario genuinely drives 4 separate notification attempts (not
+    /// just the first peer's) -- otherwise the tight-capacity run below would prove the bound
+    /// trivially, by never actually exercising more than one attempt. With a zero-buffer channel
+    /// (not production's 128) the real bound becomes exactly one accepted message via a single,
+    /// never-re-cloned `Sender` (one guaranteed slot, no first-come-first-served buffer on top) --
+    /// the tightest, least timing-sensitive way to prove the bound holds across several
+    /// notification attempts. Cloning a fresh sender per notification (the bug this pins down)
+    /// bypasses that bound entirely: `Sender::clone` hands back a handle that has never been
+    /// parked, so its `try_send` succeeds regardless of how full the channel already is for every
+    /// other live handle.
+    #[tokio::test]
+    async fn a_full_recovery_receiver_bounds_accepted_notifications_across_many_peers() -> anyhow::Result<()> {
+        const PEERS: usize = 4;
+
+        let received_with_ample_capacity = drive_peers_through_stall_recovery_without_draining(8, PEERS).await?;
+        assert_eq!(
+            received_with_ample_capacity, PEERS,
+            "with ample capacity every one of the {PEERS} peers must have its notification accepted -- got \
+             {received_with_ample_capacity}, which means this scenario never actually drives more than one \
+             notification attempt and the tight-capacity assertion below would hold vacuously"
+        );
+
+        let received_with_zero_capacity = drive_peers_through_stall_recovery_without_draining(0, PEERS).await?;
+        assert_eq!(
+            received_with_zero_capacity, 1,
+            "a receiver of capacity 0 that is never drained must accept exactly one recovery notification regardless \
+             of how many peers recover -- got {received_with_zero_capacity}, which proves a per-notification sender \
+             clone bypassed the channel's own backpressure"
+        );
+
+        Ok(())
+    }
+
+    /// A stall mark set by an *older* writer instance must still be clearable by a *newer* writer
+    /// instance serving the same peer, even though the newer one already had its own first
+    /// (successful) write confirmed before the mark appeared.
+    ///
+    /// This reproduces the real interleaving: a writer's read half can finish (closing its
+    /// substream's read direction) and invalidate the peer's cache entry without stopping that
+    /// writer's own write half, which keeps running. A later send then opens a *new* writer for
+    /// the same peer while the old one is still alive. If the old writer only times out and marks
+    /// the peer stalled *after* the new writer's first write already landed, a notification
+    /// callback that fires only once per pump (the old, buggy behaviour) permanently misses that
+    /// mark -- the peer never gets a recovery event even though the new writer keeps working fine.
+    #[tokio::test]
+    async fn a_stall_mark_set_after_a_replacement_writers_first_write_is_still_cleared() -> anyhow::Result<()> {
+        const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
+        let control = TwoPhaseControl::default();
+        let (recovered_tx, recovered_rx) = crossfire::mpsc::bounded_async::<PeerId>(8);
+        let (mut tx_out, _rx_in) = process_stream_protocol(
+            BytesCodec::new(),
+            control.clone(),
+            crate::config::StreamProtocolConfig {
+                per_peer_channel_capacity: 4,
+                frame_writer_backpressure_bytes: 1,
+                egress_backpressure_timeout: STALL_TIMEOUT,
+                ..Default::default()
+            },
+            Some(recovered_tx),
+        )
+        .await?;
+
+        let peer = PeerId::random();
+        let msg = BytesMut::from(&b"payload"[..]);
+
+        // First send opens the old writer (read dies instantly -> EOF; write stalls permanently,
+        // already fed one item from this very send).
+        tx_out.send((peer, msg.clone())).await.context("first send")?;
+        assert!(
+            wait_for(2, || control.open_calls() >= 1).await,
+            "stream was never opened"
+        );
+
+        // The old writer's read half completing invalidates the cache almost immediately (well
+        // before its own write half's stall timeout), so a subsequent send reopens a *new* writer
+        // (the healthy connection) for the same peer while the old one is still live.
+        let mut sends = 0;
+        while control.open_calls() < 2 && sends < 200 {
+            let _ = tx_out.send((peer, msg.clone())).await;
+            sends += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            wait_for(2, || control.open_calls() >= 2).await,
+            "the old writer's read death never triggered a reopen (open_calls={})",
+            control.open_calls()
+        );
+
+        // Nothing has stalled yet (the old writer's write half hasn't timed out): the new
+        // writer's first write, which the drain above already delivered, must not itself be
+        // reported as a recovery -- there is no stall mark to clear.
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "a reopen must not be reported as recovery before any stall mark exists"
+        );
+
+        // Wait out the old writer's stall timeout: its write half times out independently of the
+        // new writer and marks the peer stalled, *after* the new writer's own first write already
+        // landed.
+        tokio::time::sleep(STALL_TIMEOUT + std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            control.open_calls(),
+            2,
+            "test invariant: the old writer's stall-out must not itself open a third stream"
+        );
+
+        // A further successful write on the (still live, still healthy) new writer must notice
+        // and clear the mark the old writer just set, firing recovery.
+        tx_out
+            .send((peer, msg.clone()))
+            .await
+            .context("send on the still-live replacement writer")?;
+        let recovered = tokio::time::timeout(Duration::from_secs(2), recovered_rx.recv())
+            .await
+            .context(
+                "no recovery event within 2s of a later successful write on the replacement writer -- a mark set \
+                 after that writer's own first write was already confirmed was never cleared",
+            )?;
+        assert_eq!(
+            recovered,
+            Ok(peer),
+            "recovery event must name the peer whose mark was cleared"
         );
 
         Ok(())
@@ -1361,6 +2046,7 @@ mod tests {
                 egress_backpressure_timeout: STALL_TIMEOUT,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1480,6 +2166,7 @@ mod tests {
                 stream_open_timeout: std::time::Duration::from_millis(2_000),
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1549,6 +2236,7 @@ mod tests {
                 per_peer_channel_capacity: 64,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1694,6 +2382,7 @@ mod tests {
                 frame_writer_backpressure_bytes: 1,
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1850,6 +2539,7 @@ mod tests {
                 write_sizes: write_sizes.clone(),
             },
             crate::config::StreamProtocolConfig::default(),
+            None,
         )
         .await?;
 
@@ -1907,6 +2597,7 @@ mod tests {
                 egress_coalesce_delay: Duration::from_secs(5),
                 ..Default::default()
             },
+            None,
         )
         .await?;
 
@@ -1939,6 +2630,7 @@ mod tests {
             sink,
             4 * crate::protocol::HOPR_PACKET_SIZE,
             Duration::from_secs(5),
+            || {},
         ));
         tx.send(bytes::Bytes::from(vec![1u8; crate::protocol::HOPR_PACKET_SIZE]))
             .await
@@ -1973,6 +2665,7 @@ mod tests {
             sink,
             4 * crate::protocol::HOPR_PACKET_SIZE,
             Duration::ZERO,
+            || {},
         ));
         for _ in 0..3 {
             tx.send(bytes::Bytes::from(vec![3u8; crate::protocol::HOPR_PACKET_SIZE]))
@@ -2004,6 +2697,7 @@ mod tests {
             sink,
             4 * crate::protocol::HOPR_PACKET_SIZE,
             Duration::from_millis(40),
+            || {},
         ));
         for i in 0..3 {
             if i > 0 {
@@ -2080,6 +2774,7 @@ mod tests {
             sink,
             4 * crate::protocol::HOPR_PACKET_SIZE,
             COALESCE_DELAY,
+            || {},
         ));
 
         // Drive until packet 0 flushes (isolated) and packet 1 is buffered as a below-target burst

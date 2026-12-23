@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use hopr_types::{
     crypto::{
         crypto_traits::elliptic_curve::Field,
-        prelude::{HalfKey, HalfKeyChallenge, OffchainPublicKey},
+        prelude::{HalfKey, HalfKeyChallenge, OffchainPublicKey, PixPoolId},
     },
     internal::prelude::Acknowledgement,
 };
@@ -102,6 +102,8 @@ type RegisteredExitCommitment<S> = (PixGroup<S>, std::sync::Arc<RegisteredCommit
 struct RegisteredCommitment<S: PixSpec> {
     builder: parking_lot::Mutex<SsaCommitmentBuilder<S>>,
     retirement: SharedRetirementFrontier,
+    /// The deposit pool of the Session the commitment was registered for.
+    pool: PixPoolId,
 }
 
 impl<S: PixSpec> std::ops::Deref for RegisteredCommitment<S> {
@@ -178,7 +180,8 @@ pub struct SsaReconstructorConfig {
     pub unused_verifier_lifetime: std::time::Duration,
     /// Maximum number of peers that can be tracked simultaneously with unacknowledged shares.
     ///
-    /// Default is 2000, minimum is 10.
+    /// Default is 2000, minimum is 10. At the cap, shares from new peers are refused
+    /// ([`PixError::TrackedPeersFull`]) until a tracked peer goes idle.
     ///
     /// This is a per-*peer* fan-out bound, and it guards the opposite concentration to
     /// [`max_awaiting_acks`](Self::max_awaiting_acks): traffic spread thinly across many
@@ -795,7 +798,10 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                 .time_to_idle(cfg.unused_verifier_lifetime)
                 .build(),
             retirement_frontiers: parking_lot::Mutex::new(HashMap::new()),
-            awaiting_acks: moka::sync::CacheBuilder::new(cfg.max_tracked_peers as u64)
+            // Unbounded in size: `max_tracked_peers` is enforced by refusing new peers in
+            // `insert_encrypted_share`, because a size eviction here would silently drop a peer's
+            // buffered shares.
+            awaiting_acks: moka::sync::Cache::builder()
                 .time_to_idle(cfg.max_ack_await_time)
                 // Dropping a peer entry drops its whole inner cache, and dropping a moka handle
                 // does not run that cache's eviction listener — so without this, every entry the
@@ -1045,10 +1051,6 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                         tracing::debug!(%spi, "buffered share is past the recovered polynomial's negotiated surplus");
                         Ok(ProcessedAckResult::NoProgress)
                     }
-                    Ok(RecoveredTailCredit::InvalidPolynomial) => {
-                        tracing::error!(%spi, "buffered share names a polynomial outside its recovered cycle");
-                        Err(PixError::InvalidInput)
-                    }
                     Ok(RecoveredTailCredit::InvalidShare(observed_total)) => {
                         tracing::error!(%spi, observed_total, "invalid buffered share addressed to a recovered polynomial");
                         Ok(ProcessedAckResult::InvalidShare(ssa_id, observed_total))
@@ -1072,8 +1074,10 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
         // is known its dimensions are too, which makes an out-of-range index definitively invalid
         // rather than merely early — there is no later state in which it becomes meaningful.
         let Some(part) = cycle.part(spi.poly_index()) else {
-            tracing::error!(%spi, num_polys = cycle.num_polys(), "share names a polynomial outside the cycle");
-            return Err(PixError::InvalidInput);
+            awaiting_ack_from_peer.remove(&ack_challenge);
+            let observed_total = cycle.record_invalid_share();
+            tracing::error!(%spi, num_polys = cycle.num_polys(), observed_total, "share names a polynomial outside the cycle");
+            return Ok(ProcessedAckResult::InvalidShare(*spi.as_ref(), observed_total));
         };
 
         // Cycle confirmed — safe to consume the share.
@@ -1195,7 +1199,11 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                 let tail = cycle.recovered_tail();
                 self.retire_recovered_cycle(ssa_id, &cycle.registration.retirement, tail);
                 tracing::info!(%ssa_id, "ssa recovered");
-                Ok(ProcessedAckResult::FullRecovery(RecoveredSsa { ssa_id, ssa }, progress))
+                let pool = cycle.registration.pool;
+                Ok(ProcessedAckResult::FullRecovery(
+                    RecoveredSsa { ssa_id, ssa, pool },
+                    progress,
+                ))
             }
             None => {
                 tracing::trace!(%spi, "ssa not yet complete, waiting for more ssa parts");
@@ -1448,6 +1456,7 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
             return;
         }
 
+        self.drop_empty_peers();
         let held = self.count_ack_buffer_entries();
         let previous = self.ack_buffer_entries.swap(held, std::sync::atomic::Ordering::Relaxed);
         *last_run = Some(std::time::Instant::now());
@@ -1458,6 +1467,21 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                 held,
                 "resynchronised the awaiting-acknowledgement buffer count"
             );
+        }
+    }
+
+    /// Drops tracked peers whose cache holds no shares, so a share-less peer cannot keep its slot
+    /// by refreshing it with unrelated acknowledgements.
+    ///
+    /// Shares inserted concurrently into a cache while it is dropped can be lost. The packet pipeline inserts
+    /// from one task, where an insert and this drop cannot interleave.
+    fn drop_empty_peers(&self) {
+        self.awaiting_acks.run_pending_tasks();
+        for (peer, shares) in self.awaiting_acks.iter() {
+            shares.run_pending_tasks();
+            if shares.entry_count() == 0 {
+                self.awaiting_acks.invalidate(&*peer);
+            }
         }
     }
 
@@ -1478,6 +1502,27 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                 shares.entry_count() as usize
             })
             .sum()
+    }
+
+    /// Refuses a new peer when [`max_tracked_peers`](SsaReconstructorConfig::max_tracked_peers) are
+    /// already tracked, once expired and share-less peers have been dropped by the resync.
+    ///
+    /// The count is moka's and concurrent new peers can overshoot the cap by their own number.
+    fn admit_new_peer(&self, peer: &OffchainPublicKey) -> Result<(), PixError<S::Pseudonym>> {
+        let cap = self.cfg.max_tracked_peers as u64;
+        // moka's count lags recent inserts until its pending tasks run, so settle it first. Only a
+        // new peer pays for this, never the per-share path of a tracked one.
+        self.awaiting_acks.run_pending_tasks();
+        if self.awaiting_acks.entry_count() >= cap {
+            self.resync_ack_buffer();
+            self.awaiting_acks.run_pending_tasks();
+            // A concurrent first share of this same peer may have been tracked meanwhile.
+            if self.awaiting_acks.entry_count() >= cap && !self.awaiting_acks.contains_key(peer) {
+                tracing::debug!(%peer, cap, "tracked-peers cap reached — dropping share");
+                return Err(PixError::TrackedPeersFull);
+            }
+        }
+        Ok(())
     }
 
     /// The published cycle, if it is still live.
@@ -1583,6 +1628,7 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
         &self,
         id: SsaId<S::Pseudonym>,
         params: PixParams,
+        pool: PixPoolId,
     ) -> Result<RegisteredExitCommitment<S>, PixError<S::Pseudonym>> {
         let exit_commitment_secret = PixScalar::<S>::random(&mut hopr_types::crypto_random::rng());
         let exit_commitment_public = PixGroup::<S>::mul_by_generator(&exit_commitment_secret);
@@ -1595,6 +1641,7 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
                 exit_commitment_public,
             )),
             retirement: retirement.clone(),
+            pool,
         });
 
         // Registration and retirement serialize on this Session-local lock. The cache insertion is
@@ -1671,13 +1718,14 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
     /// registration owned by an [`SsaCommitmentGuard`].
     ///
     /// No guard is produced on failure, so a rejected duplicate never retires the registration that
-    /// caused the rejection.
+    /// caused the rejection. The recovered SSA reports `pool`, the deposit pool of the Session.
     pub fn new_guarded_exit_commitment(
         self: &std::sync::Arc<Self>,
         id: SsaId<S::Pseudonym>,
         params: PixParams,
+        pool: PixPoolId,
     ) -> Result<GuardedExitCommitment<S>, PixError<S::Pseudonym>> {
-        let (exit_commitment, registration) = self.register_exit_commitment(id, params)?;
+        let (exit_commitment, registration) = self.register_exit_commitment(id, params, pool)?;
         Ok((
             exit_commitment,
             SsaCommitmentGuard {
@@ -1758,7 +1806,7 @@ impl<S: PixSpec + Clone> ExitAcknowledgementShareProcessor<S> for SsaReconstruct
     /// asking to be charged 128× and is refused unless the operator configured a range that admits
     /// it, in which case the traffic it credits is traffic it paid for.
     fn new_exit_commitment(&self, id: SsaId<S::Pseudonym>, params: PixParams) -> Result<PixGroup<S>, Self::Error> {
-        self.register_exit_commitment(id, params)
+        self.register_exit_commitment(id, params, PixPoolId::ORIGINAL)
             .map(|(commitment, _)| commitment)
     }
 
@@ -1918,26 +1966,33 @@ impl<S: PixSpec + Clone> ExitAcknowledgementShareProcessor<S> for SsaReconstruct
             }
         }
 
+        // A hit is a single lookup; only a new peer pays for the cap check.
+        let shares = match self.awaiting_acks.get(peer) {
+            Some(shares) => shares,
+            None => {
+                self.admit_new_peer(peer)?;
+                self.awaiting_acks.get_with_by_ref(peer, || {
+                    // Inner cache keyed by HalfKeyChallenge — each entry gets its own TTL
+                    // so a late-arriving share gets the full max_ack_await_time window.
+                    let released = self.ack_buffer_entries.clone();
+                    moka::sync::CacheBuilder::new(self.cfg.max_awaiting_acks as u64)
+                        .time_to_live(self.cfg.max_ack_await_time)
+                        // Every way an entry can leave this cache — redeemed by its acknowledgement,
+                        // expired, or size-evicted — arrives here, which is what keeps the global count
+                        // falling without the removal sites having to know about it.
+                        .eviction_listener(move |_, _, _| {
+                            released.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        })
+                        .build()
+                })
+            }
+        };
+
         // Incremented unconditionally, including when this replaces an entry under the same
         // challenge. The inner listener fires for `Replaced` too, so the pair nets to zero.
         self.ack_buffer_entries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.awaiting_acks
-            .get_with_by_ref(peer, || {
-                // Inner cache keyed by HalfKeyChallenge — each entry gets its own TTL
-                // so a late-arriving share gets the full max_ack_await_time window.
-                let released = self.ack_buffer_entries.clone();
-                moka::sync::CacheBuilder::new(self.cfg.max_awaiting_acks as u64)
-                    .time_to_live(self.cfg.max_ack_await_time)
-                    // Every way an entry can leave this cache — redeemed by its acknowledgement,
-                    // expired, or size-evicted — arrives here, which is what keeps the global count
-                    // falling without the removal sites having to know about it.
-                    .eviction_listener(move |_, _, _| {
-                        released.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    })
-                    .build()
-            })
-            .insert(challenge, tagged_enc_share);
+        shares.insert(challenge, tagged_enc_share);
 
         Ok(())
     }
@@ -2358,54 +2413,119 @@ mod tests {
         Ok(())
     }
 
-    /// The counter is a hint; this asserts it does not become a lying one.
-    ///
-    /// The churn below deliberately includes the drift source no listener can catch — evicting a
-    /// peer's whole entry from `awaiting_acks`, which drops its inner cache rather than draining
-    /// it. Over-counting is the dangerous direction: it would eventually refuse every share while
-    /// the buffer sat empty. `count_ack_buffer_entries` recomputes from the caches instead of
-    /// reading the counter, so this compares the counter against the truth rather than against
-    /// itself.
+    /// New peers are refused at `max_tracked_peers`, known peers are not, and an idle peer frees
+    /// its slot. The ack-buffer counter must agree with the caches throughout.
     #[test]
-    fn the_ack_buffer_counter_does_not_inflate_as_peers_churn() -> anyhow::Result<()> {
-        const PEERS: usize = 40;
+    fn new_peers_are_refused_at_the_tracked_peers_cap() -> anyhow::Result<()> {
         const TRACKED: usize = 10;
         const PER_PEER: usize = 5;
+        const WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
 
         let reconstructor = SsaReconstructor::<TestSpec>::new(SsaReconstructorConfig {
-            // Well above anything inserted here: the point is peer churn, not the ceiling.
             max_ack_buffer_bytes: 4096 * AWAITING_ACK_ENTRY_BYTES,
-            // Forces the outer cache to evict peers — and with them, whole inner caches — four
-            // times over.
             max_tracked_peers: TRACKED,
+            max_ack_await_time: WINDOW,
             ..Default::default()
         });
         let spi = SsaPolynomialId::new(SsaId::new(SimplePseudonym::random(), 1.try_into()?), 0);
+        let counter = || {
+            reconstructor
+                .ack_buffer_entries
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
 
-        for _ in 0..PEERS {
-            let peer = OffchainKeypair::random();
+        let peers = (0..TRACKED).map(|_| OffchainKeypair::random()).collect::<Vec<_>>();
+        for peer in &peers {
             for _ in 0..PER_PEER {
                 let (_, challenge, share) = budget_share(&spi)?;
-                reconstructor.insert_encrypted_share(peer.public(), challenge, share)?;
+                reconstructor
+                    .insert_encrypted_share(peer.public(), challenge, share)
+                    .context("a tracked peer must be admitted")?;
             }
         }
 
-        let held = reconstructor.count_ack_buffer_entries();
+        let newcomer = OffchainKeypair::random();
+        let (_, challenge, share) = budget_share(&spi)?;
         assert!(
-            held <= TRACKED * PER_PEER,
-            "the outer cache bounds what can be held: {held} entries across at most {TRACKED} peers"
+            matches!(
+                reconstructor.insert_encrypted_share(newcomer.public(), challenge, share),
+                Err(PixError::TrackedPeersFull)
+            ),
+            "peer {TRACKED}+1 must be refused"
         );
+        assert_eq!(TRACKED * PER_PEER, reconstructor.count_ack_buffer_entries());
+        assert_eq!(TRACKED * PER_PEER, counter(), "a refusal must not touch the counter");
 
-        // A resync is what makes the counter authoritative again; without the backstop the residue
-        // from dropped inner caches would sit on it permanently.
+        // Known peers keep their shares and can still insert.
+        let (_, challenge, share) = budget_share(&spi)?;
+        reconstructor
+            .insert_encrypted_share(peers[0].public(), challenge, share)
+            .context("a known peer must never be refused")?;
+        assert_eq!(TRACKED * PER_PEER + 1, reconstructor.count_ack_buffer_entries());
+        assert_eq!(TRACKED * PER_PEER + 1, counter());
+
+        // Once every peer has idled out, the newcomer is admitted.
+        std::thread::sleep(WINDOW * 2);
+        let (_, challenge, share) = budget_share(&spi)?;
+        reconstructor
+            .insert_encrypted_share(newcomer.public(), challenge, share)
+            .context("an idle peer must free its slot")?;
         reconstructor.resync_ack_buffer();
-        assert_eq!(
-            held,
-            reconstructor
-                .ack_buffer_entries
-                .load(std::sync::atomic::Ordering::Relaxed),
-            "the counter must agree with what the caches actually hold after churn"
-        );
+        assert_eq!(1, reconstructor.count_ack_buffer_entries());
+        assert_eq!(1, counter(), "the counter must agree with the caches after expiry");
+
+        Ok(())
+    }
+
+    /// Peers whose shares have all expired but which keep being touched (as an unrelated
+    /// acknowledgement does) must not hold their slot forever; peers that still hold shares keep it.
+    #[test]
+    fn share_less_peers_do_not_hold_tracked_peer_slots() -> anyhow::Result<()> {
+        const TRACKED: usize = 10;
+        const WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+
+        for with_shares in [false, true] {
+            let reconstructor = SsaReconstructor::<TestSpec>::new(SsaReconstructorConfig {
+                max_ack_buffer_bytes: 4096 * AWAITING_ACK_ENTRY_BYTES,
+                max_tracked_peers: TRACKED,
+                max_ack_await_time: WINDOW,
+                ..Default::default()
+            });
+            let spi = SsaPolynomialId::new(SsaId::new(SimplePseudonym::random(), 1.try_into()?), 0);
+            let peers = (0..TRACKED).map(|_| OffchainKeypair::random()).collect::<Vec<_>>();
+            let insert = |peer: &OffchainKeypair| -> anyhow::Result<()> {
+                let (_, challenge, share) = budget_share(&spi)?;
+                reconstructor
+                    .insert_encrypted_share(peer.public(), challenge, share)
+                    .context("a tracked peer must be admitted")
+            };
+
+            for peer in &peers {
+                insert(peer)?;
+            }
+            // Midway, touch every peer the way `verify_expected_acknowledgements` does for any ack.
+            std::thread::sleep(WINDOW / 2);
+            for peer in &peers {
+                reconstructor.awaiting_acks.get(peer.public());
+                if with_shares {
+                    insert(peer)?;
+                }
+            }
+            // The first shares have expired; the peers have not.
+            std::thread::sleep(WINDOW * 2 / 3);
+
+            let newcomer = OffchainKeypair::random();
+            let (_, challenge, share) = budget_share(&spi)?;
+            let result = reconstructor.insert_encrypted_share(newcomer.public(), challenge, share);
+            if with_shares {
+                assert!(
+                    matches!(result, Err(PixError::TrackedPeersFull)),
+                    "peers holding shares keep their slots"
+                );
+            } else {
+                result.context("share-less peers must free their slots")?;
+            }
+        }
 
         Ok(())
     }
@@ -3648,7 +3768,7 @@ mod tests {
     /// Once a polynomial is reconstructed, the surplus path must not let malformed shares become
     /// liveness signals. Otherwise an Entry can keep the funded-service gate open indefinitely by
     /// naming a completed polynomial: `SsaPartBuilder::add_share` returns `Surplus` before even the
-    /// inexpensive zero-share validation that applies while the polynomial is incomplete.
+    /// inexpensive share validation that applies while the polynomial is incomplete.
     #[test]
     fn an_invalid_share_for_a_completed_polynomial_is_not_liveness() -> anyhow::Result<()> {
         let peer = OffchainKeypair::random();
@@ -3670,7 +3790,7 @@ mod tests {
         let spi = SsaPolynomialId::new(ssa_id, 0);
         let ack = HalfKey::random();
         let challenge = ack.to_challenge()?;
-        let encrypted = PartialSsaShare::<TestSpec>::default().encrypt(&spi, &ack)?;
+        let encrypted = non_canonical_share().encrypt(&spi, &ack)?;
         let msg: [u8; 20] = hopr_types::crypto_random::random_bytes();
         reconstructor.insert_encrypted_share(
             peer.public(),
@@ -3682,7 +3802,7 @@ mod tests {
             reconstructor.acknowledge_shares(*peer.public(), vec![VerifiedAcknowledgement::new(ack, &peer).leak()])?;
         assert!(
             resolutions.iter().all(|r| !matches!(r, ShareResolution::Progress(_))),
-            "a provably invalid zero share must not reset the service gate; got {resolutions:?}"
+            "a provably invalid share must not reset the service gate; got {resolutions:?}"
         );
         // Stated positively as well, so the test cannot pass by the share being dropped somewhere
         // upstream of the validation it exists to pin.
@@ -3748,7 +3868,8 @@ mod tests {
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
         let ssa_id = SsaId::new(SimplePseudonym::random(), SsaIndex::MIN);
 
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2))?;
+        let (_commitment, guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL)?;
         assert_eq!(Some(&ssa_id), guard.ssa_id());
         assert!(
             reconstructor.contains_builder(&ssa_id),
@@ -3783,7 +3904,8 @@ mod tests {
         });
 
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(POLYS, THRESHOLD))?;
+        let (_commitment, guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(POLYS, THRESHOLD), PixPoolId::ORIGINAL)?;
 
         // Take the cycle live under the guard, which is the state a correct caller would have
         // disarmed out of.
@@ -3814,7 +3936,8 @@ mod tests {
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
         let ssa_id = SsaId::new(SimplePseudonym::random(), SsaIndex::MIN);
 
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2))?;
+        let (_commitment, guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL)?;
         assert_eq!(Some(ssa_id), guard.disarm());
         assert!(
             reconstructor.contains_builder(&ssa_id),
@@ -3839,7 +3962,8 @@ mod tests {
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
 
         // First attempt is abandoned before the peer is ever asked for commitments.
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(POLYS, THRESHOLD))?;
+        let (_commitment, guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(POLYS, THRESHOLD), PixPoolId::ORIGINAL)?;
         drop(guard);
 
         // Retry at the same index, which is what a failed request leaves behind.
@@ -3879,11 +4003,12 @@ mod tests {
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
         let ssa_id = SsaId::new(SimplePseudonym::random(), SsaIndex::MIN);
 
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2))?;
+        let (_commitment, guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL)?;
 
         assert!(
             matches!(
-                reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2)),
+                reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL),
                 Err(PixError::DuplicateCommitment)
             ),
             "a second registration at the same index must be rejected"
@@ -3902,11 +4027,13 @@ mod tests {
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
         let ssa_id = SsaId::new(SimplePseudonym::random(), SsaIndex::MIN);
 
-        let (_commitment, stale_guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2))?;
+        let (_commitment, stale_guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL)?;
         // Model the commitment cache's independent TTL expiry while its owner is still alive.
         reconstructor.commitment_builder.invalidate(&ssa_id);
 
-        let (_commitment, retry_guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2))?;
+        let (_commitment, retry_guard) =
+            reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), PixPoolId::ORIGINAL)?;
         drop(stale_guard);
 
         assert!(
@@ -3924,7 +4051,7 @@ mod tests {
         let ssa_id = SsaId::new(pseudonym, SsaIndex::MIN);
         let params = test_params(2, 2);
         let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
-        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, params)?;
+        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, params, PixPoolId::ORIGINAL)?;
 
         SsaShareGenerator::<TestSpec>::new(SsaGeneratorConfig {
             polynomials_per_ssa: 2,
@@ -3937,7 +4064,7 @@ mod tests {
 
         assert!(
             matches!(
-                reconstructor.new_guarded_exit_commitment(ssa_id, params),
+                reconstructor.new_guarded_exit_commitment(ssa_id, params, PixPoolId::ORIGINAL),
                 Err(PixError::DuplicateCommitment)
             ),
             "a live cycle must continue occupying its index after the commitment cache entry expires"
@@ -4259,6 +4386,57 @@ mod tests {
             "a failed part must absorb later shares silently"
         );
         assert_eq!(0, part.verification_state_len());
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovered_ssa_reports_the_pool_it_was_registered_for() -> anyhow::Result<()> {
+        let generator = SsaShareGenerator::<TestSpec>::new(SsaGeneratorConfig {
+            polynomials_per_ssa: 2,
+            threshold: 2,
+            surplus_shares: 0,
+        });
+        let pseudonym = SimplePseudonym::random();
+        let peer = OffchainKeypair::random();
+        let ssa_id = SsaId::new(pseudonym, SsaIndex::MIN);
+        let pool = PixPoolId::new(7);
+
+        let reconstructor = std::sync::Arc::new(SsaReconstructor::<TestSpec>::default());
+        let (_commitment, guard) = reconstructor.new_guarded_exit_commitment(ssa_id, test_params(2, 2), pool)?;
+        generator
+            .new_ssa_commitment(&pseudonym, SsaIndex::MIN)?
+            .process_into_reconstructor(reconstructor.as_ref())?;
+        guard.disarm();
+
+        let mut acks = Vec::new();
+        while let Some((msg, share)) = {
+            let msg: [u8; 20] = hopr_types::crypto_random::random_bytes();
+            generator.next_share(&pseudonym, &msg).map(|v| v.map(|u| (msg, u)))
+        }? {
+            let ack = HalfKey::random();
+            let ack_challenge = ack.to_challenge()?;
+            let enc_share = share.share.encrypt(&share.id, &ack)?;
+            reconstructor.insert_encrypted_share(
+                peer.public(),
+                ack_challenge,
+                TaggedEncryptedPartialSsaShare::new(pseudonym, &msg, enc_share)?,
+            )?;
+            acks.push(VerifiedAcknowledgement::new(ack, &peer).leak());
+        }
+        let recovered = reconstructor
+            .acknowledge_shares(*peer.public(), acks)?
+            .into_iter()
+            .find_map(|resolution| match resolution {
+                ShareResolution::RecoveredSsa(recovered) => Some(recovered),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("the cycle must fully recover"))?;
+        assert_eq!(ssa_id, recovered.ssa_id);
+        assert_eq!(
+            pool, recovered.pool,
+            "the pool of the registration must come back with the key"
+        );
 
         Ok(())
     }
@@ -5062,7 +5240,7 @@ mod tests {
         let spi = SsaPolynomialId::new(ssa_id, 0);
         let ack = HalfKey::random();
         let challenge = ack.to_challenge()?;
-        let encrypted = PartialSsaShare::<TestSpec>::default().encrypt(&spi, &ack)?;
+        let encrypted = non_canonical_share().encrypt(&spi, &ack)?;
         let msg: [u8; 20] = hopr_types::crypto_random::random_bytes();
         reconstructor.insert_encrypted_share(
             peer.public(),
@@ -5076,7 +5254,7 @@ mod tests {
             invalid
                 .iter()
                 .all(|resolution| !matches!(resolution, ShareResolution::Progress(_))),
-            "a zero share addressed to the recovered tail must not reopen service: {invalid:?}"
+            "a malformed share addressed to the recovered tail must not reopen service: {invalid:?}"
         );
         assert!(
             invalid.iter().any(
@@ -5632,9 +5810,62 @@ mod tests {
         Ok(())
     }
 
+    /// A share whose value is not a canonical scalar, so it is structurally invalid.
+    fn non_canonical_share() -> PartialSsaShare<TestSpec> {
+        let mut share = PartialSsaShare::<TestSpec>::default();
+        share.0.iter_mut().for_each(|b| *b = 0xFF);
+        share
+    }
+
+    /// A share naming a polynomial outside a recovered cycle is reported as invalid, and is neither
+    /// liveness nor a spend of the tail's budget.
+    #[test]
+    fn an_out_of_range_recovered_tail_share_is_neither_liveness_nor_budget_spend() -> anyhow::Result<()> {
+        let peer = OffchainKeypair::random();
+        let (reconstructor, ssa_id, mut acks) = cycle_with_pending_acks(1, 2, 1, &peer)?;
+        let legitimate_tail = acks.pop().context("one negotiated surplus acknowledgement")?;
+        reconstructor.acknowledge_shares(*peer.public(), acks)?;
+
+        let spi = SsaPolynomialId::new(ssa_id, 5);
+        let ack = HalfKey::random();
+        let encrypted = PartialSsaShare::<TestSpec>::default().encrypt(&spi, &ack)?;
+        let msg: [u8; 20] = hopr_types::crypto_random::random_bytes();
+        reconstructor.insert_encrypted_share(
+            peer.public(),
+            ack.to_challenge()?,
+            TaggedEncryptedPartialSsaShare::new(*spi.pseudonym(), &msg, encrypted)?,
+        )?;
+
+        let invalid =
+            reconstructor.acknowledge_shares(*peer.public(), vec![VerifiedAcknowledgement::new(ack, &peer).leak()])?;
+        assert!(
+            invalid
+                .iter()
+                .all(|resolution| !matches!(resolution, ShareResolution::Progress(_))),
+            "an out-of-range share must not count as liveness: {invalid:?}"
+        );
+        assert!(
+            invalid.iter().any(
+                |resolution| matches!(resolution, ShareResolution::InvalidShares { ssa_id: id, .. } if *id == ssa_id)
+            ),
+            "an out-of-range share must be reported as invalid: {invalid:?}"
+        );
+
+        let legitimate = reconstructor.acknowledge_shares(*peer.public(), vec![legitimate_tail])?;
+        assert!(
+            legitimate.iter().any(
+                |resolution| matches!(resolution, ShareResolution::Progress(progress) if progress.shares_seen == 3)
+            ),
+            "the paid slot of a legitimate buffered SURB must be intact: {legitimate:?}"
+        );
+
+        Ok(())
+    }
+
     /// The polynomial index travels inside a peer-supplied share, so it reaches the slot lookup as
     /// untrusted input. Once the cycle is known its dimensions are too, which makes an out-of-range
-    /// index definitively invalid rather than merely early — and it must not index the slot array.
+    /// index definitively invalid rather than merely early — it must not index the slot array, and
+    /// it is reported like any other invalid share.
     #[test]
     fn a_share_naming_a_polynomial_outside_the_cycle_is_rejected() -> anyhow::Result<()> {
         const POLYS: u16 = 2;
@@ -5663,22 +5894,33 @@ mod tests {
         share.id = SsaPolynomialId::new(ssa_id, POLYS as PolynomialIndex + 5);
 
         let ack = HalfKey::random();
+        let ack_challenge = ack.to_challenge()?;
         let enc = share.share.encrypt(&share.id, &ack)?;
         reconstructor.insert_encrypted_share(
             peer.public(),
-            ack.to_challenge()?,
+            ack_challenge,
             TaggedEncryptedPartialSsaShare::new(pseudonym, &msg, enc)?,
         )?;
 
-        // `acknowledge_shares` logs and swallows the error, so the observable contract is that
-        // nothing resolves, nothing is deferred, and the process is still standing.
         let resolutions =
             reconstructor.acknowledge_shares(*peer.public(), vec![VerifiedAcknowledgement::new(ack, &peer).leak()])?;
-        assert!(resolutions.is_empty(), "an out-of-range share must resolve to nothing");
+        assert!(
+            resolutions.iter().any(
+                |resolution| matches!(resolution, ShareResolution::InvalidShares { ssa_id: id, .. } if *id == ssa_id)
+            ),
+            "an out-of-range share must be reported as invalid: {resolutions:?}"
+        );
         assert_eq!(
             0,
             reconstructor.deferred_ack_count(&ssa_id),
             "an out-of-range share must be rejected outright, not deferred forever"
+        );
+        assert!(
+            reconstructor
+                .awaiting_acks
+                .get(peer.public())
+                .is_none_or(|shares| shares.get(&ack_challenge).is_none()),
+            "the rejected share must leave the ack buffer"
         );
         assert!(
             reconstructor.cycle(&ssa_id).is_some(),

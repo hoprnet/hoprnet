@@ -157,6 +157,8 @@ pub struct HoprSessionClientConfig {
     /// Optional pseudonym used for the session. Mostly useful for testing only.
     #[default(None)]
     pub pseudonym: Option<hopr_api::types::internal::protocol::HoprPseudonym>,
+    /// The deposit pool a PIX Session settles in. Default is the original pool.
+    pub pix_pool: hopr_api::node::PixPoolId,
     /// Enable automatic SURB management for the session.
     #[default(Some(SurbBalancerConfig::default()))]
     pub surb_management: Option<SurbBalancerConfig>,
@@ -173,11 +175,26 @@ pub struct HoprSessionClientConfig {
     /// one direction.
     #[default(1)]
     pub max_surbs_per_data_packet: usize,
-    /// Opt-in client-side send-window flow control for this session (`None` = unpaced, the default).
-    /// `Some(FlowControlConfig::default())` = the clean profile; `Some(FlowControlConfig::robust())` =
-    /// the tail-tolerance bundle. Only meaningful on a reliable (`RetransmissionAck`) session.
+    /// Opt-in client-side send-window flow control for reliable sessions (`None` = unpaced, the
+    /// default).
+    ///
+    /// `Some(FlowControlConfig::default())` selects the clean profile;
+    /// `Some(FlowControlConfig::robust())` selects the tail-tolerance bundle.
+    ///
+    /// Requires [`SessionCapability::Segmentation`] and [`SessionCapability::RetransmissionAck`];
+    /// setting `Some(..)` on stateless, raw, or NACK-only sessions fails with an
+    /// invalid-configuration error.
     #[default(None)]
     pub flow_control: Option<FlowControlConfig>,
+    /// Maximum age of a data-path frame before it is discarded rather than delivered or
+    /// retransmitted late.
+    ///
+    /// Applies to both stateless and reliable sessions (on the sequencer ordering buffer, where
+    /// positive values are clamped to at least `frame_timeout`, and on outgoing retransmissions
+    /// for reliable sockets). Requires [`SessionCapability::Segmentation`] when positive; `None`
+    /// and `Some(Duration::ZERO)` leave frame age unbounded.
+    #[default(None)]
+    pub max_frame_age: Option<Duration>,
     /// Abandon the frame due next once the sequence has advanced this far past it, instead of
     /// holding everything already received for the whole frame timeout.
     ///
@@ -209,12 +226,16 @@ pub struct HoprSessionClientExplicitPathConfig {
     pub capabilities: SessionCapabilities,
     /// Optional pseudonym used for the session. Mostly useful for testing only.
     pub pseudonym: Option<hopr_api::types::internal::protocol::HoprPseudonym>,
+    /// The deposit pool a PIX Session settles in.
+    pub pix_pool: hopr_api::node::PixPoolId,
     /// Enable automatic SURB management for the session.
     pub surb_management: Option<SurbBalancerConfig>,
     /// Sets the maximum number of possible SURBs which will always be sent with Session data packets (if they fit).
     pub max_surbs_per_data_packet: usize,
-    /// Opt-in client-side send-window flow control for this session (`None` = unpaced).
+    /// Opt-in client-side send-window flow control for reliable sessions (`None` = unpaced).
     pub flow_control: Option<FlowControlConfig>,
+    /// As [`HoprSessionClientConfig::max_frame_age`].
+    pub max_frame_age: Option<Duration>,
     /// As [`HoprSessionClientConfig::max_frames_behind_gap`].
     pub max_frames_behind_gap: Option<usize>,
 }
@@ -228,9 +249,11 @@ impl Default for HoprSessionClientExplicitPathConfig {
             return_path: Vec::default(),
             capabilities: SessionCapability::Segmentation.into(),
             pseudonym: None,
+            pix_pool: hopr_api::node::PixPoolId::ORIGINAL,
             surb_management: Some(SurbBalancerConfig::default()),
             max_surbs_per_data_packet: 1,
             flow_control: None,
+            max_frame_age: None,
             max_frames_behind_gap: None,
         }
     }
@@ -244,9 +267,11 @@ impl From<HoprSessionClientConfig> for hopr_transport::SessionClientConfig {
             return_path_options: value.return_path.into(),
             capabilities: value.capabilities,
             pseudonym: value.pseudonym,
+            pix_pool: value.pix_pool,
             surb_management: value.surb_management,
             max_surbs_per_data_packet: value.max_surbs_per_data_packet,
             flow_control: value.flow_control,
+            max_frame_age: value.max_frame_age,
             max_frames_behind_gap: value.max_frames_behind_gap,
         }
     }
@@ -267,9 +292,11 @@ impl TryFrom<HoprSessionClientExplicitPathConfig> for hopr_transport::SessionCli
             return_path_options: ret,
             capabilities: value.capabilities,
             pseudonym: value.pseudonym,
+            pix_pool: value.pix_pool,
             surb_management: value.surb_management,
             max_surbs_per_data_packet: value.max_surbs_per_data_packet,
             flow_control: value.flow_control,
+            max_frame_age: value.max_frame_age,
             max_frames_behind_gap: value.max_frames_behind_gap,
         })
     }
@@ -1006,10 +1033,17 @@ mod tests {
             surb_management: None,
             max_surbs_per_data_packet: 1,
             flow_control: None,
+            max_frame_age: Some(Duration::from_secs(2)),
             max_frames_behind_gap: Some(8),
+            pix_pool: Default::default(),
         })
         .context("explicit path config conversion must succeed")?;
 
+        assert_eq!(
+            cfg.max_frame_age,
+            Some(Duration::from_secs(2)),
+            "the session's frame-age bound has to survive the conversion"
+        );
         assert_eq!(
             cfg.max_frames_behind_gap,
             Some(8),
