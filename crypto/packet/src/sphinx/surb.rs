@@ -184,6 +184,12 @@ pub struct ReplyOpener {
     pub sender_key: SecretKey16,
     /// Shared secrets for nodes along the return path.
     pub shared_secrets: Vec<SharedSecret>,
+    /// The Alpha value a reply on the SURB carries when it arrives back at the SURB's creator.
+    ///
+    /// The last of `shared_secrets` is the secret the creator would derive from exactly this Alpha and its own
+    /// private key, so a creator that recognises the Alpha can skip that derivation. Empty if not known.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub recipient_alpha: Box<[u8]>,
 }
 
 impl std::fmt::Debug for ReplyOpener {
@@ -218,6 +224,7 @@ where
     )?;
 
     let sender_key = SecretKey16::random();
+    let recipient_alpha = shared_keys.recipient_alpha();
 
     let surb = SURB {
         sender_key: sender_key.clone(),
@@ -230,6 +237,7 @@ where
     let reply_opener = ReplyOpener {
         sender_key: sender_key.clone(),
         shared_secrets: shared_keys.secrets,
+        recipient_alpha: recipient_alpha.map(|alpha| alpha.as_slice().into()).unwrap_or_default(),
     };
 
     Ok((surb, reply_opener))

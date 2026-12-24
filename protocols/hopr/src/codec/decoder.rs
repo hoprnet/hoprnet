@@ -273,14 +273,27 @@ where
         // which loses a concurrent race cannot take the winner's decryption key with it.
         let replied_on_surb = std::cell::Cell::new(None);
         let consumed_opener = std::cell::Cell::new(None);
+        // A reply on one of our SURBs arrives with an Alpha we recorded when we created the SURB, together with
+        // the shared secret it yields under our key. Recognising it here replaces the elliptic-curve
+        // multiplication by a lookup; the opener found on the way is kept for the payload below.
+        let recognised_opener = std::cell::Cell::new(None);
         let packet = trace_timed!("sphinx_decode complete", {
-            HoprPacket::from_incoming_checked(
+            HoprPacket::from_incoming_checked_with_known_secret(
                 &data,
                 &self.packet_key,
                 previous_hop,
                 self.chain_api.key_id_mapper_ref(),
+                |alpha| {
+                    let (sender_id, opener) = self.surb_store.find_reply_opener_by_alpha(alpha)?;
+                    let secret = opener.shared_secrets.last().cloned()?;
+                    recognised_opener.set(Some((sender_id, opener)));
+                    Some(secret)
+                },
                 |p| {
-                    let opener = self.surb_store.find_reply_opener(p);
+                    let opener = match recognised_opener.take() {
+                        Some((sender_id, opener)) if sender_id == *p => Some(opener),
+                        _ => self.surb_store.find_reply_opener(p),
+                    };
                     if opener.is_some() {
                         replied_on_surb.set(Some(p.surb_id()));
                         consumed_opener.set(Some(*p));

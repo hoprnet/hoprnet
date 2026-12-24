@@ -92,6 +92,12 @@ pub trait GroupElement<E: Scalar>: Clone + for<'a> Mul<&'a E, Output = Self> {
 pub struct SharedKeys<E: Scalar, G: GroupElement<E>> {
     pub alpha: Alpha<G::AlphaLen>,
     pub secrets: Vec<SharedSecret>,
+    /// The alpha as the last node on the path receives it, i.e. after the blinding of every hop before it.
+    ///
+    /// Only computed when asked for ([`SphinxSuite::new_reply_shared_keys_expanded`]): the sender itself never
+    /// reads this point, it costs a fixed-base multiplication, and only the creator of a SURB has a use for it
+    /// (see [`SharedKeys::recipient_alpha`]). Kept as a point, encoded on demand.
+    last_alpha: Option<G>,
     _d: PhantomData<(E, G)>,
 }
 
@@ -105,14 +111,27 @@ impl<E: Scalar, G: GroupElement<E>> SharedKeys<E, G> {
     pub(crate) fn generate(
         peer_group_elements: Vec<(G, &Alpha<G::AlphaLen>)>,
     ) -> hopr_types::crypto::errors::Result<SharedKeys<E, G>> {
+        Self::generate_with(peer_group_elements, true)
+    }
+
+    /// As [`SharedKeys::generate`], with the choice of whether the alpha as the last node receives it is
+    /// computed as well (one more fixed-base multiplication on a path of two or more keys), for
+    /// [`SharedKeys::recipient_alpha`].
+    pub(crate) fn generate_with(
+        peer_group_elements: Vec<(G, &Alpha<G::AlphaLen>)>,
+        with_recipient_alpha: bool,
+    ) -> hopr_types::crypto::errors::Result<SharedKeys<E, G>> {
         let mut shared_keys = Vec::with_capacity(peer_group_elements.len());
+        let mut last_alpha = None;
 
         // coeff_prev becomes: x * b_0 * b_1 * b_2 * ...
-        // alpha_prev becomes: x * b_0 * b_1 * b_2 * ... * G
-        let (mut alpha_prev, mut coeff_prev) = G::random_pair();
+        // alpha_prev becomes the encoding of: x * b_0 * b_1 * b_2 * ... * G
+        let (alpha_point, mut coeff_prev) = G::random_pair();
 
-        // Save the part of the result
-        let alpha = alpha_prev.to_alpha();
+        // Save the part of the result. Encoded once: it is also the salt of the first blinding
+        // factor, and `to_alpha` costs a field inversion on Edwards.
+        let alpha = alpha_point.to_alpha();
+        let mut alpha_prev = alpha.clone();
 
         // Iterate through all the given peer public keys
         let keys_len = peer_group_elements.len();
@@ -134,27 +153,64 @@ impl<E: Scalar, G: GroupElement<E>> SharedKeys<E, G> {
                 break;
             }
 
-            // Compute the new blinding factor b_k (alpha needs compressing first)
-            let b_k = G::extract_key_from_alpha(&shared_secret_alpha, HASH_KEY_SPHINX_BLINDING, &alpha_prev.to_alpha());
+            // Compute the new blinding factor b_k, salted with the encoding of the alpha before it
+            let b_k = G::extract_key_from_alpha(&shared_secret_alpha, HASH_KEY_SPHINX_BLINDING, &alpha_prev);
             let b_k_checked = Self::parse_blinding_scalar(&b_k)?;
 
-            // Same point as `alpha_prev * b_k` by associativity, but as a fixed-base multiply
-            // `(coeff * b) * G`, which uses the precomputed base-point table. Once per hop, per packet.
             coeff_prev = coeff_prev.mul(b_k_checked);
-            alpha_prev = G::generate(&coeff_prev);
 
-            // A multiple of the generator, so only the identity can be wrong - and `is_valid` would
-            // not even establish that much, since it admits mixed-order points.
-            if !alpha_prev.is_valid_derived() {
+            // The blinded alpha `coeff * G` is a multiple of the generator, so only the identity can
+            // be wrong, and it is the identity exactly when the coefficient is zero. Testing the
+            // scalar refuses the same inputs as testing the point, on every hop but the last as before,
+            // without needing the point.
+            if coeff_prev.is_zero() {
                 return Err(CryptoError::CalculationError);
+            }
+
+            // The sender reads the blinded alpha only as the salt of the *next* blinding factor, and
+            // the last hop derives none (see the `break` above). So the alpha blinded for the last
+            // hop is never read by the sender, and its fixed-base multiplication and encoding are
+            // paid only when the caller wants to know it (the creator of a SURB, to recognise the reply).
+            let is_last_blinding = i + 2 >= keys_len;
+            if !is_last_blinding || with_recipient_alpha {
+                // Same point as `alpha_prev * b_k` by associativity, but as a fixed-base multiply
+                // `(coeff * b) * G`, which uses the precomputed base-point table.
+                let alpha_point = G::generate(&coeff_prev);
+
+                // Defensive: cannot fail after the scalar test above.
+                if !alpha_point.is_valid_derived() {
+                    return Err(CryptoError::CalculationError);
+                }
+                if is_last_blinding {
+                    last_alpha = Some(alpha_point);
+                } else {
+                    alpha_prev = alpha_point.to_alpha();
+                }
             }
         }
 
         Ok(SharedKeys {
             alpha,
             secrets: shared_keys,
+            last_alpha,
             _d: PhantomData,
         })
+    }
+
+    /// The Alpha value with which the packet arrives at the last node on the path.
+    ///
+    /// For a SURB the last node is the SURB's creator, so this is what a reply on that SURB carries when it
+    /// comes back. The creator can therefore recognise the reply by it and reuse the last of
+    /// [`SharedKeys::secrets`], instead of deriving that same secret again from the Alpha and its private key.
+    ///
+    /// `None` if these keys were derived without it (a forward path, see
+    /// [`SphinxSuite::new_shared_keys_expanded`]).
+    pub fn recipient_alpha(&self) -> Option<Alpha<G::AlphaLen>> {
+        if self.secrets.len() <= 1 {
+            Some(self.alpha.clone())
+        } else {
+            self.last_alpha.as_ref().map(|point| point.to_alpha())
+        }
     }
 
     /// The first half of the forward transform: everything but the blinded alpha.
@@ -302,6 +358,9 @@ pub trait SphinxSuite {
     ///
     /// Expands every key on the path; use [`SphinxSuite::new_shared_keys_expanded`] when the path
     /// has already been expanded, so that the cost is not paid once per packet.
+    ///
+    /// Always computes the alpha the last node receives ([`SharedKeys::recipient_alpha`]), which a
+    /// forward path does not need; [`SphinxSuite::new_shared_keys_expanded`] leaves it out.
     fn new_shared_keys<'a>(
         public_keys: &'a [<Self::P as Keypair>::Public],
     ) -> hopr_types::crypto::errors::Result<SharedKeys<Self::E, Self::G>>
@@ -319,7 +378,9 @@ pub trait SphinxSuite {
         )
     }
 
-    /// As [`SphinxSuite::new_shared_keys`], but for a path that is already expanded.
+    /// As [`SphinxSuite::new_shared_keys`], but for a path that is already expanded, and without the
+    /// alpha the last node receives ([`SharedKeys::recipient_alpha`] is `None` for two or more keys):
+    /// this is the variant for a forward path, whose sender has no use for that point.
     ///
     /// Kept next to [`SphinxSuite::new_shared_keys`] so the two cannot diverge.
     fn new_shared_keys_expanded<'a>(
@@ -328,7 +389,19 @@ pub trait SphinxSuite {
     where
         &'a Alpha<<Self::G as GroupElement<Self::E>>::AlphaLen>: From<&'a Self::ExpandedPublic>,
     {
-        SharedKeys::generate(public_keys.iter().map(|pk| (pk.into(), pk.into())).collect())
+        SharedKeys::generate_with(public_keys.iter().map(|pk| (pk.into(), pk.into())).collect(), false)
+    }
+
+    /// As [`SphinxSuite::new_shared_keys_expanded`], for a return path: also computes the alpha with
+    /// which a reply arrives at the last node, i.e. at the creator of the SURB
+    /// ([`SharedKeys::recipient_alpha`]).
+    fn new_reply_shared_keys_expanded<'a>(
+        public_keys: &'a [Self::ExpandedPublic],
+    ) -> hopr_types::crypto::errors::Result<SharedKeys<Self::E, Self::G>>
+    where
+        &'a Alpha<<Self::G as GroupElement<Self::E>>::AlphaLen>: From<&'a Self::ExpandedPublic>,
+    {
+        SharedKeys::generate_with(public_keys.iter().map(|pk| (pk.into(), pk.into())).collect(), true)
     }
 
     /// Instantiates a new Pseudo-Random Permutation IV and key for general packet data.
@@ -406,6 +479,56 @@ pub(crate) mod tests {
             );
 
             alpha_cpy = alpha;
+        }
+        Ok(())
+    }
+
+    /// A sender expands a path once and derives keys from it for packet after packet. Every derivation
+    /// must give each hop the secret that hop derives, and the return-path variant must report the alpha
+    /// the last hop receives.
+    #[cfg(feature = "ed25519")]
+    #[test]
+    fn shared_keys_of_a_reused_expanded_path_match_the_relay_transform() -> anyhow::Result<()> {
+        use hopr_types::{crypto::keypairs::OffchainKeypair, primitive::typenum::U32};
+
+        use crate::sphinx::ec_groups::Ed25519Suite;
+
+        let keys: Vec<OffchainKeypair> = (0..3).map(|_| OffchainKeypair::random()).collect();
+        let compact = keys.iter().map(|kp| *kp.public()).collect::<Vec<_>>();
+        let expanded = Ed25519Suite::expand_path(&compact).context("expand the path")?;
+
+        for round in 0..300 {
+            // Alternate the forward and the return-path variant; they differ only in the recipient alpha.
+            let shared = if round % 2 == 0 {
+                Ed25519Suite::new_shared_keys_expanded(&expanded)
+            } else {
+                Ed25519Suite::new_reply_shared_keys_expanded(&expanded)
+            }
+            .with_context(|| format!("round {round}: sender keys"))?;
+            assert_eq!(shared.recipient_alpha().is_some(), round % 2 == 1);
+
+            let mut alpha = shared.alpha;
+            for (hop, kp) in keys.iter().enumerate() {
+                let pub_alpha: &Alpha<U32> = (&compact[hop]).into();
+                let (deferred, secret) = SharedKeys::<Curve25519Scalar, Curve25519Point>::forward_transform_deferred(
+                    &alpha,
+                    &kp.into(),
+                    pub_alpha,
+                )
+                .with_context(|| format!("round {round}, hop {hop}: relay transform"))?;
+                assert_eq!(
+                    secret.ct_eq(&shared.secrets[hop]).unwrap_u8(),
+                    1,
+                    "round {round}, hop {hop}: sender and relay disagree on the shared secret"
+                );
+                if hop + 1 == keys.len() {
+                    if let Some(recipient_alpha) = shared.recipient_alpha() {
+                        assert_eq!(recipient_alpha, alpha, "round {round}: alpha at the last hop");
+                    }
+                } else {
+                    alpha = deferred.finalize()?;
+                }
+            }
         }
         Ok(())
     }
