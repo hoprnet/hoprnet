@@ -12,6 +12,7 @@ use hopr_types::{
         prelude::*,
     },
 };
+use subtle::ConstantTimeEq;
 
 use super::{
     derivation::derive_packet_tag,
@@ -332,7 +333,10 @@ impl<S, H, const P: usize> Clone for MetaPacket<S, H, P> {
 /// that produced it, or the header MAC is checked against a secret for different bytes.
 pub struct ForwardSecret<S: SphinxSuite> {
     /// The blinded alpha, not yet computed: only a relayed packet consumes it.
-    alpha: DeferredAlpha<S::E, S::G>,
+    ///
+    /// `None` when the secret was not derived from the packet's alpha but supplied by the caller
+    /// ([`MetaPacket::forward_secret_known`]); such a packet can only be a final one.
+    alpha: Option<DeferredAlpha<S::E, S::G>>,
     secret: SharedSecret,
     tag: PacketTag,
 }
@@ -342,7 +346,7 @@ pub struct ForwardSecret<S: SphinxSuite> {
 /// The tag is here as well as in `ForwardSecret` so the pairing is decided in `forward_secret`, not by a
 /// caller.
 type ForwardSecretParts<S> = (
-    DeferredAlpha<<S as SphinxSuite>::E, <S as SphinxSuite>::G>,
+    Option<DeferredAlpha<<S as SphinxSuite>::E, <S as SphinxSuite>::G>>,
     SharedSecret,
     PacketTag,
 );
@@ -364,7 +368,7 @@ impl<S: SphinxSuite> ForwardSecret<S> {
     /// Lets a test make only the finalization fail, keeping a real secret and tag.
     #[cfg(test)]
     pub(crate) fn with_alpha_for_test(mut self, alpha: DeferredAlpha<S::E, S::G>) -> Self {
-        self.alpha = alpha;
+        self.alpha = Some(alpha);
         self
     }
 }
@@ -457,7 +461,7 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> MetaPacket<S, H, P> {
     }
 
     /// Returns the Alpha value subslice from the packet data.
-    fn alpha(&self) -> &[u8] {
+    pub fn alpha(&self) -> &[u8] {
         let len = <S::G as GroupElement<S::E>>::AlphaLen::USIZE;
         &self.packet[..len]
     }
@@ -507,7 +511,31 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> MetaPacket<S, H, P> {
         .map_err(SphinxError::from)?;
 
         let tag = derive_packet_tag(&secret)?;
-        Ok(ForwardSecret { alpha, secret, tag })
+        Ok(ForwardSecret {
+            alpha: Some(alpha),
+            secret,
+            tag,
+        })
+    }
+
+    /// As [`MetaPacket::forward_secret`], for a caller that already holds the shared secret belonging to this
+    /// packet's Alpha and therefore does not need the elliptic-curve multiplication.
+    ///
+    /// The only such caller is the creator of a SURB, receiving a reply on it: the Alpha of the reply and the
+    /// secret it yields under the creator's key were both fixed when the SURB was created
+    /// ([`ReplyOpener::recipient_alpha`], the last of [`ReplyOpener::shared_secrets`]). `secret` must be the
+    /// value [`MetaPacket::forward_secret`] would return for this packet; nothing here can check that, but a
+    /// wrong secret fails the header MAC exactly like a packet built for another key.
+    ///
+    /// The result can only open a final packet; [`MetaPacket::into_forwarded_with_secret`] refuses to relay
+    /// with it, since the blinded Alpha for the next hop was not derived.
+    pub fn forward_secret_known(&self, secret: SharedSecret) -> Result<ForwardSecret<S>, SphinxError> {
+        let tag = derive_packet_tag(&secret)?;
+        Ok(ForwardSecret {
+            alpha: None,
+            secret,
+            tag,
+        })
     }
 
     /// Attempts to remove the layer of encryption in this packet by using the given `node_keypair`.
@@ -555,15 +583,43 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> MetaPacket<S, H, P> {
         // to the caller's replay filter, so finalizing after it would let a packet then rejected for
         // a local reason still occupy a slot.
         let alpha = match &fwd_header {
-            ForwardedHeader::Relayed { .. } => Some(alpha.finalize()?),
+            ForwardedHeader::Relayed { .. } => Some(
+                alpha
+                    .ok_or_else(|| {
+                        SphinxError::PacketDecodingError("a known secret cannot open a packet to be relayed".into())
+                    })?
+                    .finalize()?,
+            ),
             ForwardedHeader::Final { .. } => None,
         };
         on_authenticated();
 
+        // A reply needs its opener; resolve it before touching the payload. The opener's last secret is the one
+        // the SURB's creator shares with itself as the final hop of the return path, i.e. `secret` again. The
+        // generic flow removes that layer (`inverse`) and the reply flow then re-applies it (`forward`) on the
+        // way to the relays' layers: the two permutations are exact inverses, so both are skipped when the
+        // secrets are equal. Each skipped pass is a wide-block permutation over the whole payload.
+        let reply_opener = match &fwd_header {
+            ForwardedHeader::Final {
+                receiver_data,
+                is_reply: true,
+                ..
+            } => Some(
+                reply_openers(receiver_data).ok_or_else(|| SphinxError::MissingReplyOpener(receiver_data.to_hex()))?,
+            ),
+            _ => None,
+        };
+        let own_layer_cancels = reply_opener
+            .as_ref()
+            .and_then(|opener| opener.shared_secrets.last())
+            .is_some_and(|last| bool::from(last.ct_eq(&secret)));
+
         // Perform initial decryption over the payload
         let decrypted = self.payload_mut();
-        let prp = S::new_prp_init(&secret)?.into_init::<S::PRP>();
-        prp.inverse(<&mut crypto_traits::Block<S::PRP>>::try_from(&mut *decrypted).expect("block size mismatch"));
+        if !own_layer_cancels {
+            let prp = S::new_prp_init(&secret)?.into_init::<S::PRP>();
+            prp.inverse(<&mut crypto_traits::Block<S::PRP>>::try_from(&mut *decrypted).expect("block size mismatch"));
+        }
 
         Ok(match fwd_header {
             ForwardedHeader::Relayed {
@@ -599,12 +655,19 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> MetaPacket<S, H, P> {
                 // If the received packet contains a reply message for a pseudonym,
                 // we must perform additional steps to decrypt it
                 if is_reply {
-                    let local_surb = reply_openers(&receiver_data)
-                        .ok_or_else(|| SphinxError::MissingReplyOpener(receiver_data.to_hex()))?;
+                    // Resolved above for every reply; kept as an error rather than a panic.
+                    let local_surb =
+                        reply_opener.ok_or_else(|| SphinxError::MissingReplyOpener(receiver_data.to_hex()))?;
 
                     // Encrypt the packet payload using the derived shared secrets
-                    // to reverse the decryption done by individual hops
-                    for secret in local_surb.shared_secrets.into_iter().rev() {
+                    // to reverse the decryption done by individual hops. The own (last) layer is left out
+                    // when it was not removed above.
+                    for secret in local_surb
+                        .shared_secrets
+                        .into_iter()
+                        .rev()
+                        .skip(usize::from(own_layer_cancels))
+                    {
                         let prp = S::new_prp_init(&secret)?.into_init::<S::PRP>();
                         prp.forward(
                             <&mut crypto_traits::Block<S::PRP>>::try_from(&mut *decrypted)
@@ -1056,6 +1119,64 @@ pub(crate) mod tests {
         assert_eq!(
             0, authenticated,
             "authentication must not be reported when relay finalization fails"
+        );
+        Ok(())
+    }
+
+    /// A secret taken from a reply opener can only open a final packet. If a header authenticated
+    /// with such a secret asks to be relayed, there is no alpha to blind, and the packet must be
+    /// refused before authentication is reported.
+    #[test]
+    fn a_known_secret_must_not_open_a_packet_to_be_relayed() -> anyhow::Result<()> {
+        let keypairs: Vec<hopr_types::crypto::keypairs::OffchainKeypair> = (0..3)
+            .map(|_| hopr_types::crypto::keypairs::OffchainKeypair::random())
+            .collect();
+        let pubkeys = keypairs.iter().map(|kp| *kp.public()).collect::<Vec<_>>();
+        let mapper = SimpleBiMapper::<crate::sphinx::ec_groups::Ed25519Suite, TestHeader<Ed25519Suite>>(
+            keypairs
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (KeyIdent::from(i as u32), *k.public()))
+                .collect::<BiHashMap<_, _>>(),
+        );
+
+        let shared_keys = Ed25519Suite::new_shared_keys(&pubkeys)?;
+        // The secret the first relay would derive: the header authenticates with it.
+        let relay_secret = shared_keys.secrets[0].clone();
+        let por_strings = vec![WrappedBytes::<53>::default(); shared_keys.secrets.len() - 1];
+        let pseudonym = SimplePseudonym::random();
+
+        let mp = MetaPacket::<Ed25519Suite, TestHeader<Ed25519Suite>, PAYLOAD_SIZE>::new(
+            PaddedPayload::new(b"to be relayed")?,
+            MetaPacketRouting::ForwardPath {
+                shared_keys,
+                forward_path: &pubkeys,
+                additional_data_relayer: &por_strings,
+                receiver_data: &pseudonym,
+                no_ack: false,
+            },
+            &mapper,
+        )?;
+
+        // Sanity: derived the ordinary way, the same packet is relayed.
+        let derived = mp.forward_secret(&keypairs[0])?;
+        assert!(matches!(
+            mp.clone()
+                .into_forwarded_with_secret(derived, &mapper, |_| None, || {})?,
+            ForwardedMetaPacket::Relayed { .. }
+        ));
+
+        let state = mp.forward_secret_known(relay_secret)?;
+        let mut authenticated = 0;
+        let result = mp.into_forwarded_with_secret(state, &mapper, |_| None, || authenticated += 1);
+
+        assert!(
+            matches!(result, Err(SphinxError::PacketDecodingError(_))),
+            "a packet to be relayed must be refused when opened with a known secret"
+        );
+        assert_eq!(
+            0, authenticated,
+            "authentication must not be reported for the refused packet"
         );
         Ok(())
     }

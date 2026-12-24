@@ -9,7 +9,6 @@ pub use builder::{PacketPipelineBuilder, Unset};
 use bytes::Bytes;
 pub use config::{AcknowledgementPipelineConfig, PacketPipelineConfig, PoolArbitrationConfig};
 use futures::{SinkExt, StreamExt, future::Either};
-use futures_time::future::FutureExt as TimeExt;
 use hopr_api::{
     PeerId,
     node::TicketEvent,
@@ -133,6 +132,31 @@ lazy_static::lazy_static! {
         ).unwrap();
 }
 
+/// The timeout around one packet's job on the CPU pool.
+///
+/// There is one per packet and almost none ever fires. On Tokio it is a timer on the runtime's own
+/// timer wheel: a `futures_time` timeout is an `async-io` timer, and creating one wakes the
+/// `async-io` thread, once per packet.
+///
+/// With `runtime-tokio` this needs a Tokio runtime with the time driver enabled (`enable_time` or
+/// `enable_all`), which `tokio::time::timeout` panics without.
+trait PoolTimeoutExt: std::future::Future + Sized {
+    #[cfg(feature = "runtime-tokio")]
+    fn pool_timeout(self, limit: std::time::Duration) -> tokio::time::Timeout<Self> {
+        tokio::time::timeout(limit, self)
+    }
+
+    #[cfg(not(feature = "runtime-tokio"))]
+    fn pool_timeout(
+        self,
+        limit: std::time::Duration,
+    ) -> futures_time::future::Timeout<Self, futures_time::task::Sleep> {
+        futures_time::future::FutureExt::timeout(self, futures_time::time::Duration::from(limit))
+    }
+}
+
+impl<F: std::future::Future> PoolTimeoutExt for F {}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, strum::Display)]
 pub enum PacketPipelineProcesses {
     #[strum(to_string = "HOPR [msg] - ingress")]
@@ -240,7 +264,7 @@ async fn start_outgoing_packet_pipeline<AppOut, A, E, WOut, WOutErr>(
                     },
                     "packet_encode",
                 )
-                .timeout(futures_time::time::Duration::from(PACKET_ENCODING_TIMEOUT))
+                .pool_timeout(PACKET_ENCODING_TIMEOUT)
                 .await
                 {
                     Ok(Ok(Ok(packet))) => {
@@ -388,7 +412,7 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
             async move {
                 tracing::trace!("protocol message in");
                 match hopr_utils::parallelize::cpu::spawn_decode_blocking(move || decoder.decode(peer, data), "packet_decode")
-                    .timeout(futures_time::time::Duration::from(PACKET_DECODING_TIMEOUT))
+                    .pool_timeout(PACKET_DECODING_TIMEOUT)
                     .await {
                     Ok(Ok(Ok(packet))) => {
                         if let IncomingPacket::Final(packet) = &packet {

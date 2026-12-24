@@ -507,6 +507,17 @@ type SharelessObserver = Arc<dyn Fn(&HoprPseudonym, u64) + Send + Sync>;
 #[derive(Clone)]
 pub struct MemorySurbStore {
     pseudonym_openers: moka::sync::Cache<HoprPseudonym, moka::sync::Cache<HoprSurbId, ReplyOpener>>,
+    /// Index of the reply openers by the Alpha value their reply arrives with.
+    ///
+    /// Only an index: it points at the opener's id and the opener stays the single copy of the secrets. An
+    /// entry whose opener is gone (used, expired, evicted) resolves to nothing, and the decoder then treats
+    /// the packet like any other; entries are removed with the opener when it is used, and expire with the
+    /// opener lifetime otherwise.
+    ///
+    /// One index for all pseudonyms, bounded at `max_openers_per_pseudonym` entries. A node that holds more
+    /// openers than that across several pseudonyms loses the oldest index entries first; a reply on such an
+    /// opener is still decoded, by deriving its secret like any other packet's.
+    opener_alphas: moka::sync::Cache<Box<[u8]>, HoprSenderId>,
     /// Receiving-side rings for **admitted** pseudonyms: those an established Session stands behind,
     /// entered only through [`SurbStore::admit`] and left through [`SurbStore::retire`].
     ///
@@ -932,6 +943,12 @@ impl MemorySurbStore {
                     move |_pseudonym, _openers, cause| stats.record(EvictedCache::ReplyOpenerBatch, cause)
                 })
                 .max_capacity(cfg.max_openers_per_pseudonym.max(MINIMUM_OPENER_PSEUDONYMS) as u64)
+                .build(),
+            opener_alphas: moka::sync::Cache::builder()
+                .time_to_live(cfg.reply_opener_lifetime.max(MINIMUM_OPENER_LIFETIME))
+                // Written once and read at most once: keep the newest. Shared by all pseudonyms, see the field.
+                .eviction_policy(moka::policy::EvictionPolicy::lru())
+                .max_capacity(cfg.max_openers_per_pseudonym.max(MINIMUM_OPENERS_PER_PSEUDONYM) as u64)
                 .build(),
             // Admitted SURB rings: entered only through `admit`, i.e. only once an established Session
             // stands behind the pseudonym. Sized by `admitted_max_pseudonyms`, which the operator sets
@@ -1851,6 +1868,9 @@ impl SurbStore for MemorySurbStore {
         let opener_lifetime = self.cfg.reply_opener_lifetime.max(MINIMUM_OPENER_LIFETIME);
         let max_openers_per_pseudonym = self.cfg.max_openers_per_pseudonym.max(MINIMUM_OPENERS_PER_PSEUDONYM);
         let stats = self.stats.clone();
+        if !opener.recipient_alpha.is_empty() {
+            self.opener_alphas.insert(opener.recipient_alpha.clone(), sender_id);
+        }
         self.pseudonym_openers
             .get_with(sender_id.pseudonym(), move || {
                 moka::sync::Cache::builder()
@@ -1895,10 +1915,21 @@ impl SurbStore for MemorySurbStore {
             .and_then(|cache| cache.get(&sender_id.surb_id()))
     }
 
+    #[tracing::instrument(skip_all, level = "trace")]
+    fn find_reply_opener_by_alpha(&self, alpha: &[u8]) -> Option<(HoprSenderId, ReplyOpener)> {
+        let sender_id = self.opener_alphas.get(alpha)?;
+        let opener = self.find_reply_opener(&sender_id)?;
+        // The index is only a hint; the opener decides.
+        (opener.recipient_alpha.as_ref() == alpha).then_some((sender_id, opener))
+    }
+
     #[tracing::instrument(skip_all, level = "trace", fields(?sender_id))]
     fn remove_reply_opener(&self, sender_id: &HoprSenderId) {
-        if let Some(cache) = self.pseudonym_openers.get(&sender_id.pseudonym()) {
-            cache.invalidate(&sender_id.surb_id());
+        if let Some(cache) = self.pseudonym_openers.get(&sender_id.pseudonym())
+            && let Some(opener) = cache.remove(&sender_id.surb_id())
+            && !opener.recipient_alpha.is_empty()
+        {
+            self.opener_alphas.invalidate(opener.recipient_alpha.as_ref());
         }
     }
 
@@ -3136,7 +3167,93 @@ mod tests {
         ReplyOpener {
             sender_key: SecretKey16::random(),
             shared_secrets: Vec::new(),
+            recipient_alpha: Box::default(),
         }
+    }
+
+    /// A reply opener that records the Alpha its reply arrives with.
+    fn opener_with_alpha(alpha: [u8; 32]) -> ReplyOpener {
+        ReplyOpener {
+            recipient_alpha: alpha.into(),
+            ..cheap_opener()
+        }
+    }
+
+    #[test]
+    fn a_reply_opener_should_be_found_by_its_recipient_alpha_until_it_is_removed() -> anyhow::Result<()> {
+        let store = MemorySurbStore::new(SurbStoreConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        let first = HoprSenderId::from_pseudonym_and_id(&pseudonym, 1u64.to_be_bytes());
+        let second = HoprSenderId::from_pseudonym_and_id(&pseudonym, 2u64.to_be_bytes());
+
+        store.insert_reply_opener(first, opener_with_alpha([1u8; 32]));
+        store.insert_reply_opener(second, opener_with_alpha([2u8; 32]));
+
+        let (found_id, found) = store
+            .find_reply_opener_by_alpha(&[1u8; 32])
+            .context("the first opener must be found by its alpha")?;
+        assert_eq!(first, found_id);
+        assert_eq!([1u8; 32].as_slice(), found.recipient_alpha.as_ref());
+        assert!(
+            store.find_reply_opener(&first).is_some(),
+            "a lookup by alpha must not consume the opener"
+        );
+        assert!(store.find_reply_opener_by_alpha(&[3u8; 32]).is_none(), "unknown alpha");
+
+        store.remove_reply_opener(&first);
+        assert!(
+            store.find_reply_opener_by_alpha(&[1u8; 32]).is_none(),
+            "a removed opener must not be found by its alpha"
+        );
+        assert_eq!(
+            Some(second),
+            store.find_reply_opener_by_alpha(&[2u8; 32]).map(|(id, _)| id),
+            "removing one opener must leave the others indexed"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn an_alpha_whose_reply_opener_is_gone_should_resolve_to_nothing() -> anyhow::Result<()> {
+        let store = MemorySurbStore::new(SurbStoreConfig::default());
+        let pseudonym = HoprPseudonym::random();
+        let sender_id = HoprSenderId::from_pseudonym_and_id(&pseudonym, 1u64.to_be_bytes());
+
+        store.insert_reply_opener(sender_id, opener_with_alpha([1u8; 32]));
+        // The opener disappears without the index being told, as on expiry or eviction.
+        store
+            .pseudonym_openers
+            .get(&pseudonym)
+            .context("the pseudonym has openers")?
+            .invalidate(&sender_id.surb_id());
+        assert!(
+            store.find_reply_opener_by_alpha(&[1u8; 32]).is_none(),
+            "stale index entry"
+        );
+
+        // An index entry that points at an opener which has since been replaced by one for another alpha.
+        store.insert_reply_opener(sender_id, opener_with_alpha([1u8; 32]));
+        store.insert_reply_opener(sender_id, opener_with_alpha([2u8; 32]));
+        assert!(
+            store.find_reply_opener_by_alpha(&[1u8; 32]).is_none(),
+            "the opener decides, not the index"
+        );
+        assert!(store.find_reply_opener_by_alpha(&[2u8; 32]).is_some());
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_reply_opener_without_a_recipient_alpha_should_not_be_indexed() {
+        let store = MemorySurbStore::new(SurbStoreConfig::default());
+        let sender_id = HoprSenderId::from_pseudonym_and_id(&HoprPseudonym::random(), 1u64.to_be_bytes());
+
+        store.insert_reply_opener(sender_id, cheap_opener());
+        store.opener_alphas.run_pending_tasks();
+        assert_eq!(0, store.opener_alphas.entry_count());
+        assert!(store.find_reply_opener_by_alpha(&[]).is_none());
+        assert!(store.find_reply_opener(&sender_id).is_some());
     }
 
     /// Floods `flood` reply openers (ids `0..flood`) for one pseudonym into a fresh client store

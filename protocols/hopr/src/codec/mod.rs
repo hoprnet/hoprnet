@@ -707,6 +707,92 @@ mod tests {
         Ok(())
     }
 
+    /// Sends a message with one SURB from the fixture's sender to its receiver and returns the reply on that SURB
+    /// as the relay hands it to the sender.
+    fn relayed_reply(
+        f: &PixTestFixture,
+        pseudonym: HoprPseudonym,
+        reply: &'static [u8],
+    ) -> anyhow::Result<bytes::Bytes> {
+        let out_packet = f.sender_encoder.encode_packet(
+            b"a message carrying a surb",
+            ResolvedTransportRouting::Forward {
+                pseudonym,
+                forward_path: f.forward_path.clone(),
+                return_paths: vec![f.return_path.clone()],
+            },
+            None,
+            None,
+        )?;
+        let fwd_packet = f
+            .relay_decoder
+            .decode(f.sender.offchain_key.public().into(), out_packet.data)?;
+        let fwd_packet = fwd_packet
+            .try_as_forwarded()
+            .ok_or(anyhow::anyhow!("packet is not forwarded"))?;
+        f.receiver_decoder
+            .decode(f.relay.offchain_key.public().into(), fwd_packet.data)?;
+
+        let reply = f.surb_reply(pseudonym, reply)?;
+        let forwarded = f
+            .relay_decoder
+            .decode(f.receiver.offchain_key.public().into(), reply.data)?;
+        Ok(forwarded
+            .try_as_forwarded()
+            .ok_or(anyhow::anyhow!("reply is not forwarded"))?
+            .data
+            .clone())
+    }
+
+    /// The Alpha is the first field of a packet on the wire.
+    const ALPHA_LEN: usize = 32;
+
+    /// A reply arrives with the Alpha its opener recorded, so the sender's store recognises it before any
+    /// cryptography, and the decoder delivers it.
+    #[tokio::test]
+    async fn a_reply_should_be_recognised_by_its_alpha_and_delivered() -> anyhow::Result<()> {
+        let f = PixTestFixture::new().await?;
+        let reply = relayed_reply(&f, HoprPseudonym::random(), b"a reply")?;
+
+        let (_, opener) = f
+            .sender
+            .surb_store
+            .find_reply_opener_by_alpha(&reply[..ALPHA_LEN])
+            .context("the reply's alpha must be the one recorded in its opener")?;
+        assert_eq!(&reply[..ALPHA_LEN], opener.recipient_alpha.as_ref());
+
+        f.sender_assert_reply(reply, b"a reply")
+    }
+
+    /// The decoder must take the secret from the recognised opener instead of deriving it. Shown by giving the
+    /// opener a wrong last secret: the header then fails to authenticate, which a derived secret would not.
+    #[tokio::test]
+    async fn the_decoder_should_use_the_secret_of_the_opener_recognised_by_alpha() -> anyhow::Result<()> {
+        let f = PixTestFixture::new().await?;
+        let reply = relayed_reply(&f, HoprPseudonym::random(), b"a reply")?;
+
+        let (sender_id, mut opener) = f
+            .sender
+            .surb_store
+            .find_reply_opener_by_alpha(&reply[..ALPHA_LEN])
+            .context("the reply's alpha must be the one recorded in its opener")?;
+        let genuine = opener.clone();
+        // An all-zero secret is certainly not the one this alpha yields.
+        *opener.shared_secrets.last_mut().context("an opener has secrets")? = Default::default();
+        f.sender.surb_store.insert_reply_opener(sender_id, opener);
+
+        assert!(
+            f.sender_decoder
+                .decode(f.relay.offchain_key.public().into(), reply.clone())
+                .is_err(),
+            "a reply opened with a wrong memoised secret must not authenticate"
+        );
+
+        // Nothing was consumed or recorded as seen by the failed attempt: with the genuine opener the reply opens.
+        f.sender.surb_store.insert_reply_opener(sender_id, genuine);
+        f.sender_assert_reply(reply, b"a reply")
+    }
+
     /// A packet that never authenticates must not consume the SURB reply opener it names. The opener lookup is a
     /// removing read, so if it ran for a forged packet the genuine reply would find nothing and be lost.
     #[tokio::test]
