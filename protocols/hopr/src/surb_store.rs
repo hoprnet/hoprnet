@@ -1918,11 +1918,14 @@ impl SurbStore for MemorySurbStore {
     fn current_generation(&self, pseudonym: &HoprPseudonym) -> u8 {
         match self.generations.get(pseudonym) {
             Some(serial) => serial.load(std::sync::atomic::Ordering::Relaxed),
-            None => self
-                .held_generations
-                .read()
-                .get(pseudonym)
-                .map_or(0, |(serial, _)| serial.load(std::sync::atomic::Ordering::Relaxed)),
+            None => {
+                let held = self.held_generations.read();
+                // Re-checks the cache under the lock, in case a final release just moved the serial there.
+                held.get(pseudonym)
+                    .map(|(serial, _)| serial.clone())
+                    .or_else(|| self.generations.get(pseudonym))
+                    .map_or(0, |serial| serial.load(std::sync::atomic::Ordering::Relaxed))
+            }
         }
     }
 
@@ -1937,8 +1940,9 @@ impl SurbStore for MemorySurbStore {
 
     fn hold_generation(&self, pseudonym: &HoprPseudonym) {
         let mut held = self.held_generations.write();
+        // A serial that was never bumped stays out of the cache, so holding it takes no capacity there.
         held.entry(*pseudonym)
-            .or_insert_with(|| (self.generations.get_with(*pseudonym, Default::default), 0))
+            .or_insert_with(|| (self.generations.get(pseudonym).unwrap_or_default(), 0))
             .1 += 1;
     }
 
@@ -1950,8 +1954,11 @@ impl SurbStore for MemorySurbStore {
         entry.get_mut().1 -= 1;
         if entry.get().1 == 0 {
             let (serial, _) = entry.remove();
-            // Back into the cache if expiry or eviction took it; its idle lifetime starts now.
-            self.generations.get_with(*pseudonym, || serial);
+            // Back into the cache if expiry or eviction took it; its idle lifetime starts now. A zero
+            // serial is what a missing entry reads anyway.
+            if serial.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                self.generations.get_with(*pseudonym, || serial);
+            }
         }
     }
 }
@@ -4458,6 +4465,19 @@ mod tests {
 
         assert_eq!(1, store.current_generation(&pseudonym));
         assert_eq!(2, store.bump_generation(&pseudonym));
+    }
+
+    /// Holding a serial that was never bumped takes no cache capacity, before or after the release.
+    #[test]
+    fn a_zero_generation_hold_should_take_no_cache_capacity() {
+        let store = store_with_generation_lifetime(Duration::from_secs(3600));
+        let pseudonym = HoprPseudonym::random();
+        store.hold_generation(&pseudonym);
+        assert!(store.generations.get(&pseudonym).is_none());
+        assert_eq!(0, store.current_generation(&pseudonym));
+
+        store.release_generation(&pseudonym);
+        assert!(store.generations.get(&pseudonym).is_none());
     }
 
     /// A release with no hold is a no-op, and two holds need two releases.
