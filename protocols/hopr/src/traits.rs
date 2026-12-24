@@ -122,8 +122,8 @@ pub trait SurbStore {
         0
     }
 
-    /// Pins `pseudonym`'s generation serial while an outgoing Session uses it, so it is not aged
-    /// out while the Session is idle. Calls nest: each needs a matching
+    /// Pins `pseudonym`'s generation serial while an outgoing Session uses it, so neither idleness
+    /// nor capacity eviction drops it. Calls nest: each needs a matching
     /// [`release_generation`](Self::release_generation).
     ///
     /// Defaults to a no-op, for stores that do not track generations.

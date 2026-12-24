@@ -3743,16 +3743,20 @@ impl<'a> SessionSlotGuard<'a> {
             // larger of the two: the ring is sized once here, and a raise that arrived in that
             // window must not be lost until the Entry announces it again.
             let announced = capacity.max(slot.peek_raised_surb_target().unwrap_or(0));
-            // An outgoing Session mints the SURBs, so it pins its pseudonym's generation serial until
-            // its slot is gone (#8619).
-            if let (true, Some(seam)) = (
-                matches!(slot.routing_opts, DestinationRouting::Forward { .. }),
-                self.admission.get(),
-            ) {
+            // An outgoing Session mints the SURBs, so it pins the generation serial of the pseudonym it
+            // mints for until its slot is gone (#8619).
+            if let (
+                DestinationRouting::Forward {
+                    pseudonym: Some(pseudonym),
+                    ..
+                },
+                Some(seam),
+            ) = (&slot.routing_opts, self.admission.get())
+            {
                 slot.generation_hold.get_or_init(|| {
-                    seam.hold_generation(&self.session_id);
+                    seam.hold_generation(pseudonym);
                     GenerationHold {
-                        pseudonym: self.session_id,
+                        pseudonym: *pseudonym,
                         admission: seam.clone(),
                         released: Default::default(),
                     }
@@ -33408,19 +33412,16 @@ mod tests {
         Ok(())
     }
 
-    /// Counts the `hold_generation` and `release_generation` calls it receives.
+    /// Records the pseudonyms of the `hold_generation` and `release_generation` calls it receives.
     #[derive(Default)]
     struct HoldCounter {
-        holds: std::sync::atomic::AtomicUsize,
-        releases: std::sync::atomic::AtomicUsize,
+        holds: parking_lot::Mutex<Vec<SessionId>>,
+        releases: parking_lot::Mutex<Vec<SessionId>>,
     }
 
     impl HoldCounter {
         fn counts(&self) -> (usize, usize) {
-            (
-                self.holds.load(std::sync::atomic::Ordering::Relaxed),
-                self.releases.load(std::sync::atomic::Ordering::Relaxed),
-            )
+            (self.holds.lock().len(), self.releases.lock().len())
         }
     }
 
@@ -33431,20 +33432,21 @@ mod tests {
 
         fn retire(&self, _: &SessionId, _: AdmissionToken) {}
 
-        fn hold_generation(&self, _: &SessionId) {
-            self.holds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        fn hold_generation(&self, pseudonym: &SessionId) {
+            self.holds.lock().push(*pseudonym);
         }
 
-        fn release_generation(&self, _: &SessionId) {
-            self.releases.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        fn release_generation(&self, pseudonym: &SessionId) {
+            self.releases.lock().push(*pseudonym);
         }
     }
 
-    fn outgoing_slot(session_id: SessionId) -> anyhow::Result<SessionSlot> {
+    /// An Entry's slot for `session_id` that mints SURBs for `pseudonym`.
+    fn outgoing_slot(session_id: SessionId, pseudonym: HoprPseudonym) -> anyhow::Result<SessionSlot> {
         Ok(SessionSlot {
             routing_opts: DestinationRouting::Forward {
                 destination: Box::new(Address::from(&ChainKeypair::random()).into()),
-                pseudonym: Some(session_id),
+                pseudonym: Some(pseudonym),
                 forward_options: RoutingOptions::Hops(1.try_into()?),
                 return_options: None,
             },
@@ -33452,24 +33454,31 @@ mod tests {
         })
     }
 
-    /// An established outgoing Session holds its pseudonym's generation once, and closing it releases once.
+    /// An established outgoing Session holds the generation of the pseudonym it mints for once, even if
+    /// the Exit named another Session ID, and closing it releases once.
     #[test_log::test(tokio::test)]
     async fn an_outgoing_session_should_hold_its_generation_until_closed() -> anyhow::Result<()> {
         let counter = Arc::new(HoldCounter::default());
         let session_id = HoprPseudonym::random();
+        let minting = HoprPseudonym::random();
         let mgr = SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(Default::default());
         assert!(mgr.set_surb_admission(counter.clone()));
 
-        let slot = outgoing_slot(session_id)?;
+        let slot = outgoing_slot(session_id, minting)?;
         let mut guard = mgr
             .allocate_session_slot(session_id, slot.clone())
             .context("slot allocation must succeed")?;
         commit_slot_guard(&mut guard, &mgr.sessions, session_id, mgr.surb_admission.clone(), 100);
         drop(slot);
-        assert_eq!((1, 0), counter.counts(), "established: held once, not released");
+        assert_eq!(
+            vec![minting],
+            *counter.holds.lock(),
+            "established: held once, not released"
+        );
+        assert!(counter.releases.lock().is_empty());
 
         assert!(mgr.close_session(&session_id));
-        assert_eq!((1, 1), counter.counts(), "closed: released once");
+        assert_eq!(vec![minting], *counter.releases.lock(), "closed: released once");
         Ok(())
     }
 
@@ -33489,7 +33498,7 @@ mod tests {
 
         let outgoing = HoprPseudonym::random();
         drop(
-            mgr.allocate_session_slot(outgoing, outgoing_slot(outgoing)?)
+            mgr.allocate_session_slot(outgoing, outgoing_slot(outgoing, outgoing)?)
                 .context("slot allocation must succeed")?,
         );
         assert_eq!((0, 0), counter.counts());

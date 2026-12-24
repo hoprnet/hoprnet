@@ -569,10 +569,13 @@ pub struct MemorySurbStore {
     /// outstanding SURBs) for a pseudonym, and it is `>=` the peer's SURB idle window, so the serial
     /// outlives the SURBs it numbers; and the capacity matches the reply-opener pseudonym bound
     /// (`max_openers_per_pseudonym`, which covers `maximum_managed_sessions`) so LRU pressure from the
-    /// unrelated receiving-side `max_pseudonyms` cannot evict a live sender's generation. An outgoing
-    /// Session holds its entry ([`hold_generation`](SurbStore::hold_generation)), so the lifetime only
-    /// starts counting once no Session uses the pseudonym (#8619).
-    generations: moka::sync::Cache<HoprPseudonym, Arc<SenderGeneration>>,
+    /// unrelated receiving-side `max_pseudonyms` cannot evict a live sender's generation. A serial that an
+    /// outgoing Session holds ([`hold_generation`](SurbStore::hold_generation)) is also kept in
+    /// [`held_generations`](Self::held_generations), so neither expiry nor eviction here can drop it (#8619).
+    generations: moka::sync::Cache<HoprPseudonym, Arc<std::sync::atomic::AtomicU8>>,
+    /// Serials held by outgoing Sessions, with their hold counts. Every `generations` entry is created
+    /// under this lock from the held serial, if any, so the two never diverge.
+    held_generations: Arc<parking_lot::RwLock<HeldGenerations>>,
     stats: Arc<EvictionStats>,
     cfg: Arc<SurbStoreConfig>,
 }
@@ -1015,8 +1018,7 @@ impl MemorySurbStore {
                 // reply-opener pseudonym capacity (which covers `maximum_managed_sessions`) so LRU
                 // pressure from the receiving-side `max_pseudonyms` cannot evict a live sender's
                 // generation. See the field doc for why an early eviction would strand the reply path.
-                // Held by an outgoing Session: never expires; unheld: idles out after the lifetime (#8619).
-                .expire_after(GenerationExpiry(generation_lifetime))
+                .time_to_idle(generation_lifetime)
                 .eviction_policy(moka::policy::EvictionPolicy::lru())
                 .eviction_listener({
                     let stats = stats.clone();
@@ -1034,6 +1036,7 @@ impl MemorySurbStore {
                 })
                 .max_capacity(cfg.max_openers_per_pseudonym.max(MINIMUM_OPENER_PSEUDONYMS) as u64)
                 .build(),
+            held_generations: Default::default(),
             quarantine_budget: budget,
             stats,
             cfg: cfg.into(),
@@ -1913,89 +1916,60 @@ impl SurbStore for MemorySurbStore {
     }
 
     fn current_generation(&self, pseudonym: &HoprPseudonym) -> u8 {
-        self.generations
-            .get(pseudonym)
-            .map(|g| g.serial.load(std::sync::atomic::Ordering::Relaxed))
-            .unwrap_or(0)
+        match self.generations.get(pseudonym) {
+            Some(serial) => serial.load(std::sync::atomic::Ordering::Relaxed),
+            None => self
+                .held_generations
+                .read()
+                .get(pseudonym)
+                .map_or(0, |(serial, _)| serial.load(std::sync::atomic::Ordering::Relaxed)),
+        }
     }
 
     #[tracing::instrument(skip_all, level = "trace", fields(%pseudonym), ret)]
     fn bump_generation(&self, pseudonym: &HoprPseudonym) -> u8 {
         // `fetch_add` returns the previous value; the new generation is one past it. A `u8` serial
         // wraps cleanly (255 -> 0) and the replying side compares with RFC-1982 arithmetic.
-        self.generations
-            .get_with(*pseudonym, Default::default)
-            .serial
+        self.generation_entry(pseudonym)
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1)
     }
 
     fn hold_generation(&self, pseudonym: &HoprPseudonym) {
-        self.generations
-            .get_with(*pseudonym, Default::default)
-            .holders
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Re-read so the expiry is re-evaluated with the new count.
-        let _ = self.generations.get(pseudonym);
+        let mut held = self.held_generations.write();
+        held.entry(*pseudonym)
+            .or_insert_with(|| (self.generations.get_with(*pseudonym, Default::default), 0))
+            .1 += 1;
     }
 
     fn release_generation(&self, pseudonym: &HoprPseudonym) {
-        if let Some(generation) = self.generations.get(pseudonym) {
-            let _ = generation.holders.fetch_update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |h| h.checked_sub(1),
-            );
-            let _ = self.generations.get(pseudonym);
+        let mut held = self.held_generations.write();
+        let std::collections::hash_map::Entry::Occupied(mut entry) = held.entry(*pseudonym) else {
+            return;
+        };
+        entry.get_mut().1 -= 1;
+        if entry.get().1 == 0 {
+            let (serial, _) = entry.remove();
+            // Back into the cache if expiry or eviction took it; its idle lifetime starts now.
+            self.generations.get_with(*pseudonym, || serial);
         }
     }
 }
 
-/// A pseudonym's SURB generation serial and the number of outgoing Sessions holding it.
-#[derive(Debug, Default)]
-struct SenderGeneration {
-    serial: std::sync::atomic::AtomicU8,
-    holders: std::sync::atomic::AtomicUsize,
-}
+/// Serials held by outgoing Sessions, each with its number of holds.
+type HeldGenerations = std::collections::HashMap<HoprPseudonym, (Arc<std::sync::atomic::AtomicU8>, usize)>;
 
-/// Expires an unheld [`SenderGeneration`] after the idle lifetime; a held one never expires.
-struct GenerationExpiry(Duration);
-
-impl GenerationExpiry {
-    fn expiry(&self, value: &SenderGeneration) -> Option<Duration> {
-        (value.holders.load(std::sync::atomic::Ordering::Relaxed) == 0).then_some(self.0)
-    }
-}
-
-impl moka::Expiry<HoprPseudonym, Arc<SenderGeneration>> for GenerationExpiry {
-    fn expire_after_create(
-        &self,
-        _: &HoprPseudonym,
-        value: &Arc<SenderGeneration>,
-        _: std::time::Instant,
-    ) -> Option<Duration> {
-        self.expiry(value)
-    }
-
-    fn expire_after_read(
-        &self,
-        _: &HoprPseudonym,
-        value: &Arc<SenderGeneration>,
-        _: std::time::Instant,
-        _: Option<Duration>,
-        _: std::time::Instant,
-    ) -> Option<Duration> {
-        self.expiry(value)
-    }
-
-    fn expire_after_update(
-        &self,
-        _: &HoprPseudonym,
-        value: &Arc<SenderGeneration>,
-        _: std::time::Instant,
-        _: Option<Duration>,
-    ) -> Option<Duration> {
-        self.expiry(value)
+impl MemorySurbStore {
+    /// `pseudonym`'s serial, created (or restored from a hold) if the cache does not have it.
+    fn generation_entry(&self, pseudonym: &HoprPseudonym) -> Arc<std::sync::atomic::AtomicU8> {
+        self.generations.get(pseudonym).unwrap_or_else(|| {
+            let held = self.held_generations.read();
+            self.generations.get_with(*pseudonym, || {
+                held.get(pseudonym)
+                    .map(|(serial, _)| serial.clone())
+                    .unwrap_or_default()
+            })
+        })
     }
 }
 
@@ -4462,6 +4436,28 @@ mod tests {
         std::thread::sleep(Duration::from_millis(600));
         store.generations.run_pending_tasks();
         assert_eq!(0, store.current_generation(&pseudonym));
+    }
+
+    /// Capacity eviction cannot drop a held serial either, and a bump continues it.
+    #[test]
+    fn held_sender_generation_should_survive_capacity_eviction() {
+        let store = store_with_generation_lifetime(Duration::from_secs(3600));
+        let pseudonym = HoprPseudonym::random();
+        store.hold_generation(&pseudonym);
+        assert_eq!(1, store.bump_generation(&pseudonym));
+
+        let capacity = store.generations.policy().max_capacity().unwrap_or_default();
+        for _ in 0..2 * capacity {
+            store.bump_generation(&HoprPseudonym::random());
+        }
+        store.generations.run_pending_tasks();
+        assert!(
+            store.generations.get(&pseudonym).is_none(),
+            "the cache must have evicted it"
+        );
+
+        assert_eq!(1, store.current_generation(&pseudonym));
+        assert_eq!(2, store.bump_generation(&pseudonym));
     }
 
     /// A release with no hold is a no-op, and two holds need two releases.
