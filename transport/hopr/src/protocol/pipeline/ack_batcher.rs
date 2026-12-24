@@ -15,17 +15,18 @@ use std::{
 
 use futures::{FutureExt as _, Stream};
 use futures_timer::Delay;
-use hopr_api::types::{crypto::prelude::OffchainPublicKey, internal::prelude::VerifiedAcknowledgement};
+use hopr_api::types::crypto::prelude::OffchainPublicKey;
 use hopr_protocol_hopr::prelude::MAX_ACKNOWLEDGEMENTS_BATCH_SIZE;
 
-use crate::trace_context::WithContext;
-
 /// A flushed per-peer batch of at most [`MAX_ACKNOWLEDGEMENTS_BATCH_SIZE`] acknowledgements.
-pub(super) type AckBatch = (OffchainPublicKey, Vec<WithContext<VerifiedAcknowledgement>>);
+///
+/// `T` is whatever the pipeline buffers per acknowledgement: the batcher only groups and times
+/// the items, it never looks into them.
+pub(super) type AckBatch<T> = (OffchainPublicKey, Vec<T>);
 
-struct PeerBatch {
+struct PeerBatch<T> {
     generation: u64,
-    acks: Vec<WithContext<VerifiedAcknowledgement>>,
+    acks: Vec<T>,
 }
 
 struct DeadlineEntry {
@@ -44,14 +45,14 @@ struct DeadlineEntry {
 /// Checking `generation` on pop prevents an ABA bug when a peer reaches
 /// [`MAX_ACKNOWLEDGEMENTS_BATCH_SIZE`], flushes early, and starts a fresh batch—even within the
 /// same [`Instant`] tick—before its superseded deadline entry reaches the front of the queue.
-pub(super) struct PeerAckBatcher {
-    groups: halfbrown::HashMap<OffchainPublicKey, PeerBatch, ahash::RandomState>,
+pub(super) struct PeerAckBatcher<T> {
+    groups: halfbrown::HashMap<OffchainPublicKey, PeerBatch<T>, ahash::RandomState>,
     deadlines: VecDeque<DeadlineEntry>,
     max_wait: Duration,
     next_generation: u64,
 }
 
-impl PeerAckBatcher {
+impl<T> PeerAckBatcher<T> {
     /// Creates a batcher whose partial batches expire after `max_wait`, pre-sizing the per-peer
     /// map and the deadline queue for `grouping_capacity` concurrently buffered peers.
     pub(super) fn new(max_wait: Duration, grouping_capacity: usize) -> Self {
@@ -66,12 +67,7 @@ impl PeerAckBatcher {
     /// Buffers an acknowledgement for `peer` at monotonic timestamp `now`.
     ///
     /// Returns `Some(batch)` immediately when `peer` reaches [`MAX_ACKNOWLEDGEMENTS_BATCH_SIZE`].
-    pub(super) fn push(
-        &mut self,
-        peer: OffchainPublicKey,
-        ack: WithContext<VerifiedAcknowledgement>,
-        now: Instant,
-    ) -> Option<AckBatch> {
+    pub(super) fn push(&mut self, peer: OffchainPublicKey, ack: T, now: Instant) -> Option<AckBatch<T>> {
         match self.groups.entry(peer) {
             halfbrown::Entry::Occupied(mut occupied) => {
                 occupied.get_mut().acks.push(ack);
@@ -105,7 +101,7 @@ impl PeerAckBatcher {
 
     /// Pops the oldest live batch whose deadline is at or before `now`, discarding any superseded
     /// deadline entries encountered at the front of the queue.
-    pub(super) fn pop_expired(&mut self, now: Instant) -> Option<AckBatch> {
+    pub(super) fn pop_expired(&mut self, now: Instant) -> Option<AckBatch<T>> {
         while let Some(front) = self.deadlines.front() {
             if front.deadline > now {
                 return None;
@@ -134,7 +130,7 @@ impl PeerAckBatcher {
     }
 
     /// Drains all remaining buffered partial batches (used on upstream EOF).
-    pub(super) fn drain_all(&mut self) -> Vec<AckBatch> {
+    pub(super) fn drain_all(&mut self) -> Vec<AckBatch<T>> {
         self.deadlines.clear();
         self.groups.drain().map(|(peer, batch)| (peer, batch.acks)).collect()
     }
@@ -173,16 +169,19 @@ impl PeerAckBatcher {
 /// Reuses a single [`Delay`] timer via [`Delay::reset`] and runs inline inside its consumer's poll
 /// context, preserving the caller's tracing subscriber/span and dropping the inner stream
 /// synchronously when dropped.
-pub(super) struct PerPeerAckBatchStream<S> {
+pub(super) struct PerPeerAckBatchStream<S, T> {
     inner: S,
-    batcher: PeerAckBatcher,
+    batcher: PeerAckBatcher<T>,
     timer: Delay,
     armed_deadline: Option<Instant>,
-    eof_drain: std::vec::IntoIter<AckBatch>,
+    eof_drain: std::vec::IntoIter<AckBatch<T>>,
     input_closed: bool,
 }
 
-impl<S> PerPeerAckBatchStream<S> {
+impl<S, T> PerPeerAckBatchStream<S, T>
+where
+    S: Stream<Item = (OffchainPublicKey, T)>,
+{
     pub(super) fn new(inner: S, max_wait: Duration, grouping_capacity: usize) -> Self {
         Self {
             inner,
@@ -197,11 +196,12 @@ impl<S> PerPeerAckBatchStream<S> {
     }
 }
 
-impl<S> Stream for PerPeerAckBatchStream<S>
+impl<S, T> Stream for PerPeerAckBatchStream<S, T>
 where
-    S: Stream<Item = (OffchainPublicKey, WithContext<VerifiedAcknowledgement>)> + Unpin,
+    S: Stream<Item = (OffchainPublicKey, T)> + Unpin,
+    T: Unpin,
 {
-    type Item = AckBatch;
+    type Item = AckBatch<T>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
@@ -274,9 +274,13 @@ mod tests {
     use std::collections::HashMap;
 
     use anyhow::Context as _;
-    use hopr_api::types::crypto::prelude::{Keypair, OffchainKeypair};
+    use hopr_api::types::{
+        crypto::prelude::{Keypair, OffchainKeypair},
+        internal::prelude::VerifiedAcknowledgement,
+    };
 
     use super::*;
+    use crate::trace_context::WithContext;
 
     fn test_ack(key: &OffchainKeypair) -> WithContext<VerifiedAcknowledgement> {
         WithContext::new(VerifiedAcknowledgement::random(key), tracing::Span::none())
