@@ -205,12 +205,12 @@ fn derive_ssa_encryption_key<S: PixSpec>(
     spi: &SsaPolynomialId<S::Pseudonym>,
     ack: &HalfKey,
 ) -> errors::Result<S::Cipher, S::Pseudonym> {
+    // `update`, not `update_reader`: the latter reads through a zero-initialised 64 KiB stack buffer per call.
     let mut output = Blake3::new_derive_key(S::KEY_DERIVATION_CONTEXT)
-        .update_reader(ack.as_ref())
-        .and_then(|h| h.update_reader(spi.id.pseudonym.as_ref()))
-        .and_then(|h| h.update_reader(spi.id.ssa_index.get().to_be_bytes().as_ref()))
-        .and_then(|h| h.update_reader(spi.poly_index.to_be_bytes().as_ref()))
-        .map_err(|_| hopr_types::crypto::errors::CryptoError::InvalidInputValue("invalid ssa encryption key"))?
+        .update(ack.as_ref())
+        .update(spi.id.pseudonym.as_ref())
+        .update(spi.id.ssa_index.get().to_be_bytes().as_ref())
+        .update(spi.poly_index.to_be_bytes().as_ref())
         .finalize_xof();
 
     let mut key = crypto_traits::Key::<S::Cipher>::default();
