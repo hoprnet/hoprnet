@@ -1932,8 +1932,15 @@ impl SurbStore for MemorySurbStore {
     #[tracing::instrument(skip_all, level = "trace", fields(%pseudonym), ret)]
     fn bump_generation(&self, pseudonym: &HoprPseudonym) -> u8 {
         // `fetch_add` returns the previous value; the new generation is one past it. A `u8` serial
-        // wraps cleanly (255 -> 0) and the replying side compares with RFC-1982 arithmetic.
-        self.generation_entry(pseudonym)
+        // wraps cleanly (255 -> 0) and the replying side compares with RFC-1982 arithmetic. The read
+        // lock is kept until the increment, so a final release cannot drop the serial in between.
+        let held = self.held_generations.read();
+        self.generations
+            .get_with(*pseudonym, || {
+                held.get(pseudonym)
+                    .map(|(serial, _)| serial.clone())
+                    .unwrap_or_default()
+            })
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1)
     }
@@ -1965,20 +1972,6 @@ impl SurbStore for MemorySurbStore {
 
 /// Serials held by outgoing Sessions, each with its number of holds.
 type HeldGenerations = std::collections::HashMap<HoprPseudonym, (Arc<std::sync::atomic::AtomicU8>, usize)>;
-
-impl MemorySurbStore {
-    /// `pseudonym`'s serial, created (or restored from a hold) if the cache does not have it.
-    fn generation_entry(&self, pseudonym: &HoprPseudonym) -> Arc<std::sync::atomic::AtomicU8> {
-        self.generations.get(pseudonym).unwrap_or_else(|| {
-            let held = self.held_generations.read();
-            self.generations.get_with(*pseudonym, || {
-                held.get(pseudonym)
-                    .map(|(serial, _)| serial.clone())
-                    .unwrap_or_default()
-            })
-        })
-    }
-}
 
 /// Represents a single SURB along with its ID popped from the [`SurbRingBuffer`].
 #[derive(Debug, Clone)]
