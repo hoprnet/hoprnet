@@ -770,6 +770,11 @@ fn release_session_slot(
     // it drops them.
     session_data.abort_handles.lock().abort_all();
 
+    // An outgoing Session no longer mints SURBs: let its pseudonym's generation serial age out.
+    if let Some(hold) = session_data.generation_hold.get() {
+        hold.release();
+    }
+
     // And return the memory those cycles were admitted against, now rather than whenever the last
     // clone of this slot happens to be dropped. Idempotent, so the slot's own `Drop` — including
     // the cache's deferred one — is free to run afterwards.
@@ -2279,6 +2284,30 @@ fn remove_slot_if(
     }
 }
 
+/// A hold on a pseudonym's SURB generation (see [`SurbAdmissionControl::hold_generation`]).
+///
+/// Released once: explicitly by [`release_session_slot`] when the Session is torn down, or on drop
+/// as a backstop for a slot that never went through it.
+struct GenerationHold {
+    pseudonym: SessionId,
+    admission: Arc<dyn SurbAdmissionControl>,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl GenerationHold {
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.admission.release_generation(&self.pseudonym);
+        }
+    }
+}
+
+impl Drop for GenerationHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// The admission-token cell a [`SessionSlot`] shares with the [`SessionSlotGuard`] that allocated it.
 ///
 /// Behind an `Arc` for two reasons. The slot is cloned into the sessions cache and into the guard, so
@@ -2398,6 +2427,11 @@ pub(crate) struct SessionSlot {
     /// Entry announced it again. The commit applies this figure too, and every later raise widens the
     /// ring on the spot (see [`SurbAdmissionControl::raise_target`]).
     raised_surb_target: Arc<std::sync::atomic::AtomicUsize>,
+    /// The hold an outgoing Session keeps on its pseudonym's SURB generation, taken by `commit`.
+    ///
+    /// Behind an `Arc` shared by the slot's clones. [`release_session_slot`], which every teardown path
+    /// (close, idle or size eviction, rollback) goes through, releases it; dropping the last clone is the backstop.
+    generation_hold: Arc<OnceLock<GenerationHold>>,
     /// Tags of the Session packets received, where the Entry asked for forward receipts.
     ///
     /// Exit-side only.
@@ -3709,6 +3743,25 @@ impl<'a> SessionSlotGuard<'a> {
             // larger of the two: the ring is sized once here, and a raise that arrived in that
             // window must not be lost until the Entry announces it again.
             let announced = capacity.max(slot.peek_raised_surb_target().unwrap_or(0));
+            // An outgoing Session mints the SURBs, so it pins the generation serial of the pseudonym it
+            // mints for until its slot is gone (#8619).
+            if let (
+                DestinationRouting::Forward {
+                    pseudonym: Some(pseudonym),
+                    ..
+                },
+                Some(seam),
+            ) = (&slot.routing_opts, self.admission.get())
+            {
+                slot.generation_hold.get_or_init(|| {
+                    seam.hold_generation(pseudonym);
+                    GenerationHold {
+                        pseudonym: *pseudonym,
+                        admission: seam.clone(),
+                        released: Default::default(),
+                    }
+                });
+            }
             let token = admission.admit(&self.session_id, announced);
             if slot.admission_token.set(token).is_err() {
                 // A teardown claimed the cell first, so nothing will retire this admission. Retire
@@ -3718,6 +3771,10 @@ impl<'a> SessionSlotGuard<'a> {
                     "session was torn down while it committed; retiring the admission it could not record"
                 );
                 admission.retire(&self.session_id, token);
+                // The teardown ran before the hold was taken, so it released nothing.
+                if let Some(hold) = slot.generation_hold.get() {
+                    hold.release();
+                }
             } else if {
                 // Pairs with the fence in `note_raised_surb_target`: either this side sees the
                 // recorded target, or a concurrent keep-alive sees the token this `set` just wrote
@@ -7483,6 +7540,7 @@ where
                                 cycle_budget: None,
                                 admission_token: Default::default(),
                                 raised_surb_target: Default::default(),
+                                generation_hold: Default::default(),
                                 forward_receipts: None,
                                 exit_resume: Default::default(),
                                 instance: instance.clone(),
@@ -7665,6 +7723,7 @@ where
                                 cycle_budget: None,
                                 admission_token: Default::default(),
                                 raised_surb_target: Default::default(),
+                                generation_hold: Default::default(),
                                 forward_receipts: None,
                                 exit_resume: Default::default(),
                                 instance: instance.clone(),
@@ -10196,6 +10255,7 @@ where
             cycle_budget: None,
             admission_token: Default::default(),
             raised_surb_target: Default::default(),
+            generation_hold: Default::default(),
             forward_receipts: None,
             exit_resume: Default::default(),
             instance: SlotInstance::new(0),
@@ -10236,6 +10296,7 @@ where
             cycle_budget: None,
             admission_token: Default::default(),
             raised_surb_target: Default::default(),
+            generation_hold: Default::default(),
             forward_receipts: None,
             exit_resume: Default::default(),
             instance: SlotInstance::new(0),
@@ -11519,6 +11580,7 @@ where
             cycle_budget,
             admission_token: Default::default(),
             raised_surb_target: Default::default(),
+            generation_hold: Default::default(),
             forward_receipts,
             exit_resume: Default::default(),
             instance: instance.clone(),
@@ -14293,6 +14355,7 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                generation_hold: Default::default(),
                 forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
@@ -18583,6 +18646,7 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                generation_hold: Default::default(),
                 forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
@@ -24740,6 +24804,7 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                generation_hold: Default::default(),
                 forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
@@ -24837,6 +24902,7 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                generation_hold: Default::default(),
                 forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
@@ -24913,6 +24979,7 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                generation_hold: Default::default(),
                 forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
@@ -25010,6 +25077,7 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                generation_hold: Default::default(),
                 forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
@@ -33086,6 +33154,7 @@ mod tests {
             cycle_budget: None,
             admission_token: Default::default(),
             raised_surb_target: Default::default(),
+            generation_hold: Default::default(),
             forward_receipts: None,
             exit_resume: Default::default(),
             instance: SlotInstance::new(0),
@@ -33123,6 +33192,7 @@ mod tests {
             cycle_budget: None,
             admission_token: Default::default(),
             raised_surb_target: Default::default(),
+            generation_hold: Default::default(),
             forward_receipts: None,
             exit_resume: Default::default(),
             instance: SlotInstance::new(0),
@@ -33339,6 +33409,112 @@ mod tests {
             vec![minted[0]],
             "the admission the commit could not record must be retired by the commit itself"
         );
+        Ok(())
+    }
+
+    /// Records the pseudonyms of the `hold_generation` and `release_generation` calls it receives.
+    #[derive(Default)]
+    struct HoldCounter {
+        holds: parking_lot::Mutex<Vec<SessionId>>,
+        releases: parking_lot::Mutex<Vec<SessionId>>,
+    }
+
+    impl HoldCounter {
+        fn counts(&self) -> (usize, usize) {
+            (self.holds.lock().len(), self.releases.lock().len())
+        }
+    }
+
+    impl SurbAdmissionControl for HoldCounter {
+        fn admit(&self, _: &SessionId, _: usize) -> AdmissionToken {
+            AdmissionToken::from_raw(1)
+        }
+
+        fn retire(&self, _: &SessionId, _: AdmissionToken) {}
+
+        fn hold_generation(&self, pseudonym: &SessionId) {
+            self.holds.lock().push(*pseudonym);
+        }
+
+        fn release_generation(&self, pseudonym: &SessionId) {
+            self.releases.lock().push(*pseudonym);
+        }
+    }
+
+    /// An Entry's slot for `session_id` that mints SURBs for `pseudonym`.
+    fn outgoing_slot(session_id: SessionId, pseudonym: HoprPseudonym) -> anyhow::Result<SessionSlot> {
+        Ok(SessionSlot {
+            routing_opts: DestinationRouting::Forward {
+                destination: Box::new(Address::from(&ChainKeypair::random()).into()),
+                pseudonym: Some(pseudonym),
+                forward_options: RoutingOptions::Hops(1.try_into()?),
+                return_options: None,
+            },
+            ..unregistered_slot(session_id)
+        })
+    }
+
+    /// An established outgoing Session holds the generation of the pseudonym it mints for once, even if
+    /// the Exit named another Session ID, and closing it releases once.
+    #[test_log::test(tokio::test)]
+    async fn an_outgoing_session_should_hold_its_generation_until_closed() -> anyhow::Result<()> {
+        let counter = Arc::new(HoldCounter::default());
+        let session_id = HoprPseudonym::random();
+        let minting = HoprPseudonym::random();
+        let mgr = SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(Default::default());
+        assert!(mgr.set_surb_admission(counter.clone()));
+
+        let slot = outgoing_slot(session_id, minting)?;
+        let mut guard = mgr
+            .allocate_session_slot(session_id, slot.clone())
+            .context("slot allocation must succeed")?;
+        commit_slot_guard(&mut guard, &mgr.sessions, session_id, mgr.surb_admission.clone(), 100);
+        drop(slot);
+        assert_eq!(
+            vec![minting],
+            *counter.holds.lock(),
+            "established: held once, not released"
+        );
+        assert!(counter.releases.lock().is_empty());
+
+        assert!(mgr.close_session(&session_id));
+        assert_eq!(vec![minting], *counter.releases.lock(), "closed: released once");
+        Ok(())
+    }
+
+    /// An incoming (Exit) Session does not hold, and a slot rolled back before its commit releases nothing.
+    #[test_log::test(tokio::test)]
+    async fn only_a_committed_outgoing_session_should_touch_the_generation() -> anyhow::Result<()> {
+        let counter = Arc::new(HoldCounter::default());
+        let mgr = SessionManager::<UnboundedSender<(DestinationRouting, ApplicationDataOut)>>::new(Default::default());
+        assert!(mgr.set_surb_admission(counter.clone()));
+
+        let incoming = HoprPseudonym::random();
+        let mut guard = mgr
+            .allocate_session_slot(incoming, unregistered_slot(incoming))
+            .context("slot allocation must succeed")?;
+        commit_slot_guard(&mut guard, &mgr.sessions, incoming, mgr.surb_admission.clone(), 100);
+        assert!(mgr.close_session(&incoming));
+
+        let outgoing = HoprPseudonym::random();
+        drop(
+            mgr.allocate_session_slot(outgoing, outgoing_slot(outgoing, outgoing)?)
+                .context("slot allocation must succeed")?,
+        );
+        assert_eq!((0, 0), counter.counts());
+        Ok(())
+    }
+
+    /// An initiation that fails leaves the holds and releases balanced.
+    #[test_log::test(tokio::test)]
+    async fn a_failed_initiation_should_leave_generation_holds_balanced() -> anyhow::Result<()> {
+        let entry = repeating_entry(Duration::from_millis(200), Duration::from_millis(30), 1)?;
+        let counter = Arc::new(HoldCounter::default());
+        assert!(entry.mgr.set_surb_admission(counter.clone()));
+
+        assert!(entry.new_session().await.is_err());
+        let (holds, releases) = counter.counts();
+        assert_eq!(holds, releases);
         Ok(())
     }
 
@@ -40854,6 +41030,7 @@ mod tests {
                 cycle_budget: None,
                 admission_token: Default::default(),
                 raised_surb_target: Default::default(),
+                generation_hold: Default::default(),
                 forward_receipts: None,
                 exit_resume: Default::default(),
                 instance: SlotInstance::new(0),
