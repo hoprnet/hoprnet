@@ -111,17 +111,29 @@ impl<E: Scalar, G: GroupElement<E>> SharedKeys<E, G> {
     pub(crate) fn generate(
         peer_group_elements: Vec<(G, &Alpha<G::AlphaLen>)>,
     ) -> hopr_types::crypto::errors::Result<SharedKeys<E, G>> {
-        Self::generate_with(peer_group_elements, true)
+        Self::generate_with(
+            peer_group_elements
+                .into_iter()
+                .map(|(group_element, salt)| (move |coeff: &E| group_element.mul(coeff), salt)),
+            true,
+        )
     }
 
-    /// As [`SharedKeys::generate`], with the choice of whether the alpha as the last node receives it is
-    /// computed as well (one more fixed-base multiplication on a path of two or more keys), for
-    /// [`SharedKeys::recipient_alpha`].
-    pub(crate) fn generate_with(
-        peer_group_elements: Vec<(G, &Alpha<G::AlphaLen>)>,
+    /// As [`SharedKeys::generate`], but each peer is given as the multiplication of its group
+    /// element by a scalar, so that a suite can use a faster way to multiply a key it has prepared
+    /// (see [`SphinxSuite::mul_expanded`]). The multiplication must yield the same point as
+    /// `group_element * scalar`.
+    ///
+    /// With `with_recipient_alpha` the alpha as the last node receives it is computed as well (one more
+    /// fixed-base multiplication on a path of two or more keys), for [`SharedKeys::recipient_alpha`].
+    pub(crate) fn generate_with<'a, F: FnOnce(&E) -> G>(
+        peers: impl ExactSizeIterator<Item = (F, &'a Alpha<G::AlphaLen>)>,
         with_recipient_alpha: bool,
-    ) -> hopr_types::crypto::errors::Result<SharedKeys<E, G>> {
-        let mut shared_keys = Vec::with_capacity(peer_group_elements.len());
+    ) -> hopr_types::crypto::errors::Result<SharedKeys<E, G>>
+    where
+        G::AlphaLen: 'a,
+    {
+        let mut shared_keys = Vec::with_capacity(peers.len());
         let mut last_alpha = None;
 
         // coeff_prev becomes: x * b_0 * b_1 * b_2 * ...
@@ -134,10 +146,10 @@ impl<E: Scalar, G: GroupElement<E>> SharedKeys<E, G> {
         let mut alpha_prev = alpha.clone();
 
         // Iterate through all the given peer public keys
-        let keys_len = peer_group_elements.len();
-        for (i, (group_element, salt)) in peer_group_elements.into_iter().enumerate() {
+        let keys_len = peers.len();
+        for (i, (mul_by, salt)) in peers.enumerate() {
             // Multiply the public key by the current coefficient
-            let shared_secret = group_element.mul(&coeff_prev);
+            let shared_secret = mul_by(&coeff_prev);
 
             // Encoded once and reused for the blinding factor: `to_alpha` is a field inversion on
             // Edwards.
@@ -347,6 +359,14 @@ pub trait SphinxSuite {
         public_key: &<Self::P as Keypair>::Public,
     ) -> hopr_types::crypto::errors::Result<Self::ExpandedPublic>;
 
+    /// Multiplies an expanded public key by a scalar: the per-hop shared point of a sender.
+    ///
+    /// Must return exactly `Self::G::from(public) * scalar`, which is the default. A suite whose
+    /// expanded key carries precomputed multiples can override it with a fixed-base multiplication.
+    fn mul_expanded(public: &Self::ExpandedPublic, scalar: &Self::E) -> Self::G {
+        Self::G::from(public).mul(scalar)
+    }
+
     /// Expands an entire path. See [`SphinxSuite::expand_public`].
     fn expand_path(
         public_keys: &[<Self::P as Keypair>::Public],
@@ -389,7 +409,12 @@ pub trait SphinxSuite {
     where
         &'a Alpha<<Self::G as GroupElement<Self::E>>::AlphaLen>: From<&'a Self::ExpandedPublic>,
     {
-        SharedKeys::generate_with(public_keys.iter().map(|pk| (pk.into(), pk.into())).collect(), false)
+        SharedKeys::generate_with(
+            public_keys
+                .iter()
+                .map(|pk| (move |coeff: &Self::E| Self::mul_expanded(pk, coeff), pk.into())),
+            false,
+        )
     }
 
     /// As [`SphinxSuite::new_shared_keys_expanded`], for a return path: also computes the alpha with
@@ -401,7 +426,12 @@ pub trait SphinxSuite {
     where
         &'a Alpha<<Self::G as GroupElement<Self::E>>::AlphaLen>: From<&'a Self::ExpandedPublic>,
     {
-        SharedKeys::generate_with(public_keys.iter().map(|pk| (pk.into(), pk.into())).collect(), true)
+        SharedKeys::generate_with(
+            public_keys
+                .iter()
+                .map(|pk| (move |coeff: &Self::E| Self::mul_expanded(pk, coeff), pk.into())),
+            true,
+        )
     }
 
     /// Instantiates a new Pseudo-Random Permutation IV and key for general packet data.
@@ -483,9 +513,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// A sender expands a path once and derives keys from it for packet after packet. Every derivation
-    /// must give each hop the secret that hop derives, and the return-path variant must report the alpha
-    /// the last hop receives.
+    /// A sender expands a path once and derives keys from it for packet after packet; the expanded
+    /// keys switch to a table of multiples after enough uses (`SphinxSuite::mul_expanded`). Every
+    /// derivation, before and after that switch, must give each hop the secret that hop derives.
     #[cfg(feature = "ed25519")]
     #[test]
     fn shared_keys_of_a_reused_expanded_path_match_the_relay_transform() -> anyhow::Result<()> {
