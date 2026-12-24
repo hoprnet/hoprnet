@@ -8,7 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures_time::future::Timer;
 use tracing::instrument;
 
 use crate::{
@@ -18,6 +17,60 @@ use crate::{
 
 /// Floor on a gap timer, so a gap already past its wait still yields to the runtime once.
 const MIN_GAP_WAIT: Duration = Duration::from_millis(1);
+
+/// The timer a [`Sequencer`] waits on while the frame due next is missing.
+///
+/// A gap opens for almost every frame that arrives out of order, and each `futures_time` timer is a
+/// new `async-io` timer whose creation wakes the `async-io` thread. So the timer is armed lazily:
+/// while it is due no later than a new wait asks for, it is left as it is, and the wait is worked
+/// out again when it fires.
+#[pin_project::pin_project]
+struct GapTimer {
+    #[pin]
+    sleep: futures_time::task::Sleep,
+    /// When the timer fires at the latest, as long as it was armed for a wait by [`GapTimer::new`] or
+    /// [`GapTimer::fire_within`].
+    armed_for: Option<Instant>,
+}
+
+impl GapTimer {
+    fn new(wait: Duration) -> Self {
+        Self {
+            sleep: futures_time::task::sleep(wait.into()),
+            armed_for: Some(Instant::now() + wait),
+        }
+    }
+
+    /// Starts the last wait again after the timer has fired. The next [`GapTimer::fire_within`]
+    /// replaces it.
+    fn rearm(self: Pin<&mut Self>) {
+        use futures_time::future::Timer;
+
+        let this = self.project();
+        this.sleep.reset_timer();
+        *this.armed_for = None;
+    }
+
+    /// Makes the timer fire no later than `wait` from now. It may fire earlier.
+    fn fire_within(self: Pin<&mut Self>, wait: Duration) {
+        let mut this = self.project();
+        let wanted = Instant::now() + wait;
+        if this.armed_for.is_some_and(|armed| armed <= wanted) {
+            return;
+        }
+        this.sleep.set(futures_time::task::sleep(wait.into()));
+        // Taken after the sleep exists, so that the sleep is never due later than this.
+        *this.armed_for = Some(Instant::now() + wait);
+    }
+}
+
+impl Future for GapTimer {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().sleep.poll(cx).map(|_| ())
+    }
+}
 
 /// A run of consecutive frame ids that a [`Sequencer`] gave up on, in a single step.
 ///
@@ -158,7 +211,7 @@ pub struct Sequencer<S: futures::Stream> {
     #[pin]
     inner: S,
     #[pin]
-    timer: futures_time::task::Sleep,
+    timer: GapTimer,
     buffer: BinaryHeap<std::cmp::Reverse<Buffered<S::Item>>>,
     next_id: FrameId,
     max_wait: Duration,
@@ -195,7 +248,7 @@ where
         Self {
             inner,
             buffer: BinaryHeap::with_capacity(capacity),
-            timer: futures_time::task::sleep(max_wait.max(MIN_GAP_WAIT).into()),
+            timer: GapTimer::new(max_wait.max(MIN_GAP_WAIT)),
             next_id: first_frame_id,
             max_wait,
             // A buffered frame must never be discarded for age before the gap wait that held it
@@ -244,7 +297,7 @@ where
                         let timer_poll = if !this.buffer.is_empty() {
                             let poll = this.timer.as_mut().poll(cx);
                             if poll.is_ready() {
-                                this.timer.as_mut().reset_timer();
+                                this.timer.as_mut().rearm();
                             }
                             poll
                         } else {
@@ -402,7 +455,7 @@ where
                         // The floor only stands in for a deadline already past, so a sub-millisecond
                         // `max_wait` is kept as configured.
                         let wait = if remaining.is_zero() { MIN_GAP_WAIT } else { remaining };
-                        this.timer.set(futures_time::task::sleep(wait.into()));
+                        this.timer.as_mut().fire_within(wait);
                     } else {
                         tracing::trace!("buffer is empty");
                     }
@@ -610,11 +663,46 @@ impl<T: ?Sized> SequencerExt for T where T: futures::Stream {}
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context as _;
     use futures::{SinkExt, StreamExt, TryStreamExt, pin_mut};
     use futures_time::future::FutureExt;
 
     use super::*;
     use crate::processing::reorder::ReorderConfig;
+
+    #[tokio::test]
+    async fn gap_timer_is_left_alone_while_it_is_due_early_enough() -> anyhow::Result<()> {
+        let mut timer = std::pin::pin!(GapTimer::new(Duration::from_millis(50)));
+        let armed = timer.armed_for.context("a new timer is armed for its wait")?;
+
+        // A wait that ends later than the armed timer does not arm a new one.
+        timer.as_mut().fire_within(Duration::from_secs(5));
+        assert_eq!(timer.armed_for, Some(armed));
+
+        // A wait that ends earlier does.
+        timer.as_mut().fire_within(Duration::from_millis(5));
+        let earlier = timer.armed_for.context("armed for the shorter wait")?;
+        assert!(earlier < armed);
+
+        // It fires for the shorter wait: well before the 5 s of the wait that was not armed.
+        timer
+            .as_mut()
+            .timeout(futures_time::time::Duration::from_secs(2))
+            .await
+            .context("the timer must fire for the shorter wait")?;
+
+        // After firing, the timer runs again as a backstop and the next wait is armed exactly.
+        timer.as_mut().rearm();
+        assert_eq!(timer.armed_for, None);
+        timer.as_mut().fire_within(Duration::from_secs(5));
+        assert!(
+            timer
+                .armed_for
+                .is_some_and(|at| at > Instant::now() + Duration::from_secs(4))
+        );
+
+        Ok(())
+    }
 
     #[test_log::test(tokio::test)]
     async fn sequencer_should_return_entries_in_order() -> anyhow::Result<()> {
