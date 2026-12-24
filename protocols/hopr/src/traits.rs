@@ -77,6 +77,18 @@ pub trait SurbStore {
     /// The operation should happen reasonably fast, as it is called from the packet processing code.
     fn find_reply_opener(&self, sender_id: &HoprSenderId) -> Option<ReplyOpener>;
 
+    /// Tries to find a [`ReplyOpener`] by the Alpha value of an incoming packet, without consuming it.
+    ///
+    /// A reply on a SURB arrives with the Alpha recorded in the opener
+    /// ([`ReplyOpener::recipient_alpha`]), so a hit identifies the reply before any cryptography has been done
+    /// on it and lets the decoder reuse the shared secret stored in the opener.
+    ///
+    /// Defaults to no match, for stores that do not index openers by Alpha; the decoder then derives the secret
+    /// as for any other packet.
+    fn find_reply_opener_by_alpha(&self, _alpha: &[u8]) -> Option<(HoprSenderId, ReplyOpener)> {
+        None
+    }
+
     /// Removes a [`ReplyOpener`] that has been used to deliver a reply.
     ///
     /// Called after the reply decrypted with this opener has been delivered, so a reply is only ever spent once it
