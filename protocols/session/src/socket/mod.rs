@@ -238,7 +238,7 @@ fn segments_sent_on_dequeue<const C: usize, S: SocketState<C> + 'static>(
 /// `fresh_ended` was set.
 ///
 /// The egress forwards an item only after it has sent the one before, so once the fresh segments have ended, that
-/// flush has written all of them to the transport. [`SessionSocket::poll_close`] waits for it, because the transport
+/// flush has written all of them to the transport. `SessionSocket::poll_close` waits for it, because the transport
 /// can be torn down as soon as the socket is closed. `drain_done` stays set after that flush, so that a write that
 /// fails later, such as a control message the stopped state no longer needs, is not taken for a loss of data.
 struct DrainSignalSink<Si> {
