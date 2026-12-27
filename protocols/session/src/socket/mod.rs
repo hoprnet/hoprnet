@@ -942,7 +942,13 @@ impl<const C: usize, S: SocketState<C> + Clone + 'static> futures::io::AsyncWrit
         let _entered = this.span.enter();
         let _poll = tracing::trace_span!("SessionSocket::poll_close").entered();
         // Queues the terminating segment and ends the segments to send. Safe to poll again once done.
-        futures::ready!(this.upstream_frames_in.as_mut().poll_close(cx))?;
+        if let Err(error) = futures::ready!(this.upstream_frames_in.as_mut().poll_close(cx)) {
+            // Nothing more can be sent, so there is nothing to wait for.
+            if let Err(error) = this.state.stop() {
+                tracing::debug!(%error, "state.stop on SessionSocket close failed");
+            }
+            return Poll::Ready(Err(error));
+        }
 
         // The owner of the transport may tear it down once this returns, so the queued segments, the
         // terminating one included, must be written to it first. The state keeps running meanwhile, so the
