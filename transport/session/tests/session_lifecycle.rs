@@ -1,6 +1,12 @@
 //! Integration tests for `SessionManager` session establishment and lifecycle.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt, pin_mut};
@@ -13,8 +19,9 @@ use hopr_api::types::{
 use hopr_protocol_app::v1::{ApplicationData, IncomingPacketInfo};
 use hopr_protocol_start::StartProtocolDiscriminants;
 use hopr_transport_session::{
-    ApplicationDataIn, Capability, DestinationRouting, HoprStartProtocol, MockMsgSender, SessionClientConfig,
-    SessionManager, SessionManagerConfig, SessionTarget, SurbBalancerConfig,
+    ApplicationDataIn, ApplicationDataOut, Capabilities, Capability, DestinationRouting, HoprSession,
+    HoprStartProtocol, MockMsgSender, SessionClientConfig, SessionManager, SessionManagerConfig, SessionTarget,
+    SurbBalancerConfig,
     testing::{mock_packet_planning, msg_type, start_msg_match},
 };
 use hopr_utils::network_types::prelude::SealedHost;
@@ -898,6 +905,204 @@ async fn an_entry_without_a_surb_balancer_should_get_the_reply_to_its_requests()
     bob_handle.await??;
 
     Ok(())
+}
+
+/// Alice's and Bob's managers with an established Session between them.
+///
+/// What Bob sends reaches Alice, and what Alice sends reaches Bob while `alice_reaches_bob` is set. Alice's
+/// packets carry one SURB each, as those of an Entry without a SURB balancer do.
+struct SessionPair {
+    alice: HoprSession,
+    bob: HoprSession,
+    alice_reaches_bob: Arc<AtomicBool>,
+    abort_handles: Vec<futures::future::AbortHandle>,
+    senders: [futures::channel::mpsc::UnboundedSender<(DestinationRouting, ApplicationDataOut)>; 2],
+    planners: [tokio::task::JoinHandle<Result<()>>; 2],
+}
+
+impl SessionPair {
+    async fn open(bob_cfg: SessionManagerConfig, capabilities: Capabilities) -> Result<Self> {
+        let alice_pseudonym = HoprPseudonym::random();
+        let bob_peer: Address = (&ChainKeypair::random()).into();
+
+        let alice_mgr = SessionManager::new(Default::default());
+        let bob_mgr = SessionManager::new(bob_cfg);
+
+        let mut alice_transport = MockMsgSender::new();
+        let mut bob_transport = MockMsgSender::new();
+
+        let alice_reaches_bob = Arc::new(AtomicBool::new(true));
+        let delivers = alice_reaches_bob.clone();
+        let bob_mgr_for_alice = Arc::new(bob_mgr.clone());
+        alice_transport
+            .expect_send_message()
+            .times(1..)
+            .returning(move |_, data| {
+                let bob_mgr = bob_mgr_for_alice.clone();
+                let delivers = delivers.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if delivers {
+                        // Packets that reach Bob after his slot is gone are refused, which is fine here.
+                        let _ = bob_mgr.dispatch_message(
+                            alice_pseudonym,
+                            ApplicationDataIn {
+                                data: data.data,
+                                packet_info: IncomingPacketInfo {
+                                    num_saved_surbs: 1,
+                                    ..Default::default()
+                                },
+                            },
+                        );
+                    }
+                    Ok(())
+                })
+            });
+
+        let alice_mgr_for_bob = Arc::new(alice_mgr.clone());
+        bob_transport
+            .expect_send_message()
+            .times(1..)
+            .returning(move |_, data| {
+                let alice_mgr = alice_mgr_for_bob.clone();
+                Box::pin(async move {
+                    let _ = alice_mgr.dispatch_message(
+                        alice_pseudonym,
+                        ApplicationDataIn {
+                            data: data.data,
+                            packet_info: Default::default(),
+                        },
+                    );
+                    Ok(())
+                })
+            });
+
+        let mut abort_handles = Vec::new();
+
+        let (new_session_tx_alice, _) = futures::channel::mpsc::channel(1024);
+        let (alice_sender, alice_planner) = mock_packet_planning(alice_transport);
+        abort_handles.extend(alice_mgr.start(alice_sender.clone(), new_session_tx_alice, None, None)?);
+
+        let (new_session_tx_bob, new_session_rx_bob) = futures::channel::mpsc::channel(1024);
+        let (bob_sender, bob_planner) = mock_packet_planning(bob_transport);
+        abort_handles.extend(bob_mgr.start(bob_sender.clone(), new_session_tx_bob, None, None)?);
+
+        pin_mut!(new_session_rx_bob);
+        let (alice, bob) = tokio::time::timeout(
+            Duration::from_secs(2),
+            futures::future::join(
+                alice_mgr.new_session(
+                    bob_peer,
+                    SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                    SessionClientConfig {
+                        pseudonym: alice_pseudonym.into(),
+                        capabilities,
+                        surb_management: None,
+                        ..Default::default()
+                    },
+                ),
+                new_session_rx_bob.next(),
+            ),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("timeout: {e}"))?;
+
+        Ok(Self {
+            alice: alice?,
+            bob: bob.context("bob must get an incoming session")?.session,
+            alice_reaches_bob,
+            abort_handles,
+            senders: [alice_sender, bob_sender],
+            planners: [alice_planner, bob_planner],
+        })
+    }
+
+    async fn shut_down(self) -> Result<()> {
+        self.abort_handles.iter().for_each(|ah| ah.abort());
+        self.senders.iter().for_each(|sender| sender.close_channel());
+        for planner in self.planners {
+            planner.await??;
+        }
+        Ok(())
+    }
+}
+
+/// An Exit that writes a large answer and closes its retransmitting Session at once delivers all of it.
+///
+/// The manager releases the slot of a Session as soon as its write side is closed, and every later write of the
+/// Session fails. So the close must not return before the queued segments, the terminating one included, were sent.
+///
+/// ## Steps
+/// 1. Alice opens a Session with retransmission to Bob.
+/// 2. Bob writes 1 MB and closes his Session right away, as the Exit does when its TCP target closes.
+/// 3. Alice reads every byte and then the end of the stream.
+#[test(tokio::test)]
+async fn a_retransmitting_exit_that_closes_right_after_a_large_answer_should_deliver_all_of_it() -> Result<()> {
+    // Without a SURB balancer at Alice, a rate-controlled Exit would hold the answer for SURBs.
+    let mut pair = SessionPair::open(
+        Default::default(),
+        Capability::RetransmissionAck | Capability::RetransmissionNack | Capability::NoRateControl,
+    )
+    .await?;
+
+    let answer = (0..1_000_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        pair.bob.write_all(&answer).await?;
+        pair.bob.flush().await?;
+        pair.bob.close().await
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("bob could not send the answer and close: {e}"))??;
+
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), pair.alice.read_to_end(&mut received))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "alice got no end of the stream within 10 s, after {} of {} bytes",
+                received.len(),
+                answer.len()
+            )
+        })??;
+    anyhow::ensure!(
+        received == answer,
+        "alice got {} of {} bytes",
+        received.len(),
+        answer.len()
+    );
+
+    pair.shut_down().await
+}
+
+/// A rate-controlled Exit whose answer waits for SURBs ends its close once its slot is evicted.
+///
+/// The close waits until the queued segments were written, and the egress rate limiter would hold them for good:
+/// the Entry sends no more SURBs.
+///
+/// ## Steps
+/// 1. Alice opens a Session with retransmission to Bob, whose slots idle out after 1 s, and then goes silent.
+/// 2. Bob writes an answer that waits for SURBs, and closes his Session.
+/// 3. Bob's close returns soon after his idle slot is evicted.
+#[test(tokio::test)]
+async fn a_rate_controlled_exit_waiting_for_surbs_should_end_its_close_once_its_slot_is_evicted() -> Result<()> {
+    let mut pair = SessionPair::open(
+        SessionManagerConfig {
+            idle_timeout: Duration::from_secs(1),
+            ..Default::default()
+        },
+        Capability::RetransmissionAck | Capability::RetransmissionNack,
+    )
+    .await?;
+    pair.alice_reaches_bob.store(false, Ordering::SeqCst);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        pair.bob.write_all(&[7u8; 200_000]).await?;
+        pair.bob.flush().await?;
+        pair.bob.close().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("bob's close still waits 4 s after his slot was evicted"))??;
+
+    pair.shut_down().await
 }
 
 /// The Exit's first `SessionEstablished` is lost, and the Entry's repeated `StartSession` recovers the Session (#8728).
