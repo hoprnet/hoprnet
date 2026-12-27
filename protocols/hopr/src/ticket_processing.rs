@@ -302,6 +302,18 @@ where
                 acks,
                 &self.unacknowledged_tickets,
                 self.cfg.use_batch_verification,
+                |awaiting, challenge| {
+                    #[cfg(all(feature = "telemetry", not(test)))]
+                    UNACK_LOOKUPS.increment();
+
+                    let is_awaited = awaiting.contains_key(challenge);
+                    if !is_awaited {
+                        #[cfg(all(feature = "telemetry", not(test)))]
+                        UNACK_LOOKUP_MISSES.increment();
+                        tracing::trace!(%challenge, "received acknowledgement for unknown ticket");
+                    }
+                    is_awaited
+                },
             )
         else {
             return Err(TicketAcknowledgementError::UnexpectedAcknowledgement);
@@ -320,9 +332,8 @@ where
         // Find all the tickets that we're awaiting acknowledgement for
         let mut unack_tickets = Vec::with_capacity(half_keys_challenges.len());
         for (half_key, challenge) in half_keys_challenges {
-            #[cfg(all(feature = "telemetry", not(test)))]
-            UNACK_LOOKUPS.increment();
-
+            // The lookup was counted when the acknowledgement was matched against the awaited ones;
+            // the ticket can only be gone here if it was acknowledged or evicted in between.
             let Some(unack_ticket) = awaiting_ack_from_peer.remove(&challenge) else {
                 #[cfg(all(feature = "telemetry", not(test)))]
                 UNACK_LOOKUP_MISSES.increment();

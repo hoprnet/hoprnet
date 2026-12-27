@@ -2007,6 +2007,7 @@ impl<S: PixSpec + Clone> ExitAcknowledgementShareProcessor<S> for SsaReconstruct
             acks,
             &self.awaiting_acks,
             self.cfg.use_batch_verification,
+            |awaiting, challenge| awaiting.contains_key(challenge),
         ) else {
             return Err(PixError::UnexpectedShare);
         };
