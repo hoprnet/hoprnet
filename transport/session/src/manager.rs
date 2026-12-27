@@ -649,7 +649,7 @@ where
 /// and it never learns that the slot is gone. A Session that closes waits until its socket has written
 /// what it has queued, so such a write would keep the close pending after an eviction. A parked write
 /// is therefore also woken by [`SlotInstance::supersede`]. The inner sink is not polled more often than
-/// before: the limiter earns a token only for a wait of at least one packet interval between two polls.
+/// before: the limiter earns a token only for a wait of at least half a packet interval between two polls.
 struct FailWhenSuperseded<Si> {
     inner: Pin<Box<Si>>,
     instance: Arc<SlotInstance>,
