@@ -272,6 +272,12 @@ impl SphinxSuite for Ed25519Suite {
     fn expand_public(public_key: &OffchainPublicKey) -> Result<Self::ExpandedPublic> {
         Ok(ExpandedOffchainPublicKey::try_from(public_key)?)
     }
+
+    /// Uses the fixed-base table an expanded key builds once it has been multiplied often enough,
+    /// which is the case for the keys of a path a sender keeps using.
+    fn mul_expanded(public: &ExpandedOffchainPublicKey, scalar: &Curve25519Scalar) -> Curve25519Point {
+        public.mul_scalar(scalar)
+    }
 }
 
 /// Represents an instantiation of the Sphinx protocol using the Curve25519 curve and `OffchainKeypair`
