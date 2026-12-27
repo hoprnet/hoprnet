@@ -725,6 +725,12 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
     }
 }
 
+/// The half-key of an acknowledgement that acknowledges nothing: sent where the packet could not
+/// be processed, so the previous hop still gets an answer but no solution to its challenge.
+fn random_ack_key() -> HalfKey {
+    hopr_api::types::crypto_random::Randomizable::random()
+}
+
 async fn start_outgoing_ack_pipeline<AckOut, E, WOut>(
     ack_outgoing: AckOut,
     encoder: std::sync::Arc<E>,
@@ -738,18 +744,16 @@ async fn start_outgoing_ack_pipeline<AckOut, E, WOut>(
     WOut: futures::Sink<(PeerId, Bytes)> + Clone + Unpin + Send + 'static,
     WOut::Error: std::error::Error,
 {
-    let signed_acks = std::pin::pin!(ack_outgoing.map(move |message| {
+    // Acknowledgements are buffered unsigned: the half-key to acknowledge with, or `None` where a
+    // random one is due. A batch is signed as a whole once it is flushed, so that its
+    // signatures share one field inversion (see `VerifiedAcknowledgement::new_batch`).
+    // Signing stays in this task, as before, and does not add to the load of the packet pool.
+    let unsigned_acks = std::pin::pin!(ack_outgoing.map(move |message| {
         let ((destination, maybe_ack_key), span) = message.into().into_parts();
-        let _entered = span.enter();
-        let packet_key = packet_key.clone();
-        // Sign acknowledgement with the given half-key or generate a signed random one
-        let ack = maybe_ack_key
-            .map(|ack_key| VerifiedAcknowledgement::new(ack_key, &packet_key))
-            .unwrap_or_else(|| VerifiedAcknowledgement::random(&packet_key));
-        (destination, WithContext::new(ack, span.clone()))
+        (destination, WithContext::new(maybe_ack_key, span))
     }));
 
-    PerPeerAckBatchStream::new(signed_acks, cfg.ack_buffer_interval, cfg.ack_grouping_capacity)
+    PerPeerAckBatchStream::new(unsigned_acks, cfg.ack_buffer_interval, cfg.ack_grouping_capacity)
         .for_each_concurrent(
             cfg.ack_output_concurrency
                 .filter(|&n| n > 0)
@@ -759,8 +763,13 @@ async fn start_outgoing_ack_pipeline<AckOut, E, WOut>(
                 for ack in &acks {
                     span.follows_from(ack.span());
                 }
-                let acks = acks.into_iter().map(|ack| ack.value).collect::<Vec<_>>();
-                debug_assert!(acks.len() <= MAX_ACKNOWLEDGEMENTS_BATCH_SIZE);
+                // The half-keys to acknowledge with: the given ones, or random half-keys
+                let ack_keys = acks
+                    .into_iter()
+                    .map(|ack| ack.value.unwrap_or_else(random_ack_key))
+                    .collect::<Vec<_>>();
+                debug_assert!(ack_keys.len() <= MAX_ACKNOWLEDGEMENTS_BATCH_SIZE);
+                let acks = span.in_scope(|| VerifiedAcknowledgement::new_batch(&ack_keys, &packet_key));
                 let encoder = encoder.clone();
                 let mut wire_outgoing = wire_outgoing.clone();
                 async move {
@@ -1947,6 +1956,112 @@ mod tests {
                 forward_receipt_tag: None,
             })
         }
+    }
+
+    /// Writes out what it is given to encode: per acknowledgement its half-key and whether its signature
+    /// verifies under the signer's key.
+    struct AckContentEncoder {
+        signer: OffchainPublicKey,
+    }
+
+    impl PacketEncoder for AckContentEncoder {
+        type Error = std::io::Error;
+
+        fn encode_packet<T: AsRef<[u8]> + Send + 'static, S: Into<PacketSignals> + Send + 'static>(
+            &self,
+            _: T,
+            _: ResolvedTransportRouting<HoprSurb>,
+            _: S,
+            _: Option<u8>,
+        ) -> Result<OutgoingPacket, Self::Error> {
+            unreachable!()
+        }
+
+        fn encode_acknowledgements(
+            &self,
+            acks: &[VerifiedAcknowledgement],
+            destination: &OffchainPublicKey,
+        ) -> Result<OutgoingPacket, Self::Error> {
+            let mut data = Vec::new();
+            for ack in acks {
+                data.extend_from_slice(ack.ack_key_share().as_ref());
+                data.push(u8::from(ack.leak().verify(&self.signer).is_ok()));
+            }
+            Ok(OutgoingPacket {
+                next_hop: *destination,
+                ack_challenge: Default::default(),
+                data: Bytes::from(data),
+                encrypted_pix_share: None,
+                minted_surbs: Vec::new(),
+                forward_receipt_tag: None,
+            })
+        }
+    }
+
+    /// The batch is signed when it is flushed: every acknowledgement must carry the half-key it was
+    /// queued with, in the order queued, and a signature of the node's packet key; where no half-key
+    /// was given, a random one is acknowledged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flushed_ack_batch_is_signed_over_the_queued_half_keys() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use hopr_api::types::{crypto_random::Randomizable, primitive::traits::BytesRepresentable};
+
+        const ENTRY: usize = HalfKey::SIZE + 1;
+
+        let key = OffchainKeypair::random();
+        let signer = *key.public();
+        let peer = *OffchainKeypair::random().public();
+        let (mut ack_tx, ack_rx) = mpsc::channel(16);
+        let (wire_tx, mut wire_rx) = mpsc::channel(16);
+
+        let cfg = AcknowledgementPipelineConfig {
+            ack_buffer_interval: std::time::Duration::from_millis(50),
+            ..Default::default()
+        };
+        let pipeline = tokio::spawn(start_outgoing_ack_pipeline(
+            ack_rx,
+            std::sync::Arc::new(AckContentEncoder { signer }),
+            cfg,
+            key,
+            wire_tx,
+        ));
+
+        let first = HalfKey::random();
+        let third = HalfKey::random();
+        for half_key in [Some(first), None, Some(third)] {
+            ack_tx
+                .send(WithContext::new((peer, half_key), tracing::Span::none()))
+                .await?;
+        }
+        drop(ack_tx);
+
+        let mut entries = Vec::new();
+        while let Some((to, data)) = wire_rx.next().await {
+            assert_eq!(to, peer.into());
+            entries.extend(data.chunks(ENTRY).map(<[u8]>::to_vec));
+        }
+        pipeline.await?;
+
+        assert_eq!(3, entries.len(), "one acknowledgement per queued item");
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(
+                Some(&1u8),
+                entry.last(),
+                "acknowledgement {i} must verify under the packet key"
+            );
+        }
+        let half_key = |i: usize| entries.get(i).map(|entry| &entry[..HalfKey::SIZE]).context("entry");
+        assert_eq!(first.as_ref(), half_key(0)?, "first half-key and its position");
+        assert_eq!(third.as_ref(), half_key(2)?, "third half-key and its position");
+        assert_ne!(first.as_ref(), half_key(1)?, "a random half-key where none was given");
+        assert_ne!(third.as_ref(), half_key(1)?, "a random half-key where none was given");
+        assert_ne!(
+            HalfKey::default().as_ref(),
+            half_key(1)?,
+            "a random half-key where none was given"
+        );
+
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
