@@ -4734,7 +4734,8 @@ dependencies = [
 [[package]]
 name = "hopr-utilities"
 version = "0.24.1"
-source = "git+https://github.com/hoprnet/hopr-utilities?branch=feature%2Fcore-1245-patch-alloy-to-allow-using-the-smallest#1d421717a5312c5c8aadfabb0da716bec645120c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60c1ff32062cca97621d884e6b9d3122bdae7fea0147640d6391fdf12dd98f39"
 dependencies = [
  "anyhow",
  "arrayvec",

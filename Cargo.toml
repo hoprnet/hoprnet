@@ -248,5 +248,4 @@ ignored = ["oas3", "hopr-session-server-forwarder", "hopr-utils-session"]
 
 # Temporary: unreleased CORE-1245 branches. Replace with the released versions before merging.
 [patch.crates-io]
-hopr-utilities = { git = "https://github.com/hoprnet/hopr-utilities", branch = "feature/core-1245-patch-alloy-to-allow-using-the-smallest" }
 hopr-chain-connector = { git = "https://github.com/hoprnet/hopr-impls", branch = "feature/core-1245-patch-alloy-to-allow-using-the-smallest" }
