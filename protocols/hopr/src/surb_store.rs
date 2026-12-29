@@ -5,7 +5,7 @@ use std::{
 };
 
 use hopr_api::types::internal::{prelude::HoprPseudonym, routing::SurbMatcher};
-use hopr_crypto_packet::prelude::*;
+use hopr_crypto_packet::{prelude::*, sphinx::prelude::SphinxHeaderSpec};
 use hopr_protocol_pix::SsaIndex;
 use moka::notification::RemovalCause;
 use validator::ValidationError;
@@ -1488,6 +1488,18 @@ impl MemorySurbStore {
                 );
                 false
             }
+            // A well-formed return path cannot exceed the Sphinx header's maximum hop count either.
+            // `chain_length` prices the return-path ticket, so an unchecked higher value would let a
+            // SURB creator make the replying node overpay its first relayer.
+            n if usize::from(n) > HoprSphinxHeaderSpec::MAX_HOPS.get() => {
+                tracing::warn!(
+                    first_relayer = %surb.first_relayer,
+                    chain_length = n,
+                    max_hops = HoprSphinxHeaderSpec::MAX_HOPS.get(),
+                    "refusing a malformed SURB declaring an oversized return path"
+                );
+                false
+            }
             _ => {
                 let usable = !self.invalidated_relayers.read().contains(&surb.first_relayer);
                 if !usable {
@@ -2741,6 +2753,35 @@ mod tests {
         store.invalidate_relayer(&relayer);
 
         assert!(store.find_surb(SurbMatcher::Pseudonym(pseudonym)).is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn memory_surb_store_should_reject_a_surb_declaring_more_than_the_maximum_hops() -> anyhow::Result<()> {
+        let relayer = HoprKeyIdent::from(1u32);
+        let max_chain_length = HoprSphinxHeaderSpec::MAX_HOPS.get() as u8;
+
+        let store = MemorySurbStore::default();
+
+        // A legitimate SURB at the maximum hop count stays usable.
+        let usable_pseudonym = HoprPseudonym::random();
+        store.insert_surbs(usable_pseudonym, vec![([4u8; 8], surb_via(relayer, max_chain_length)?)]);
+        assert!(
+            store.find_surb(SurbMatcher::Pseudonym(usable_pseudonym)).is_some(),
+            "a SURB at the maximum hop count must stay usable"
+        );
+
+        // One past the maximum and the largest wire value are malformed; a SURB creator controls
+        // this byte and uses it to price the return-path ticket, so it must not be handed out.
+        for chain_length in [max_chain_length + 1, u8::MAX] {
+            let pseudonym = HoprPseudonym::random();
+            store.insert_surbs(pseudonym, vec![([5u8; 8], surb_via(relayer, chain_length)?)]);
+            assert!(
+                store.find_surb(SurbMatcher::Pseudonym(pseudonym)).is_none(),
+                "a SURB declaring chain_length {chain_length} must be rejected"
+            );
+        }
 
         Ok(())
     }

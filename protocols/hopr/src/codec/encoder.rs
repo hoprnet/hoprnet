@@ -8,7 +8,7 @@ use hopr_api::{
         primitive::prelude::*,
     },
 };
-use hopr_crypto_packet::prelude::*;
+use hopr_crypto_packet::{prelude::*, sphinx::prelude::SphinxHeaderSpec};
 use hopr_protocol_pix::EntryShareGenerator;
 
 use crate::{HoprCodecConfig, OutgoingPacket, PacketEncoder, SurbStore, errors::HoprProtocolError};
@@ -230,6 +230,13 @@ where
                 },
             ),
             ResolvedTransportRouting::Return(sender_id, surb) => {
+                let chain_length = surb.additional_data_receiver.proof_of_relay_values().chain_length();
+                if chain_length == 0 || usize::from(chain_length) > HoprSphinxHeaderSpec::MAX_HOPS.get() {
+                    return Err(HoprProtocolError::InvalidState(
+                        "SURB chain length is outside the supported return-path hop count",
+                    ));
+                }
+
                 let next = self
                     .chain_api
                     .key_id_mapper_ref()
@@ -238,7 +245,7 @@ where
 
                 (
                     next,
-                    surb.additional_data_receiver.proof_of_relay_values().chain_length() as usize,
+                    usize::from(chain_length),
                     sender_id.pseudonym(),
                     PacketRouting::Surb(sender_id, surb),
                 )
