@@ -668,12 +668,22 @@ impl<Si> FailWhenSuperseded<Si> {
         cx: &mut std::task::Context<'_>,
         poll: impl FnOnce(Pin<&mut Si>, &mut std::task::Context<'_>) -> std::task::Poll<Result<(), std::io::Error>>,
     ) -> std::task::Poll<Result<(), std::io::Error>> {
-        // Registered before the check, so a supersede after it wakes this task.
-        self.instance.superseded_waker.register(cx.waker());
         if self.instance.is_superseded() {
             return std::task::Poll::Ready(Err(superseded_write_error()));
         }
-        poll(self.inner.as_mut(), cx)
+        match poll(self.inner.as_mut(), cx) {
+            std::task::Poll::Pending => {
+                // Registered only for a parked write, which keeps it off the per-packet path. The second check
+                // catches a supersede between the first one and the registration.
+                self.instance.superseded_waker.register(cx.waker());
+                if self.instance.is_superseded() {
+                    std::task::Poll::Ready(Err(superseded_write_error()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            ready => ready,
+        }
     }
 }
 
