@@ -264,6 +264,12 @@ impl<T, Si: futures::Sink<T> + Unpin> futures::Sink<T> for DrainSignalSink<Si> {
     type Error = Si::Error;
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // The egress flushes only when its stream has nothing ready, and control messages can stay ready for as
+        // long as the peer keeps sending. So once the fresh segments have ended, the next item flushes them here.
+        if self.drained.is_some() && self.fresh_ended.load(std::sync::atomic::Ordering::Acquire) {
+            futures::ready!(self.inner.poll_flush_unpin(cx))?;
+            self.signal_if_drained();
+        }
         self.inner.poll_ready_unpin(cx)
     }
 
@@ -2534,6 +2540,42 @@ mod tests {
 
         assert!(merged.chunks(MAX_CONSECUTIVE_CONTROL + 1).all(|w| w.contains(&"fresh")));
         assert_eq!("control", merged[0], "control goes first");
+    }
+
+    /// Once the fresh segments have ended, the drain is reported before the next control message goes out, though
+    /// control messages keep coming and the egress never runs out of items to send.
+    #[tokio::test]
+    async fn the_drain_should_be_reported_while_control_messages_keep_coming() -> anyhow::Result<()> {
+        let (drained_tx, drained_rx) = futures::channel::oneshot::channel::<()>();
+        let drained_rx = Arc::new(parking_lot::Mutex::new(drained_rx));
+        // For each item the transport takes, whether the drain had been reported by then.
+        let reported_at_send = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let transport = futures::sink::unfold(false, {
+            let (drained_rx, reported_at_send) = (drained_rx.clone(), reported_at_send.clone());
+            move |reported: bool, _: u8| {
+                let reported = reported || matches!(drained_rx.lock().try_recv(), Ok(Some(())));
+                reported_at_send.lock().push(reported);
+                futures::future::ready(Ok::<_, std::convert::Infallible>(reported))
+            }
+        });
+        let sink = DrainSignalSink {
+            inner: Box::pin(transport),
+            fresh_ended: Arc::new(AtomicBool::new(true)),
+            drained: Some(drained_tx),
+            drain_done: Default::default(),
+        };
+
+        let control = futures::stream::iter(vec![Ok(0u8); 100]).chain(futures::stream::pending());
+        let _ = tokio::time::timeout(Duration::from_millis(100), control.forward(sink)).await;
+
+        let reported_at_send = reported_at_send.lock();
+        anyhow::ensure!(reported_at_send.len() == 100, "{} items sent", reported_at_send.len());
+        anyhow::ensure!(
+            reported_at_send[0],
+            "the drain was not reported while {} control messages went out",
+            reported_at_send.iter().filter(|reported| !**reported).count()
+        );
+        Ok(())
     }
 
     /// A link that takes one packet per `PACKET_TIME` and records the segments it took, until `torn_down` is set.
