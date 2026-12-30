@@ -331,8 +331,8 @@ mod tests {
     }
 
     /// A SURB's `chain_length` prices the return-path ticket: it becomes the ticket `path_position`.
-    /// Only values up to the Sphinx header's MAX_HOPS are well-formed, so the encoder must reject
-    /// malformed SURBs before they can make the node overpay its first relayer.
+    /// Only values from 1 up to the Sphinx header's MAX_HOPS are well-formed, so the encoder must
+    /// reject malformed SURBs before they can make the node overpay its first relayer.
     #[tokio::test]
     async fn encoder_should_reject_a_surb_declaring_more_than_maximum_hops() -> anyhow::Result<()> {
         let blokli_client = create_blokli_client()?;

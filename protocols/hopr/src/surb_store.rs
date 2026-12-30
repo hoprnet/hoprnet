@@ -604,6 +604,12 @@ lazy_static::lazy_static! {
         &["class"],
     )
     .unwrap();
+    static ref METRIC_SURB_STORE_REJECTED_SURBS: hopr_api::types::telemetry::MultiCounter = hopr_api::types::telemetry::MultiCounter::new(
+        "hopr_surb_store_rejected_surbs_count",
+        "Stored SURBs rejected as malformed when popped for a reply, by reason (the counterparty-controlled chain_length byte; a sustained rate indicates a malformed peer, possibly an attack)",
+        &["reason"],
+    )
+    .unwrap();
 }
 
 #[cfg(all(feature = "telemetry", not(test)))]
@@ -632,6 +638,20 @@ enum SurbAdmissionEvent {
     /// The admitted cache overflowed `admitted_max_pseudonyms`: a Size eviction there means the
     /// config is below `maximum_managed_sessions`, an operator misconfiguration worth alerting on.
     AdmittedOverflow,
+}
+
+#[cfg(all(feature = "telemetry", not(test)))]
+/// Values of the `reason` label on `hopr_surb_store_rejected_surbs_count`.
+///
+/// Bounded by construction: each variant is recorded from exactly one named code path, so the series
+/// cardinality cannot grow with traffic.
+#[derive(Clone, Copy, Debug, strum::Display, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+enum SurbRejectionReason {
+    /// The SURB declared a `chain_length` of 0, which cannot occur on a well-formed SURB.
+    ZeroChainLength,
+    /// The SURB declared a `chain_length` above the Sphinx header's `MAX_HOPS`.
+    ChainLengthAboveMaxHops,
 }
 
 #[cfg(all(feature = "telemetry", not(test)))]
@@ -917,6 +937,7 @@ impl MemorySurbStore {
             lazy_static::initialize(&METRIC_SURB_STORE_EVICTIONS_LAST_INTERVAL);
             lazy_static::initialize(&METRIC_SURB_STORE_ADMISSIONS);
             lazy_static::initialize(&METRIC_SURB_STORE_SURBS_HELD);
+            lazy_static::initialize(&METRIC_SURB_STORE_REJECTED_SURBS);
         }
         let stats = Arc::new(EvictionStats::new(&cfg));
         let budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1480,24 +1501,33 @@ impl MemorySurbStore {
             // than let a malformed value pass as "direct" and bypass the check below.
             //
             // The length is an unvalidated byte off a SURB minted by the counterparty, so this is a
-            // statement about that peer, not a local fault we could act on: `warn`, not `error`.
+            // statement about that peer, not a local fault we could act on. `debug` rather than
+            // `warn`: a peer can mint one per SURB, and the `rejected_surbs` counter with its
+            // `possible_attack` marker is the durable record an operator can alert on.
             0 => {
-                tracing::warn!(
+                tracing::debug!(
                     first_relayer = %surb.first_relayer,
+                    possible_attack = true,
                     "refusing a malformed SURB declaring a zero-length return path"
                 );
+                #[cfg(all(feature = "telemetry", not(test)))]
+                METRIC_SURB_STORE_REJECTED_SURBS.increment_by(&[SurbRejectionReason::ZeroChainLength.into()], 1);
                 false
             }
             // A well-formed return path cannot exceed the Sphinx header's maximum hop count either.
             // `chain_length` prices the return-path ticket, so an unchecked higher value would let a
             // SURB creator make the replying node overpay its first relayer.
             n if usize::from(n) > HoprSphinxHeaderSpec::MAX_HOPS.get() => {
-                tracing::warn!(
+                tracing::debug!(
                     first_relayer = %surb.first_relayer,
+                    possible_attack = true,
                     chain_length = n,
                     max_hops = HoprSphinxHeaderSpec::MAX_HOPS.get(),
                     "refusing a malformed SURB declaring an oversized return path"
                 );
+                #[cfg(all(feature = "telemetry", not(test)))]
+                METRIC_SURB_STORE_REJECTED_SURBS
+                    .increment_by(&[SurbRejectionReason::ChainLengthAboveMaxHops.into()], 1);
                 false
             }
             _ => {
