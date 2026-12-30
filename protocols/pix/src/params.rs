@@ -246,9 +246,9 @@ impl PixParams {
     /// Packs into the upper half of the 64-bit options word carried in the most significant 64 bits
     /// of `StartInitiation::additional_data`, leaving `surb_target` in the lower half of that word.
     ///
-    /// The options word is fully allocated by these two halves; the least significant 64 bits of
-    /// `StartInitiation::additional_data` are currently unused and remain available for negotiating
-    /// anything further.
+    /// The options word is fully allocated by these two halves. The least significant 64 bits of
+    /// `StartInitiation::additional_data` carry the Session's own fields (idle timeout, forward
+    /// receipts, resume attempt, deposit pool); see its doc for the layout.
     #[inline]
     pub const fn into_additional_data(self, surb_target: u32) -> u64 {
         ((self.to_u32() as u64) << ADDITIONAL_DATA_SHIFT) | surb_target as u64

@@ -14,7 +14,7 @@
 //! In particular, as soon as there is a way to represent `Ed448` PeerIDs, it would be straightforward to create e.g.
 //! `X448Suite`.
 //!
-//! This crate implements [RFC-0003](https://github.com/hoprnet/rfc/tree/main/rfcs/RFC-0003-hopr-packet-protocol).
+//! This crate implements [RFC-0004](https://github.com/hoprnet/rfc/tree/main/rfcs/RFC-0004-hopr-packet-protocol).
 
 pub mod sphinx;
 

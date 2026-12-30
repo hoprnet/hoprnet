@@ -127,7 +127,7 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> PacketMessage<S, H, P>
     ///
     /// This is currently 1 byte to indicate the number of SURBs that precede the message.
     pub const HEADER_LEN: usize = 1;
-    /// The maximum number of SURBs a packet message can hold, according to RFC-0003.
+    /// The maximum number of SURBs a packet message can hold, according to RFC-0004.
     ///
     /// The number of SURBs in a `PacketMessage` is intentionally limited to 15, so that
     /// the upper 4 bits remain reserved for additional flags.
