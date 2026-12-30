@@ -13,19 +13,15 @@ pub(crate) fn create_kdf_instance<S: AsRef<[u8]>>(
         return Err(CryptoError::InvalidInputValue("secret must have at least 128-bits"));
     }
 
+    // `update`, not `update_reader`: the inputs are slices already in memory. `update_reader` is BLAKE3's
+    // helper for `io::Read` sources and reads through a zero-initialised 64 KiB stack buffer on every call,
+    // which costs far more than hashing the few dozen bytes given here. The digest is the same.
+    let mut hasher = Blake3::new_derive_key(context);
     if let Some(salt) = salt {
-        Ok(Blake3::new_derive_key(context)
-            .update_reader(salt)
-            .map_err(|_| CryptoError::InvalidInputValue("salt"))?
-            .update_reader(key_material)
-            .map_err(|_| CryptoError::InvalidInputValue("key"))?
-            .finalize_xof())
-    } else {
-        Ok(Blake3::new_derive_key(context)
-            .update_reader(key_material)
-            .map_err(|_| CryptoError::InvalidInputValue("key"))?
-            .finalize_xof())
+        hasher.update(salt);
     }
+    hasher.update(key_material);
+    Ok(hasher.finalize_xof())
 }
 
 /// Derives the packet tag used during packet construction by expanding the given secret.

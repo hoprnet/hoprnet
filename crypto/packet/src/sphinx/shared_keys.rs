@@ -108,11 +108,13 @@ impl<E: Scalar, G: GroupElement<E>> SharedKeys<E, G> {
         let mut shared_keys = Vec::with_capacity(peer_group_elements.len());
 
         // coeff_prev becomes: x * b_0 * b_1 * b_2 * ...
-        // alpha_prev becomes: x * b_0 * b_1 * b_2 * ... * G
-        let (mut alpha_prev, mut coeff_prev) = G::random_pair();
+        // alpha_prev becomes the encoding of: x * b_0 * b_1 * b_2 * ... * G
+        let (alpha_point, mut coeff_prev) = G::random_pair();
 
-        // Save the part of the result
-        let alpha = alpha_prev.to_alpha();
+        // Save the part of the result. Encoded once: it is also the salt of the first blinding
+        // factor, and `to_alpha` costs a field inversion on Edwards.
+        let alpha = alpha_point.to_alpha();
+        let mut alpha_prev = alpha.clone();
 
         // Iterate through all the given peer public keys
         let keys_len = peer_group_elements.len();
@@ -134,19 +136,33 @@ impl<E: Scalar, G: GroupElement<E>> SharedKeys<E, G> {
                 break;
             }
 
-            // Compute the new blinding factor b_k (alpha needs compressing first)
-            let b_k = G::extract_key_from_alpha(&shared_secret_alpha, HASH_KEY_SPHINX_BLINDING, &alpha_prev.to_alpha());
+            // Compute the new blinding factor b_k, salted with the encoding of the alpha before it
+            let b_k = G::extract_key_from_alpha(&shared_secret_alpha, HASH_KEY_SPHINX_BLINDING, &alpha_prev);
             let b_k_checked = Self::parse_blinding_scalar(&b_k)?;
 
-            // Same point as `alpha_prev * b_k` by associativity, but as a fixed-base multiply
-            // `(coeff * b) * G`, which uses the precomputed base-point table. Once per hop, per packet.
             coeff_prev = coeff_prev.mul(b_k_checked);
-            alpha_prev = G::generate(&coeff_prev);
 
-            // A multiple of the generator, so only the identity can be wrong - and `is_valid` would
-            // not even establish that much, since it admits mixed-order points.
-            if !alpha_prev.is_valid_derived() {
+            // The blinded alpha `coeff * G` is a multiple of the generator, so only the identity can
+            // be wrong, and it is the identity exactly when the coefficient is zero. Testing the
+            // scalar refuses the same inputs as testing the point, on every hop but the last as before,
+            // without needing the point.
+            if coeff_prev.is_zero() {
                 return Err(CryptoError::CalculationError);
+            }
+
+            // The sender reads the blinded alpha only as the salt of the *next* blinding factor, and
+            // the last hop derives none (see the `break` above). So the alpha blinded for the last
+            // hop is never read, and its fixed-base multiplication and encoding are not paid.
+            if i + 2 < keys_len {
+                // Same point as `alpha_prev * b_k` by associativity, but as a fixed-base multiply
+                // `(coeff * b) * G`, which uses the precomputed base-point table.
+                let alpha_point = G::generate(&coeff_prev);
+
+                // Defensive: cannot fail after the scalar test above.
+                if !alpha_point.is_valid_derived() {
+                    return Err(CryptoError::CalculationError);
+                }
+                alpha_prev = alpha_point.to_alpha();
             }
         }
 
