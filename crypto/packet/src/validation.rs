@@ -1,3 +1,5 @@
+use std::time::SystemTime;
+
 use hopr_types::{crypto::types::Hash, internal::prelude::*, primitive::prelude::*};
 use tracing::{debug, instrument};
 
@@ -32,6 +34,8 @@ fn min_face_value(min_ticket_amount: HoprBalance, win_prob: WinningProbability, 
 /// This is a higher-level function, hence it is not in `hopr-internal-types` crate.
 /// `path_pos` is this node's 1-based path position, i.e. the number of hops `min_ticket_amount` covers;
 /// values below 1 are treated as 1.
+/// `now` is the current time used to reject pending-to-close channels whose closure time has passed.
+#[allow(clippy::too_many_arguments)]
 #[instrument(level = "trace", skip_all, err)]
 pub fn validate_unacknowledged_ticket(
     ticket: Ticket,
@@ -41,6 +45,7 @@ pub fn validate_unacknowledged_ticket(
     path_pos: u8,
     unrealized_balance: HoprBalance,
     domain_separator: &Hash,
+    now: SystemTime,
 ) -> Result<VerifiedTicket, TicketValidationError> {
     debug!(source = %channel.source, %ticket, "validating unacknowledged ticket");
 
@@ -74,10 +79,20 @@ pub fn validate_unacknowledged_ticket(
         });
     }
 
-    // The channel MUST be open or pending to close
+    // The channel MUST be open or pending to close with an unexpired closure time
     if channel.status == ChannelStatus::Closed {
         return Err(TicketValidationError {
             kind: ValidationErrorKind::ChannelClosed(*channel.get_id()),
+            ticket: (*inner_ticket).into(),
+            issuer: Some(*verified_ticket.verified_issuer()),
+        });
+    }
+
+    if let ChannelStatus::PendingToClose(closure_time) = channel.status
+        && channel.closure_time_passed(now)
+    {
+        return Err(TicketValidationError {
+            kind: ValidationErrorKind::ChannelClosureTimePassed(*channel.get_id(), closure_time),
             ticket: (*inner_ticket).into(),
             issuer: Some(*verified_ticket.verified_issuer()),
         });
@@ -127,7 +142,7 @@ pub fn validate_unacknowledged_ticket(
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Add;
+    use std::{ops::Add, time::Duration};
 
     use anyhow::Context;
     use hex_literal::hex;
@@ -185,6 +200,7 @@ mod tests {
             1,
             more_than_ticket_balance,
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
         assert!(ret.is_ok());
@@ -205,6 +221,7 @@ mod tests {
             1,
             0.into(),
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
         assert!(ret.is_err());
@@ -225,6 +242,7 @@ mod tests {
             1,
             0.into(),
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
         assert!(ret.is_err());
@@ -248,6 +266,7 @@ mod tests {
             1,
             0.into(),
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
         assert!(ret.is_err());
@@ -269,9 +288,77 @@ mod tests {
             1,
             0.into(),
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
-        assert!(ret.is_err());
+        let error = ret.expect_err("ticket on closed channel must be rejected");
+        assert!(
+            matches!(error.kind, ValidationErrorKind::ChannelClosed(_)),
+            "expected ChannelClosed, got: {:?}",
+            error.kind
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ticket_validation_should_pass_if_channel_pending_to_close_before_closure() -> anyhow::Result<()> {
+        let ticket = create_valid_ticket()?;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut channel = create_channel_entry();
+        channel.status = ChannelStatus::PendingToClose(now + Duration::from_secs(60));
+
+        let ret = validate_unacknowledged_ticket(
+            ticket,
+            &channel,
+            1.into(),
+            1.0f64.try_into().context("should convert required win prob")?,
+            1,
+            100.into(),
+            &Hash::default(),
+            now,
+        );
+
+        assert!(
+            ret.is_ok(),
+            "ticket on pending-to-close channel before closure must be accepted, got: {ret:?}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ticket_validation_should_fail_if_channel_closure_time_passed() -> anyhow::Result<()> {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+
+        for closure_time in [now - Duration::from_secs(1), now] {
+            let ticket = create_valid_ticket()?;
+            let mut channel = create_channel_entry();
+            channel.status = ChannelStatus::PendingToClose(closure_time);
+            let expected_id = *channel.get_id();
+
+            let ret = validate_unacknowledged_ticket(
+                ticket,
+                &channel,
+                1.into(),
+                1.0f64.try_into().context("should convert required win prob")?,
+                1,
+                100.into(),
+                &Hash::default(),
+                now,
+            );
+
+            let error = ret.expect_err("ticket on pending-to-close channel with elapsed closure time must be rejected");
+            assert!(
+                matches!(
+                    error.kind,
+                    ValidationErrorKind::ChannelClosureTimePassed(id, time)
+                        if id == expected_id && time == closure_time
+                ),
+                "expected ChannelClosureTimePassed, got: {:?}",
+                error.kind
+            );
+        }
 
         Ok(())
     }
@@ -292,6 +379,7 @@ mod tests {
             1,
             0.into(),
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
         assert!(ret.is_err());
@@ -314,6 +402,7 @@ mod tests {
             1,
             0.into(),
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
         assert!(ret.is_err());
@@ -338,6 +427,7 @@ mod tests {
             1,
             0.into(),
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
         assert!(ret.is_err());
@@ -360,6 +450,7 @@ mod tests {
             1,
             100.into(),
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
         assert!(
@@ -396,6 +487,7 @@ mod tests {
             1,
             100.into(),
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
         let error = ret.expect_err("ticket with bogus counterparty must be rejected");
@@ -423,7 +515,16 @@ mod tests {
             .leak();
         let channel = create_channel_entry();
 
-        let ret = validate_unacknowledged_ticket(ticket, &channel, 3.into(), win_prob, 3, 100.into(), &Hash::default());
+        let ret = validate_unacknowledged_ticket(
+            ticket,
+            &channel,
+            3.into(),
+            win_prob,
+            3,
+            100.into(),
+            &Hash::default(),
+            SystemTime::UNIX_EPOCH,
+        );
 
         let error = ret.expect_err("ticket whose expected value is below the minimum must be rejected");
         assert!(
@@ -461,6 +562,7 @@ mod tests {
             path_pos,
             1000.into(),
             &Hash::default(),
+            SystemTime::UNIX_EPOCH,
         );
 
         assert!(ret.is_ok(), "floor-priced ticket must be accepted, got: {ret:?}");

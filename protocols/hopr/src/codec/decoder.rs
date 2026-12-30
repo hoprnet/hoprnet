@@ -136,6 +136,7 @@ where
                 fwd.path_pos,
                 remaining_balance,
                 &self.channels_dst,
+                hopr_utils::platform::time::native::current_time(),
             )
         })?;
 
