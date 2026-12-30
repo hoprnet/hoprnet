@@ -8,8 +8,8 @@ use super::errors::Result;
 /// `(0.0, 1.0]` — higher means better quality.
 ///
 /// Aggregate fields are `Option<T>` with per-field `None` semantics documented on each
-/// field. Latency-measured paths are preferred during pruning; paths with `None` latency
-/// fill remaining slots up to the anonymity floor.
+/// field. Pruning to the anonymity floor keeps the highest `cost` first; among equal costs
+/// latency-measured paths are preferred and paths with `None` latency fill the remaining slots.
 #[derive(Debug, Clone)]
 pub struct PathWithMetrics {
     /// The path nodes (excluding source): `[intermediates..., dest]`.
