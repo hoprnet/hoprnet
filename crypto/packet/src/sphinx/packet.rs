@@ -12,6 +12,7 @@ use hopr_types::{
         prelude::*,
     },
 };
+use subtle::ConstantTimeEq;
 
 use super::{
     derivation::derive_packet_tag,
@@ -560,10 +561,32 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> MetaPacket<S, H, P> {
         };
         on_authenticated();
 
+        // A reply needs its opener; resolve it before touching the payload. The opener's last secret is the one
+        // the SURB's creator shares with itself as the final hop of the return path, i.e. `secret` again. The
+        // generic flow removes that layer (`inverse`) and the reply flow then re-applies it (`forward`) on the
+        // way to the relays' layers: the two permutations are exact inverses, so both are skipped when the
+        // secrets are equal. Each skipped pass is a wide-block permutation over the whole payload.
+        let reply_opener = match &fwd_header {
+            ForwardedHeader::Final {
+                receiver_data,
+                is_reply: true,
+                ..
+            } => Some(
+                reply_openers(receiver_data).ok_or_else(|| SphinxError::MissingReplyOpener(receiver_data.to_hex()))?,
+            ),
+            _ => None,
+        };
+        let own_layer_cancels = reply_opener
+            .as_ref()
+            .and_then(|opener| opener.shared_secrets.last())
+            .is_some_and(|last| bool::from(last.ct_eq(&secret)));
+
         // Perform initial decryption over the payload
         let decrypted = self.payload_mut();
-        let prp = S::new_prp_init(&secret)?.into_init::<S::PRP>();
-        prp.inverse(<&mut crypto_traits::Block<S::PRP>>::try_from(&mut *decrypted).expect("block size mismatch"));
+        if !own_layer_cancels {
+            let prp = S::new_prp_init(&secret)?.into_init::<S::PRP>();
+            prp.inverse(<&mut crypto_traits::Block<S::PRP>>::try_from(&mut *decrypted).expect("block size mismatch"));
+        }
 
         Ok(match fwd_header {
             ForwardedHeader::Relayed {
@@ -599,12 +622,19 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> MetaPacket<S, H, P> {
                 // If the received packet contains a reply message for a pseudonym,
                 // we must perform additional steps to decrypt it
                 if is_reply {
-                    let local_surb = reply_openers(&receiver_data)
-                        .ok_or_else(|| SphinxError::MissingReplyOpener(receiver_data.to_hex()))?;
+                    // Resolved above for every reply; kept as an error rather than a panic.
+                    let local_surb =
+                        reply_opener.ok_or_else(|| SphinxError::MissingReplyOpener(receiver_data.to_hex()))?;
 
                     // Encrypt the packet payload using the derived shared secrets
-                    // to reverse the decryption done by individual hops
-                    for secret in local_surb.shared_secrets.into_iter().rev() {
+                    // to reverse the decryption done by individual hops. The own (last) layer is left out
+                    // when it was not removed above.
+                    for secret in local_surb
+                        .shared_secrets
+                        .into_iter()
+                        .rev()
+                        .skip(usize::from(own_layer_cancels))
+                    {
                         let prp = S::new_prp_init(&secret)?.into_init::<S::PRP>();
                         prp.forward(
                             <&mut crypto_traits::Block<S::PRP>>::try_from(&mut *decrypted)
