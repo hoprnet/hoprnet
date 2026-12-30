@@ -11,7 +11,10 @@ pub mod telemetry;
 
 use std::{
     pin::Pin,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -202,12 +205,14 @@ const READ_BUDGET_EVERY: u32 = 16;
 /// it.
 const MAX_CONSECUTIVE_CONTROL: usize = 16;
 
-/// Marks each segment as sent on `state` when the egress takes it, and drops `state` when `segments` ends.
+/// Marks each segment as sent on `state` when the egress takes it. When `segments` ends, it drops `state` and sets
+/// `ended`.
 ///
 /// The state holds a control sender, so keeping it past the end of `segments` would keep the egress task alive.
 fn segments_sent_on_dequeue<const C: usize, S: SocketState<C> + 'static>(
     mut segments: impl futures::Stream<Item = Segment> + Unpin,
     state: S,
+    ended: Arc<AtomicBool>,
 ) -> impl futures::Stream<Item = SessionMessage<C>> {
     let mut state = Some(state);
     futures::stream::poll_fn(move |cx| {
@@ -219,11 +224,70 @@ fn segments_sent_on_dequeue<const C: usize, S: SocketState<C> + 'static>(
                     tracing::debug!(%error, "outgoing segment state update failed");
                 }
             }
-            Poll::Ready(None) => drop(state.take()),
+            Poll::Ready(None) => {
+                drop(state.take());
+                ended.store(true, std::sync::atomic::Ordering::Release);
+            }
             Poll::Pending => {}
         }
         polled.map(|segment| segment.map(SessionMessage::<C>::Segment))
     })
+}
+
+/// Passes items to `inner` and reports through `drained` the first flush of `inner` that completes after
+/// `fresh_ended` was set.
+///
+/// The egress forwards an item only after it has sent the one before, so once the fresh segments have ended, that
+/// flush has written all of them to the transport. `SessionSocket::poll_close` waits for it, because the transport
+/// can be torn down as soon as the socket is closed. `drain_done` stays set after that flush, so that a write that
+/// fails later, such as a control message the stopped state no longer needs, is not taken for a loss of data.
+struct DrainSignalSink<Si> {
+    inner: Si,
+    fresh_ended: Arc<AtomicBool>,
+    drained: Option<futures::channel::oneshot::Sender<()>>,
+    drain_done: Arc<AtomicBool>,
+}
+
+impl<Si> DrainSignalSink<Si> {
+    fn signal_if_drained(&mut self) {
+        if self.fresh_ended.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(drained) = self.drained.take()
+        {
+            self.drain_done.store(true, std::sync::atomic::Ordering::Release);
+            // The socket may be gone already, then nobody waits for the signal.
+            let _ = drained.send(());
+        }
+    }
+}
+
+impl<T, Si: futures::Sink<T> + Unpin> futures::Sink<T> for DrainSignalSink<Si> {
+    type Error = Si::Error;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // The egress flushes only when its stream has nothing ready, and control messages can stay ready for as
+        // long as the peer keeps sending. So once the fresh segments have ended, the next item flushes them here.
+        if self.drained.is_some() && self.fresh_ended.load(std::sync::atomic::Ordering::Acquire) {
+            futures::ready!(self.inner.poll_flush_unpin(cx))?;
+            self.signal_if_drained();
+        }
+        self.inner.poll_ready_unpin(cx)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
+        self.inner.start_send_unpin(item)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        futures::ready!(self.inner.poll_flush_unpin(cx))?;
+        self.signal_if_drained();
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        futures::ready!(self.inner.poll_close_unpin(cx))?;
+        self.signal_if_drained();
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// Merges `control` and `fresh`, serving `control` first but `fresh` at least once per `MAX_CONSECUTIVE_CONTROL + 1`
@@ -310,6 +374,9 @@ pub struct SessionSocket<const C: usize, S: SocketState<C>> {
     // This is where upstream reads the reconstructed frame data from
     downstream_frames_out: Pin<Box<dyn futures::io::AsyncRead + Send>>,
     write_state: WriteState,
+    // Resolves once the egress task has written every segment of `upstream_frames_in` to the transport.
+    // Only a stateful socket has an egress task; a stateless one writes to the transport directly.
+    egress_drained: Option<futures::channel::oneshot::Receiver<()>>,
 }
 
 // Ensure `state.stop()` runs even if the socket is dropped without
@@ -577,6 +644,7 @@ impl<const C: usize> SessionSocket<C, Stateless<C>> {
             } else {
                 WriteState::WriteOnly
             },
+            egress_drained: None,
         })
     }
 }
@@ -654,7 +722,16 @@ impl<const C: usize, S: SocketState<C> + Clone + 'static> SessionSocket<C, S> {
         // A segment counts as sent when it is taken for the transport, not when it is queued, so a frame
         // waiting behind a backlog is not retransmitted before it has even gone out. Raised only for
         // segments from Upstream, not for those from the Control stream (= segment resends).
-        let segments_rx = segments_sent_on_dequeue::<C, _>(segments_rx, state.clone());
+        let fresh_ended = Arc::new(AtomicBool::new(false));
+        let segments_rx = segments_sent_on_dequeue::<C, _>(segments_rx, state.clone(), fresh_ended.clone());
+        let (drained_tx, egress_drained) = futures::channel::oneshot::channel();
+        let drain_done = Arc::new(AtomicBool::new(false));
+        let packets_out = DrainSignalSink {
+            inner: packets_out,
+            fresh_ended,
+            drained: Some(drained_tx),
+            drain_done: drain_done.clone(),
+        };
 
         // We have to merge the streams here and spawn a special task for it
         // Since the control messages from the State can come independent of Upstream writes.
@@ -672,6 +749,12 @@ impl<const C: usize, S: SocketState<C> + Clone + 'static> SessionSocket<C, S> {
                 .forward(packets_out)
                 .map(move |result| match result {
                     Ok(_) => tracing::debug!("outgoing packet processing done"),
+                    // Every segment written to the socket has reached the transport, and the owner of the
+                    // transport may tear it down from then on. What fails now is control traffic for a state
+                    // that is stopping, so nothing written to the socket is lost.
+                    Err(error) if drain_done.load(std::sync::atomic::Ordering::Acquire) => {
+                        tracing::debug!(%error, "outgoing packet processing ended after the socket was drained")
+                    }
                     Err(error) => {
                         tracing::error!(%error, "error while processing outgoing packets")
                     }
@@ -827,6 +910,7 @@ impl<const C: usize, S: SocketState<C> + Clone + 'static> SessionSocket<C, S> {
             } else {
                 WriteState::WriteOnly
             },
+            egress_drained: Some(egress_drained),
         })
     }
 }
@@ -874,10 +958,30 @@ impl<const C: usize, S: SocketState<C> + Clone + 'static> futures::io::AsyncWrit
         let this = self.project();
         let _entered = this.span.enter();
         let _poll = tracing::trace_span!("SessionSocket::poll_close").entered();
+        // Queues the terminating segment and ends the segments to send. Safe to poll again once done.
+        if let Err(error) = futures::ready!(this.upstream_frames_in.as_mut().poll_close(cx)) {
+            // Nothing more can be sent, so there is nothing to wait for.
+            if let Err(error) = this.state.stop() {
+                tracing::debug!(%error, "state.stop on SessionSocket close failed");
+            }
+            return Poll::Ready(Err(error));
+        }
+
+        // The owner of the transport may tear it down once this returns, so the queued segments, the
+        // terminating one included, must be written to it first. The state keeps running meanwhile, so the
+        // frames sent in the meantime can still be retransmitted.
+        if let Some(drained) = this.egress_drained.as_mut() {
+            if futures::ready!(drained.poll_unpin(cx)).is_err() {
+                // The egress task has logged why it ended.
+                tracing::debug!("the egress ended before it wrote every queued segment");
+            }
+            *this.egress_drained = None;
+        }
+
         if let Err(error) = this.state.stop() {
             tracing::debug!(%error, "state.stop on SessionSocket close failed");
         }
-        this.upstream_frames_in.as_mut().poll_close(cx)
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -2436,6 +2540,267 @@ mod tests {
 
         assert!(merged.chunks(MAX_CONSECUTIVE_CONTROL + 1).all(|w| w.contains(&"fresh")));
         assert_eq!("control", merged[0], "control goes first");
+    }
+
+    /// Once the fresh segments have ended, the drain is reported before the next control message goes out, though
+    /// control messages keep coming and the egress never runs out of items to send.
+    #[tokio::test]
+    async fn the_drain_should_be_reported_while_control_messages_keep_coming() -> anyhow::Result<()> {
+        let (drained_tx, drained_rx) = futures::channel::oneshot::channel::<()>();
+        let drained_rx = Arc::new(parking_lot::Mutex::new(drained_rx));
+        // For each item the transport takes, whether the drain had been reported by then.
+        let reported_at_send = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let transport = futures::sink::unfold(false, {
+            let (drained_rx, reported_at_send) = (drained_rx.clone(), reported_at_send.clone());
+            move |reported: bool, _: u8| {
+                let reported = reported || matches!(drained_rx.lock().try_recv(), Ok(Some(())));
+                reported_at_send.lock().push(reported);
+                futures::future::ready(Ok::<_, std::convert::Infallible>(reported))
+            }
+        });
+        let sink = DrainSignalSink {
+            inner: Box::pin(transport),
+            fresh_ended: Arc::new(AtomicBool::new(true)),
+            drained: Some(drained_tx),
+            drain_done: Default::default(),
+        };
+
+        let control = futures::stream::iter(vec![Ok(0u8); 100]).chain(futures::stream::pending());
+        let _ = tokio::time::timeout(Duration::from_millis(100), control.forward(sink)).await;
+
+        let reported_at_send = reported_at_send.lock();
+        anyhow::ensure!(reported_at_send.len() == 100, "{} items sent", reported_at_send.len());
+        anyhow::ensure!(
+            reported_at_send[0],
+            "the drain was not reported while {} control messages went out",
+            reported_at_send.iter().filter(|reported| !**reported).count()
+        );
+        Ok(())
+    }
+
+    /// A link that takes one packet per `PACKET_TIME` and records the segments it took, until `torn_down` is set.
+    ///
+    /// From then on every write fails, as the writes of a Session do once the manager has released its slot.
+    struct TearDownLink {
+        busy: Pin<Box<tokio::time::Sleep>>,
+        taken: Arc<parking_lot::Mutex<Vec<Segment>>>,
+        torn_down: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl TearDownLink {
+        const PACKET_TIME: Duration = Duration::from_millis(2);
+    }
+
+    impl futures::io::AsyncWrite for TearDownLink {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            futures::ready!(self.busy.as_mut().poll(cx));
+            if self.torn_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Poll::Ready(Err(std::io::Error::other("the session's slot was torn down")));
+            }
+            self.busy.set(tokio::time::sleep(Self::PACKET_TIME));
+            if let SessionMessage::<MTU>::Segment(segment) =
+                SessionMessage::try_from(buf).map_err(std::io::Error::other)?
+            {
+                self.taken.lock().push(segment);
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.torn_down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Poll::Ready(Err(std::io::Error::other("the session's slot was torn down")));
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The Session manager tears the transport down as soon as `close` returns, so whatever the link has not taken
+    /// by then is lost, the terminating segment included.
+    #[test_log::test(tokio::test)]
+    async fn stateful_socket_close_should_return_after_the_transport_took_every_segment() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use hopr_utils::network_types::utils::DuplexIO;
+
+        const FRAMES: usize = 100;
+
+        let taken = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let torn_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut alice = SessionSocket::<MTU, _>::new(
+            DuplexIO(
+                TearDownLink {
+                    busy: Box::pin(tokio::time::sleep(TearDownLink::PACKET_TIME)),
+                    taken: taken.clone(),
+                    torn_down: torn_down.clone(),
+                },
+                futures::stream::pending::<std::io::Result<Vec<u8>>>().into_async_read(),
+            ),
+            AcknowledgementState::new("alice", AcknowledgementStateConfig::default()),
+            SessionSocketConfig {
+                frame_size: FRAME_SIZE,
+                ..Default::default()
+            },
+            None,
+            #[cfg(feature = "telemetry")]
+            NoopTracker,
+        )?;
+
+        let data = (0..FRAMES * FRAME_SIZE).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        alice.write_all(&data).await.context("write")?;
+        alice.flush().await.context("flush")?;
+        tokio::time::timeout(Duration::from_secs(10), alice.close())
+            .await
+            .context("close did not return")?
+            .context("close")?;
+        torn_down.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // No acknowledgement returns, so a frame can also have been taken a second time.
+        let taken = taken
+            .lock()
+            .iter()
+            .map(|segment| (segment.id(), segment.data.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let sent = taken.values().flat_map(|data| data.iter().copied()).collect::<Vec<_>>();
+        anyhow::ensure!(
+            sent == data,
+            "{} of {} bytes taken before close returned",
+            sent.len(),
+            data.len()
+        );
+        let last = taken.keys().next_back().context("no segment taken")?;
+        anyhow::ensure!(
+            last.0 as usize == FRAMES + 1,
+            "no terminating segment taken before close returned"
+        );
+        Ok(())
+    }
+
+    /// A close does not wait for queued segments that a failing transport will never take.
+    #[test_log::test(tokio::test)]
+    async fn stateful_socket_close_should_return_when_the_transport_fails() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use hopr_utils::network_types::utils::DuplexIO;
+
+        let mut alice = SessionSocket::<MTU, _>::new(
+            DuplexIO(
+                TearDownLink {
+                    busy: Box::pin(tokio::time::sleep(TearDownLink::PACKET_TIME)),
+                    taken: Default::default(),
+                    torn_down: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                },
+                futures::stream::pending::<std::io::Result<Vec<u8>>>().into_async_read(),
+            ),
+            AcknowledgementState::new("alice", AcknowledgementStateConfig::default()),
+            SessionSocketConfig {
+                frame_size: FRAME_SIZE,
+                ..Default::default()
+            },
+            None,
+            #[cfg(feature = "telemetry")]
+            NoopTracker,
+        )?;
+
+        // Whether the write still fits in the queue or already sees the failed egress does not matter here.
+        let _ = alice.write_all(&[7u8; 10 * FRAME_SIZE]).await;
+        let _ = alice.flush().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), alice.close())
+            .await
+            .context("close waited for segments the failed transport will never take")?;
+        Ok(())
+    }
+
+    /// A transport that fails after the socket was drained loses nothing, so only a failure before it is an error.
+    #[tokio::test]
+    async fn a_transport_failure_is_an_error_only_before_the_socket_was_drained() -> anyhow::Result<()> {
+        use hopr_utils::network_types::utils::DuplexIO;
+        use test_log::tracing_subscriber::{Layer, layer::SubscriberExt};
+
+        const EGRESS_FAILED: &str = "error while processing outgoing packets";
+        const EGRESS_ENDED_DRAINED: &str = "outgoing packet processing ended after the socket was drained";
+
+        /// Records the level and message of every event.
+        struct Events(Arc<parking_lot::Mutex<Vec<(tracing::Level, String)>>>);
+
+        impl<S: tracing::Subscriber> Layer<S> for Events {
+            fn on_event(&self, event: &tracing::Event<'_>, _: test_log::tracing_subscriber::layer::Context<'_, S>) {
+                struct Message(String);
+                impl tracing::field::Visit for Message {
+                    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                        if field.name() == "message" {
+                            self.0 = format!("{value:?}");
+                        }
+                    }
+                }
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0.lock().push((*event.metadata().level(), message.0));
+            }
+        }
+
+        // Closes a socket over a link that is torn down before or after the close, and returns the level at which
+        // the end of its egress was logged.
+        async fn egress_end_level(torn_down_before_close: bool) -> anyhow::Result<tracing::Level> {
+            let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let _subscriber =
+                tracing::subscriber::set_default(test_log::tracing_subscriber::registry().with(Events(events.clone())));
+
+            let torn_down = Arc::new(std::sync::atomic::AtomicBool::new(torn_down_before_close));
+            let mut alice = SessionSocket::<MTU, _>::new(
+                DuplexIO(
+                    TearDownLink {
+                        busy: Box::pin(tokio::time::sleep(TearDownLink::PACKET_TIME)),
+                        taken: Default::default(),
+                        torn_down: torn_down.clone(),
+                    },
+                    futures::stream::pending::<std::io::Result<Vec<u8>>>().into_async_read(),
+                ),
+                AcknowledgementState::new("alice", AcknowledgementStateConfig::default()),
+                SessionSocketConfig {
+                    frame_size: FRAME_SIZE,
+                    ..Default::default()
+                },
+                None,
+                #[cfg(feature = "telemetry")]
+                NoopTracker,
+            )?;
+            let _ = alice.write_all(&[7u8; 10 * FRAME_SIZE]).await;
+            let _ = alice.flush().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), alice.close()).await?;
+            torn_down.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Ends the egress, which then closes the torn down link.
+            drop(alice);
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let level = events
+                        .lock()
+                        .iter()
+                        .find(|(_, message)| message == EGRESS_FAILED || message == EGRESS_ENDED_DRAINED)
+                        .map(|(level, _)| *level);
+                    if let Some(level) = level {
+                        return level;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("the end of the egress was not logged"))
+        }
+
+        assert_eq!(
+            tracing::Level::ERROR,
+            egress_end_level(true).await?,
+            "torn down before the close"
+        );
+        assert_eq!(
+            tracing::Level::DEBUG,
+            egress_end_level(false).await?,
+            "torn down after the close"
+        );
+        Ok(())
     }
 
     /// Dropping a stateful socket releases its state and ends the egress task, which closes the transport.

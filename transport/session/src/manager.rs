@@ -643,6 +643,79 @@ where
     })
 }
 
+/// A sink that fails a write parked in `inner` once the slot `instance` is superseded.
+///
+/// The rate limiter of a rate-controlled Exit can hold a write for as long as the SURB stock is thin,
+/// and it never learns that the slot is gone. A Session that closes waits until its socket has written
+/// what it has queued, so such a write would keep the close pending after an eviction. A parked write
+/// is therefore also woken by [`SlotInstance::supersede`]. The inner sink is not polled more often than
+/// before: the limiter earns a token only for a wait of at least half a packet interval between two polls.
+struct FailWhenSuperseded<Si> {
+    inner: Pin<Box<Si>>,
+    instance: Arc<SlotInstance>,
+}
+
+impl<Si> FailWhenSuperseded<Si> {
+    fn new(inner: Si, instance: Arc<SlotInstance>) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            instance,
+        }
+    }
+
+    fn poll_parked(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        poll: impl FnOnce(Pin<&mut Si>, &mut std::task::Context<'_>) -> std::task::Poll<Result<(), std::io::Error>>,
+    ) -> std::task::Poll<Result<(), std::io::Error>> {
+        if self.instance.is_superseded() {
+            return std::task::Poll::Ready(Err(superseded_write_error()));
+        }
+        match poll(self.inner.as_mut(), cx) {
+            std::task::Poll::Pending => {
+                // Registered only for a parked write, which keeps it off the per-packet path. The second check
+                // catches a supersede between the first one and the registration.
+                self.instance.superseded_waker.register(cx.waker());
+                if self.instance.is_superseded() {
+                    std::task::Poll::Ready(Err(superseded_write_error()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+            ready => ready,
+        }
+    }
+}
+
+impl<T, Si: Sink<T, Error = std::io::Error>> Sink<T> for FailWhenSuperseded<Si> {
+    type Error = std::io::Error;
+
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.poll_parked(cx, |inner, cx| inner.poll_ready(cx))
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: T) -> Result<(), Self::Error> {
+        self.inner.as_mut().start_send(item)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.poll_parked(cx, |inner, cx| inner.poll_flush(cx))
+    }
+
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.poll_parked(cx, |inner, cx| inner.poll_close(cx))
+    }
+}
+
 /// Closes an established Session.
 ///
 /// Logs the counterpart of "new session established" (see [`SessionSlotGuard::commit`]): one line
@@ -1878,6 +1951,8 @@ pub(crate) struct SlotInstance {
     /// Set once the slot's data plane is gone or replaced. A writer still holding the Session's sink
     /// must not send through it any more.
     superseded: std::sync::atomic::AtomicBool,
+    /// Woken when the instance is superseded, see [`FailWhenSuperseded`].
+    superseded_waker: futures::task::AtomicWaker,
     /// When this instance was created; the origin of `last_refresh_ms`.
     created: std::time::Instant,
     /// Milliseconds after `created` at which an Entry write last refreshed the slot's idle timer.
@@ -1926,6 +2001,7 @@ impl SlotInstance {
             challenge,
             established: std::sync::atomic::AtomicBool::new(false),
             superseded: std::sync::atomic::AtomicBool::new(false),
+            superseded_waker: futures::task::AtomicWaker::new(),
             created: std::time::Instant::now(),
             last_refresh_ms: std::sync::atomic::AtomicU64::new(0),
             ledger_home: OnceLock::new(),
@@ -2065,6 +2141,7 @@ impl SlotInstance {
     /// Marks the data plane as gone. Idempotent.
     fn supersede(&self) {
         self.superseded.store(true, std::sync::atomic::Ordering::Release);
+        self.superseded_waker.wake();
     }
 
     fn is_superseded(&self) -> bool {
@@ -10661,31 +10738,35 @@ where
                     // Entry without a balancer runs this branch too, and what it announces says nothing
                     // either way: it announces no target, or the balancer-rate fallback if it predates
                     // that. The `NoRateControl` branch below has no such reserve.
-                    exit_data_egress(
-                        msg_sender.sink_map_err(std::io::Error::other),
-                        session_id,
-                        surb_estimator_tx,
-                        slot.surb_mgmt.clone(),
-                        egress_gate,
-                        self.cfg.surb_balance_notify_period.is_some() || slot.pix_supervisor.get().is_some(),
+                    FailWhenSuperseded::new(
+                        exit_data_egress(
+                            msg_sender.sink_map_err(std::io::Error::other),
+                            session_id,
+                            surb_estimator_tx,
+                            slot.surb_mgmt.clone(),
+                            egress_gate,
+                            self.cfg.surb_balance_notify_period.is_some() || slot.pix_supervisor.get().is_some(),
+                            instance.clone(),
+                        )
+                        // Where the limiter releases a reply, so a burst draining slowly stays activity until it is
+                        // out.
+                        .with(move |item: EgressItem| {
+                            note_exit_data_activity(&activity_egress);
+                            futures::future::ready(Ok::<_, std::io::Error>(item))
+                        })
+                        .rate_limit_with_controller(egress_rate_control)
+                        .buffer(exit_egress_buffer_size(
+                            announced_surb_target,
+                            self.cfg.exit_egress_buffer_cap,
+                        ))
+                        // Outermost, so the write is noted on entry, ahead of the limiter that holds replies while
+                        // the stock is thin.
+                        .with(move |item: EgressItem| {
+                            note_exit_data_activity(&activity_tx);
+                            futures::future::ready(Ok::<_, std::io::Error>(item))
+                        }),
                         instance.clone(),
-                    )
-                    // Where the limiter releases a reply, so a burst draining slowly stays activity until it is out.
-                    .with(move |item: EgressItem| {
-                        note_exit_data_activity(&activity_egress);
-                        futures::future::ready(Ok::<_, std::io::Error>(item))
-                    })
-                    .rate_limit_with_controller(egress_rate_control)
-                    .buffer(exit_egress_buffer_size(
-                        announced_surb_target,
-                        self.cfg.exit_egress_buffer_cap,
-                    ))
-                    // Outermost, so the write is noted on entry, ahead of the limiter that holds replies while
-                    // the stock is thin.
-                    .with(move |item: EgressItem| {
-                        note_exit_data_activity(&activity_tx);
-                        futures::future::ready(Ok::<_, std::io::Error>(item))
-                    }),
+                    ),
                     // Received packets = SURB retrieval estimate. Session data packets only: the
                     // SURBs of a Start message, a keep-alive among them, are booked by
                     // `book_start_message_surbs`, from `dispatch_message`.
