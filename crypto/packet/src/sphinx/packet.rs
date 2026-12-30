@@ -29,22 +29,26 @@ use super::{
 pub struct PaddedPayload<const P: usize>(Bytes);
 
 impl<const P: usize> PaddedPayload<P> {
+    /// Maximum length of the data that fits into the payload after the zero prefix.
+    pub const MAX_DATA_LEN: usize = P - Self::ZERO_PREFIX_LEN;
     /// Byte used to pad the data.
     pub const PADDING: u8 = 0x00;
     /// Tag used to separate padding from data
     pub const PADDING_TAG: u8 = 0xaa;
     /// Size of the padded data.
     pub const SIZE: usize = P + size_of_val(&Self::PADDING_TAG);
+    /// Number of zero bytes that always start the padded data.
+    pub const ZERO_PREFIX_LEN: usize = 16;
 
-    /// Creates a new instance from the given message `msg` shorter than [`PaddedPayload::SIZE`] and pads it.
+    /// Creates a new instance from the given message `msg` of at most [`PaddedPayload::MAX_DATA_LEN`] bytes and pads
+    /// it.
     ///
     /// The padding consists of prepending a [`PaddedPayload::PADDING_TAG`], preceded by as many zero bytes
-    /// to fill it up to [`PaddedPayload::SIZE`]. If data is `P` bytes-long, only the padding tag is prepended.
+    /// to fill it up to [`PaddedPayload::SIZE`]. At least [`PaddedPayload::ZERO_PREFIX_LEN`] zero bytes are kept.
     ///
-    /// If the argument's length is greater or equal to [`PaddedPayload::SIZE`], [`SphinxError::PaddingError`] is
-    /// returned.
+    /// If the argument is longer than [`PaddedPayload::MAX_DATA_LEN`], [`SphinxError::PaddingError`] is returned.
     pub fn new(msg: &[u8]) -> Result<Self, SphinxError> {
-        if msg.len() < Self::SIZE {
+        if msg.len() <= Self::MAX_DATA_LEN {
             // Zeroes followed by the PADDING_TAG and then the message
             let mut ret = vec![Self::PADDING; Self::SIZE];
             ret[Self::SIZE - msg.len() - 1] = Self::PADDING_TAG;
@@ -60,7 +64,7 @@ impl<const P: usize> PaddedPayload<P> {
     /// reallocating only if the given vector has insufficient capacity.
     pub fn new_from_vec(mut msg: Vec<u8>) -> Result<Self, SphinxError> {
         let len = msg.len();
-        if len >= Self::SIZE {
+        if len > Self::MAX_DATA_LEN {
             return Err(SphinxError::PaddingError);
         }
 
@@ -737,24 +741,55 @@ pub(crate) mod tests {
 
     #[test]
     fn test_padding_zero_length() -> anyhow::Result<()> {
-        let data = [];
-        let padded = PaddedPayload::<9>::new(&data)?;
-        assert_eq!(padded.len(), 10);
-        assert_eq!(padded.as_ref()[9], PaddedPayload::<9>::PADDING_TAG);
-        assert_eq!(&padded.as_ref()[0..9], &[0u8; 9]);
+        type Padded = PaddedPayload<{ 9 + PaddedPayload::<0>::ZERO_PREFIX_LEN }>;
+
+        let padded = Padded::new(&[])?;
+        assert_eq!(padded.len(), Padded::SIZE);
+        assert_eq!(padded.as_ref()[Padded::SIZE - 1], Padded::PADDING_TAG);
+        assert_eq!(&padded.as_ref()[..Padded::SIZE - 1], &[0u8; Padded::SIZE - 1]);
 
         Ok(())
     }
 
     #[test]
     fn test_padding_full_length() -> anyhow::Result<()> {
-        let data = [1u8; 9];
-        let padded = PaddedPayload::<9>::new(&data)?;
-        assert_eq!(padded.len(), 10);
-        assert_eq!(padded.as_ref()[0], PaddedPayload::<9>::PADDING_TAG);
-        assert_eq!(padded.as_ref()[1..], data);
+        type Padded = PaddedPayload<{ 9 + PaddedPayload::<0>::ZERO_PREFIX_LEN }>;
+
+        let data = [1u8; Padded::MAX_DATA_LEN];
+        let padded = Padded::new(&data)?;
+        assert_eq!(padded.len(), Padded::SIZE);
+        assert_eq!(
+            &padded.as_ref()[..Padded::ZERO_PREFIX_LEN],
+            &[0u8; Padded::ZERO_PREFIX_LEN]
+        );
+        assert_eq!(padded.as_ref()[Padded::ZERO_PREFIX_LEN], Padded::PADDING_TAG);
+        assert_eq!(padded.as_ref()[Padded::ZERO_PREFIX_LEN + 1..], data);
 
         Ok(())
+    }
+
+    #[test]
+    fn padding_of_max_data_len_keeps_the_zero_prefix() -> anyhow::Result<()> {
+        type Padded = PaddedPayload<PAYLOAD_SIZE>;
+
+        let data = vec![0x42u8; Padded::MAX_DATA_LEN];
+        let mut expected = vec![0u8; Padded::ZERO_PREFIX_LEN];
+        expected.push(Padded::PADDING_TAG);
+        expected.extend_from_slice(&data);
+
+        assert_eq!(expected, Padded::new(&data)?.as_ref());
+        assert_eq!(expected, Padded::new_from_vec(data)?.as_ref());
+
+        Ok(())
+    }
+
+    #[test]
+    fn padding_rejects_data_longer_than_max_data_len() {
+        type Padded = PaddedPayload<PAYLOAD_SIZE>;
+
+        let data = vec![0x42u8; Padded::MAX_DATA_LEN + 1];
+        assert!(matches!(Padded::new(&data), Err(SphinxError::PaddingError)));
+        assert!(matches!(Padded::new_from_vec(data), Err(SphinxError::PaddingError)));
     }
 
     #[cfg(feature = "serde")]
