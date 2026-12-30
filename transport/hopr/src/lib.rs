@@ -267,6 +267,14 @@ impl SurbAdmissionControl for StoreSurbAdmission {
             .raise_admitted_capacity(pseudonym, token.into_raw(), expected_surbs);
     }
 
+    fn hold_generation(&self, pseudonym: &SessionId) {
+        self.store.hold_generation(pseudonym);
+    }
+
+    fn release_generation(&self, pseudonym: &SessionId) {
+        self.store.release_generation(pseudonym);
+    }
+
     fn advance_generation(&self, pseudonym: &SessionId) {
         // Taken first: only SURBs minted before it are stale, the repeat's own are not.
         let cutoff = std::time::Instant::now();

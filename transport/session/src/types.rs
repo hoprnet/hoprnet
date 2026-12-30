@@ -587,6 +587,13 @@ pub trait SurbAdmissionControl: Send + Sync + 'static {
     ///
     /// Called by an Entry before it repeats a `StartSession`. Defaults to a no-op.
     fn advance_generation(&self, _pseudonym: &SessionId) {}
+
+    /// Pins `pseudonym`'s generation serial for as long as an outgoing Session uses it. Each call
+    /// needs a matching [`release_generation`](Self::release_generation). Defaults to a no-op.
+    fn hold_generation(&self, _pseudonym: &SessionId) {}
+
+    /// Undoes one [`hold_generation`](Self::hold_generation). Defaults to a no-op.
+    fn release_generation(&self, _pseudonym: &SessionId) {}
 }
 
 /// Receives the forward receipts an Exit sent for an outgoing Session.
