@@ -1,0 +1,39 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Watches two sources of peers worth a forced confirming loopback and triggers one through each, through a single shared rate limiter:"><title>watch_recovery_triggers in hopr_transport - Rust</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2"href="../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../static.files/rustdoc-ddecd707.css"><meta name="rustdoc-vars" data-root-path="../" data-static-root-path="../static.files/" data-current-crate="hopr_transport" data-themes="" data-resource-suffix="" data-rustdoc-version="1.99.0-nightly (da80ed070 2026-07-14)" data-channel="nightly" data-search-js="search-cf4fc35e.js" data-stringdex-js="stringdex-b5109af9.js" data-settings-js="settings-170eb4bf.js" ><script src="../static.files/storage-41dd4d93.js"></script><script defer src="sidebar-items.js"></script><script defer src="../static.files/main-417ebf0a.js"></script><noscript><link rel="stylesheet" href="../static.files/noscript-f7c3ffd8.css"></noscript><link rel="alternate icon" type="image/png" href="../static.files/favicon-32x32-eab170b8.png"><link rel="icon" type="image/svg+xml" href="../static.files/favicon-044be391.svg"></head><body class="rustdoc fn"><a class="skip-main-content" href="#main-content">Skip to main content</a><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><rustdoc-topbar><h2><a href="#">watch_recovery_triggers</a></h2></rustdoc-topbar><nav class="sidebar"><div class="sidebar-crate"><h2><a href="../hopr_transport/index.html">hopr_<wbr>transport</a><span class="version">0.68.0</span></h2></div><div class="sidebar-elems"><div id="rustdoc-modnav"></div></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><div class="width-limiter"><section id="main-content" class="content" tabindex="-1"><div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="index.html">hopr_transport</a></div><h1>Function <span class="fn">watch_<wbr>recovery_<wbr>triggers</span>&nbsp;<button id="copy-path" title="Copy item path to clipboard">Copy item path</button></h1><rustdoc-toolbar></rustdoc-toolbar><span class="sub-heading"><a class="src" href="../src/hopr_transport/lib.rs.html#408-469">Source</a> </span></div><pre class="rust item-decl"><code>pub(crate) async fn watch_recovery_triggers&lt;Graph, Ticks&gt;(
+    me: <a class="struct" href="struct.OffchainPublicKey.html" title="struct hopr_transport::OffchainPublicKey">OffchainPublicKey</a>,
+    graph: Graph,
+    ping: <a class="struct" href="../hopr_transport_probe/ping/struct.Pinger.html" title="struct hopr_transport_probe::ping::Pinger">Pinger</a>,
+    recovered_peers: AsyncRx&lt;Array&lt;<a class="struct" href="struct.PeerId.html" title="struct hopr_transport::PeerId">PeerId</a>&gt;&gt;,
+    surb_anomaly_ticks: Ticks,
+)<div class="where">where
+    Graph: FocusedLoopback,
+    Ticks: Stream&lt;Item = <a class="primitive" href="https://doc.rust-lang.org/nightly/std/primitive.unit.html">()</a>&gt; + <a class="trait" href="https://doc.rust-lang.org/nightly/core/marker/trait.Unpin.html" title="trait core::marker::Unpin">Unpin</a>,</div></code></pre><details class="toggle top-doc" open><summary class="hideme"><span>Expand description</span></summary><div class="docblock"><p>Watches two sources of peers worth a forced confirming loopback and triggers one through each,
+through a single shared rate limiter:</p>
+<ol>
+<li><a href="protocol/stream/fn.process_stream_protocol.html" title="fn hopr_transport::protocol::stream::process_stream_protocol"><code>protocol::stream::process_stream_protocol</code></a>’s <code>recovered_peers</code>, fired once a peer’s egress congestion clears
+– the channel graph’s starvation verdict on it can then clear from a genuine confirmation instead of waiting for
+the next scheduled background probe.</li>
+<li>A recurring recheck of [<code>FocusedLoopback::surb_anomalous_peers</code>], fired on every tick of <code>surb_anomaly_ticks</code>.
+This covers the case the first source does not: a peer whose SURB round-trip delivery rate collapsed on its own,
+without this node ever stalling its own egress write pump, so no congestion-clear event for it exists at all.</li>
+</ol>
+<p>Both sources feed one stream so <code>last_injected</code> below is genuinely shared state – a burst from
+either or both sources is paced by the same clock, with no cross-task synchronization needed.</p>
+<p>Fire-and-forget by design, matching <a href="../hopr_transport_probe/ping/struct.Pinger.html#method.loopback" title="method hopr_transport_probe::ping::Pinger::loopback"><code>Pinger::loopback</code></a>: a peer this node has no loopback path
+to yet (e.g. too few funded channels nearby) is silently skipped, not retried — the next
+recovery event or recheck tick for the same peer (or the background prober, eventually) gets
+another chance. The rate limit, in contrast, defers rather than drops: every peer that already
+resolved a genuine, path-validated confirmation waits out the remaining window and still gets
+probed, so a burst of peers reported together is paced, not thinned out.</p>
+<p>A peer legitimately keeps reappearing in <code>surb_anomalous_peers</code> across several ticks after its
+confirming loopback lands – its delivery rate does not jump back above the healthy floor
+instantly. That is expected, not a bug to chase: the shared rate limiter is what keeps repeated
+reports from flooding it with probes, not a need to track “already confirmed” state here.</p>
+<p>The same peer can be reported by both sources in close succession (its egress congestion
+clears right as a stale <code>surb_anomalous_peers</code> snapshot still names it) and fire two loopbacks
+for it. This is accepted as harmless duplicate work, not deduped: the second loopback just
+reconfirms an already-confirmed edge, paced the same as any other peer by the shared rate
+limiter. A dedupe window would need its own clock to define “close succession” across these two
+sources – the egress-recovery channel is purely event-driven with no tick boundary of its own,
+so “already requested this tick” has no natural meaning for it – which is new state and
+complexity for a purely cosmetic efficiency gain.</p>
+</div></details></section></div></main></body></html>

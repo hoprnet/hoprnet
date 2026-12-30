@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["GAP_ENDED_MIN","GAP_THRESHOLDS","IDLE_RETENTION_FLOOR","LATE_TICK_FACTOR","LOG_TARGET"],"enum":["AckSilenceEvent","LapseReason"],"fn":["idle_retention","ingest","log_event"],"struct":["AckSilenceJudge","PeerState","Sample"]};
