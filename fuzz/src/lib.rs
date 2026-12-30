@@ -2,6 +2,8 @@
 
 use hopr_crypto_packet::prelude::{HOPR_PIX_COMMITMENT_PROOF_SIZE, HoprPixGroupElement};
 
+pub mod start_roundtrip;
+
 #[cfg(all(feature = "pix-bjj", feature = "pix-secp256k1"))]
 compile_error!("select exactly one PIX curve layout: `pix-bjj` or `pix-secp256k1`, never both");
 #[cfg(not(any(feature = "pix-bjj", feature = "pix-secp256k1")))]

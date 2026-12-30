@@ -66,7 +66,7 @@ jobs:
       fail-fast: false
       matrix:
         curve: [secp256k1, bjj]
-        target: [start_decode]
+        target: [start_decode, start_roundtrip_chunking]
     env:
       FUZZ_SECONDS: ${{ github.event_name == 'workflow_dispatch' && inputs.duration || 60 }}
       FUZZ_CURVE: ${{ matrix.curve }}

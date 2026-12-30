@@ -18,9 +18,13 @@ pix-secp256k1 = ["hopr-crypto-packet/pix-secp256k1"]
 
 [dependencies]
 libfuzzer-sys = "0.4"
+# Same version libfuzzer-sys re-exports (no version split); used directly because the shared module also links into `gen_seeds`.
+arbitrary = "1"
+serde_cbor_2 = "0.13.0"
 hopr-crypto-packet = { path = "../crypto/packet", default-features = false, features = [
   "ed25519",
 ] }
+hopr-protocol-pix = { path = "../protocols/pix", default-features = false }
 hopr-protocol-app = { path = "../protocols/app", default-features = false }
 hopr-protocol-start = { path = "../protocols/start", default-features = false }
 hopr-transport-session = { path = "../transport/session", default-features = false }
@@ -28,6 +32,13 @@ hopr-transport-session = { path = "../transport/session", default-features = fal
 [[bin]]
 name = "start_decode"
 path = "fuzz_targets/start_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "start_roundtrip_chunking"
+path = "fuzz_targets/start_roundtrip_chunking.rs"
 test = false
 doc = false
 bench = false
