@@ -73,6 +73,7 @@ telemetry = [
 ]
 p2p-announce-quic = []
 runtime-tokio = [
+  "dep:tokio",
   "hopr-utils/runtime-tokio",
   "hopr-utils/network-types-runtime-tokio",
   "hopr-transport-session/runtime-tokio",
@@ -168,7 +169,7 @@ hopr-chain-connector = { workspace = true, features = [
   "runtime-tokio",
 ], optional = true }
 hopr-ticket-manager = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["time"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
