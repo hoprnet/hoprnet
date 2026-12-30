@@ -162,17 +162,15 @@ jobs:
     permissions:
       contents: read
       id-token: write # Codecov OIDC upload in the coverage jobs
-    uses: hoprnet/hopr-workflows/.github/workflows/tests.yaml@43c833e72dffe4f2f3be60193733e5657f8aa0d7 # workflow-tests-v7.0.0
+    uses: hoprnet/hopr-workflows/.github/workflows/tests.yaml@9550cb0e7858a681e3e8002429d040b9803c38e1 # workflow-tests-v7.1.0
     with:
       repo_sha: ${{ github.event.pull_request.head.sha || github.sha }}
       # Coverage runs the same nextest selection as test-unit and test-integration
       # (--lib / --test '*' with identical features and profile), so the plain
       # test jobs would run every test twice. Nightly stays: other toolchain.
-      # Fork PRs are the exception: the pinned tests.yaml skips both coverage
-      # jobs for them (no OIDC token for Codecov), so the plain jobs run
-      # instead and the PR still gets a unit and integration signal.
-      enable_unit_tests: ${{ needs.changes.outputs.code == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-      enable_integration_tests: ${{ needs.changes.outputs.code == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      # Fork PRs run coverage too, with a tokenless Codecov upload.
+      enable_unit_tests: false
+      enable_integration_tests: false
       enable_nightly_tests: ${{ needs.changes.outputs.code == 'true' }}
       nightly_test_command: "nix build -L .#test-nightly"
       enable_benchmarks: false
