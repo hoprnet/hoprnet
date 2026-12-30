@@ -1,3 +1,5 @@
+use std::time::SystemTime;
+
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use hopr_crypto_packet::prelude::validate_unacknowledged_ticket;
 use hopr_types::{crypto::prelude::*, internal::prelude::*, primitive::prelude::HoprBalance};
@@ -39,6 +41,7 @@ pub fn validate_ticket_bench(c: &mut Criterion) {
         .build_signed(&source, &Hash::default())
         .unwrap();
 
+    let now = SystemTime::now();
     let mut group = c.benchmark_group("validate_ticket_bench");
     group.sample_size(SAMPLE_SIZE);
     group.throughput(Throughput::Elements(1));
@@ -52,6 +55,7 @@ pub fn validate_ticket_bench(c: &mut Criterion) {
                 1,
                 HoprBalance::new_base(200),
                 &Default::default(),
+                now,
             )
             .unwrap();
         })
