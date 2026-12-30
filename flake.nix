@@ -483,6 +483,7 @@
               cargo-machete
               cargo-shear
               cargo-insta
+              cargo-fuzz
               foundry-bin
               nfpm
               envsubst
