@@ -66,9 +66,16 @@ struct PathKeyData {
 impl PathKeyData {
     /// The single place in the protocol where a peer's packet key has to be decompressed; see
     /// [`KeyExpander`].
-    fn new<X: KeyExpander>(path: &[OffchainPublicKey], expander: &X) -> Result<Self> {
+    ///
+    /// `for_reply` is set for a return path: its keys then also carry the alpha with which the reply will
+    /// arrive back here (`SharedKeys::recipient_alpha`), which a forward path does not need.
+    fn new<X: KeyExpander>(path: &[OffchainPublicKey], expander: &X, for_reply: bool) -> Result<Self> {
         let expanded = expander.expand_path(path)?;
-        let shared_keys = HoprSphinxSuite::new_shared_keys_expanded(&expanded)?;
+        let shared_keys = if for_reply {
+            HoprSphinxSuite::new_reply_shared_keys_expanded(&expanded)?
+        } else {
+            HoprSphinxSuite::new_shared_keys_expanded(&expanded)?
+        };
         let (por_strings, (por_values, first_relayer_solution)) = generate_proof_of_relay(&shared_keys.secrets)?;
 
         Ok(Self {
@@ -80,7 +87,8 @@ impl PathKeyData {
         })
     }
 
-    /// Computes `PathKeyData` for the given paths.
+    /// Computes `PathKeyData` for the given paths: the first is the forward path, the others are
+    /// return paths.
     ///
     /// Uses parallel processing if the `rayon` feature is enabled.
     fn iter_from_paths<X: KeyExpander>(
@@ -94,7 +102,8 @@ impl PathKeyData {
         let paths = paths.into_par_iter();
 
         paths
-            .map(|path| Self::new(path, expander))
+            .enumerate()
+            .map(|(i, path)| Self::new(path, expander, i > 0))
             .collect::<Result<Vec<_>>>()
             .map(|paths| paths.into_iter())
     }
@@ -246,7 +255,7 @@ impl PartialHoprPacket {
                     por_strings,
                     por_values,
                     ..
-                } = PathKeyData::new(&[destination], expander)?;
+                } = PathKeyData::new(&[destination], expander, false)?;
 
                 // Update the ticket with the challenge
                 let ticket = ticket
@@ -656,6 +665,43 @@ impl HoprPacket {
         R: FnOnce(&PacketTag) -> bool,
         C: FnOnce(&PacketTag) -> bool,
     {
+        Self::from_incoming_checked_with_known_secret(
+            data,
+            node_keypair,
+            previous_hop,
+            mapper,
+            |_| None,
+            reply_openers,
+            is_replay,
+            commit,
+        )
+    }
+
+    /// As [`HoprPacket::from_incoming_checked`], with a way to skip the shared-secret derivation.
+    ///
+    /// `known_secret` is given the packet's Alpha and may return the shared secret this node would derive from
+    /// it. That is possible for exactly one kind of packet: a reply on a SURB this node created, whose Alpha and
+    /// secret were fixed at SURB creation (`ReplyOpener::recipient_alpha` and the last of
+    /// `ReplyOpener::shared_secrets`). Returning `None` runs the usual derivation. Everything after the secret
+    /// (tag, replay check, header MAC, payload) is the same either way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_incoming_checked_with_known_secret<M, K, F, R, C>(
+        data: &[u8],
+        node_keypair: &OffchainKeypair,
+        previous_hop: OffchainPublicKey,
+        mapper: &M,
+        known_secret: K,
+        reply_openers: F,
+        is_replay: R,
+        commit: C,
+    ) -> Result<Self>
+    where
+        M: ProtocolKeyIdMapper<HoprSphinxSuite, HoprSphinxHeaderSpec>,
+        K: FnOnce(&[u8]) -> Option<SharedSecret>,
+        F: FnMut(&HoprSenderId) -> Option<ReplyOpener>,
+        R: FnOnce(&PacketTag) -> bool,
+        C: FnOnce(&PacketTag) -> bool,
+    {
         if data.len() == Self::SIZE {
             let (pre_packet, pre_ticket) =
                 data.split_at(MetaPacket::<HoprSphinxSuite, HoprSphinxHeaderSpec, PAYLOAD_SIZE_INT>::PACKET_LEN);
@@ -665,7 +711,10 @@ impl HoprPacket {
             owned.extend_from_slice(pre_packet);
             let mp: MetaPacket<HoprSphinxSuite, HoprSphinxHeaderSpec, PAYLOAD_SIZE_INT> = MetaPacket::try_from(owned)?;
 
-            let state = mp.forward_secret(node_keypair)?;
+            let state = match known_secret(mp.alpha()) {
+                Some(secret) => mp.forward_secret_known(secret)?,
+                None => mp.forward_secret(node_keypair)?,
+            };
             let tag = *state.tag();
             if is_replay(&tag) {
                 return Err(PacketReplay);
@@ -1273,6 +1322,73 @@ mod tests {
         }
 
         assert_eq!(received_re_plain_text.as_ref(), re_msg, "invalid plaintext");
+        Ok(())
+    }
+
+    /// A reply arrives at the SURB's creator with the Alpha recorded in the opener, and the opener's last secret
+    /// opens it exactly as the derived one does.
+    #[parameterized(return_hops = { 0, 1, 2, 3 })]
+    fn a_reply_should_open_with_the_secret_recorded_in_its_opener(return_hops: usize) -> anyhow::Result<()> {
+        let pseudonym = SimplePseudonym::random();
+        let (mut fwd_packet, mut openers) = create_packet(0, pseudonym, vec![return_hops], b"forward")?;
+        fwd_packet = process_packet_at_node(1, 1, false, fwd_packet, |_| None)?;
+        let HoprPacket::Final(incoming) = &fwd_packet else {
+            bail!("the forward packet must be final at its first hop");
+        };
+        let (surb_id, surb) = incoming.surbs[0].clone();
+        let (opener_id, opener) = openers.pop().context("one opener")?;
+        assert_eq!(surb_id, opener_id);
+
+        let re_msg = b"some testing reply message";
+        let mut re_packet = create_packet_from_surb(1, surb_id, surb, &pseudonym, re_msg)?;
+        for hop in (1..=return_hops).rev() {
+            re_packet = process_packet_at_node(return_hops + 1, hop, true, re_packet, |_| None)?;
+        }
+        let wire = re_packet.to_bytes();
+        let prev_hop = *PEERS[1].1.public();
+
+        assert_eq!(
+            opener.recipient_alpha.as_ref(),
+            &wire[..opener.recipient_alpha.len()],
+            "the reply must arrive with the alpha recorded at SURB creation"
+        );
+        assert!(!opener.recipient_alpha.is_empty());
+
+        let derived = HoprPacket::from_incoming(&wire, &PEERS[0].1, prev_hop, &*MAPPER, |_| Some(opener.clone()))?;
+        let known = HoprPacket::from_incoming_checked_with_known_secret(
+            &wire,
+            &PEERS[0].1,
+            prev_hop,
+            &*MAPPER,
+            |alpha| {
+                assert_eq!(alpha, opener.recipient_alpha.as_ref());
+                opener.shared_secrets.last().cloned()
+            },
+            |_| Some(opener.clone()),
+            |_| false,
+            |_| false,
+        )?;
+        let (HoprPacket::Final(derived), HoprPacket::Final(known)) = (derived, known) else {
+            bail!("the reply must be final at the SURB's creator");
+        };
+        assert_eq!(known.plain_text.as_ref(), re_msg);
+        assert_eq!(known.plain_text, derived.plain_text);
+        assert_eq!(known.packet_tag, derived.packet_tag);
+        assert_eq!(known.sender, derived.sender);
+        assert_eq!(known.ack_key.is_some(), derived.ack_key.is_some());
+
+        // A secret that does not belong to the alpha fails the header MAC, like a packet for another key.
+        let wrong = HoprPacket::from_incoming_checked_with_known_secret(
+            &wire,
+            &PEERS[0].1,
+            prev_hop,
+            &*MAPPER,
+            |_| Some(SharedSecret::default()),
+            |_| Some(opener.clone()),
+            |_| false,
+            |_| false,
+        );
+        assert!(wrong.is_err(), "a wrong known secret must not open the packet");
         Ok(())
     }
 
