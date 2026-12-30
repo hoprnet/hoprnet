@@ -253,8 +253,9 @@
                   libraryBuildArgs
                   // {
                     src = testSrc;
-                    # The explicitly selected `state_dump` integration test requires this opt-in feature.
-                    cargoExtraArgs = "-F allocator-jemalloc -F testing -F hopr-lib/state-dump";
+                    # `transport_session_pix_throughput` requires `testing` and `telemetry`;
+                    # the explicitly selected `state_dump` integration test requires `hopr-lib/state-dump`.
+                    cargoExtraArgs = "-F allocator-jemalloc -F testing -F telemetry -F hopr-lib/state-dump";
                     runNextest = true;
                     testCargoProfile = "ci-test";
                     prependPackageName = false;
@@ -264,7 +265,7 @@
                 (_: {
                   checkPhase = ''
                     runHook preCheck
-                    cargo nextest run --cargo-profile ci-test -F allocator-jemalloc -F testing -F hopr-lib/state-dump --test '*' -j 1
+                    cargo nextest run --cargo-profile ci-test -F allocator-jemalloc -F testing -F telemetry -F hopr-lib/state-dump --test '*' -j 1
                     runHook postCheck
                   '';
                 });
