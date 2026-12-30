@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{fmt::Debug, time::SystemTime};
 
 use hopr_types::{
     crypto::{errors::CryptoError, prelude::SimplePseudonym},
@@ -69,9 +69,12 @@ pub enum ValidationErrorKind {
     /// Ticket winning probability is lower than the given minimum value.
     #[error("ticket winning probability is lower than {0}")]
     LowWinProb(WinningProbability),
-    /// The given channel is closed or pending to close.
-    #[error("channel {0} is closed or pending to close")]
+    /// The given channel is closed.
+    #[error("channel {0} is closed")]
     ChannelClosed(ChannelId),
+    /// The closure time of the pending-to-close channel has passed.
+    #[error("channel {0} closure time {1:?} has passed")]
+    ChannelClosureTimePassed(ChannelId, SystemTime),
     /// Ticket epoch does not match the given channel epoch.
     #[error("ticket epoch does not match channel epoch {0}")]
     EpochMismatch(u32),
@@ -98,6 +101,7 @@ impl ValidationErrorKind {
             Self::LowValue(_) => "low_value",
             Self::LowWinProb(_) => "low_win_prob",
             Self::ChannelClosed(_) => "channel_closed",
+            Self::ChannelClosureTimePassed(..) => "channel_closure_time_passed",
             Self::EpochMismatch(_) => "epoch_mismatch",
             Self::IndexTooLow(_) => "index_too_low",
             Self::WrongCounterparty(_) => "wrong_counterparty",
@@ -158,6 +162,10 @@ mod tests {
                 "low_win_prob",
             ),
             (ValidationErrorKind::ChannelClosed(Default::default()), "channel_closed"),
+            (
+                ValidationErrorKind::ChannelClosureTimePassed(Default::default(), SystemTime::UNIX_EPOCH),
+                "channel_closure_time_passed",
+            ),
             (ValidationErrorKind::EpochMismatch(1), "epoch_mismatch"),
             (ValidationErrorKind::IndexTooLow(1), "index_too_low"),
             (
