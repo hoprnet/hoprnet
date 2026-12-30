@@ -88,7 +88,10 @@ mod tests {
         HoprBlockchainSafeConnector,
         testing::{BlokliTestClient, StaticState},
     };
-    use hopr_crypto_packet::{HoprPixSpec, prelude::HoprPacket};
+    use hopr_crypto_packet::{
+        HoprKeyIdent, HoprPixSpec, HoprSphinxHeaderSpec, HoprSurb, prelude::HoprPacket,
+        sphinx::prelude::SphinxHeaderSpec as _,
+    };
     use hopr_protocol_pix::{EntryShareGenerator, ExitAcknowledgementShareProcessor, SsaId, SsaShareGenerator};
     use hopr_ticket_manager::{HoprTicketFactory, MemoryStore};
 
@@ -305,6 +308,52 @@ mod tests {
                 )
                 .is_err()
         );
+
+        Ok(())
+    }
+
+    /// Builds a syntactically valid SURB whose receiver-info `chain_length` byte is controlled by
+    /// the caller. The SURB parser does no cryptographic validation, so this is what a hostile SURB
+    /// creator can deliver.
+    fn surb_with_chain_length(first_relayer: HoprKeyIdent, chain_length: u8) -> anyhow::Result<HoprSurb> {
+        let mut bytes = vec![0u8; HoprSurb::SIZE];
+        let key_id_size = HoprSphinxHeaderSpec::KEY_ID_SIZE.get();
+        bytes[..key_id_size].copy_from_slice(first_relayer.as_ref());
+        let chain_length_offset = HoprSurb::SIZE - HoprSphinxHeaderSpec::SURB_RECEIVER_DATA_SIZE;
+        bytes[chain_length_offset] = chain_length;
+
+        let surb = HoprSurb::try_from(bytes.as_slice())?;
+        assert_eq!(
+            chain_length,
+            surb.additional_data_receiver.proof_of_relay_values().chain_length()
+        );
+        Ok(surb)
+    }
+
+    /// A SURB's `chain_length` prices the return-path ticket: it becomes the ticket `path_position`.
+    /// Only values from 1 up to the Sphinx header's MAX_HOPS are well-formed, so the encoder must
+    /// reject malformed SURBs before they can make the node overpay its first relayer.
+    #[tokio::test]
+    async fn encoder_should_reject_a_surb_declaring_more_than_maximum_hops() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let sender = create_node(0, &blokli_client).await?;
+        let encoder = create_encoder(&sender);
+
+        let sender_id = HoprSenderId::from_pseudonym_and_id(&HoprPseudonym::random(), [0u8; 8]);
+        let max_chain_length = HoprSphinxHeaderSpec::MAX_HOPS.get() as u8;
+
+        for chain_length in [0u8, max_chain_length + 1, u8::MAX] {
+            let surb = surb_with_chain_length(HoprKeyIdent::from(2u32), chain_length)?;
+            let result = encoder.encode_packet(b"pong", ResolvedTransportRouting::Return(sender_id, surb), None, None);
+            assert!(
+                matches!(result, Err(HoprProtocolError::InvalidState(_))),
+                "SURB chain_length {chain_length} must be rejected, got {result:?}"
+            );
+        }
+
+        // The largest legitimate return path remains accepted.
+        let surb = surb_with_chain_length(HoprKeyIdent::from(2u32), max_chain_length)?;
+        encoder.encode_packet(b"pong", ResolvedTransportRouting::Return(sender_id, surb), None, None)?;
 
         Ok(())
     }
