@@ -136,6 +136,12 @@ pub struct IncomingForwardedPacket {
     pub received_ticket: UnacknowledgedTicket,
     /// Acknowledgement payload to be sent to the previous hop
     pub ack_key_prev_hop: HalfKey,
+    /// Guard holding the outgoing multihop ticket exposure until the packet is handed to the transport layer.
+    ///
+    /// Dropping the packet before [disarming](crate::OutgoingTicketExposureGuard::disarm) the guard releases the
+    /// exposure, so packets dropped for a duplicate acknowledgement hint, a missing peer id or a transport failure do
+    /// not consume the outgoing channel's capacity.
+    pub outgoing_exposure: Option<crate::OutgoingTicketExposureGuard>,
 }
 
 impl std::fmt::Debug for IncomingForwardedPacket {
@@ -147,6 +153,7 @@ impl std::fmt::Debug for IncomingForwardedPacket {
             .field("received_ticket", &self.received_ticket)
             .field("ack_challenge", &self.ack_challenge)
             .field("ack_key_prev_hop", &self.ack_key_prev_hop)
+            .field("outgoing_exposure", &self.outgoing_exposure)
             .finish_non_exhaustive()
     }
 }

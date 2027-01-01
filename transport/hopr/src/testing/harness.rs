@@ -364,14 +364,23 @@ async fn peer_setup_for_with_all(
                 max_tracked_packets: MIN_TRACKED_PACKETS,
                 shards: ReplayFilterConfig::default().shards,
             },
+            // The harness does not model production acknowledgement batching at scale; keep the strict outgoing
+            // exposure cap out of the way of throughput tests.
+            outgoing_exposure_multiplier: 1_000_000,
         };
 
+        let outgoing_ticket_ledger = Arc::new(hopr_protocol_hopr::OutgoingTicketLedger::new());
         let ticket_proc = HoprUnacknowledgedTicketProcessor::new(
             connector.clone(),
             PEERS_CHAIN[i].clone(),
             channels_dst,
-            HoprUnacknowledgedTicketProcessorConfig::default(),
-        );
+            HoprUnacknowledgedTicketProcessorConfig {
+                // Many harness runs never acknowledge incoming tickets; keep the bad-debt gate out of the way.
+                max_expired_unacked_value: HoprBalance::new_base(1_000_000_000_u32),
+                ..Default::default()
+            },
+        )
+        .with_outgoing_ticket_ledger(outgoing_ticket_ledger.clone());
 
         let ticket_factory = Arc::new(HoprTicketFactory::new(RedbStore::new_temp()?));
 
@@ -395,7 +404,8 @@ async fn peer_setup_for_with_all(
             channels_dst,
             codec_config,
             ticket_proc.unacked_value_ledger(),
-        );
+        )
+        .with_outgoing_ticket_ledger(outgoing_ticket_ledger);
 
         let counters = PeerProtocolCounterRegistry::default();
 

@@ -8,6 +8,7 @@ use hopr_api::{
 use hopr_crypto_packet::{
     errors::{TicketValidationError, ValidationErrorKind},
     prelude::*,
+    sphinx::prelude::SphinxHeaderSpec as _,
 };
 use hopr_utils::trace_timed;
 
@@ -41,6 +42,7 @@ pub struct HoprDecoder<Chain, S, T> {
     cfg: HoprCodecConfig,
     replay_filter: TagReplayFilter,
     unacked_value_ledger: std::sync::Arc<crate::UnackedValueLedger>,
+    outgoing_ticket_ledger: std::sync::Arc<crate::OutgoingTicketLedger>,
 }
 
 impl<Chain, S, T> HoprDecoder<Chain, S, T>
@@ -69,6 +71,9 @@ where
             ticket_factory,
             replay_filter: TagReplayFilter::new(&cfg.replay_filter),
             unacked_value_ledger,
+            outgoing_ticket_ledger: std::sync::Arc::new(
+                crate::OutgoingTicketLedger::new().with_balance_multiplier(cfg.outgoing_exposure_multiplier),
+            ),
         }
     }
 
@@ -77,11 +82,46 @@ where
         &self.replay_filter
     }
 
+    /// Replaces the outgoing-ticket exposure ledger, so acknowledgements processed by the ticket processor can
+    /// release the exposure of the outgoing tickets they confirm.
+    pub fn with_outgoing_ticket_ledger(mut self, ledger: std::sync::Arc<crate::OutgoingTicketLedger>) -> Self {
+        self.outgoing_ticket_ledger = ledger;
+        self
+    }
+
+    /// The ledger of cumulative face value of issued outgoing multihop tickets, for tests and telemetry.
+    pub fn outgoing_ticket_ledger(&self) -> std::sync::Arc<crate::OutgoingTicketLedger> {
+        self.outgoing_ticket_ledger.clone()
+    }
+
     #[tracing::instrument(skip(self, fwd), level = "debug", fields(path_pos = fwd.path_pos))]
     fn validate_and_replace_ticket(
         &self,
         mut fwd: HoprForwardedPacket,
-    ) -> Result<(HoprForwardedPacket, UnacknowledgedTicket), HoprProtocolError> {
+    ) -> Result<
+        (
+            HoprForwardedPacket,
+            UnacknowledgedTicket,
+            Option<crate::OutgoingTicketExposure>,
+        ),
+        HoprProtocolError,
+    > {
+        // A relay can sit at most at position MAX_HOPS - 1. The three-bit header prefix can encode positions up to
+        // 7, and the ticket factory would price such a claim up to 6 hop prices, so reject it before touching the
+        // ticket or signing anything.
+        let max_relay_path_position = HoprSphinxHeaderSpec::MAX_HOPS.get().saturating_sub(1) as u8;
+        if fwd.path_pos > max_relay_path_position {
+            tracing::debug!(
+                path_pos = fwd.path_pos,
+                max_relay_path_position,
+                "dropping relayed packet with an out-of-range path position"
+            );
+            return Err(HoprProtocolError::InvalidPathPosition {
+                path_pos: fwd.path_pos,
+                max: max_relay_path_position,
+            });
+        }
+
         let previous_hop_addr = trace_timed!("previous_hop_addr lookup", {
             self.chain_api
                 .packet_key_to_chain_key(&fwd.previous_hop)
@@ -172,6 +212,15 @@ where
                 }
                 .into());
             }
+            Err(ReserveError::BadDebtExceeded { debt, limit }) => {
+                tracing::warn!(
+                    %issuer,
+                    %debt,
+                    %limit,
+                    "refusing to relay packet from issuer over its expired-unacknowledged bad-debt limit"
+                );
+                return Err(HoprProtocolError::IssuerBadDebt { issuer, debt, limit });
+            }
         }
         // Any failure below releases the reservation again.
         let reservation = ReservationGuard::new(&self.unacked_value_ledger, issuer, ticket_epoch, ticket_index);
@@ -184,7 +233,7 @@ where
         // because the ticket issuer may set the price of the ticket higher.
 
         // Create the new ticket for the new packet
-        let ticket_builder = if fwd.path_pos > 1 {
+        let (ticket_builder, outgoing_exposure) = if fwd.path_pos > 1 {
             // There must be a channel to the next node if it's not the final hop.
             // If the channel does not exist, the ticket we extracted before cannot be saved,
             // as there would be no way to acknowledge it without the channel.
@@ -204,30 +253,40 @@ where
             // Therefore, the winning probability can only increase along the path.
             let outgoing_ticket_win_prob = outgoing_ticket_win_prob.max(&verified_incoming_ticket.win_prob());
 
-            // The following operation fails if there's not enough balance on the channel to the next hop.
+            // The following operation fails if there's not enough balance on the channel to the next hop, including
+            // the cumulative face value of already issued but unsettled tickets on that outgoing channel and epoch.
             // Again, in this case, we cannot save the ticket we previously extracted because there is no way it gets
             // acknowledged without enough balance.
-            self.ticket_factory
-                .new_multihop_ticket(
-                    &outgoing_channel,
-                    fwd.path_pos.try_into().expect("path position is always > 1"),
-                    outgoing_ticket_win_prob,
-                    outgoing_ticket_price,
-                )
-                .map_err(HoprProtocolError::ticket_factory)?
+            let (builder, exposure) = self.outgoing_ticket_ledger.new_multihop_ticket(
+                &self.ticket_factory,
+                &outgoing_channel,
+                fwd.path_pos.try_into().expect("path position is always > 1"),
+                outgoing_ticket_win_prob,
+                outgoing_ticket_price,
+                Some((fwd.outgoing.next_hop, fwd.outgoing.ack_challenge)),
+            )?;
+            (builder, Some(exposure))
         } else {
-            TicketBuilder::zero_hop().counterparty(next_hop_addr)
+            (TicketBuilder::zero_hop().counterparty(next_hop_addr), None)
         };
 
         // Finally, replace the ticket in the outgoing packet with a new one
         let ticket_builder = ticket_builder.eth_challenge(fwd.next_challenge);
         fwd.outgoing.ticket = trace_timed!("ticket_signing", {
-            ticket_builder.build_signed(&self.chain_key, &self.channels_dst)?.leak()
+            match ticket_builder.build_signed(&self.chain_key, &self.channels_dst) {
+                Ok(signed) => signed.leak(),
+                Err(error) => {
+                    if let Some(exposure) = outgoing_exposure {
+                        self.outgoing_ticket_ledger.release_ticket(&exposure);
+                    }
+                    return Err(error.into());
+                }
+            }
         });
 
         let unack_ticket = verified_incoming_ticket.into_unacknowledged(fwd.own_key);
         reservation.disarm();
-        Ok((fwd, unack_ticket))
+        Ok((fwd, unack_ticket, outgoing_exposure))
     }
 }
 
@@ -466,7 +525,7 @@ where
             HoprPacket::Forwarded(fwd) => {
                 // Phase 3: Ticket validation and replacement for forwarded packets
                 // Transform the ticket so it can be sent to the next hop
-                let (fwd, verified_unack_ticket) = trace_timed!("ticket_validation complete", {
+                let (fwd, verified_unack_ticket, outgoing_exposure) = trace_timed!("ticket_validation complete", {
                     self.validate_and_replace_ticket(*fwd).map_err(|error| match error {
                         // Distinguish ticket validation errors so that they can get extra treatment later
                         HoprProtocolError::TicketValidationError(e) => {
@@ -496,6 +555,9 @@ where
                         ack_challenge: fwd.outgoing.ack_challenge,
                         received_ticket: verified_unack_ticket,
                         ack_key_prev_hop: fwd.ack_key,
+                        outgoing_exposure: outgoing_exposure.map(|exposure| {
+                            crate::OutgoingTicketExposureGuard::new(self.outgoing_ticket_ledger.clone(), exposure)
+                        }),
                     }
                     .into(),
                 ))
@@ -519,8 +581,14 @@ where
 #[cfg(test)]
 mod tests {
     use anyhow::Context;
+    use hopr_api::types::{
+        crypto_random::Randomizable, internal::routing::ResolvedTransportRouting, primitive::prelude::HoprBalance,
+    };
+    use hopr_protocol_pix::{SsaGeneratorConfig, SsaShareGenerator};
+    use hopr_ticket_manager::{HoprTicketFactory, MemoryStore};
 
     use super::*;
+    use crate::{HoprCodecConfig, HoprEncoder, MIN_TRACKED_PACKETS, PacketEncoder, ReplayFilterConfig, utils::*};
 
     #[test]
     fn expected_value_never_truncates_a_nonzero_probability_to_zero() -> anyhow::Result<()> {
@@ -536,6 +604,124 @@ mod tests {
         let half = WinningProbability::try_from_f64(0.5).context("valid probability")?;
         let ev = expected_value(amount, half);
         assert!(ev > HoprBalance::zero() && ev < amount, "{ev}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relayed_path_position_is_bounded_by_max_hops() -> anyhow::Result<()> {
+        let blokli = create_blokli_client()?;
+        let sender = create_node(0, &blokli).await?;
+        let relay = create_node(1, &blokli).await?;
+
+        let encoder = HoprEncoder::new(
+            sender.chain_key.clone(),
+            sender.chain_api.clone(),
+            sender.surb_store.clone(),
+            HoprTicketFactory::new(MemoryStore::default()),
+            Hash::default(),
+            SsaShareGenerator::new(SsaGeneratorConfig::default()),
+            HoprCodecConfig {
+                replay_filter: ReplayFilterConfig {
+                    max_tracked_packets: MIN_TRACKED_PACKETS,
+                    ..ReplayFilterConfig::default()
+                },
+                ..HoprCodecConfig::default()
+            },
+        );
+        let ledger = std::sync::Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        let decoder = HoprDecoder::new(
+            (relay.offchain_key.clone(), relay.chain_key.clone()),
+            relay.chain_api.clone(),
+            relay.surb_store.clone(),
+            HoprTicketFactory::new(MemoryStore::default()),
+            Hash::default(),
+            HoprCodecConfig {
+                replay_filter: ReplayFilterConfig {
+                    max_tracked_packets: MIN_TRACKED_PACKETS,
+                    ..ReplayFilterConfig::default()
+                },
+                ..HoprCodecConfig::default()
+            },
+            ledger.clone(),
+        );
+        let issuer = sender.chain_key.public().to_address();
+
+        // A 4-hop path has the first relay at the maximum valid relay position, MAX_HOPS - 1 = 3.
+        let forward_path = ValidatedPath::new(
+            sender.chain_key.public().to_address(),
+            vec![
+                relay.chain_key.public().to_address(),
+                PEERS[2].0.public().to_address(),
+                PEERS[3].0.public().to_address(),
+                PEERS[4].0.public().to_address(),
+            ],
+            &sender.chain_api.as_path_resolver(),
+        )
+        .await?;
+
+        let out = encoder.encode_packet(
+            b"path-position",
+            ResolvedTransportRouting::Forward {
+                pseudonym: HoprPseudonym::random(),
+                forward_path,
+                return_paths: vec![],
+            },
+            None,
+            None,
+        )?;
+
+        let decoded = HoprPacket::from_incoming(
+            &out.data,
+            &relay.offchain_key,
+            *sender.offchain_key.public(),
+            decoder.chain_api.key_id_mapper_ref(),
+            |_| None,
+        )?;
+        let forwarded = match decoded {
+            HoprPacket::Forwarded(fwd) => *fwd,
+            _ => anyhow::bail!("packet must be forwarded"),
+        };
+        assert_eq!(
+            HoprSphinxHeaderSpec::MAX_HOPS.get() - 1,
+            usize::from(forwarded.path_pos),
+            "the 4-hop path places the relay at the maximum valid position"
+        );
+
+        // A valid position 3 is accepted and issues an outgoing multihop ticket.
+        decoder.validate_and_replace_ticket(forwarded.clone())?;
+        assert!(
+            decoder.outgoing_ticket_ledger().total_outstanding() > HoprBalance::zero(),
+            "a valid relay position must sign an outgoing ticket"
+        );
+
+        // Positions 4..=7 fit the 3-bit header field but no valid relay can be there.
+        for path_pos in 4..=7u8 {
+            let before = decoder.outgoing_ticket_ledger().total_outstanding();
+            let reserved_before = ledger.reserved(&issuer);
+            let mut crafted = forwarded.clone();
+            crafted.path_pos = path_pos;
+            let error = decoder
+                .validate_and_replace_ticket(crafted)
+                .expect_err("out-of-range path position must be rejected");
+            assert!(
+                matches!(
+                    error,
+                    HoprProtocolError::InvalidPathPosition { path_pos: p, max: 3 } if p == path_pos
+                ),
+                "unexpected error for path_pos {path_pos}: {error:?}"
+            );
+            assert_eq!(
+                before,
+                decoder.outgoing_ticket_ledger().total_outstanding(),
+                "path_pos {path_pos} must be rejected before any outgoing ticket is issued"
+            );
+            assert_eq!(
+                reserved_before,
+                ledger.reserved(&issuer),
+                "path_pos {path_pos} must be rejected before ticket validation or reservation"
+            );
+        }
+
         Ok(())
     }
 }

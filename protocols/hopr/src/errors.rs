@@ -64,6 +64,22 @@ pub enum HoprProtocolError {
     #[error("channel {0} does not have at least {1} to create a ticket")]
     OutOfFunds(ChannelId, HoprBalance),
 
+    #[error("outgoing ticket of face value {amount} exceeds the remaining cumulative exposure on channel {channel_id}")]
+    OutgoingTicketExposureExceeded { channel_id: ChannelId, amount: HoprBalance },
+
+    #[error("observed channel state for channel {0} belongs to an older epoch")]
+    StaleOutgoingChannel(ChannelId),
+
+    #[error("issuer {issuer} has expired unacknowledged value {debt}, exceeding the limit {limit}")]
+    IssuerBadDebt {
+        issuer: Address,
+        debt: HoprBalance,
+        limit: HoprBalance,
+    },
+
+    #[error("relayed packet path position {path_pos} exceeds the maximum relay position {max}")]
+    InvalidPathPosition { path_pos: u8, max: u8 },
+
     #[error("failed to find channel {0} -> {1}")]
     ChannelNotFound(Address, Address),
 

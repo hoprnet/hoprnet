@@ -262,6 +262,21 @@ pub trait UnacknowledgedTicketProcessor {
         ticket: UnacknowledgedTicket,
     ) -> Result<(), Self::Error>;
 
+    /// Drops a ticket that was [inserted](Self::insert_unacknowledged_ticket) for a packet this relay never
+    /// forwarded, for example because the next hop has no peer id or the transport sink failed to send it.
+    ///
+    /// The packet never left the node, so the ticket can never be acknowledged: any reservation made for it must be
+    /// released instead of expiring into bad debt. The default implementation does nothing, for processors that keep
+    /// no reservation.
+    fn drop_unforwarded_ticket(
+        &self,
+        next_hop: &OffchainPublicKey,
+        challenge: HalfKeyChallenge,
+        ticket: &UnacknowledgedTicket,
+    ) {
+        let _ = (next_hop, challenge, ticket);
+    }
+
     /// Finds and acknowledges previously inserted tickets, using incoming [`Acknowledgements`](Acknowledgement) from
     /// the upstream [`peer`](OffchainPublicKey).
     ///

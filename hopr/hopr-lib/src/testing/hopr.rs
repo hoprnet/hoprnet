@@ -71,6 +71,11 @@ pub fn create_hopr_instance_config(
             packet: crate::config::HoprPacketPipelineConfig {
                 codec: crate::exports::transport::config::HoprCodecConfig {
                     outgoing_win_prob: Some(winn_prob.try_into().expect("invalid winning probability")),
+                    // Outgoing ticket face value is `price / win_prob`; scale the unacknowledged exposure cap by
+                    // `1 / win_prob` (with headroom for batched acknowledgements) so honest high-volume test
+                    // clusters are not throttled to `balance / face_value` tickets in flight. Production defaults
+                    // to the strict `1` balance multiplier.
+                    outgoing_exposure_multiplier: ((1.0 / winn_prob).ceil() as u32).max(1_000),
                     // Test clusters run several decoders per process; the ten-million-token default generation
                     // would cost tens of megabytes each. No test needs a longer replay window than the smallest
                     // accepted one.
@@ -78,6 +83,12 @@ pub fn create_hopr_instance_config(
                         max_tracked_packets: crate::exports::transport::MIN_TRACKED_PACKETS,
                         ..Default::default()
                     },
+                    ..Default::default()
+                },
+                ack_processor: crate::exports::transport::config::HoprUnacknowledgedTicketProcessorConfig {
+                    // High-volume test clusters run without acknowledging every ticket; keep the bad-debt gate out
+                    // of their way. Production defaults to 1 wxHOPR per issuer.
+                    max_expired_unacked_value: HoprBalance::new_base(1_000_000_000_u32),
                     ..Default::default()
                 },
                 pipeline: pipeline.unwrap_or_default(),

@@ -1,5 +1,6 @@
 mod codec;
 mod errors;
+mod outgoing_ticket_ledger;
 mod peer_id_mapping;
 mod replay_filter;
 mod surb_store;
@@ -12,6 +13,9 @@ pub(crate) mod utils;
 
 pub use codec::{HoprCodecConfig, HoprDecoder, HoprEncoder, MAX_ACKNOWLEDGEMENTS_BATCH_SIZE};
 pub use errors::*;
+pub use outgoing_ticket_ledger::{
+    DEFAULT_OUTGOING_EXPOSURE_TTL, OutgoingTicketExposure, OutgoingTicketExposureGuard, OutgoingTicketLedger,
+};
 pub use peer_id_mapping::peer_id_mapper;
 pub use replay_filter::{
     MIN_CAPACITY_PER_SHARD, MIN_TRACKED_PACKETS, ReplayFilterConfig, ReplayToken, TagReplayFilter,

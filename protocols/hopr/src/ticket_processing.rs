@@ -75,12 +75,16 @@ fn default_max_unack_tickets() -> usize {
     10_000_000
 }
 
+fn default_max_expired_unacked() -> hopr_api::types::primitive::prelude::HoprBalance {
+    crate::unacked_value_ledger::default_max_expired_unacked()
+}
+
 fn just_true() -> bool {
     true
 }
 
 /// Configuration for the [`HoprUnacknowledgedTicketProcessor`].
-
+#[cfg_attr(feature = "serde", cfg_eval::cfg_eval, serde_with::serde_as)]
 #[derive(Debug, Clone, Copy, smart_default::SmartDefault, PartialEq, validator::Validate)]
 #[cfg_attr(
     feature = "serde",
@@ -119,6 +123,23 @@ pub struct HoprUnacknowledgedTicketProcessorConfig {
     #[default(just_true())]
     #[cfg_attr(feature = "serde", serde(default = "just_true"))]
     pub use_batch_verification: bool,
+    /// Maximum cumulative expected value of tickets from one issuer that may expire without an acknowledgement
+    /// before the node refuses to relay further packets from that issuer.
+    ///
+    /// Expired reservations are not returned to the available stake; they are accumulated per issuer in a bad-debt
+    /// bucket that survives channel epoch changes and close/reopen cycles. While the bucket is below or equal to
+    /// this limit and the new ticket fits the remaining stake, the issuer is still relayed. The bucket is never
+    /// repaid or decayed and is kept in memory only, so a relay restart clears it; an issuer over the limit is
+    /// refused until then.
+    ///
+    /// Default is 1 wxHOPR.
+    #[default(default_max_expired_unacked())]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_max_expired_unacked"),
+        serde_as(as = "serde_with::DisplayFromStr")
+    )]
+    pub max_expired_unacked_value: hopr_api::types::primitive::prelude::HoprBalance,
 }
 
 /// HOPR-specific implementation of [`UnacknowledgedTicketProcessor`].
@@ -128,6 +149,8 @@ pub struct HoprUnacknowledgedTicketProcessor<Chain> {
         moka::sync::Cache<OffchainPublicKey, moka::sync::Cache<HalfKeyChallenge, UnacknowledgedTicket>>,
     /// Expected value of accepted tickets awaiting acknowledgement; shared with the decoder's funds check.
     unacked_value_ledger: std::sync::Arc<crate::UnackedValueLedger>,
+    /// Optional exposure ledger shared with the decoder, used to release outgoing exposure on acknowledgements.
+    outgoing_ticket_ledger: Option<std::sync::Arc<crate::OutgoingTicketLedger>>,
     chain_api: Chain,
     chain_key: ChainKeypair,
     channels_dst: Hash,
@@ -189,7 +212,11 @@ impl<Chain> HoprUnacknowledgedTicketProcessor<Chain> {
 
         Self {
             unacknowledged_tickets: builder.build(),
-            unacked_value_ledger: std::sync::Arc::new(crate::UnackedValueLedger::new(cfg.unack_ticket_timeout)),
+            unacked_value_ledger: std::sync::Arc::new(crate::UnackedValueLedger::new_with_bad_debt_limit(
+                cfg.unack_ticket_timeout,
+                cfg.max_expired_unacked_value,
+            )),
+            outgoing_ticket_ledger: None,
             chain_api,
             chain_key,
             channels_dst,
@@ -210,6 +237,13 @@ impl<Chain> HoprUnacknowledgedTicketProcessor<Chain> {
     /// The ledger of unacknowledged ticket values, to be shared with the [`HoprDecoder`](crate::HoprDecoder).
     pub fn unacked_value_ledger(&self) -> std::sync::Arc<crate::UnackedValueLedger> {
         self.unacked_value_ledger.clone()
+    }
+
+    /// Shares the outgoing-ticket exposure ledger with the decoder, so acknowledgements received by this processor
+    /// release the exposure of the outgoing tickets they confirm.
+    pub fn with_outgoing_ticket_ledger(mut self, ledger: std::sync::Arc<crate::OutgoingTicketLedger>) -> Self {
+        self.outgoing_ticket_ledger = Some(ledger);
+        self
     }
 }
 
@@ -290,6 +324,24 @@ where
         Ok(())
     }
 
+    fn drop_unforwarded_ticket(
+        &self,
+        next_hop: &OffchainPublicKey,
+        challenge: HalfKeyChallenge,
+        ticket: &UnacknowledgedTicket,
+    ) {
+        // The decoder reserved this very key for the packet being dropped; nothing was forwarded, so no
+        // acknowledgement can arrive and the reservation must not expire into the issuer's bad debt.
+        self.unacked_value_ledger.release(
+            ticket.ticket.verified_issuer(),
+            ticket.verified_ticket().channel_epoch,
+            ticket.verified_ticket().index,
+        );
+        if let Some(awaiting) = self.unacknowledged_tickets.get(next_hop) {
+            awaiting.remove(&challenge);
+        }
+    }
+
     #[tracing::instrument(skip_all, level = "trace", fields(peer = peer.to_peerid_str()))]
     fn acknowledge_tickets(
         &self,
@@ -322,6 +374,12 @@ where
         for (half_key, challenge) in half_keys_challenges {
             #[cfg(all(feature = "telemetry", not(test)))]
             UNACK_LOOKUPS.increment();
+
+            // The acknowledgement from `peer` also settles the outgoing ticket that carried the matching
+            // acknowledgement challenge, if the ledger tracks one.
+            if let Some(ledger) = &self.outgoing_ticket_ledger {
+                ledger.on_acknowledgement(&peer, &challenge);
+            }
 
             let Some(unack_ticket) = awaiting_ack_from_peer.remove(&challenge) else {
                 #[cfg(all(feature = "telemetry", not(test)))]
@@ -406,6 +464,29 @@ mod tests {
 
     use super::*;
     use crate::utils::*;
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn max_expired_unacked_value_round_trips_through_yaml() -> anyhow::Result<()> {
+        let cfg: HoprUnacknowledgedTicketProcessorConfig =
+            serde_saphyr::from_str("max_expired_unacked_value: 3 wxHOPR\n")?;
+        assert_eq!(
+            HoprBalance::new_base(3),
+            cfg.max_expired_unacked_value,
+            "a configured bad-debt limit must be read from the config"
+        );
+        let serialized = serde_saphyr::to_string(&cfg)?;
+        let reparsed: HoprUnacknowledgedTicketProcessorConfig = serde_saphyr::from_str(&serialized)?;
+        assert_eq!(cfg, reparsed);
+
+        let omitted: HoprUnacknowledgedTicketProcessorConfig = serde_saphyr::from_str("{}\n")?;
+        assert_eq!(
+            crate::unacked_value_ledger::default_max_expired_unacked(),
+            omitted.max_expired_unacked_value,
+            "an omitted limit must fall back to the default"
+        );
+        Ok(())
+    }
 
     /// Builds an unacknowledged ticket on the `PEERS[0] -> PEERS[1]` channel with the given
     /// `index` and `channel_epoch`, solved by the given `ack_share`.
@@ -540,6 +621,214 @@ mod tests {
         // Only the win's reservation remains
         assert_eq!(HoprBalance::from(10_u32), ledger.reserved(&issuer));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acknowledged_loss_and_handed_over_win_create_no_bad_debt() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let node = create_node(1, &blokli_client).await?;
+        let ledger = std::sync::Arc::new(crate::UnackedValueLedger::new_with_bad_debt_limit(
+            std::time::Duration::from_millis(50),
+            HoprBalance::from(5_u32),
+        ));
+        let ticket_processor = HoprUnacknowledgedTicketProcessor::new(
+            node.chain_api.clone(),
+            node.chain_key.clone(),
+            Hash::default(),
+            HoprUnacknowledgedTicketProcessorConfig::default(),
+        )
+        .with_unacked_value_ledger(ledger.clone());
+        let issuer = PEERS[0].0.public().to_address();
+        let amount = HoprBalance::from(10_u32);
+
+        // A losing ticket: its reservation is released by the acknowledgement.
+        let loss_ack_share = HalfKey::random();
+        let loss_own_share = HalfKey::random();
+        let loss_challenge = Challenge::from_own_share_and_half_key(&loss_own_share.to_challenge()?, &loss_ack_share)?;
+        let loss_ticket = TicketBuilder::default()
+            .counterparty(&PEERS[1].0)
+            .index(0)
+            .win_prob(WinningProbability::NEVER)
+            .channel_epoch(1)
+            .amount(10_u32)
+            .challenge(loss_challenge)
+            .build_signed(&PEERS[0].0, &Hash::default())?
+            .into_unacknowledged(loss_own_share);
+        ledger
+            .try_reserve(
+                &issuer,
+                1,
+                0,
+                amount,
+                amount,
+                HoprBalance::new_base(100),
+                HoprBalance::zero(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ticket_processor.insert_unacknowledged_ticket(
+            PEERS[2].1.public(),
+            loss_ack_share.to_challenge()?,
+            loss_ticket,
+        )?;
+        let resolved = ticket_processor.acknowledge_tickets(
+            *PEERS[2].1.public(),
+            vec![VerifiedAcknowledgement::new(loss_ack_share, &PEERS[2].1).leak()],
+        )?;
+        assert!(matches!(
+            resolved.as_slice(),
+            [ResolvedAcknowledgement::RelayingLoss(_)]
+        ));
+
+        // A winning ticket: its reservation is released by the hand-over to the ticket manager.
+        let win_ack_share = HalfKey::random();
+        let win_ticket = build_unack_ticket(1, 1, &win_ack_share)?;
+        ledger
+            .try_reserve(
+                &issuer,
+                1,
+                1,
+                amount,
+                amount,
+                HoprBalance::new_base(100),
+                HoprBalance::zero(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ticket_processor.insert_unacknowledged_ticket(
+            PEERS[2].1.public(),
+            win_ack_share.to_challenge()?,
+            win_ticket,
+        )?;
+        let resolved = ticket_processor.acknowledge_tickets(
+            *PEERS[2].1.public(),
+            vec![VerifiedAcknowledgement::new(win_ack_share, &PEERS[2].1).leak()],
+        )?;
+        assert!(matches!(resolved.as_slice(), [ResolvedAcknowledgement::RelayingWin(_)]));
+        ledger.hand_over(&issuer, 1, 1, win_ticket.verified_ticket().amount);
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+        assert_eq!(
+            HoprBalance::zero(),
+            ledger.expired_unacked(&issuer),
+            "acknowledged loss and handed-over win must not turn into bad debt"
+        );
+        assert_eq!(amount, ledger.handoff_mark(&issuer));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unforwarded_ticket_releases_its_reservation_and_cache_entry() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let node = create_node(1, &blokli_client).await?;
+        let ticket_processor = HoprUnacknowledgedTicketProcessor::new(
+            node.chain_api.clone(),
+            node.chain_key.clone(),
+            Hash::default(),
+            HoprUnacknowledgedTicketProcessorConfig {
+                unack_ticket_timeout: std::time::Duration::from_millis(50),
+                ..HoprUnacknowledgedTicketProcessorConfig::default()
+            },
+        );
+        let ledger = ticket_processor.unacked_value_ledger();
+        let issuer = PEERS[0].0.public().to_address();
+        let ack_share = HalfKey::random();
+        let challenge = ack_share.to_challenge()?;
+        let ticket = build_unack_ticket(0, 1, &ack_share)?;
+        let amount = ticket.verified_ticket().amount;
+
+        ledger
+            .try_reserve(
+                &issuer,
+                1,
+                0,
+                amount,
+                amount,
+                HoprBalance::new_base(100),
+                HoprBalance::zero(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ticket_processor.insert_unacknowledged_ticket(PEERS[2].1.public(), challenge, ticket)?;
+        assert_eq!(amount, ledger.reserved(&issuer));
+        let awaiting = ticket_processor
+            .unacknowledged_tickets
+            .get(PEERS[2].1.public())
+            .context("the next hop should have an unacknowledged-ticket cache")?;
+        assert!(awaiting.contains_key(&challenge));
+
+        ticket_processor.drop_unforwarded_ticket(PEERS[2].1.public(), challenge, &ticket);
+
+        assert_eq!(
+            HoprBalance::zero(),
+            ledger.reserved(&issuer),
+            "dropping the unforwarded ticket must release its reservation immediately"
+        );
+        awaiting.run_pending_tasks();
+        assert!(
+            !awaiting.contains_key(&challenge),
+            "dropping the unforwarded ticket must remove it from the acknowledgement cache"
+        );
+        assert_eq!(0, awaiting.entry_count());
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(
+            HoprBalance::zero(),
+            ledger.expired_unacked(&issuer),
+            "a dropped unforwarded ticket must not expire into the issuer's bad debt"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn acknowledgement_releases_the_shared_outgoing_ticket_exposure() -> anyhow::Result<()> {
+        use std::num::NonZeroU8;
+
+        use hopr_ticket_manager::{HoprTicketFactory, MemoryStore};
+
+        let blokli_client = create_blokli_client()?;
+        let node = create_node(1, &blokli_client).await?;
+        let outgoing_ledger = std::sync::Arc::new(crate::OutgoingTicketLedger::new());
+        let ticket_processor = HoprUnacknowledgedTicketProcessor::new(
+            node.chain_api.clone(),
+            node.chain_key.clone(),
+            Hash::default(),
+            HoprUnacknowledgedTicketProcessorConfig::default(),
+        )
+        .with_outgoing_ticket_ledger(outgoing_ledger.clone());
+        let ack_share = HalfKey::random();
+        let challenge = ack_share.to_challenge()?;
+
+        let outgoing_channel = ChannelEntry::builder()
+            .between(&PEERS[1].0, &PEERS[2].0)
+            .balance(HoprBalance::new_base(100))
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+        outgoing_ledger
+            .new_multihop_ticket(
+                &HoprTicketFactory::new(MemoryStore::default()),
+                &outgoing_channel,
+                NonZeroU8::new(2).expect("path position"),
+                WinningProbability::ALWAYS,
+                HoprBalance::new_base(1),
+                Some((*PEERS[2].1.public(), challenge)),
+            )
+            .map_err(|e| anyhow::anyhow!("outgoing ticket: {e}"))?;
+        assert!(outgoing_ledger.total_outstanding() > HoprBalance::zero());
+
+        let ticket = build_unack_ticket(0, 1, &ack_share)?;
+        ticket_processor.insert_unacknowledged_ticket(PEERS[2].1.public(), challenge, ticket)?;
+        let resolved = ticket_processor.acknowledge_tickets(
+            *PEERS[2].1.public(),
+            vec![VerifiedAcknowledgement::new(ack_share, &PEERS[2].1).leak()],
+        )?;
+        assert_eq!(1, resolved.len());
+        assert_eq!(
+            HoprBalance::zero(),
+            outgoing_ledger.total_outstanding(),
+            "the acknowledgement must release the outgoing ticket exposure"
+        );
         Ok(())
     }
 

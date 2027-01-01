@@ -5,6 +5,10 @@ pub use decoder::HoprDecoder;
 pub use encoder::{HoprEncoder, MAX_ACKNOWLEDGEMENTS_BATCH_SIZE};
 use validator::Validate as _;
 
+fn default_outgoing_exposure_multiplier() -> u32 {
+    1
+}
+
 /// Configuration of [`HoprEncoder`] and [`HoprDecoder`].
 #[cfg_attr(feature = "serde", cfg_eval::cfg_eval, serde_with::serde_as)]
 #[derive(Clone, Copy, Debug, smart_default::SmartDefault, validator::Validate)]
@@ -54,6 +58,20 @@ pub struct HoprCodecConfig {
     #[validate(nested)]
     #[cfg_attr(feature = "serde", serde(default))]
     pub replay_filter: crate::ReplayFilterConfig,
+    /// Multiplier applied to an outgoing channel's balance when capping the cumulative face value of unacknowledged
+    /// outgoing multihop tickets.
+    ///
+    /// Before signing an outgoing multihop ticket the decoder requires its face value to fit into
+    /// `channel.balance * outgoing_exposure_multiplier - outstanding_unacknowledged_face_value`. The default of 1
+    /// bounds the unacknowledged in-flight face value by the channel balance. Since a ticket's face value is
+    /// `price / winning_probability`, a channel funded for only one ticket face value allows one unacknowledged ticket
+    /// in flight at the default, roughly one packet per acknowledgement round trip. Raise this value to sustain
+    /// burst throughput when acknowledgements are batched (e.g. a network whose minimum winning probability is low),
+    /// accepting that more issued face value may be redeemable than the current channel balance.
+    #[default(default_outgoing_exposure_multiplier())]
+    #[validate(range(min = 1))]
+    #[cfg_attr(feature = "serde", serde(default = "default_outgoing_exposure_multiplier"))]
+    pub outgoing_exposure_multiplier: u32,
 }
 
 impl PartialEq for HoprCodecConfig {
@@ -61,6 +79,7 @@ impl PartialEq for HoprCodecConfig {
         self.outgoing_ticket_price.eq(&other.outgoing_ticket_price)
             && self.min_incoming_ticket_price.eq(&other.min_incoming_ticket_price)
             && self.replay_filter.eq(&other.replay_filter)
+            && self.outgoing_exposure_multiplier == other.outgoing_exposure_multiplier
             && match (self.outgoing_win_prob, other.outgoing_win_prob) {
                 (Some(a), Some(b)) => a.approx_eq(&b),
                 (None, None) => true,
@@ -96,8 +115,8 @@ mod tests {
     use hopr_ticket_manager::{HoprTicketFactory, MemoryStore};
 
     use crate::{
-        AuxiliaryPacketInfo, HoprCodecConfig, HoprDecoder, HoprEncoder, HoprProtocolError, IncomingPacketError,
-        MemorySurbStore, OutgoingPacket, PacketDecoder, PacketEncoder, SurbStore, SurbStoreConfig,
+        AuxiliaryPacketInfo, HoprCodecConfig, HoprDecoder, HoprEncoder, HoprProtocolError, IncomingPacket,
+        IncomingPacketError, MemorySurbStore, OutgoingPacket, PacketDecoder, PacketEncoder, SurbStore, SurbStoreConfig,
         codec::encoder::MAX_ACKNOWLEDGEMENTS_BATCH_SIZE, utils::*,
     };
 
@@ -142,6 +161,13 @@ mod tests {
         }
     }
 
+    /// Same as [`create_blokli_client`], but with the given channel balance on every channel.
+    fn create_blokli_client_with_channel_balance(
+        channel_balance: HoprBalance,
+    ) -> anyhow::Result<BlokliTestClient<StaticState>> {
+        crate::utils::create_blokli_client_inner(channel_balance, None)
+    }
+
     pub fn create_decoder(receiver: &Node) -> TestDecoder {
         HoprDecoder::new(
             (receiver.offchain_key.clone(), receiver.chain_key.clone()),
@@ -150,8 +176,13 @@ mod tests {
             HoprTicketFactory::new(MemoryStore::default()),
             Hash::default(),
             test_codec_config(),
-            // These decoders are driven without acknowledgements, so reservations must lapse at once.
-            Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(1))),
+            // These decoders are driven without acknowledgements, so reservations lapse at once. The limit is raised
+            // out of the way because the tests below send many packets without ever acknowledging them; the
+            // dedicated bad-debt tests set a small limit.
+            Arc::new(crate::UnackedValueLedger::new_with_bad_debt_limit(
+                std::time::Duration::from_millis(1),
+                HoprBalance::new_base(1_000_000),
+            )),
         )
     }
 
@@ -174,7 +205,9 @@ mod tests {
 
     impl PixTestFixture {
         async fn new() -> anyhow::Result<Self> {
-            let blokli_client = create_blokli_client()?;
+            // Several PIX round-trip tests send a few hundred packets without ever redeeming the tickets, so the
+            // channels are funded generously enough for the cumulative exposure to stay below the stake.
+            let blokli_client = create_blokli_client_with_channel_balance(HoprBalance::new_base(1_000))?;
             let sender = create_node(0, &blokli_client).await?;
             let relay = create_node(1, &blokli_client).await?;
             let receiver = create_node(2, &blokli_client).await?;
@@ -590,6 +623,114 @@ mod tests {
         Ok(())
     }
 
+    /// The relay must stop signing outgoing multihop tickets once their cumulative face value has used up the
+    /// outgoing channel balance, even when each single ticket would fit the balance and the incoming ticket is
+    /// still valid.
+    #[tokio::test]
+    async fn relay_refuses_an_outgoing_ticket_over_cumulative_channel_exposure() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let sender = create_node(0, &blokli_client).await?;
+        let relay = create_node(1, &blokli_client).await?;
+
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        let outgoing_ledger = Arc::new(crate::OutgoingTicketLedger::new());
+        let relay_decoder = HoprDecoder::new(
+            (relay.offchain_key.clone(), relay.chain_key.clone()),
+            relay.chain_api.clone(),
+            relay.surb_store.clone(),
+            HoprTicketFactory::new(MemoryStore::default()),
+            Hash::default(),
+            test_codec_config(),
+            ledger.clone(),
+        )
+        .with_outgoing_ticket_ledger(outgoing_ledger.clone());
+        let sender_encoder = create_encoder(&sender);
+
+        let forward_path = ValidatedPath::new(
+            sender.chain_key.public().to_address(),
+            vec![
+                relay.chain_key.public().to_address(),
+                PEERS[2].0.public().to_address(),
+                PEERS[3].0.public().to_address(),
+            ],
+            &sender.chain_api.as_path_resolver(),
+        )
+        .await?;
+        let packet = sender_encoder
+            .encode_packet(
+                b"outgoing-exposure",
+                ResolvedTransportRouting::Forward {
+                    pseudonym: HoprPseudonym::random(),
+                    forward_path,
+                    return_paths: vec![],
+                },
+                None,
+                None,
+            )?
+            .data;
+
+        // Exhaust the relay -> PEERS[2] channel's 100 wxHOPR balance with 100 face-value-1 wxHOPR tickets.
+        let mut outgoing_channel = ChannelEntry::builder()
+            .between(&relay.chain_key, &PEERS[2].0)
+            .balance(HoprBalance::new_base(100))
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+        let pre_exposure_factory = HoprTicketFactory::new(MemoryStore::default());
+        for _ in 0..100 {
+            outgoing_ledger
+                .new_multihop_ticket(
+                    &pre_exposure_factory,
+                    &outgoing_channel,
+                    std::num::NonZeroU8::new(2).expect("path position"),
+                    WinningProbability::ALWAYS,
+                    HoprBalance::new_base(1),
+                    None,
+                )
+                .map_err(|e| anyhow::anyhow!("pre-exposure ticket: {e}"))?;
+        }
+        assert_eq!(HoprBalance::new_base(100), outgoing_ledger.total_outstanding());
+
+        let result = relay_decoder.decode(sender.offchain_key.public().into(), packet);
+        assert!(
+            matches!(
+                result,
+                Err(IncomingPacketError::ProcessingError(
+                    _,
+                    HoprProtocolError::OutgoingTicketExposureExceeded { .. }
+                ))
+            ),
+            "expected OutgoingTicketExposureExceeded, got {result:?}"
+        );
+        assert_eq!(
+            HoprBalance::new_base(100),
+            outgoing_ledger.total_outstanding(),
+            "the refused ticket must not be added to the exposure"
+        );
+        assert_eq!(
+            HoprBalance::zero(),
+            ledger.reserved(&sender.chain_key.public().to_address()),
+            "the refused relay must release the incoming reservation"
+        );
+
+        // Once the on-chain state shows a high-index winning redemption (index advanced past all earlier losers,
+        // balance reduced by the winning face value), the settled exposure is released and a new ticket fits again.
+        outgoing_channel.ticket_index = 100;
+        outgoing_channel.balance = HoprBalance::new_base(99);
+        outgoing_ledger
+            .new_multihop_ticket(
+                &pre_exposure_factory,
+                &outgoing_channel,
+                std::num::NonZeroU8::new(2).expect("path position"),
+                WinningProbability::ALWAYS,
+                HoprBalance::new_base(1),
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!("post-redemption ticket: {e}"))?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_repeated_index_is_still_refused_after_the_ledger_ttl() -> anyhow::Result<()> {
         let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(100)));
@@ -635,6 +776,176 @@ mod tests {
             "expected DuplicateTicketIndex, got {result:?}"
         );
         assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+        Ok(())
+    }
+
+    /// An issuer whose expired-unacknowledged value exceeds the configured limit must be refused before the relay
+    /// looks up the outgoing channel or signs an outgoing ticket.
+    #[tokio::test]
+    async fn issuer_over_bad_debt_limit_is_refused_before_an_outgoing_ticket_is_signed() -> anyhow::Result<()> {
+        let ledger = Arc::new(crate::UnackedValueLedger::new_with_bad_debt_limit(
+            std::time::Duration::from_millis(50),
+            HoprBalance::from(10_u32),
+        ));
+        // The relay lacks the outgoing channel: if the bad-debt check ran after the outgoing channel lookup, the
+        // decode would fail with ChannelNotFound instead.
+        let (_, decoder, packet, sender_id, issuer) = relay_setup(ledger.clone(), true).await?;
+
+        // Create a reservation that can never be acknowledged on a non-conflicting index and let it expire.
+        ledger
+            .try_reserve(
+                &issuer,
+                1,
+                999,
+                HoprBalance::from(50_u32),
+                HoprBalance::from(50_u32),
+                HoprBalance::from(50_u32),
+                HoprBalance::zero(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        assert_eq!(HoprBalance::from(50_u32), ledger.expired_unacked(&issuer));
+
+        let outgoing_ledger = decoder.outgoing_ticket_ledger();
+        let result = decoder.decode(sender_id, packet);
+        assert!(
+            matches!(
+                result,
+                Err(IncomingPacketError::ProcessingError(
+                    _,
+                    HoprProtocolError::IssuerBadDebt { issuer: bad_issuer, debt, limit }
+                )) if bad_issuer == issuer
+                    && debt == HoprBalance::from(50_u32)
+                    && limit == HoprBalance::from(10_u32)
+            ),
+            "expected IssuerBadDebt, got {result:?}"
+        );
+        assert_eq!(HoprBalance::zero(), outgoing_ledger.total_outstanding());
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+        Ok(())
+    }
+
+    /// End-to-end K4-1 two-window scenario: real relayed packets whose tickets are never acknowledged exhaust the
+    /// stake, cross the ledger TTL, and then earn the issuer no fresh relaying credit. After the TTL the relay must
+    /// neither accept another packet nor sign another outgoing ticket.
+    #[tokio::test]
+    async fn never_acknowledged_issuer_does_not_get_fresh_credit_after_the_ttl() -> anyhow::Result<()> {
+        let ttl = std::time::Duration::from_millis(200);
+        let blokli = create_blokli_client()?;
+        let sender = create_node(0, &blokli).await?;
+        let relay = create_node(1, &blokli).await?;
+
+        let ledger = Arc::new(crate::UnackedValueLedger::new_with_bad_debt_limit(
+            ttl,
+            HoprBalance::zero(),
+        ));
+        let outgoing_ledger = Arc::new(crate::OutgoingTicketLedger::new_with_ttl(ttl));
+        let decoder = HoprDecoder::new(
+            (relay.offchain_key.clone(), relay.chain_key.clone()),
+            relay.chain_api.clone(),
+            relay.surb_store.clone(),
+            HoprTicketFactory::new(MemoryStore::default()),
+            Hash::default(),
+            test_codec_config(),
+            ledger.clone(),
+        )
+        .with_outgoing_ticket_ledger(outgoing_ledger.clone());
+        let encoder = create_encoder(&sender);
+        let forward_path = ValidatedPath::new(
+            sender.chain_key.public().to_address(),
+            vec![
+                relay.chain_key.public().to_address(),
+                PEERS[2].0.public().to_address(),
+                PEERS[3].0.public().to_address(),
+            ],
+            &sender.chain_api.as_path_resolver(),
+        )
+        .await?;
+        let encode = || -> anyhow::Result<bytes::Bytes> {
+            Ok(encoder
+                .encode_packet(
+                    b"k4-1-never-acknowledged",
+                    ResolvedTransportRouting::Forward {
+                        pseudonym: HoprPseudonym::random(),
+                        forward_path: forward_path.clone(),
+                        return_paths: vec![],
+                    },
+                    None,
+                    None,
+                )?
+                .data)
+        };
+        let sender_id = sender.offchain_key.public().into();
+        let issuer = sender.chain_key.public().to_address();
+
+        // Window 1: fill the relay until the incoming stake, outgoing exposure or bad-debt gate stops it.
+        let mut accepted = 0usize;
+        for _ in 0..200 {
+            match decoder.decode(sender_id, encode()?) {
+                Ok(IncomingPacket::Forwarded(fwd)) => {
+                    accepted += 1;
+                    // The test never acknowledges the ticket; disarm the guard as the pipeline would after forwarding.
+                    if let Some(mut guard) = fwd.outgoing_exposure {
+                        guard.disarm();
+                    }
+                }
+                Ok(other) => anyhow::bail!("unexpected decoded packet: {other:?}"),
+                Err(IncomingPacketError::InvalidTicket(
+                    _,
+                    hopr_crypto_packet::errors::TicketValidationError {
+                        kind: hopr_crypto_packet::errors::ValidationErrorKind::InsufficientFunds(..),
+                        ..
+                    },
+                )) => break,
+                Err(IncomingPacketError::ProcessingError(
+                    _,
+                    HoprProtocolError::OutgoingTicketExposureExceeded { .. },
+                )) => break,
+                Err(IncomingPacketError::ProcessingError(_, HoprProtocolError::IssuerBadDebt { .. })) => break,
+                Err(other) => anyhow::bail!("unexpected rejection in window 1: {other:?}"),
+            }
+        }
+        assert!(
+            accepted > 0,
+            "the relay must have accepted a real packet before the TTL"
+        );
+        assert!(
+            ledger.reserved(&issuer) > HoprBalance::zero(),
+            "the accepted tickets must hold a reservation before the TTL"
+        );
+
+        std::thread::sleep(ttl + std::time::Duration::from_millis(150));
+        assert_eq!(ledger.reserved(&issuer), HoprBalance::zero());
+        assert!(
+            ledger.expired_unacked(&issuer) > HoprBalance::zero(),
+            "the expired reservation must have moved into bad debt"
+        );
+        assert_eq!(
+            outgoing_ledger.total_outstanding(),
+            HoprBalance::zero(),
+            "the outgoing exposure must also expire with the TTL"
+        );
+
+        // Window 2: every packet must be refused before any outgoing ticket is signed, even with fresh indices.
+        for attempt in 0..3 {
+            let result = decoder.decode(sender_id, encode()?);
+            assert!(
+                matches!(
+                    result,
+                    Err(IncomingPacketError::ProcessingError(
+                        _,
+                        HoprProtocolError::IssuerBadDebt { issuer: bad_issuer, debt, limit }
+                    )) if bad_issuer == issuer && debt > HoprBalance::zero() && limit == HoprBalance::zero()
+                ),
+                "attempt {attempt}: expected the indebted issuer to be refused by the bad-debt gate, got {result:?}"
+            );
+        }
+        assert_eq!(
+            outgoing_ledger.total_outstanding(),
+            HoprBalance::zero(),
+            "no outgoing ticket may be signed for an issuer over its bad-debt limit"
+        );
+        assert_eq!(ledger.reserved(&issuer), HoprBalance::zero());
         Ok(())
     }
 
@@ -1866,6 +2177,15 @@ mod tests {
             ..base
         };
         assert_ne!(base, other, "a different shard count must make the configs unequal");
+
+        let other = HoprCodecConfig {
+            outgoing_exposure_multiplier: base.outgoing_exposure_multiplier + 1,
+            ..base
+        };
+        assert_ne!(
+            base, other,
+            "a different outgoing exposure multiplier must make the configs unequal"
+        );
     }
 
     #[cfg(feature = "serde")]
@@ -1884,6 +2204,10 @@ mod tests {
         // An omitted block must fall back to the defaults, not fail under `deny_unknown_fields`.
         let omitted: HoprCodecConfig = serde_saphyr::from_str("outgoing_ticket_price: null\n")?;
         assert_eq!(crate::ReplayFilterConfig::default(), omitted.replay_filter);
+        assert_eq!(1, omitted.outgoing_exposure_multiplier);
+
+        let configured: HoprCodecConfig = serde_saphyr::from_str("outgoing_exposure_multiplier: 1000\n")?;
+        assert_eq!(1000, configured.outgoing_exposure_multiplier);
 
         Ok(())
     }
@@ -1896,6 +2220,15 @@ mod tests {
         assert!(
             validator::Validate::validate(&parsed).is_err(),
             "out-of-range capacity and a non-power-of-two shard count must fail validation"
+        );
+
+        let invalid = HoprCodecConfig {
+            outgoing_exposure_multiplier: 0,
+            ..HoprCodecConfig::default()
+        };
+        assert!(
+            validator::Validate::validate(&invalid).is_err(),
+            "a zero outgoing exposure multiplier must fail validation"
         );
         Ok(())
     }

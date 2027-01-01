@@ -39,6 +39,13 @@ pub fn create_blokli_client() -> anyhow::Result<BlokliTestClient<StaticState>> {
 pub fn create_blokli_client_without_channel(
     missing: Option<(usize, usize)>,
 ) -> anyhow::Result<BlokliTestClient<StaticState>> {
+    create_blokli_client_inner(HoprBalance::new_base(100), missing)
+}
+
+pub(crate) fn create_blokli_client_inner(
+    channel_balance: HoprBalance,
+    missing: Option<(usize, usize)>,
+) -> anyhow::Result<BlokliTestClient<StaticState>> {
     let keep = |source: usize, destination: usize| missing != Some((source, destination));
     Ok(BlokliTestStateBuilder::default()
         .with_accounts(PEERS.iter().enumerate().map(|(i, (chain_key, offchain_key))| {
@@ -63,7 +70,7 @@ pub fn create_blokli_client_without_channel(
                     ChannelEntry::builder()
                         .source(chain_key)
                         .destination(&PEERS[(i + 1) % PEERS.len()].0)
-                        .balance(HoprBalance::new_base(100))
+                        .balance(channel_balance)
                         .ticket_index(0)
                         .status(ChannelStatus::Open)
                         .epoch(1)
@@ -80,7 +87,7 @@ pub fn create_blokli_client_without_channel(
                             ChannelEntry::builder()
                                 .source(chain_key)
                                 .destination(&PEERS[if i > 0 { i - 1 } else { PEERS.len() - 1 }].0)
-                                .balance(HoprBalance::new_base(100))
+                                .balance(channel_balance)
                                 .ticket_index(0)
                                 .status(ChannelStatus::Open)
                                 .epoch(1)
