@@ -1048,9 +1048,8 @@ pub enum NodeType {
 }
 
 /// No-op [`UnacknowledgedTicketProcessor`] used by node types that do not process tickets
-/// (Entry and Exit). All methods are unreachable because the inner pipeline never invokes
-/// them on those node types (Entry skips the ack pipeline entirely, Exit uses the drain
-/// variant, and the forwarded packet branch never fires on a terminal/source node).
+/// (Entry and Exit). The pipeline never invokes it on those node types: Entry drains acknowledgements,
+/// Exit only processes shares, and non-relaying decoders refuse forwarded packets.
 #[derive(Debug, Default, Copy, Clone)]
 #[doc(hidden)]
 pub struct NoopTicketProcessor;
