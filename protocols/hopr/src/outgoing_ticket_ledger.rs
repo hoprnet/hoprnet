@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroU8,
     sync::Arc,
     time::{Duration, Instant},
@@ -96,34 +96,57 @@ struct ExposureEntry {
 }
 
 struct ChannelExposure {
+    channel_id: ChannelId,
     epoch: u32,
     /// Highest ticket index seen on chain for this channel epoch; snapshots below it are stale.
     settled_index: u64,
     /// Last balance observed for this channel epoch, kept so a stale snapshot cannot raise the available capacity.
     last_balance: HoprBalance,
     entries: BTreeMap<u64, ExposureEntry>,
+    /// Expiry-ordered index of [`Self::entries`], so pruning visits only expired tickets instead of scanning every
+    /// live entry. Kept in sync with `entries` on insert, overwrite, removal and reset.
+    expiry: BTreeSet<(Instant, u64)>,
     outstanding: HoprBalance,
     initialized: bool,
 }
 
 impl ChannelExposure {
-    fn new() -> Self {
+    fn new(channel_id: ChannelId) -> Self {
         Self {
+            channel_id,
             epoch: 0,
             settled_index: 0,
             last_balance: HoprBalance::zero(),
             entries: BTreeMap::new(),
+            expiry: BTreeSet::new(),
             outstanding: HoprBalance::zero(),
             initialized: false,
         }
     }
 
-    /// Replaces the tracked state with a fresh epoch, returning acknowledgement keys that must be unregistered.
-    fn reset(&mut self, epoch: u32, ticket_index: u64, balance: HoprBalance) -> Vec<AckKey> {
-        let mut released = Vec::new();
-        for (_, entry) in std::mem::take(&mut self.entries) {
+    fn exposure(&self, index: u64) -> OutgoingTicketExposure {
+        OutgoingTicketExposure {
+            channel_id: self.channel_id,
+            epoch: self.epoch,
+            index,
+        }
+    }
+
+    /// Replaces the tracked state with a fresh epoch, returning acknowledgement registrations to unregister.
+    fn reset(&mut self, epoch: u32, ticket_index: u64, balance: HoprBalance) -> Vec<(AckKey, OutgoingTicketExposure)> {
+        let previous_epoch = self.epoch;
+        let mut released = Vec::with_capacity(self.entries.len());
+        self.expiry.clear();
+        for (index, entry) in std::mem::take(&mut self.entries) {
             if let Some(key) = entry.acknowledgement {
-                released.push(key);
+                released.push((
+                    key,
+                    OutgoingTicketExposure {
+                        channel_id: self.channel_id,
+                        epoch: previous_epoch,
+                        index,
+                    },
+                ));
             }
         }
         self.outstanding = HoprBalance::zero();
@@ -135,12 +158,15 @@ impl ChannelExposure {
     }
 
     /// Drops entries whose ticket was signed at least `ttl` ago and was never acknowledged or settled, returning how
-    /// many expired and the acknowledgement keys that must be unregistered.
-    fn prune_expired(&mut self, now: Instant, ttl: Duration) -> (usize, Vec<AckKey>) {
+    /// many expired and the acknowledgement registrations that must be unregistered.
+    fn prune_expired(&mut self, now: Instant, ttl: Duration) -> (usize, Vec<(AckKey, OutgoingTicketExposure)>) {
+        let Some(cutoff) = now.checked_sub(ttl) else {
+            return (0, Vec::new());
+        };
         let expired: Vec<u64> = self
-            .entries
-            .iter()
-            .filter_map(|(&index, entry)| (now.saturating_duration_since(entry.issued_at) >= ttl).then_some(index))
+            .expiry
+            .range(..=(cutoff, u64::MAX))
+            .map(|&(_, index)| index)
             .collect();
         let count = expired.len();
         let mut released = Vec::new();
@@ -148,42 +174,68 @@ impl ChannelExposure {
             if let Some(entry) = self.remove(index)
                 && let Some(key) = entry.acknowledgement
             {
-                released.push(key);
+                released.push((key, self.exposure(index)));
             }
         }
         (count, released)
     }
 
     /// Drops issued tickets whose index is below the on-chain `ticket_index`: those can no longer be redeemed and are
-    /// either settled or neglected. Returns their acknowledgement keys for unregistration.
-    fn prune(&mut self, ticket_index: u64) -> Vec<AckKey> {
+    /// either settled or neglected. Returns their acknowledgement registrations for unregistration.
+    fn prune(&mut self, ticket_index: u64) -> Vec<(AckKey, OutgoingTicketExposure)> {
         let mut released = Vec::new();
         while let Some((&index, _)) = self.entries.first_key_value() {
             if index >= ticket_index {
                 break;
             }
-            if let Some(entry) = self.entries.remove(&index) {
-                self.outstanding -= entry.amount;
-                if let Some(key) = entry.acknowledgement {
-                    released.push(key);
-                }
+            if let Some(entry) = self.remove(index)
+                && let Some(key) = entry.acknowledgement
+            {
+                released.push((key, self.exposure(index)));
             }
         }
         released
     }
 
+    fn insert(&mut self, index: u64, entry: ExposureEntry) -> Option<ExposureEntry> {
+        let issued_at = entry.issued_at;
+        let amount = entry.amount;
+        let previous = self.entries.insert(index, entry);
+        if let Some(previous) = &previous {
+            self.expiry.remove(&(previous.issued_at, index));
+            self.outstanding -= previous.amount;
+        }
+        self.expiry.insert((issued_at, index));
+        self.outstanding += amount;
+        previous
+    }
+
     fn remove(&mut self, index: u64) -> Option<ExposureEntry> {
         let entry = self.entries.remove(&index)?;
+        self.expiry.remove(&(entry.issued_at, index));
         self.outstanding -= entry.amount;
         Some(entry)
+    }
+}
+
+fn unregister(
+    awaiting_ack: &mut HashMap<AckKey, Vec<OutgoingTicketExposure>>,
+    key: &AckKey,
+    exposure: &OutgoingTicketExposure,
+) {
+    if let Some(exposures) = awaiting_ack.get_mut(key) {
+        exposures.retain(|registered| registered != exposure);
+    }
+    if awaiting_ack.get(key).is_some_and(Vec::is_empty) {
+        awaiting_ack.remove(key);
     }
 }
 
 #[derive(Default)]
 struct IssuanceState {
     channels: HashMap<ChannelId, ChannelExposure>,
-    /// Reverse index from the acknowledgement a next hop sends to the outgoing ticket exposure it settles.
-    awaiting_ack: HashMap<AckKey, OutgoingTicketExposure>,
+    /// Reverse index from the acknowledgement a next hop sends to the outgoing ticket exposures it settles.
+    awaiting_ack: HashMap<AckKey, Vec<OutgoingTicketExposure>>,
 }
 
 /// Per-(outgoing channel, epoch) ledger of the face value of multihop tickets already issued and not yet acknowledged
@@ -294,7 +346,10 @@ impl OutgoingTicketLedger {
     ) -> Result<(TicketBuilder, OutgoingTicketExposure), HoprProtocolError> {
         let channel_id = *channel.get_id();
         let mut state = self.state.lock();
-        let mut slot = state.channels.remove(&channel_id).unwrap_or_else(ChannelExposure::new);
+        let mut slot = state
+            .channels
+            .remove(&channel_id)
+            .unwrap_or_else(|| ChannelExposure::new(channel_id));
         let awaiting_ack = &mut state.awaiting_ack;
 
         let result = (|| -> Result<(TicketBuilder, OutgoingTicketExposure), HoprProtocolError> {
@@ -305,8 +360,8 @@ impl OutgoingTicketLedger {
                     return Err(HoprProtocolError::StaleOutgoingChannel(channel_id));
                 }
                 if channel.channel_epoch > slot.epoch {
-                    for key in slot.reset(channel.channel_epoch, channel.ticket_index, channel.balance) {
-                        awaiting_ack.remove(&key);
+                    for (key, exposure) in slot.reset(channel.channel_epoch, channel.ticket_index, channel.balance) {
+                        unregister(awaiting_ack, &key, &exposure);
                     }
                 }
             } else {
@@ -314,8 +369,8 @@ impl OutgoingTicketLedger {
             }
 
             let (expired, expired_keys) = slot.prune_expired(now, self.ttl);
-            for key in expired_keys {
-                awaiting_ack.remove(&key);
+            for (key, exposure) in expired_keys {
+                unregister(awaiting_ack, &key, &exposure);
             }
             if expired > 0 {
                 tracing::debug!(
@@ -334,8 +389,8 @@ impl OutgoingTicketLedger {
             } else {
                 channel.balance
             };
-            for key in slot.prune(effective_index) {
-                awaiting_ack.remove(&key);
+            for (key, exposure) in slot.prune(effective_index) {
+                unregister(awaiting_ack, &key, &exposure);
             }
             slot.settled_index = effective_index;
             slot.last_balance = effective_balance;
@@ -369,47 +424,28 @@ impl OutgoingTicketLedger {
                 return Err(HoprProtocolError::OutgoingTicketExposureExceeded { channel_id, amount });
             }
 
+            let exposure = OutgoingTicketExposure {
+                channel_id,
+                epoch: slot.epoch,
+                index,
+            };
             if !amount.is_zero() {
-                if let Some(previous) = slot.entries.insert(
+                if let Some(previous) = slot.insert(
                     index,
                     ExposureEntry {
                         amount,
                         acknowledgement,
                         issued_at: now,
                     },
-                ) {
-                    slot.outstanding -= previous.amount;
-                    if let Some(previous_key) = previous.acknowledgement {
-                        awaiting_ack.remove(&previous_key);
-                    }
+                ) && let Some(previous_key) = previous.acknowledgement
+                {
+                    unregister(awaiting_ack, &previous_key, &exposure);
                 }
-                slot.outstanding += amount;
-                let exposure = OutgoingTicketExposure {
-                    channel_id,
-                    epoch: channel.channel_epoch,
-                    index,
-                };
                 if let Some(key) = acknowledgement {
-                    awaiting_ack.insert(key, exposure);
+                    awaiting_ack.entry(key).or_default().push(exposure);
                 }
-                Ok((
-                    builder,
-                    OutgoingTicketExposure {
-                        channel_id,
-                        epoch: channel.channel_epoch,
-                        index,
-                    },
-                ))
-            } else {
-                Ok((
-                    builder,
-                    OutgoingTicketExposure {
-                        channel_id,
-                        epoch: channel.channel_epoch,
-                        index,
-                    },
-                ))
             }
+            Ok((builder, exposure))
         })();
 
         state.channels.insert(channel_id, slot);
@@ -426,7 +462,7 @@ impl OutgoingTicketLedger {
             .and_then(|slot| slot.remove(exposure.index))
             .and_then(|entry| entry.acknowledgement);
         if let Some(key) = released {
-            state.awaiting_ack.remove(&key);
+            unregister(&mut state.awaiting_ack, &key, exposure);
         }
     }
 
@@ -436,19 +472,21 @@ impl OutgoingTicketLedger {
     pub fn on_acknowledgement(&self, peer: &OffchainPublicKey, challenge: &HalfKeyChallenge) {
         let key = (*peer, *challenge);
         let mut state = self.state.lock();
-        let Some(exposure) = state.awaiting_ack.remove(&key) else {
+        let IssuanceState { channels, awaiting_ack } = &mut *state;
+        let Some(exposures) = awaiting_ack.remove(&key) else {
             return;
         };
-        if let Some(slot) = state
-            .channels
-            .get_mut(&exposure.channel_id)
-            .filter(|slot| slot.epoch == exposure.epoch)
-            && let Some(entry) = slot.remove(exposure.index)
-            && let Some(entry_key) = entry.acknowledgement
-            && entry_key != key
-        {
-            // The entry may have been pruned by a newer on-chain state, so its reverse mapping can point elsewhere.
-            state.awaiting_ack.remove(&entry_key);
+        for exposure in exposures {
+            if let Some(slot) = channels
+                .get_mut(&exposure.channel_id)
+                .filter(|slot| slot.epoch == exposure.epoch)
+                && let Some(entry) = slot.remove(exposure.index)
+                && let Some(entry_key) = entry.acknowledgement
+                && entry_key != key
+            {
+                // The entry may have been pruned by a newer on-chain state, so its reverse mapping can point elsewhere.
+                unregister(awaiting_ack, &entry_key, &exposure);
+            }
         }
     }
 
@@ -462,8 +500,8 @@ impl OutgoingTicketLedger {
             return HoprBalance::zero();
         };
         let (expired, keys) = slot.prune_expired(now, self.ttl);
-        for key in keys {
-            awaiting_ack.remove(&key);
+        for (key, exposure) in keys {
+            unregister(awaiting_ack, &key, &exposure);
         }
         if expired > 0 {
             tracing::debug!(
@@ -485,8 +523,8 @@ impl OutgoingTicketLedger {
         for slot in channels.values_mut() {
             let (expired, keys) = slot.prune_expired(now, self.ttl);
             expired_total += expired;
-            for key in keys {
-                awaiting_ack.remove(&key);
+            for (key, exposure) in keys {
+                unregister(awaiting_ack, &key, &exposure);
             }
         }
         if expired_total > 0 {
@@ -614,6 +652,29 @@ mod tests {
         assert_eq!(ledger.outstanding(channel.get_id()), HoprBalance::from(10));
         issue(&ledger, &factory, &channel, None).map_err(|e| anyhow::anyhow!("freed capacity: {e}"))?;
         assert_eq!(ledger.outstanding(channel.get_id()), HoprBalance::from(20));
+        Ok(())
+    }
+
+    #[test]
+    fn releasing_a_duplicate_acknowledgement_key_keeps_the_incumbent_release() -> anyhow::Result<()> {
+        let ledger = OutgoingTicketLedger::new();
+        let factory = factory();
+        let channel = make_channel(1, 20, 0)?;
+        let peer = *OffchainKeypair::random().public();
+        let ack = HalfKeyChallenge::new(&[7u8; HalfKeyChallenge::SIZE]);
+
+        issue(&ledger, &factory, &channel, Some((peer, ack))).map_err(|e| anyhow::anyhow!("first ticket: {e}"))?;
+        let (_, duplicate) =
+            issue(&ledger, &factory, &channel, Some((peer, ack))).map_err(|e| anyhow::anyhow!("second ticket: {e}"))?;
+        assert_eq!(ledger.outstanding(channel.get_id()), HoprBalance::from(20));
+
+        // The ticket processor rejects the duplicate acknowledgement hint and the pipeline drops its guard.
+        ledger.release_ticket(&duplicate);
+        assert_eq!(ledger.outstanding(channel.get_id()), HoprBalance::from(10));
+
+        // The incumbent ticket's acknowledgement must still release its exposure.
+        ledger.on_acknowledgement(&peer, &ack);
+        assert_eq!(ledger.outstanding(channel.get_id()), HoprBalance::zero());
         Ok(())
     }
 

@@ -615,6 +615,7 @@ mod tests {
                 received_ticket: ticket.into_unacknowledged(HalfKey::random()),
                 ack_key_prev_hop: HalfKey::random(),
                 outgoing_exposure: None,
+                incoming_reservation: None,
             }
             .into(),
         );

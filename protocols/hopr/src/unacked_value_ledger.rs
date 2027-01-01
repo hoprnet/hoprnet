@@ -78,10 +78,17 @@ impl ReplayWindow {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReservationEntry {
+    value: HoprBalance,
+    /// Set when the reservation resolved as a winning ticket, so its expiry does not count as bad debt.
+    acknowledged: bool,
+}
+
 /// Reservations of one issuer: lookup by `(epoch, index)` plus insertion order for lazy expiry.
 #[derive(Default)]
 struct IssuerReservations {
-    entries: HashMap<(u32, u64), HoprBalance>,
+    entries: HashMap<(u32, u64), ReservationEntry>,
     order: VecDeque<(Instant, (u32, u64))>,
     reserved: HoprBalance,
     /// Expected value of reservations that expired without an acknowledgement or hand-over (bad debt).
@@ -102,11 +109,14 @@ impl IssuerReservations {
                 break;
             }
             self.order.pop_front();
-            // Released or handed-over reservations have no entry anymore. What is still here expired unacknowledged
-            // and becomes bad debt instead of returning to the available stake.
-            if let Some(value) = self.entries.remove(&key) {
-                self.reserved -= value;
-                self.expired_unacked += value;
+            // Released or handed-over reservations have no entry anymore. An unacknowledged entry becomes bad
+            // debt instead of returning to the available stake; an acknowledged win is dropped (so an undelivered
+            // hand-over cannot hold it forever) without creating debt.
+            if let Some(entry) = self.entries.remove(&key) {
+                self.reserved -= entry.value;
+                if !entry.acknowledged {
+                    self.expired_unacked += entry.value;
+                }
             }
         }
     }
@@ -129,15 +139,16 @@ pub enum ReserveError {
     },
 }
 
-/// Releases a reservation on drop unless [disarmed](Self::disarm), so a failed decode leaves nothing reserved.
-pub(crate) struct ReservationGuard<'a> {
-    ledger: &'a UnackedValueLedger,
+/// Releases an incoming ticket's reservation on drop unless [disarmed](Self::disarm), so a failed decode or a
+/// decoded packet dropped before the ticket processor accepts it leaves nothing reserved.
+pub struct IncomingReservationGuard {
+    ledger: Arc<UnackedValueLedger>,
     key: (Address, u32, u64),
     armed: bool,
 }
 
-impl<'a> ReservationGuard<'a> {
-    pub(crate) fn new(ledger: &'a UnackedValueLedger, issuer: Address, epoch: u32, index: u64) -> Self {
+impl IncomingReservationGuard {
+    pub(crate) fn new(ledger: Arc<UnackedValueLedger>, issuer: Address, epoch: u32, index: u64) -> Self {
         Self {
             ledger,
             key: (issuer, epoch, index),
@@ -145,13 +156,13 @@ impl<'a> ReservationGuard<'a> {
         }
     }
 
-    /// Keeps the reservation.
-    pub(crate) fn disarm(mut self) {
+    /// Keeps the reservation once the ticket processor has accepted the ticket.
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
-impl Drop for ReservationGuard<'_> {
+impl Drop for IncomingReservationGuard {
     fn drop(&mut self) {
         if self.armed {
             self.ledger.release(&self.key.0, self.key.1, self.key.2);
@@ -159,14 +170,24 @@ impl Drop for ReservationGuard<'_> {
     }
 }
 
+impl std::fmt::Debug for IncomingReservationGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncomingReservationGuard")
+            .field("armed", &self.armed)
+            .finish()
+    }
+}
+
 /// Tracks the expected value (`amount * win_prob`) of accepted but not yet acknowledged incoming tickets
 /// per issuer, so that the funds check of a relay counts them against the channel stake.
 ///
-/// A reservation is released on acknowledgement, handed over on a winning ticket, or expires lazily after the given
-/// time-to-live. Expiry does **not** return the reservation to the available stake: it is moved into a per-issuer
-/// expired-unacknowledged (bad debt) bucket, which stays counted against the stake across channel epochs and
-/// close/reopen cycles. Once that bucket exceeds the configured per-issuer limit, further packets from the issuer are
-/// refused before the relay looks up its outgoing channel or signs a ticket.
+/// A reservation is released on a losing acknowledgement, handed over on a winning ticket, or expires lazily after
+/// the given time-to-live. A winning ticket whose acknowledgement arrived is marked acknowledged, so expiry before
+/// hand-over releases it without bad debt. An unacknowledged reservation's expiry does **not** return it to the
+/// available stake: it is moved into a per-issuer expired-unacknowledged (bad debt) bucket, which stays counted
+/// against the stake across channel epochs and close/reopen cycles. Once that bucket exceeds the configured
+/// per-issuer limit, further packets from the issuer are refused before the relay looks up its outgoing channel or
+/// signs a ticket.
 ///
 /// The bad-debt bucket is permanent for the lifetime of the ledger: it is never repaid and does not decay, so an
 /// honest issuer whose packets repeatedly go unacknowledged (for example because the next hop is offline, the relay's
@@ -223,16 +244,27 @@ impl UnackedValueLedger {
 
     /// Releases the reservation of the ticket and adds its `face_amount` to the handoff mark, once it was queued.
     ///
-    /// A winning ticket whose acknowledgement arrives within the TTL but whose hand-over happens after it (for
-    /// example because of a backlog in the ticket-events queue) has already expired into bad debt; hand-over cannot
-    /// undo that, which is conservative and rare.
+    /// A winning ticket whose acknowledgement arrives within the TTL is marked acknowledged via
+    /// [`Self::mark_acknowledged`], so if hand-over is delayed past the TTL or never delivered, expiry releases the
+    /// reservation without counting it as bad debt.
     pub fn hand_over(&self, issuer: &Address, epoch: u32, index: u64, face_amount: HoprBalance) {
         let slot = self.slot(issuer);
         let mut slot = slot.lock();
-        if let Some(value) = slot.entries.remove(&(epoch, index)) {
-            slot.reserved -= value;
+        if let Some(entry) = slot.entries.remove(&(epoch, index)) {
+            slot.reserved -= entry.value;
         }
         slot.handed_over += face_amount;
+    }
+
+    /// Marks the reservation of an acknowledged winning ticket, so expiry before [hand-over](Self::hand_over)
+    /// releases the reservation without counting it as expired bad debt.
+    pub fn mark_acknowledged(&self, issuer: &Address, epoch: u32, index: u64) {
+        if let Some(slot) = self.issuers.read().get(issuer).cloned() {
+            let mut slot = slot.lock();
+            if let Some(entry) = slot.entries.get_mut(&(epoch, index)) {
+                entry.acknowledged = true;
+            }
+        }
     }
 
     /// Atomically reserves `expected_value` for the ticket `(issuer, epoch, index)`.
@@ -289,7 +321,13 @@ impl UnackedValueLedger {
             Some(window) => window.record(epoch, index),
             None => slot.window = Some(ReplayWindow::new(epoch, index)),
         }
-        slot.entries.insert(key, expected_value);
+        slot.entries.insert(
+            key,
+            ReservationEntry {
+                value: expected_value,
+                acknowledged: false,
+            },
+        );
         slot.order.push_back((now, key));
         slot.reserved += expected_value;
         Ok(())
@@ -299,8 +337,8 @@ impl UnackedValueLedger {
     pub fn release(&self, issuer: &Address, epoch: u32, index: u64) {
         if let Some(slot) = self.issuers.read().get(issuer).cloned() {
             let mut slot = slot.lock();
-            if let Some(value) = slot.entries.remove(&(epoch, index)) {
-                slot.reserved -= value;
+            if let Some(entry) = slot.entries.remove(&(epoch, index)) {
+                slot.reserved -= entry.value;
             }
         }
     }
@@ -470,6 +508,42 @@ mod tests {
     }
 
     #[test]
+    fn acknowledged_win_expires_without_bad_debt_and_hand_over_still_advances_the_mark() {
+        let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_millis(80), bal(10));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(20), bal(20), bal(100), bal(0))
+                .is_ok()
+        );
+        ledger.mark_acknowledged(&issuer, 1, 1);
+        assert_eq!(
+            ledger.reserved(&issuer),
+            bal(20),
+            "an acknowledged win stays reserved until its hand-over or expiry"
+        );
+
+        std::thread::sleep(Duration::from_millis(130));
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+        assert_eq!(
+            ledger.expired_unacked(&issuer),
+            bal(0),
+            "an acknowledged winning ticket must not expire into bad debt when hand-over is late or lost"
+        );
+
+        ledger.hand_over(&issuer, 1, 1, bal(20));
+        assert_eq!(ledger.handoff_mark(&issuer), bal(20));
+        assert_eq!(ledger.expired_unacked(&issuer), bal(0));
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100), bal(0))
+                .is_ok(),
+            "the issuer must remain usable after an acknowledged win expires before hand-over"
+        );
+    }
+
+    #[test]
     fn release_and_hand_over_do_not_create_bad_debt() {
         let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_millis(80), bal(10));
         let issuer = Address::from([1u8; 20]);
@@ -556,7 +630,7 @@ mod tests {
 
     #[test]
     fn dropped_guard_releases_and_disarmed_guard_keeps() {
-        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let ledger = Arc::new(UnackedValueLedger::new(Duration::from_secs(60)));
         let issuer = Address::from([1u8; 20]);
 
         assert!(
@@ -564,7 +638,7 @@ mod tests {
                 .try_reserve(&issuer, 1, 1, bal(30), bal(30), bal(100), bal(0))
                 .is_ok()
         );
-        drop(ReservationGuard::new(&ledger, issuer, 1, 1));
+        drop(IncomingReservationGuard::new(ledger.clone(), issuer, 1, 1));
         assert_eq!(ledger.reserved(&issuer), bal(0));
 
         assert!(
@@ -572,7 +646,7 @@ mod tests {
                 .try_reserve(&issuer, 1, 2, bal(30), bal(30), bal(100), bal(0))
                 .is_ok()
         );
-        ReservationGuard::new(&ledger, issuer, 1, 2).disarm();
+        IncomingReservationGuard::new(ledger.clone(), issuer, 1, 2).disarm();
         assert_eq!(ledger.reserved(&issuer), bal(30));
     }
 

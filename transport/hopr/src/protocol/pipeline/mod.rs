@@ -590,6 +590,7 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                             ack_challenge,
                             received_ticket,
                             mut outgoing_exposure,
+                            mut incoming_reservation,
                             ..
                         } = *fwd_packet;
                         // Per requirements, this call is not blocking
@@ -626,6 +627,11 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                             }
 
                             return None;
+                        }
+                        // The ticket processor accepted the ticket, so its ledger entry owns the reservation from
+                        // here; later drops release it via `drop_unforwarded_ticket`.
+                        if let Some(guard) = incoming_reservation.as_mut() {
+                            guard.disarm();
                         }
 
                         // First, relay the packet to the next hop
@@ -3371,6 +3377,7 @@ mod tests {
             received_ticket,
             ack_key_prev_hop: HalfKey::random(),
             outgoing_exposure: Some(outgoing_exposure),
+            incoming_reservation: None,
         }
     }
 

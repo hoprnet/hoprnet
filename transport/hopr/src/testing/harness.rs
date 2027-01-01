@@ -369,7 +369,10 @@ async fn peer_setup_for_with_all(
             outgoing_exposure_multiplier: 1_000_000,
         };
 
-        let outgoing_ticket_ledger = Arc::new(hopr_protocol_hopr::OutgoingTicketLedger::new());
+        let outgoing_ticket_ledger = Arc::new(
+            hopr_protocol_hopr::OutgoingTicketLedger::new()
+                .with_balance_multiplier(codec_config.outgoing_exposure_multiplier),
+        );
         let ticket_proc = HoprUnacknowledgedTicketProcessor::new(
             connector.clone(),
             PEERS_CHAIN[i].clone(),

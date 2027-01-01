@@ -191,7 +191,10 @@ pub fn protocol_throughput_sender(c: &mut Criterion) {
                                 ..Default::default()
                             };
 
-                            let outgoing_ticket_ledger = std::sync::Arc::new(OutgoingTicketLedger::new());
+                            let outgoing_ticket_ledger = std::sync::Arc::new(
+                                OutgoingTicketLedger::new()
+                                    .with_balance_multiplier(codec_config.outgoing_exposure_multiplier),
+                            );
                             let ticket_proc = HoprUnacknowledgedTicketProcessor::new(
                                 connectors[TESTED_PEER_ID].clone(),
                                 PEERS_CHAIN[TESTED_PEER_ID].clone(),

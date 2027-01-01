@@ -486,7 +486,15 @@ mod tests {
         let mut rejection = None;
         for _ in 0..MAX_PACKETS {
             match relay_decoder.decode(sender_id, encode()?) {
-                Ok(_) => accepted += 1,
+                Ok(mut packet) => {
+                    // Model the pipeline accepting the ticket: keep the reservation alive once the packet is dropped.
+                    if let IncomingPacket::Forwarded(fwd) = &mut packet
+                        && let Some(guard) = fwd.incoming_reservation.as_mut()
+                    {
+                        guard.disarm();
+                    }
+                    accepted += 1;
+                }
                 Err(error) => {
                     rejection = Some(error);
                     break;
@@ -594,15 +602,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropping_a_decoded_forwarded_packet_releases_its_incoming_reservation() -> anyhow::Result<()> {
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(100)));
+        let (_, decoder, packet, sender_id, issuer) = relay_setup(ledger.clone(), false).await?;
+
+        let decoded = decoder.decode(sender_id, packet)?;
+        assert!(
+            matches!(decoded, IncomingPacket::Forwarded(_)),
+            "expected a forwarded packet, got: {decoded:?}"
+        );
+        assert!(ledger.reserved(&issuer) > HoprBalance::zero());
+
+        // Dropping the decoded packet before the pipeline accepts its ticket must release the reservation.
+        drop(decoded);
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(
+            HoprBalance::zero(),
+            ledger.expired_unacked(&issuer),
+            "a decoded packet dropped with its guard must not expire into bad debt"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn an_already_reserved_key_is_rejected_without_an_outgoing_ticket() -> anyhow::Result<()> {
         let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
         let (_, decoder, packet, sender_id, issuer) = relay_setup(ledger.clone(), false).await?;
 
         let first = decoder.decode(sender_id, packet)?;
-        let received = first
-            .try_as_forwarded()
-            .ok_or(anyhow::anyhow!("packet is not forwarded"))?
-            .received_ticket;
+        let received = match &first {
+            IncomingPacket::Forwarded(fwd) => fwd.received_ticket,
+            other => anyhow::bail!("packet is not forwarded: {other:?}"),
+        };
         assert!(ledger.reserved(&issuer) > HoprBalance::zero());
         let reserved_after_first = ledger.reserved(&issuer);
 
@@ -882,10 +915,14 @@ mod tests {
         let mut accepted = 0usize;
         for _ in 0..200 {
             match decoder.decode(sender_id, encode()?) {
-                Ok(IncomingPacket::Forwarded(fwd)) => {
+                Ok(IncomingPacket::Forwarded(mut fwd)) => {
                     accepted += 1;
-                    // The test never acknowledges the ticket; disarm the guard as the pipeline would after forwarding.
-                    if let Some(mut guard) = fwd.outgoing_exposure {
+                    // The test never acknowledges the ticket; disarm the guards as the pipeline would after accepting
+                    // and forwarding the ticket.
+                    if let Some(guard) = fwd.outgoing_exposure.as_mut() {
+                        guard.disarm();
+                    }
+                    if let Some(guard) = fwd.incoming_reservation.as_mut() {
                         guard.disarm();
                     }
                 }

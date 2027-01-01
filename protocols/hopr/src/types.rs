@@ -142,6 +142,12 @@ pub struct IncomingForwardedPacket {
     /// exposure, so packets dropped for a duplicate acknowledgement hint, a missing peer id or a transport failure do
     /// not consume the outgoing channel's capacity.
     pub outgoing_exposure: Option<crate::OutgoingTicketExposureGuard>,
+    /// Guard holding the incoming ticket's reserved value until the ticket processor accepts the ticket.
+    ///
+    /// Dropping the packet before [disarming](crate::IncomingReservationGuard::disarm) the guard releases the
+    /// reservation, so packets dropped after decoding (for example on a decode timeout) do not expire into the
+    /// issuer's bad debt.
+    pub incoming_reservation: Option<crate::IncomingReservationGuard>,
 }
 
 impl std::fmt::Debug for IncomingForwardedPacket {
@@ -154,6 +160,7 @@ impl std::fmt::Debug for IncomingForwardedPacket {
             .field("ack_challenge", &self.ack_challenge)
             .field("ack_key_prev_hop", &self.ack_key_prev_hop)
             .field("outgoing_exposure", &self.outgoing_exposure)
+            .field("incoming_reservation", &self.incoming_reservation)
             .finish_non_exhaustive()
     }
 }

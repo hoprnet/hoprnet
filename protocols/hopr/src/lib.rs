@@ -27,7 +27,7 @@ pub use surb_store::{
 pub use ticket_processing::{HoprUnacknowledgedTicketProcessor, HoprUnacknowledgedTicketProcessorConfig};
 pub use traits::*;
 pub use types::*;
-pub use unacked_value_ledger::{ReserveError, UnackedValueLedger};
+pub use unacked_value_ledger::{IncomingReservationGuard, ReserveError, UnackedValueLedger};
 
 pub mod prelude {
     pub use super::*;

@@ -18,7 +18,7 @@ use crate::{
     errors::HoprProtocolError,
     peer_id_mapper,
     replay_filter::TagReplayFilter,
-    unacked_value_ledger::{ReservationGuard, ReserveError},
+    unacked_value_ledger::{IncomingReservationGuard, ReserveError},
 };
 
 /// The ticket's expected value, rounded down. Fails closed to the face value when the float conversion fails or
@@ -103,6 +103,7 @@ where
             HoprForwardedPacket,
             UnacknowledgedTicket,
             Option<crate::OutgoingTicketExposure>,
+            IncomingReservationGuard,
         ),
         HoprProtocolError,
     > {
@@ -222,8 +223,10 @@ where
                 return Err(HoprProtocolError::IssuerBadDebt { issuer, debt, limit });
             }
         }
-        // Any failure below releases the reservation again.
-        let reservation = ReservationGuard::new(&self.unacked_value_ledger, issuer, ticket_epoch, ticket_index);
+        // Any failure below releases the reservation again; once returned, the packet carries the guard until the
+        // ticket processor accepts the ticket, so dropping the decoded packet releases the reservation too.
+        let reservation =
+            IncomingReservationGuard::new(self.unacked_value_ledger.clone(), issuer, ticket_epoch, ticket_index);
 
         // The ticket is now validated:
         tracing::trace!(%verified_incoming_ticket, "successfully verified incoming ticket");
@@ -285,8 +288,7 @@ where
         });
 
         let unack_ticket = verified_incoming_ticket.into_unacknowledged(fwd.own_key);
-        reservation.disarm();
-        Ok((fwd, unack_ticket, outgoing_exposure))
+        Ok((fwd, unack_ticket, outgoing_exposure, reservation))
     }
 }
 
@@ -525,18 +527,19 @@ where
             HoprPacket::Forwarded(fwd) => {
                 // Phase 3: Ticket validation and replacement for forwarded packets
                 // Transform the ticket so it can be sent to the next hop
-                let (fwd, verified_unack_ticket, outgoing_exposure) = trace_timed!("ticket_validation complete", {
-                    self.validate_and_replace_ticket(*fwd).map_err(|error| match error {
-                        // Distinguish ticket validation errors so that they can get extra treatment later
-                        HoprProtocolError::TicketValidationError(e) => {
-                            IncomingPacketError::InvalidTicket(previous_hop.into(), e)
-                        }
-                        HoprProtocolError::ReservedTicketIndex(ticket, issuer) => {
-                            IncomingPacketError::DuplicateTicketIndex(previous_hop.into(), ticket, issuer)
-                        }
-                        e => IncomingPacketError::ProcessingError(previous_hop.into(), e),
-                    })?
-                });
+                let (fwd, verified_unack_ticket, outgoing_exposure, incoming_reservation) =
+                    trace_timed!("ticket_validation complete", {
+                        self.validate_and_replace_ticket(*fwd).map_err(|error| match error {
+                            // Distinguish ticket validation errors so that they can get extra treatment later
+                            HoprProtocolError::TicketValidationError(e) => {
+                                IncomingPacketError::InvalidTicket(previous_hop.into(), e)
+                            }
+                            HoprProtocolError::ReservedTicketIndex(ticket, issuer) => {
+                                IncomingPacketError::DuplicateTicketIndex(previous_hop.into(), ticket, issuer)
+                            }
+                            e => IncomingPacketError::ProcessingError(previous_hop.into(), e),
+                        })?
+                    });
 
                 let frame = HoprOutgoingPacket::frame(fwd.outgoing.packet, fwd.outgoing.ticket);
 
@@ -558,6 +561,7 @@ where
                         outgoing_exposure: outgoing_exposure.map(|exposure| {
                             crate::OutgoingTicketExposureGuard::new(self.outgoing_ticket_ledger.clone(), exposure)
                         }),
+                        incoming_reservation: Some(incoming_reservation),
                     }
                     .into(),
                 ))

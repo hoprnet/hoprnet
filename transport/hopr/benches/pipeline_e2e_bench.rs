@@ -231,7 +231,10 @@ fn pipeline_e2e_forward(c: &mut Criterion) {
 
                         let unack_proc = MemorySurbStore::new(SurbStoreConfig::default());
 
-                        let outgoing_ticket_ledger = std::sync::Arc::new(OutgoingTicketLedger::new());
+                        let outgoing_ticket_ledger = std::sync::Arc::new(
+                            OutgoingTicketLedger::new()
+                                .with_balance_multiplier(codec_config.outgoing_exposure_multiplier),
+                        );
                         let ticket_proc = HoprUnacknowledgedTicketProcessor::new(
                             chain_api.clone(),
                             PEERS_CHAIN[SENDER_IDX].clone(),

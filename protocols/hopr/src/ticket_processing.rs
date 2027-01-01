@@ -359,8 +359,9 @@ where
             return Err(TicketAcknowledgementError::UnexpectedAcknowledgement);
         };
 
-        // Losses and errors free the reserved value. A win keeps it until the ledger TTL: the winning ticket
-        // reaches the ticket manager queue (which the stake lookup subtracts) only later, via an event channel.
+        // Losses and errors free the reserved value. A win is marked acknowledged and keeps its reservation until
+        // hand-over, because the winning ticket reaches the ticket manager queue (which the stake lookup subtracts)
+        // only later, via an event channel; expiry before hand-over releases it without bad debt.
         let release = |ticket: &UnacknowledgedTicket| {
             self.unacked_value_ledger.release(
                 ticket.ticket.verified_issuer(),
@@ -439,6 +440,13 @@ where
                 match ack_ticket.into_redeemable(&self.chain_key, &self.channels_dst) {
                     Ok(redeemable) => {
                         tracing::trace!(%channel, "found winning ticket");
+                        // An acknowledged win is no longer unacknowledged: if hand-over is late or never
+                        // delivered, its reservation expiry must not become bad debt.
+                        self.unacked_value_ledger.mark_acknowledged(
+                            unack_ticket.ticket.verified_issuer(),
+                            unack_ticket.verified_ticket().channel_epoch,
+                            unack_ticket.verified_ticket().index,
+                        );
                         Some(ResolvedAcknowledgement::RelayingWin(Box::new(redeemable)))
                     }
                     Err(CoreTypesError::TicketNotWinning) => {
