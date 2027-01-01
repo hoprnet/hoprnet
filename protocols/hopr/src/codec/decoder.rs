@@ -199,11 +199,10 @@ where
                 .outgoing_ticket_values(self.cfg.outgoing_win_prob, self.cfg.outgoing_ticket_price)
                 .map_err(HoprProtocolError::resolver)?;
 
-            // We currently take the maximum of the win prob from the incoming ticket
-            // and the one configured on this node.
-            // Therefore, the winning probability can only increase along the path.
-            let outgoing_ticket_win_prob = outgoing_ticket_win_prob.max(&verified_incoming_ticket.win_prob());
-
+            // Issue the outgoing ticket with this node's own configured/network winning probability
+            // only. The ticket travels in clear, so propagating the incoming ticket's encoding (for
+            // example via a maximum) would let a sender or earlier relay embed a mark that survives
+            // honest relays and links a packet across mixers.
             // The following operation fails if there's not enough balance on the channel to the next hop.
             // Again, in this case, we cannot save the ticket we previously extracted because there is no way it gets
             // acknowledged without enough balance.
