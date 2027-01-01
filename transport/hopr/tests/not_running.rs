@@ -329,3 +329,179 @@ fn mixer_config_default_values_snapshot() {
     let cfg = hopr_transport_mixer::config::MixerConfig::default();
     insta::assert_yaml_snapshot!(cfg);
 }
+
+// --- Probing ---
+
+/// A non-relaying Entry must keep emitting the loopback probes its traffic generator produces:
+/// path quality for intermediate relay edges depends on them.
+struct LoopingProbeGenerator {
+    me: hopr_api::types::internal::NodeId,
+    intermediates: Vec<hopr_api::types::internal::NodeId>,
+    relay: hopr_api::types::internal::NodeId,
+    path_id: [u64; 5],
+    loopbacks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    neighbors: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl hopr_api::ct::ProbingTrafficGeneration for LoopingProbeGenerator {
+    fn build(&self) -> futures::stream::BoxStream<'static, hopr_api::ct::ProbeRouting> {
+        use futures::StreamExt;
+        use hopr_api::types::crypto_random::Randomizable as _;
+
+        let loopback = hopr_api::ct::ProbeRouting::Looping((
+            hopr_api::types::internal::routing::DestinationRouting::Forward {
+                destination: Box::new(self.me),
+                pseudonym: Some(hopr_api::types::internal::prelude::HoprPseudonym::random()),
+                forward_options: hopr_api::types::internal::routing::RoutingOptions::IntermediatePath(
+                    self.intermediates
+                        .clone()
+                        .try_into()
+                        .expect("two intermediate hops are valid"),
+                ),
+                return_options: None,
+            },
+            self.path_id,
+        ));
+        let neighbor =
+            hopr_api::ct::ProbeRouting::Neighbor(hopr_api::types::internal::routing::DestinationRouting::Forward {
+                destination: Box::new(self.relay),
+                pseudonym: Some(hopr_api::types::internal::prelude::HoprPseudonym::random()),
+                forward_options: hopr_api::types::internal::routing::RoutingOptions::Hops(0.try_into().unwrap()),
+                return_options: Some(hopr_api::types::internal::routing::RoutingOptions::Hops(
+                    0.try_into().unwrap(),
+                )),
+            });
+
+        let loopbacks = self.loopbacks.clone();
+        let neighbors = self.neighbors.clone();
+        futures::stream::iter([loopback, neighbor])
+            .map(move |route| {
+                match &route {
+                    hopr_api::ct::ProbeRouting::Looping(_) => {
+                        loopbacks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    hopr_api::ct::ProbeRouting::Neighbor(_) => {
+                        neighbors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                route
+            })
+            .chain(futures::stream::pending())
+            .boxed()
+    }
+}
+
+impl hopr_api::ct::CoverTrafficGeneration for LoopingProbeGenerator {
+    fn build(&self) -> futures::stream::BoxStream<'static, hopr_api::types::internal::routing::DestinationRouting> {
+        use futures::StreamExt;
+        futures::stream::pending().boxed()
+    }
+}
+
+#[tokio::test]
+async fn entry_node_pulls_and_emits_loopback_probes() -> anyhow::Result<()> {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use hopr_api::graph::{
+        NetworkGraphView, NetworkGraphWrite,
+        traits::{EdgeLinkObservable, EdgeObservableRead},
+    };
+
+    let (offchain, chain_key) = &PEER_KEYS[0];
+    let me = *offchain.public();
+    let relay = *PEER_KEYS[1].0.public();
+    let exit_like = *PEER_KEYS[2].0.public();
+
+    let graph = ChannelGraph::new(me);
+    graph.add_node(relay);
+    graph.add_node(exit_like);
+    graph.add_edge(&me, &relay)?;
+    graph.add_edge(&relay, &exit_like)?;
+    graph.add_edge(&exit_like, &me)?;
+
+    let mut path_id = [0u64; 5];
+    path_id[0] = graph.path_slot(&me).context("self slot")?;
+    path_id[1] = graph.path_slot(&relay).context("relay slot")?;
+    path_id[2] = graph.path_slot(&exit_like).context("second relay slot")?;
+    path_id[3] = graph.path_slot(&me).context("self slot")?;
+
+    let loopbacks = Arc::new(AtomicUsize::new(0));
+    let neighbors = Arc::new(AtomicUsize::new(0));
+    let generator = LoopingProbeGenerator {
+        me: hopr_api::types::internal::NodeId::Offchain(me),
+        intermediates: vec![
+            hopr_api::types::internal::NodeId::Offchain(relay),
+            hopr_api::types::internal::NodeId::Offchain(exit_like),
+        ],
+        relay: hopr_api::types::internal::NodeId::Offchain(relay),
+        path_id,
+        loopbacks: loopbacks.clone(),
+        neighbors: neighbors.clone(),
+    };
+
+    let mut cfg = HoprProtocolConfig::default();
+    cfg.probe.timeout = Duration::from_millis(200);
+    cfg.probe.pace = Duration::from_millis(10);
+    let transport = HoprTransport::new(
+        (chain_key, offchain),
+        stubs::StubChain::new(offchain, chain_key),
+        graph.clone(),
+        Vec::new(),
+        cfg,
+    )?;
+
+    let ticket_factory = Arc::new(hopr_ticket_manager::HoprTicketFactory::new(
+        hopr_ticket_manager::MemoryStore::default(),
+    ));
+    let (socket, processes) = transport
+        .run_entry(
+            generator,
+            StubNet,
+            Box::new(|| Box::pin(futures::future::pending())),
+            ticket_factory,
+            None::<futures::channel::mpsc::UnboundedSender<hopr_api::node::PixEvent>>,
+        )
+        .await?;
+
+    // The loopback is emitted and registered; without a reply it records its timeout on the
+    // relay-to-relay edge of the loop, the edge dead_last_hop-style learning scores.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let observed = loop {
+        if graph
+            .edge(&relay, &exit_like)
+            .and_then(|obs| obs.intermediate_qos().and_then(|q| q.average_probe_rate()))
+            .is_some()
+        {
+            break true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    assert!(
+        observed,
+        "a non-relaying Entry must emit loopback probes; none reached the probe timeout path"
+    );
+    assert_eq!(
+        loopbacks.load(Ordering::SeqCst),
+        1,
+        "the loopback probe must be pulled from the generator"
+    );
+    assert_eq!(
+        neighbors.load(Ordering::SeqCst),
+        1,
+        "neighbor probes must still be generated alongside loopbacks"
+    );
+
+    processes.abort_all();
+    drop(socket);
+    Ok(())
+}

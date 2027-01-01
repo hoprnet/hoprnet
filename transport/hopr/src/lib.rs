@@ -1374,29 +1374,6 @@ impl HoprSessionConfigurator {
     }
 }
 
-/// Filters loopback probes out for non-relaying nodes: a loopback through another non-relaying node
-/// cannot be forwarded and its failure would degrade the intermediate edge scores.
-struct RelayingProbes<C> {
-    inner: C,
-    allow_loopback: bool,
-}
-
-impl<C: ProbingTrafficGeneration> ProbingTrafficGeneration for RelayingProbes<C> {
-    fn build(&self) -> futures::stream::BoxStream<'static, hopr_api::ct::ProbeRouting> {
-        use futures::StreamExt;
-        let probes = self.inner.build();
-        if self.allow_loopback {
-            probes
-        } else {
-            probes
-                .filter_map(|route| {
-                    futures::future::ready((!matches!(route, hopr_api::ct::ProbeRouting::Looping(_))).then_some(route))
-                })
-                .boxed()
-        }
-    }
-}
-
 /// Interface into the physical transport mechanism allowing all off-chain HOPR-related tasks on
 /// the transport.
 pub struct HoprTransport<Chain, Graph, Net> {
@@ -2429,15 +2406,7 @@ where
             Probe::new(self.cfg.probe, self.probing_tag_allocator.clone()).with_control(self.probe_control.clone());
 
         let (probing_processes, probe_classifier) = probe
-            .continuously_scan(
-                probe_msg_tx.clone(),
-                manual_ping_rx,
-                RelayingProbes {
-                    inner: cover_traffic,
-                    allow_loopback: role == protocol::NodeType::Relay,
-                },
-                self.graph.clone(),
-            )
+            .continuously_scan(probe_msg_tx.clone(), manual_ping_rx, cover_traffic, self.graph.clone())
             .await;
 
         processes.flat_map_extend_from(probing_processes, HoprTransportProcess::Probing);
