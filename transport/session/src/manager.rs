@@ -3784,8 +3784,9 @@ pub enum DropReason {
     /// keeping up. Distinct from [`SinkClosed`](Self::SinkClosed) because it is transient, not a
     /// teardown.
     SinkFull,
-    /// No slot for this session id is registered (formerly the `UnknownData` error): the session
-    /// was fully deregistered before this packet arrived.
+    /// No usable slot for this session id: either the session was fully deregistered before this
+    /// packet arrived, or it is a registered outgoing (`Forward`) Session that received a
+    /// forward-path packet, which the Exit reaches only over its SURBs.
     Unregistered,
     /// A Start-protocol message that names no state on this node it could ever be handled by:
     /// neither a Session slot nor a pending initiation under the pseudonym it arrives under. That
@@ -41497,8 +41498,8 @@ mod tests {
         );
         assert!(
             matches!(at_entry, DispatchResult::Dropped(DropReason::Unregistered)),
-            "LEAK: the Entry accepted forward-path session data under its own pseudonym: \
-             result={at_entry:?}, delivered_to_socket={delivered_at_entry}"
+            "LEAK: the Entry accepted forward-path session data under its own pseudonym: result={at_entry:?}, \
+             delivered_to_socket={delivered_at_entry}"
         );
         assert!(!delivered_at_entry);
 
