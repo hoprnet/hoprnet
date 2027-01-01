@@ -154,7 +154,7 @@ mod tests {
     /// decoder; the codec tests build several, so they use the smallest generation the config accepts.
     pub fn test_codec_config() -> HoprCodecConfig {
         HoprCodecConfig {
-            // The codec tests run with token-wei ticket prices.
+            // The codec tests use the test client's default 1 wxHOPR ticket price.
             min_incoming_ticket_value: HoprBalance::zero(),
             replay_filter: crate::ReplayFilterConfig {
                 max_tracked_packets: crate::MIN_TRACKED_PACKETS,

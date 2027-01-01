@@ -77,7 +77,7 @@ fn winning_tickets_below_redemption_floor_are_rejected() -> anyhow::Result<()> {
     for face in ["0.002 wxHOPR", "0.999999 wxHOPR"] {
         let face: HoprBalance = face.parse()?;
         for index in 0..TICKETS {
-            let (ticket, _, _) = build_ticket(&issuer, &relay, index, face)?;
+            let (ticket, ..) = build_ticket(&issuer, &relay, index, face)?;
             validate_unacknowledged_ticket(
                 ticket,
                 &channel,
@@ -91,7 +91,7 @@ fn winning_tickets_below_redemption_floor_are_rejected() -> anyhow::Result<()> {
             )
             .map_err(|e| anyhow::anyhow!("expected-value-only validation must accept: {:?}", e.kind))?;
 
-            let (ticket, _, _) = build_ticket(&issuer, &relay, index, face)?;
+            let (ticket, ..) = build_ticket(&issuer, &relay, index, face)?;
             let error = validate_unacknowledged_ticket(
                 ticket,
                 &channel,
