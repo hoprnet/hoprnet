@@ -742,7 +742,7 @@
 //! | `SurbBalancerConfig::target_surb_buffer_size` | 7 000 | ~11.6 s of return traffic at this rate; must cover the forward round trip or the Exit starves mid-cycle. It must also stay well *under* a cycle's emission — a SURB minted while no cycle is committed carries no share, so a buffer deeper than a cycle parks a run of share-less SURBs at the head of the Exit's FIFO that fill cannot get past. 7 000 against 163 840 is 4 %, so the run is a rounding error |
 //! | `SessionManagerConfig::maximum_surb_buffer_size` | 10 000 | Ceiling the balancer may be steered to |
 //! | `SsaReconstructorConfig::max_ack_await_time` | 30 s | Bounds how long an unacknowledged share is held; both `max_recovery_idle` and `tombstone_retention_window` must clear it |
-//! | `SsaReconstructorConfig::unused_verifier_lifetime` | 1800 s | Must exceed `max_recovery_idle`, so the supervisor gives up on a stalled cycle before the reconstructor reclaims what it would need to finish |
+//! | `SsaReconstructorConfig::unused_verifier_lifetime` | 1800 s | Upper bound on the supervisor's recovery deadlines; published reconstructor cycles are now retired explicitly rather than reclaimed on this idle timer |
 //! | `SsaReconstructorConfig::early_recovery_threshold` | 0.85 | Sets the pipelining runway derived for `ssas_per_request` above — 8 499 packets, 14 s. Bounded below by `MIN_EARLY_RECOVERY_THRESHOLD` and equal to it today: the Entry's successor gate is computed at that floor, so a lower value asks for the next batch before any conforming Entry admits the request. Raising it shortens the runway |
 //! | `PixGlobalConfig::max_ssas_per_request` (Entry) | 2 | Must be ≥ every peer Exit's `ssas_per_request`; not negotiated, and an over-cap batch is refused in full |
 //! | `IncomingSessionPixConfig::max_live_cycle_bytes` | 3 GiB | Shipped value. At `2048 × 64 + 16` a Session reserves ≈23.4 MiB, so this profile admits ≈131 concurrent PIX Sessions, where the default dimensions admit exactly 100. It is the ceiling on live reconstructor state; this profile's ≈131 sits above the default incoming Session limit (90 of `maximum_managed_sessions` 100, after the outgoing reserve), which is reached first unless raised, and past that it — not `maximum_managed_sessions` — is what decides how many PIX Sessions this Exit accepts |
@@ -2084,25 +2084,20 @@ pub fn validate_pix_supervision(
                 .into(),
         ));
     }
-    // The supervisor must give up on a stalled SSA before the reconstructor reclaims the state it
-    // would need to finish one. Written against `unused_verifier_lifetime` because that is now the
-    // only duration governing a live cycle: it is measured from the last acknowledged share
-    // *anywhere* in the cycle, so a cycle that is still being served never expires and the two
-    // deadlines only ever race on a cycle that has genuinely stopped.
+    // `unused_verifier_lifetime` is retained as the compatibility upper bound for the supervisor's
+    // recovery deadlines. Published reconstructor cycles are no longer reclaimed on an idle timer —
+    // they live until explicit retirement — so this pairing now bounds supervisor policy rather
+    // than racing a reconstructor eviction.
     //
-    // This replaces a comparison against `incomplete_ssa_lifetime`, which no longer exists. That
-    // field was inert in any case — it was clamped to the larger of the two lifetimes, so the
-    // default configuration always resolved it to 1800 s rather than its own 600 s — which is
-    // exactly the kind of hand-held lifetime pairing that scoping reclamation to the cycle removed.
+    // This replaces a comparison against `incomplete_ssa_lifetime`, which no longer exists.
     if cfg.max_recovery_idle >= reconstructor_cfg.unused_verifier_lifetime {
         return Err(TransportSessionError::InvalidConfig(
             "max_recovery_idle must be < unused_verifier_lifetime".into(),
         ));
     }
-    // The share-silence bound is only useful between the idle rule and the reconstructor's reclaim: at or
-    // below `max_recovery_idle` it pre-empts the idle rule, and at or above `unused_verifier_lifetime`
-    // the reconstructor reclaims the cycle first (same reason as the idle bound above). With fill on,
-    // it must also clear the heartbeat, whose shares are what refresh it.
+    // The share-silence bound is only useful above the idle rule; like the idle bound above, it is
+    // kept strictly below the compatibility limit `unused_verifier_lifetime`. With fill on, it must
+    // also clear the heartbeat, whose shares are what refresh it.
     if cfg.max_recovery_silence <= cfg.max_recovery_idle {
         return Err(TransportSessionError::InvalidConfig(format!(
             "max_recovery_silence ({:?}) must be > max_recovery_idle ({:?})",

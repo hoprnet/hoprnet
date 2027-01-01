@@ -82,7 +82,7 @@ mod tests {
         crypto::prelude::*,
         crypto_random::Randomizable,
         internal::{prelude::*, routing::ResolvedTransportRouting},
-        primitive::prelude::HoprBalance,
+        primitive::prelude::{BytesEncodable, HoprBalance},
     };
     use hopr_chain_connector::{
         HoprBlockchainSafeConnector,
@@ -143,13 +143,17 @@ mod tests {
     }
 
     pub fn create_decoder(receiver: &Node) -> TestDecoder {
+        create_decoder_with_config(receiver, test_codec_config())
+    }
+
+    pub fn create_decoder_with_config(receiver: &Node, cfg: HoprCodecConfig) -> TestDecoder {
         HoprDecoder::new(
             (receiver.offchain_key.clone(), receiver.chain_key.clone()),
             receiver.chain_api.clone(),
             receiver.surb_store.clone(),
             HoprTicketFactory::new(MemoryStore::default()),
             Hash::default(),
-            test_codec_config(),
+            cfg,
             // These decoders are driven without acknowledgements, so reservations must lapse at once.
             Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(1))),
         )
@@ -1897,6 +1901,147 @@ mod tests {
             validator::Validate::validate(&parsed).is_err(),
             "out-of-range capacity and a non-power-of-two shard count must fail validation"
         );
+        Ok(())
+    }
+
+    /// Builds a 56-bit winning probability from its raw luck value.
+    fn luck_to_win_prob(luck: u64) -> WinningProbability {
+        let mut bytes = [0u8; 7];
+        bytes.copy_from_slice(&luck.to_be_bytes()[1..]);
+        WinningProbability::from(bytes)
+    }
+
+    /// A relay must issue its outgoing ticket with its own configured/network winning probability,
+    /// never copy the encoding from the incoming ticket.
+    ///
+    /// The outgoing ticket travels in clear. Taking the maximum of the relay's own probability and
+    /// the incoming ticket's let an earlier hop embed a 56-bit mark in the winning probability that
+    /// survived every honest relay, even though the numerical probability was unchanged or already
+    /// met the relay's own value. The mark linked a packet across mixers.
+    #[tokio::test]
+    async fn relay_outgoing_ticket_win_prob_uses_own_value_and_not_incoming_mark() -> anyhow::Result<()> {
+        const NETWORK_WIN_PROB: f64 = 0.25;
+
+        let blokli_client = create_blokli_client()?;
+        blokli_client.hidden_state_update(|state| {
+            state.chain_info.min_ticket_winning_probability = NETWORK_WIN_PROB;
+        });
+        let entry = create_node(0, &blokli_client).await?;
+        let issuer = create_node(1, &blokli_client).await?;
+        let relay = create_node(2, &blokli_client).await?;
+        let extra_relay = create_node(3, &blokli_client).await?;
+        let exit = create_node(4, &blokli_client).await?;
+
+        let network_wp = WinningProbability::try_from_f64(NETWORK_WIN_PROB)?;
+        let configured_wp = WinningProbability::try_from_f64(0.5)?;
+        let marked_wp = {
+            let canonical = WinningProbability::try_from_f64(0.75)?;
+            let marked = luck_to_win_prob(canonical.as_luck() ^ 0x5);
+            assert_ne!(marked.as_encoded(), canonical.as_encoded());
+            assert!(
+                marked.approx_eq(&canonical),
+                "the mark must not change the numerical probability enough to fail validation"
+            );
+            marked
+        };
+
+        let forward_path = ValidatedPath::new(
+            entry.chain_key.public().to_address(),
+            vec![
+                issuer.chain_key.public().to_address(),
+                relay.chain_key.public().to_address(),
+                extra_relay.chain_key.public().to_address(),
+                exit.chain_key.public().to_address(),
+            ],
+            &entry.chain_api.as_path_resolver(),
+        )
+        .await?;
+
+        for (label, configured_outgoing, mark_incoming) in [
+            ("normal", None, false),
+            ("marked incoming", None, true),
+            ("configured normal", Some(configured_wp), false),
+            ("configured marked", Some(configured_wp), true),
+        ] {
+            let expected = configured_outgoing.unwrap_or(network_wp);
+            let mut codec_cfg = test_codec_config();
+            codec_cfg.outgoing_win_prob = configured_outgoing;
+
+            let encoder = create_encoder(&entry);
+            let issuer_decoder = create_decoder(&issuer);
+            let relay_decoder = create_decoder_with_config(&relay, codec_cfg);
+            let extra_relay_decoder = create_decoder(&extra_relay);
+            let exit_decoder = create_decoder(&exit);
+
+            let out_packet = encoder.encode_packet(
+                b"l7-2 mark",
+                ResolvedTransportRouting::Forward {
+                    pseudonym: HoprPseudonym::random(),
+                    forward_path: forward_path.clone(),
+                    return_paths: vec![],
+                },
+                None,
+                None,
+            )?;
+
+            // The Entry's normal ticket uses the network value.
+            let at_issuer = issuer_decoder.decode(entry.offchain_key.public().into(), out_packet.data)?;
+            let at_issuer = at_issuer
+                .try_as_forwarded()
+                .ok_or_else(|| anyhow::anyhow!("{label}: issuer did not forward"))?;
+            let issuer_frame = at_issuer.data.to_vec();
+            let split = issuer_frame.len() - Ticket::SIZE;
+            let honest_ticket = Ticket::try_from(&issuer_frame[split..])?;
+            assert_eq!(
+                network_wp.as_encoded(),
+                honest_ticket.encoded_win_prob,
+                "{label}: the normal ticket must carry the network winning probability"
+            );
+
+            // A marked incoming ticket is valid (the altered probability is approx equal to 0.75,
+            // above the network minimum) and is signed by the issuer.
+            let relay_frame = if mark_incoming {
+                let marked_ticket = TicketBuilder::from(&honest_ticket)
+                    .win_prob(marked_wp)
+                    .build_signed(&issuer.chain_key, &Hash::default())?
+                    .leak();
+                let mut frame = issuer_frame[..split].to_vec();
+                frame.extend_from_slice(&marked_ticket.into_encoded());
+                Bytes::from(frame)
+            } else {
+                Bytes::from(issuer_frame)
+            };
+
+            let at_relay = relay_decoder
+                .decode(issuer.offchain_key.public().into(), relay_frame)
+                .map_err(|error| anyhow::anyhow!("{label}: incoming ticket must pass validation: {error}"))?;
+            let at_relay = at_relay
+                .try_as_forwarded()
+                .ok_or_else(|| anyhow::anyhow!("{label}: relay did not forward"))?;
+            let relay_frame = at_relay.data.to_vec();
+            let split = relay_frame.len() - Ticket::SIZE;
+            let outgoing_ticket = Ticket::try_from(&relay_frame[split..])?;
+            assert_eq!(
+                expected.as_encoded(),
+                outgoing_ticket.encoded_win_prob,
+                "{label}: the relay's outgoing ticket must use its own configured/network winning probability"
+            );
+
+            let at_extra = extra_relay_decoder
+                .decode(relay.offchain_key.public().into(), Bytes::from(relay_frame))
+                .map_err(|error| anyhow::anyhow!("{label}: extra relay failed: {error}"))?;
+            let at_extra = at_extra
+                .try_as_forwarded()
+                .ok_or_else(|| anyhow::anyhow!("{label}: extra relay did not forward"))?;
+            let final_packet = exit_decoder
+                .decode(extra_relay.offchain_key.public().into(), at_extra.data)
+                .map_err(|error| anyhow::anyhow!("{label}: exit failed: {error}"))?;
+            let final_packet = final_packet
+                .try_as_final()
+                .ok_or_else(|| anyhow::anyhow!("{label}: exit did not receive a final packet"))?;
+            assert_eq!(b"l7-2 mark".as_slice(), final_packet.plain_text.as_ref());
+        }
+
         Ok(())
     }
 }

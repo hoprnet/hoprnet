@@ -796,8 +796,10 @@ pub struct PixReconstructorConfig {
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
     pub incomplete_commitment_lifetime: Duration,
 
-    /// Maximum time an SSA cycle can go without progress before it is discarded.
+    /// Maximum time an SSA cycle can go without progress before the Session supervisor abandons it.
     ///
+    /// Retained for configuration compatibility and supervisor deadline validation; published
+    /// reconstructor cycles live until explicitly retired rather than on this idle timer.
     /// Defaults to 30 minutes. See [`SsaReconstructorConfig::unused_verifier_lifetime`].
     #[default(SsaReconstructorConfig::DEFAULT_UNUSED_VERIFIER_LIFETIME)]
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
@@ -2847,11 +2849,10 @@ mod tests {
     /// operator-settable that made the check certify a pairing the node does not run: the two halves
     /// are siblings, and the one doing the checking could not see the other.
     ///
-    /// `max_recovery_idle` must not exceed the reconstructor's `unused_verifier_lifetime` — a
-    /// supervisor waiting past the point where reconstructor state is dropped is waiting on a cycle
-    /// that can no longer complete. Shortening the *reconstructor* is therefore enough to invalidate
-    /// a supervisor that was valid at the defaults, and that is exactly what a validator reading the
-    /// default cannot notice.
+    /// `max_recovery_idle` must stay below the reconstructor's `unused_verifier_lifetime`, the
+    /// retained upper bound for supervisor recovery deadlines. Shortening that value is therefore
+    /// enough to invalidate a supervisor that was valid at the defaults, and that is exactly what a
+    /// validator reading the default cannot notice.
     #[test]
     fn supervision_is_validated_against_the_configured_reconstructor_not_the_default() {
         let shortened = HoprProtocolConfig {

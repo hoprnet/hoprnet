@@ -190,8 +190,10 @@ impl RecoveredSsaTail {
 /// the emission order had its builder reclaimed before its first share — unrecoverably, since the
 /// commitment cannot be retransmitted.
 ///
-/// Keyed by [`SsaId`], the idle timer measures "time since the *cycle* was active", which is the
-/// property that actually matters and is correct at any line rate.
+/// Keyed by [`SsaId`], the whole cycle is one entry and stays live until explicit retirement
+/// (`remove_cycle` on recovery or terminal failure, `retire_ssa` on Session teardown). It is never
+/// reclaimed on an idle timer, so a committed successor waiting behind its predecessor keeps its
+/// state and Exit secret until its shares arrive.
 ///
 /// ## Locking
 ///

@@ -169,11 +169,13 @@ pub struct SsaReconstructorConfig {
     /// Default is 2 minutes.
     #[default(Self::DEFAULT_INCOMPLETE_COMMITMENT_LIFETIME)]
     pub incomplete_commitment_lifetime: std::time::Duration,
-    /// Maximum time an SSA cycle can go without progress before it is discarded.
+    /// Maximum time an SSA cycle can go without progress before the Session supervisor abandons it.
     ///
-    /// Measured from the last acknowledged share *anywhere* in the cycle, not per polynomial — see
-    /// `SsaCycle` for why that distinction is load-bearing. A cycle that is still being served
-    /// therefore never expires, whatever the line rate.
+    /// Retained for configuration compatibility and for the supervisor's deadline validation. A
+    /// published cycle itself is no longer reclaimed on this idle timer: a committed successor may
+    /// legitimately wait behind its predecessor for longer than this, so cycles live until
+    /// explicitly retired by [`retire_ssa`](ExitAcknowledgementShareProcessor::retire_ssa) or
+    /// removed by a terminal transition.
     ///
     /// Default is 30 minutes.
     #[default(Self::DEFAULT_UNUSED_VERIFIER_LIFETIME)]
@@ -786,17 +788,14 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
             commitment_builder: moka::sync::Cache::builder()
                 .time_to_idle(cfg.incomplete_commitment_lifetime)
                 .build(),
-            // Indispensable per-cycle state: never size-evicted. Built without a `max_capacity`,
-            // so only `time_to_idle` reclaims it. Active removal happens via `remove_cycle` on
-            // full recovery and `retire_ssa` on session teardown; the TTL is the backstop.
-            // A hard capacity would silently strand a live cycle.
-            //
-            // The idle timer is refreshed by an acknowledgement for *any* polynomial of the cycle,
-            // because the whole cycle is one entry. That is what makes reclamation correct at any
-            // line rate — see `SsaCycle`.
-            ssa_cycles: moka::sync::Cache::builder()
-                .time_to_idle(cfg.unused_verifier_lifetime)
-                .build(),
+            // Indispensable per-cycle state: never size- or time-evicted. A published cycle must
+            // stay alive while its Session is alive even if it receives no shares for a while: a
+            // committed successor may wait behind its predecessor until the predecessor is
+            // exhausted, and reclaiming it would lose its state and Exit secret before its first
+            // share arrives. Removal is explicit only, via `remove_cycle` on full recovery or
+            // terminal failure and `retire_ssa` on Session teardown. A hard capacity would silently
+            // strand a live cycle too.
+            ssa_cycles: moka::sync::Cache::builder().build(),
             retirement_frontiers: parking_lot::Mutex::new(HashMap::new()),
             // Unbounded in size: `max_tracked_peers` is enforced by refusing new peers in
             // `insert_encrypted_share`, because a size eviction here would silently drop a peer's
@@ -1004,8 +1003,7 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
 
         // One lookup for the whole cycle: the part builders and the accumulator are published and
         // reclaimed together, so there is no state in which one is reachable and the other is not.
-        // The lookup also refreshes the cycle's idle timer, which is what keeps a cycle that is
-        // still being served from being reclaimed underneath itself.
+        // The lookup cannot miss for idle expiry: published cycles live until explicitly retired.
         let Some(cycle) = self.ssa_cycles.get(spi.as_ref()) else {
             // Two states share this miss and only one of them is worth deferring for. A cycle that
             // has not been published yet will arrive, so the share stays put and the caller buckets
@@ -1062,11 +1060,11 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
             // yet. Leave the share in `awaiting_acks` and hand the caller the key it needs to
             // bucket the ack.
             //
-            // A third state also lands here and is deliberately left to the TTL: a cycle that idled
-            // out of `ssa_cycles` through `unused_verifier_lifetime` is still registered, not
-            // retired, so its late acks are bucketed as though the cycle were still coming. Both
-            // the bucket and retained share expire on `max_ack_await_time`; retirement paths above
-            // are classified exactly without allocating one historical entry per cycle.
+            // A third state also lands here and is deliberately left to the TTL: a cycle that was
+            // published and then retired without a registered frontier is gone, but its late acks
+            // are bucketed as though the cycle were still coming. Both the bucket and retained
+            // share expire on `max_ack_await_time`; retirement paths above are classified exactly
+            // without allocating one historical entry per cycle.
             return Ok(ProcessedAckResult::VerifierNotReady(spi));
         };
 
@@ -1167,9 +1165,8 @@ impl<S: PixSpec + Clone> SsaReconstructor<S> {
             Err(error) => {
                 // As terminal as `scalar_to_private_key` returning `None` below, and torn down the
                 // same way. Propagating alone would leave the accumulator and every part builder in
-                // place, and each further share for the cycle would refresh the idle timer that is
-                // supposed to reclaim them — so a Session that keeps sending holds a cycle that can
-                // never reconstruct for as long as it likes.
+                // place, and because published cycles are only removed explicitly, a Session that
+                // keeps sending would hold a cycle that can never reconstruct until teardown.
                 //
                 // The lock goes first: `retire_cycle` drops the last `Arc` to this very cycle.
                 drop(builder_guard);
@@ -5768,43 +5765,139 @@ mod tests {
         Ok(())
     }
 
-    /// The idle timer was not simply disabled: a cycle that receives no shares at all is still
-    /// reclaimed on schedule.
+    /// A committed successor must stay live while its predecessor is still being served, even if
+    /// the successor receives no shares for longer than `unused_verifier_lifetime`.
     ///
-    /// This is the other half of the H8 regression. Widening the reclamation scope is only correct
-    /// if reclamation still happens — otherwise an abandoned cycle is pinned until session
-    /// teardown.
+    /// A published cycle is no longer reclaimed on an idle timer. A successor is committed and
+    /// published while its predecessor is still emitting shares, but the Entry emits no share of
+    /// the successor until the predecessor is exhausted. If the successor was idle-reclaimed during
+    /// that wait, its state and Exit secret were lost: later shares were deferred and expired, and
+    /// the Session closed without recovering or re-requesting the successor. Cycles are instead
+    /// removed only explicitly: by full recovery (`remove_cycle`) or retirement (`retire_ssa`).
     #[test]
-    fn a_cycle_with_no_shares_at_all_still_expires() -> anyhow::Result<()> {
+    fn a_waiting_successor_cycle_stays_live_until_explicitly_retired() -> anyhow::Result<()> {
         const POLYS: u16 = 2;
         const THRESHOLD: u8 = 2;
-        const VERIFIER_LIFETIME: std::time::Duration = std::time::Duration::from_millis(500);
+        const VERIFIER_LIFETIME: std::time::Duration = std::time::Duration::from_millis(300);
+        const SHARE_SPACING: std::time::Duration = std::time::Duration::from_millis(120);
 
         let generator = SsaShareGenerator::<TestSpec>::new(SsaGeneratorConfig {
             polynomials_per_ssa: POLYS,
             threshold: THRESHOLD,
             surplus_shares: 0,
         });
+        let params = PixParams::try_from_config::<TestSpec>(generator.config())?;
         let pseudonym = SimplePseudonym::random();
-        let ssa_id = SsaId::new(pseudonym, SsaIndex::MIN);
+        let peer = OffchainKeypair::random();
+        let first = SsaId::new(pseudonym, SsaIndex::new(1).context("one is a non-zero SSA index")?);
+        let second = SsaId::new(pseudonym, SsaIndex::new(2).context("two is a non-zero SSA index")?);
+        let third = SsaId::new(pseudonym, SsaIndex::new(3).context("three is a non-zero SSA index")?);
 
         let reconstructor = SsaReconstructor::<TestSpec>::new(SsaReconstructorConfig {
             unused_verifier_lifetime: VERIFIER_LIFETIME,
             ..Default::default()
         });
-        reconstructor.new_exit_commitment(ssa_id, test_params(POLYS, THRESHOLD))?;
-        generator
-            .new_ssa_commitment(&pseudonym, SsaIndex::MIN)?
-            .process_into_reconstructor(&reconstructor)?;
+        for ssa_id in [first, second, third] {
+            let commitment = generator.new_ssa_commitment(&pseudonym, ssa_id.ssa_index())?;
+            reconstructor.new_exit_commitment(ssa_id, params)?;
+            commitment.process_into_reconstructor(&reconstructor)?;
+        }
+        assert_eq!(
+            3,
+            reconstructor.live_cycles(),
+            "the predecessor and both committed successors must be published"
+        );
+        let published = std::time::Instant::now();
 
-        assert_eq!(POLYS as usize, reconstructor.installed_parts(&ssa_id));
+        let mut recovered = Vec::new();
+        let mut waited = false;
+        let mut retired_third = false;
+        let mut counter = 0u64;
+        while let Some((msg, generated)) = {
+            let msg = counter.to_be_bytes();
+            counter += 1;
+            generator
+                .next_share(&pseudonym, &msg)?
+                .map(|generated| (msg, generated))
+        } {
+            let ssa_id = *generated.id.as_ref();
 
-        std::thread::sleep(VERIFIER_LIFETIME * 3);
+            if ssa_id == second && !waited {
+                waited = true;
+                reconstructor.ssa_cycles.run_pending_tasks();
+                assert!(
+                    published.elapsed() > VERIFIER_LIFETIME,
+                    "the predecessor must take longer than the idle lifetime before the successor's first share"
+                );
+                assert!(
+                    reconstructor.cycle(&second).is_some(),
+                    "a waiting successor must not be reclaimed by idle expiry"
+                );
+                assert!(
+                    reconstructor.cycle(&third).is_some(),
+                    "a later waiting successor must not be reclaimed either"
+                );
+            }
 
+            if ssa_id == third {
+                reconstructor.ssa_cycles.run_pending_tasks();
+                assert!(
+                    reconstructor.cycle(&third).is_some(),
+                    "the third cycle waited through two predecessors and must still be live"
+                );
+                reconstructor.retire_ssa(third);
+                assert!(
+                    reconstructor.cycle(&third).is_none(),
+                    "retire_ssa must remove the waiting cycle"
+                );
+                assert!(
+                    !reconstructor.contains_builder(&third),
+                    "retire_ssa must release the commitment registration too"
+                );
+                retired_third = true;
+                break;
+            }
+
+            let ack_key = HalfKey::random();
+            let enc = generated.encrypt(&ack_key)?;
+            reconstructor.insert_encrypted_share(
+                peer.public(),
+                ack_key.to_challenge()?,
+                TaggedEncryptedPartialSsaShare::new(pseudonym, &msg, enc)?,
+            )?;
+            let resolutions = reconstructor.acknowledge_shares(
+                *peer.public(),
+                vec![VerifiedAcknowledgement::new(ack_key, &peer).leak()],
+            )?;
+            recovered.extend(resolutions.into_iter().filter_map(|resolution| match resolution {
+                ShareResolution::RecoveredSsa(recovered) => Some(recovered.ssa_id),
+                _ => None,
+            }));
+
+            if ssa_id == first {
+                std::thread::sleep(SHARE_SPACING);
+            }
+        }
+
+        assert!(waited, "the generator must have advanced from the predecessor");
+        assert!(retired_third, "the third cycle must have reached its first share");
+        assert!(recovered.contains(&first), "the predecessor must recover");
+        assert!(
+            recovered.contains(&second),
+            "the waiting successor must still recover from its shares"
+        );
+        assert!(
+            reconstructor.cycle(&first).is_none() && reconstructor.cycle(&second).is_none(),
+            "fully recovered cycles must be removed by remove_cycle"
+        );
+        assert!(
+            !reconstructor.contains_builder(&first) && !reconstructor.contains_builder(&second),
+            "fully recovered cycles must not leave commitment state behind"
+        );
         assert_eq!(
             0,
             reconstructor.live_cycles(),
-            "a cycle that never received a share must still be reclaimed"
+            "explicit retirement and full recovery must leave no live cycles"
         );
 
         Ok(())
