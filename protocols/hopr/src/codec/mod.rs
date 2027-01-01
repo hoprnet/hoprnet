@@ -63,9 +63,9 @@ pub struct HoprCodecConfig {
     ///
     /// Before signing an outgoing multihop ticket the decoder requires its face value to fit into
     /// `channel.balance * outgoing_exposure_multiplier - outstanding_unacknowledged_face_value`. The default of 1
-    /// bounds the unacknowledged in-flight face value by the channel balance. Since a ticket's face value is
-    /// `price / winning_probability`, a channel funded for only one ticket face value allows one unacknowledged ticket
-    /// in flight at the default, roughly one packet per acknowledgement round trip. Raise this value to sustain
+    /// bounds the unacknowledged in-flight face value by the channel balance. Since a multihop ticket's face value is
+    /// `(price / winning_probability) * (path_position - 1)`, a channel funded for only one ticket face value allows
+    /// one unacknowledged ticket in flight at the default, roughly one packet per acknowledgement round trip. Raise
     /// burst throughput when acknowledgements are batched (e.g. a network whose minimum winning probability is low),
     /// accepting that more issued face value may be redeemable than the current channel balance.
     #[default(default_outgoing_exposure_multiplier())]

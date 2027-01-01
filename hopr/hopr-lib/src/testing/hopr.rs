@@ -71,10 +71,10 @@ pub fn create_hopr_instance_config(
             packet: crate::config::HoprPacketPipelineConfig {
                 codec: crate::exports::transport::config::HoprCodecConfig {
                     outgoing_win_prob: Some(winn_prob.try_into().expect("invalid winning probability")),
-                    // Outgoing ticket face value is `price / win_prob`; scale the unacknowledged exposure cap by
-                    // `1 / win_prob` (with headroom for batched acknowledgements) so honest high-volume test
-                    // clusters are not throttled to `balance / face_value` tickets in flight. Production defaults
-                    // to the strict `1` balance multiplier.
+                    // Outgoing ticket face value is `(price / win_prob) * (path_pos - 1)`; scale the unacknowledged
+                    // exposure cap by `1 / win_prob` (with headroom for batched acknowledgements) so honest
+                    // high-volume test clusters are not throttled to `balance / face_value` tickets in flight.
+                    // Production defaults to the strict `1` balance multiplier.
                     outgoing_exposure_multiplier: ((1.0 / winn_prob).ceil() as u32).max(1_000),
                     // Test clusters run several decoders per process; the ten-million-token default generation
                     // would cost tens of megabytes each. No test needs a longer replay window than the smallest
