@@ -35,6 +35,9 @@ mod shared_keys;
 /// Contains Return Path and SURB-related types
 mod surb;
 
+#[cfg(test)]
+mod reply_binding;
+
 pub mod prelude {
     pub use super::{
         derivation::derive_packet_tag,
