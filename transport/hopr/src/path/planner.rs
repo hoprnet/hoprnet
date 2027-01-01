@@ -409,7 +409,7 @@ fn pick_exploring_index(weights: &[f64], allow_implausible: impl FnOnce() -> boo
     }
     let floor = best * PLAUSIBLE_WEIGHT_FRACTION;
     let drawn = pick_uniform_index(weights.len())?;
-    if weights[drawn] >= floor || allow_implausible() {
+    if weights[drawn] >= floor || (weights[drawn] > 0.0 && allow_implausible()) {
         return Some(drawn);
     }
     let plausible: Vec<usize> = (0..weights.len()).filter(|&i| weights[i] >= floor).collect();
@@ -701,6 +701,8 @@ fn weights_moved(
 type PlannerCacheKey = (OffchainPublicKey, OffchainPublicKey, u32);
 /// The relayers excluded from forward draws to an Exit.
 pub type ForwardExclusions = Arc<dyn Fn(&OffchainPublicKey) -> Vec<OffchainPublicKey> + Send + Sync>;
+/// The relayers excluded from return draws from an Exit.
+pub type ReturnExclusions = Arc<dyn Fn(&OffchainPublicKey) -> Vec<OffchainPublicKey> + Send + Sync>;
 /// A dictionary key paired with the immutable collection it identifies. IDs do not order cache
 /// updates: pointer equality below remains the authority for rejecting stale refreshes.
 type CandidateSet = (u64, hopr_utils::statistics::WeightedCollection<ValidatedPath>);
@@ -823,6 +825,7 @@ where
 pub struct PathPlanner<Surb, R, S> {
     me: OffchainPublicKey,
     forward_exclusions: Option<ForwardExclusions>,
+    return_exclusions: Option<ReturnExclusions>,
     pub surb_store: Surb,
     paths: Arc<PathBuilder<R, S>>,
     cache: moka::future::Cache<PlannerCacheKey, PlannerCacheValue>,
@@ -862,6 +865,7 @@ where
         Self {
             me,
             forward_exclusions: None,
+            return_exclusions: None,
             surb_store,
             paths: Arc::new(PathBuilder {
                 resolver,
@@ -886,6 +890,13 @@ where
     /// planner is shared.
     pub fn with_forward_exclusions(mut self, exclusions: ForwardExclusions) -> Self {
         self.forward_exclusions = Some(exclusions);
+        self
+    }
+
+    /// Keeps return draws from the Exit off the relayers `exclusions` names for it. Attach it before the planner
+    /// is shared.
+    pub fn with_return_exclusions(mut self, exclusions: ReturnExclusions) -> Self {
+        self.return_exclusions = Some(exclusions);
         self
     }
 
@@ -1226,15 +1237,30 @@ where
     ///
     /// Only `Hops` routing has alternatives to draw over — an explicit path resolves to itself, so
     /// those fall back to plain repeated resolution.
-    #[tracing::instrument(name = "planner.resolve_diverse_return_paths", level = "trace", skip_all)]
+    #[cfg(test)]
     async fn resolve_diverse_return_paths(
         &self,
         destination: NodeId,
         options: RoutingOptions,
         count: usize,
     ) -> Result<Vec<ValidatedPath>> {
+        self.resolve_diverse_return_paths_from(destination, options, count, None)
+            .await
+    }
+
+    /// Draw return paths like the test-only `resolve_diverse_return_paths`. When `exit` is given, return
+    /// draws to that Exit keep off the relayers excluded for it (see `with_return_exclusions`); otherwise
+    /// the Exit key is resolved from `destination`.
+    #[tracing::instrument(name = "planner.resolve_diverse_return_paths", level = "trace", skip_all)]
+    async fn resolve_diverse_return_paths_from(
+        &self,
+        destination: NodeId,
+        options: RoutingOptions,
+        count: usize,
+        exit: Option<OffchainPublicKey>,
+    ) -> Result<Vec<ValidatedPath>> {
         let result = self
-            .resolve_diverse_return_paths_inner(destination, options, count)
+            .resolve_diverse_return_paths_inner(destination, options, count, exit)
             .await;
         if count > 0 {
             self.record_resolution(destination, NodeId::Offchain(self.me), result.is_ok());
@@ -1248,6 +1274,7 @@ where
         destination: NodeId,
         options: RoutingOptions,
         count: usize,
+        exit: Option<OffchainPublicKey>,
     ) -> Result<Vec<ValidatedPath>> {
         // No return paths requested (e.g. the message fills the payload, leaving no room for
         // SURBs). Resolve nothing — querying the planner here would turn "none wanted" into a
@@ -1272,7 +1299,26 @@ where
 
         let candidates = self.cached_paths(destination, me, hops).await?;
         let items: Vec<&(ValidatedPath, f64)> = candidates.1.iter().collect();
-        let weights = items.iter().map(|(_, w)| *w).collect::<Vec<_>>();
+        let mut weights = items.iter().map(|(_, w)| *w).collect::<Vec<_>>();
+        if let Some(exclusions) = &self.return_exclusions {
+            let exit = match exit {
+                Some(exit) => exit,
+                None => self.resolve_node_id_to_offchain_key(&destination).await?,
+            };
+            let excluded = exclusions(&exit);
+            if !excluded.is_empty() {
+                let through_excluded: Vec<bool> = items
+                    .iter()
+                    .map(|(path, _)| {
+                        let path = path.transport_path();
+                        path[..path.len().saturating_sub(1)]
+                            .iter()
+                            .any(|relayer| excluded.contains(relayer))
+                    })
+                    .collect();
+                apply_exclusions(&mut weights, |i| through_excluded[i]);
+            }
+        }
 
         if weights.iter().all(|w| *w <= 0.0) {
             return Err(PathPlannerError::Path(PathError::PathNotFound(
@@ -1411,7 +1457,12 @@ where
                     );
 
                     let return_paths: Vec<_> = self
-                        .resolve_diverse_return_paths(*destination, return_options, num_possible_surbs)
+                        .resolve_diverse_return_paths_from(
+                            *destination,
+                            return_options,
+                            num_possible_surbs,
+                            forward_path.transport_path().last().copied(),
+                        )
                         .await?
                         .into_iter()
                         .enumerate()
@@ -3102,6 +3153,47 @@ mod tests {
             via_b += usize::from(path.first() == Some(&b));
         }
         assert!(via_b > 0, "a return draw still goes through the relayer");
+        Ok(())
+    }
+
+    /// Return draws from the Exit avoid a relayer excluded for it, exploring or not, and draws from
+    /// another Exit keep using it.
+    #[tokio::test]
+    async fn return_draws_should_avoid_a_relayer_excluded_for_the_exit() -> anyhow::Result<()> {
+        let (a, b, dest) = (pubkey(&SECRET_A), pubkey(&SECRET_B), pubkey(&SECRET_DEST));
+        for exploration in [0.0, 1.0] {
+            let (planner, _) = two_relayer_return_planner();
+            let mut planner =
+                planner.with_return_exclusions(Arc::new(move |exit| if *exit == dest { vec![b] } else { vec![] }));
+            Arc::get_mut(&mut planner.paths)
+                .context("the planner is not shared")?
+                .weighting
+                .return_path_exploration = exploration;
+            for _ in 0..500 {
+                let path = planner
+                    .resolve_diverse_return_paths(NodeId::Offchain(dest), RoutingOptions::Hops(1.try_into()?), 1)
+                    .await?
+                    .pop()
+                    .context("one return path was requested")?;
+                assert_ne!(Some(&b), path.first(), "exploration {exploration}");
+                assert_eq!(Some(&a), path.first());
+            }
+        }
+
+        let other_exit = *OffchainKeypair::random().public();
+        let (planner, _) = two_relayer_return_planner();
+        let planner =
+            planner.with_return_exclusions(Arc::new(move |exit| if *exit == other_exit { vec![b] } else { vec![] }));
+        let mut via_b = 0;
+        for _ in 0..500 {
+            let path = planner
+                .resolve_diverse_return_paths(NodeId::Offchain(dest), RoutingOptions::Hops(1.try_into()?), 1)
+                .await?
+                .pop()
+                .context("one return path was requested")?;
+            via_b += usize::from(path.first() == Some(&b));
+        }
+        assert!(via_b > 0, "a draw from another Exit still goes through the relayer");
         Ok(())
     }
 
