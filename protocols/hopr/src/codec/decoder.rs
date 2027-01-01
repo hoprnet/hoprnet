@@ -30,6 +30,33 @@ fn expected_value(amount: HoprBalance, win_prob: WinningProbability) -> HoprBala
     }
 }
 
+/// Highest winning probability at which a `hops`-hop outgoing ticket priced at `price_per_hop`
+/// reaches `min_value`, so the relay does not propagate a higher probability into a ticket the next
+/// relay will neglect.
+fn max_win_prob_for_ticket_value(price_per_hop: HoprBalance, hops: u8, min_value: HoprBalance) -> WinningProbability {
+    if min_value.is_zero() || hops == 0 {
+        return WinningProbability::ALWAYS;
+    }
+
+    let hops = U256::from(hops);
+    // The factory divides first and then multiplies: floor(price / win_prob) * hops >= min_value.
+    let per_hop_min = (min_value.amount() + hops - U256::from(1u64)) / hops;
+    let price = price_per_hop.amount();
+    if price.is_zero() {
+        return WinningProbability::NEVER;
+    }
+
+    let scale = U256::from(1u64 << 52);
+    let mantissa = price.saturating_mul(scale) / per_hop_min;
+    if mantissa >= scale {
+        WinningProbability::ALWAYS
+    } else if mantissa.is_zero() {
+        WinningProbability::NEVER
+    } else {
+        WinningProbability::from(((mantissa.as_u64() - 1) << 4) | 0xf)
+    }
+}
+
 /// Default [decoder](PacketDecoder) implementation for HOPR packets.
 pub struct HoprDecoder<Chain, S, T> {
     chain_api: Chain,
@@ -132,6 +159,7 @@ where
                 fwd.outgoing.ticket,
                 &incoming_channel,
                 minimum_ticket_price,
+                self.cfg.min_incoming_ticket_value,
                 win_prob,
                 fwd.path_pos,
                 remaining_balance,
@@ -200,9 +228,16 @@ where
                 .map_err(HoprProtocolError::resolver)?;
 
             // We currently take the maximum of the win prob from the incoming ticket
-            // and the one configured on this node.
-            // Therefore, the winning probability can only increase along the path.
-            let outgoing_ticket_win_prob = outgoing_ticket_win_prob.max(&verified_incoming_ticket.win_prob());
+            // and the one configured on this node, capped so the outgoing ticket stays
+            // above the node's redemption floor.
+            let max_outgoing_win_prob = max_win_prob_for_ticket_value(
+                outgoing_ticket_price,
+                fwd.path_pos - 1,
+                self.cfg.min_incoming_ticket_value,
+            );
+            let outgoing_ticket_win_prob = outgoing_ticket_win_prob
+                .max(&verified_incoming_ticket.win_prob())
+                .min(&max_outgoing_win_prob);
 
             // The following operation fails if there's not enough balance on the channel to the next hop.
             // Again, in this case, we cannot save the ticket we previously extracted because there is no way it gets
@@ -536,6 +571,27 @@ mod tests {
         let half = WinningProbability::try_from_f64(0.5).context("valid probability")?;
         let ev = expected_value(amount, half);
         assert!(ev > HoprBalance::zero() && ev < amount, "{ev}");
+        Ok(())
+    }
+
+    #[test]
+    fn max_win_prob_for_ticket_value_keeps_outgoing_ticket_at_floor() -> anyhow::Result<()> {
+        let price: HoprBalance = "0.00001 wxHOPR".parse()?;
+        let floor: HoprBalance = "1 wxHOPR".parse()?;
+
+        for hops in 1..=3u8 {
+            let cap = max_win_prob_for_ticket_value(price, hops, floor);
+            assert!(cap.approx_cmp(&WinningProbability::ALWAYS).is_lt());
+            let per_hop = price.div_f64(cap.into())?;
+            let amount = per_hop * U256::from(hops);
+            assert!(
+                amount >= floor,
+                "cap {cap} with {hops} hops gave {amount}, below floor {floor}"
+            );
+        }
+
+        assert!(max_win_prob_for_ticket_value(price, 1, HoprBalance::zero()).approx_eq(&WinningProbability::ALWAYS));
+        assert!(max_win_prob_for_ticket_value(HoprBalance::zero(), 1, floor).approx_eq(&WinningProbability::NEVER));
         Ok(())
     }
 }

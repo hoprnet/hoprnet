@@ -51,6 +51,7 @@ pub fn validate_ticket_bench(c: &mut Criterion) {
                 ticket.leak(),
                 &channel,
                 HoprBalance::new_base(10),
+                HoprBalance::new_base(1),
                 WinningProbability::ALWAYS,
                 1,
                 HoprBalance::new_base(200),

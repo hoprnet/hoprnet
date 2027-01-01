@@ -4118,7 +4118,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-crypto-packet"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "anyhow",
  "bimap",
@@ -4165,7 +4165,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-lib"
-version = "5.0.0-rc.16"
+version = "5.0.0-rc.17"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -4264,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-protocol-hopr"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4412,7 +4412,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "ahash",
  "anyhow",

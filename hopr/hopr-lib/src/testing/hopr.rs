@@ -71,6 +71,8 @@ pub fn create_hopr_instance_config(
             packet: crate::config::HoprPacketPipelineConfig {
                 codec: crate::exports::transport::config::HoprCodecConfig {
                     outgoing_win_prob: Some(winn_prob.try_into().expect("invalid winning probability")),
+                    // Test fixtures price tickets in base units, below the default redemption floor.
+                    min_incoming_ticket_value: HoprBalance::zero(),
                     // Test clusters run several decoders per process; the ten-million-token default generation
                     // would cost tens of megabytes each. No test needs a longer replay window than the smallest
                     // accepted one.

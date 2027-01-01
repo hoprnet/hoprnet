@@ -34,6 +34,8 @@ fn min_face_value(min_ticket_amount: HoprBalance, win_prob: WinningProbability, 
 /// This is a higher-level function, hence it is not in `hopr-internal-types` crate.
 /// `path_pos` is this node's 1-based path position, i.e. the number of hops `min_ticket_amount` covers;
 /// values below 1 are treated as 1.
+/// `min_incoming_ticket_value` is the minimum face value accepted regardless of the winning probability;
+/// zero disables the floor.
 /// `now` is the current time used to reject pending-to-close channels whose closure time has passed.
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "trace", skip_all, err)]
@@ -41,6 +43,7 @@ pub fn validate_unacknowledged_ticket(
     ticket: Ticket,
     channel: &ChannelEntry,
     min_ticket_amount: HoprBalance,
+    min_incoming_ticket_value: HoprBalance,
     required_win_prob: WinningProbability,
     path_pos: u8,
     unrealized_balance: HoprBalance,
@@ -60,8 +63,10 @@ pub fn validate_unacknowledged_ticket(
 
     let inner_ticket = verified_ticket.verified_ticket();
 
-    // The ticket face value MUST meet the minimum acceptable for min_ticket_amount at its winning probability
-    let min_face_value = min_face_value(min_ticket_amount, verified_ticket.win_prob(), path_pos);
+    // The ticket face value MUST meet the minimum acceptable for min_ticket_amount at its winning
+    // probability, and the minimum the node is willing to redeem.
+    let min_face_value =
+        min_face_value(min_ticket_amount, verified_ticket.win_prob(), path_pos).max(min_incoming_ticket_value);
     if inner_ticket.amount.lt(&min_face_value) {
         return Err(TicketValidationError {
             kind: ValidationErrorKind::LowValue(min_face_value),
@@ -196,6 +201,7 @@ mod tests {
             ticket,
             &channel,
             1.into(),
+            HoprBalance::zero(),
             1.0.try_into()?,
             1,
             more_than_ticket_balance,
@@ -217,6 +223,7 @@ mod tests {
             ticket,
             &channel,
             1.into(),
+            HoprBalance::zero(),
             1.0f64.try_into()?,
             1,
             0.into(),
@@ -238,6 +245,7 @@ mod tests {
             ticket,
             &channel,
             2.into(),
+            HoprBalance::zero(),
             1.0.try_into()?,
             1,
             0.into(),
@@ -262,6 +270,7 @@ mod tests {
             ticket,
             &channel,
             1.into(),
+            HoprBalance::zero(),
             1.0.try_into()?,
             1,
             0.into(),
@@ -284,6 +293,7 @@ mod tests {
             ticket,
             &channel,
             1.into(),
+            HoprBalance::zero(),
             1.0.try_into()?,
             1,
             0.into(),
@@ -312,6 +322,7 @@ mod tests {
             ticket,
             &channel,
             1.into(),
+            HoprBalance::zero(),
             1.0f64.try_into().context("should convert required win prob")?,
             1,
             100.into(),
@@ -341,6 +352,7 @@ mod tests {
                 ticket,
                 &channel,
                 1.into(),
+                HoprBalance::zero(),
                 1.0f64.try_into().context("should convert required win prob")?,
                 1,
                 100.into(),
@@ -375,6 +387,7 @@ mod tests {
             ticket,
             &channel,
             1.into(),
+            HoprBalance::zero(),
             1.0.try_into()?,
             1,
             0.into(),
@@ -398,6 +411,7 @@ mod tests {
             ticket,
             &channel,
             1.into(),
+            HoprBalance::zero(),
             1.0.try_into()?,
             1,
             0.into(),
@@ -423,6 +437,7 @@ mod tests {
             ticket,
             &channel,
             1.into(),
+            HoprBalance::zero(),
             1.0.try_into()?,
             1,
             0.into(),
@@ -446,6 +461,7 @@ mod tests {
             ticket,
             &channel,
             1.into(),
+            HoprBalance::zero(),
             1.0.try_into()?,
             1,
             100.into(),
@@ -483,6 +499,7 @@ mod tests {
             ticket,
             &channel,
             1.into(),
+            HoprBalance::zero(),
             1.0.try_into().context("should convert required win prob")?,
             1,
             100.into(),
@@ -519,6 +536,7 @@ mod tests {
             ticket,
             &channel,
             3.into(),
+            HoprBalance::zero(),
             win_prob,
             3,
             100.into(),
@@ -558,6 +576,7 @@ mod tests {
             ticket,
             &channel,
             min_ticket_amount,
+            HoprBalance::zero(),
             win_prob,
             path_pos,
             1000.into(),
@@ -566,6 +585,59 @@ mod tests {
         );
 
         assert!(ret.is_ok(), "floor-priced ticket must be accepted, got: {ret:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ticket_validation_should_reject_ticket_below_redeemable_floor() -> anyhow::Result<()> {
+        let face: HoprBalance = "0.002 wxHOPR".parse()?;
+        let floor: HoprBalance = "1 wxHOPR".parse()?;
+        let ticket = TicketBuilder::default()
+            .counterparty(&*TARGET_PRIV_KEY)
+            .balance(face)
+            .index(1)
+            .win_prob(WinningProbability::ALWAYS)
+            .channel_epoch(1)
+            .eth_challenge(Default::default())
+            .build_signed(&SENDER_PRIV_KEY, &Hash::default())
+            .context("should build signed ticket")?
+            .leak();
+        let channel = create_channel_entry();
+
+        let ret = validate_unacknowledged_ticket(
+            ticket,
+            &channel,
+            face,
+            floor,
+            WinningProbability::ALWAYS,
+            2,
+            face,
+            &Hash::default(),
+            SystemTime::UNIX_EPOCH,
+        );
+
+        let error = ret.expect_err("winning ticket below the redemption floor must be rejected");
+        assert!(
+            matches!(error.kind, ValidationErrorKind::LowValue(value) if value == floor),
+            "expected LowValue({floor}), got: {:?}",
+            error.kind
+        );
+
+        let ret = validate_unacknowledged_ticket(
+            ticket,
+            &channel,
+            face,
+            face,
+            WinningProbability::ALWAYS,
+            2,
+            face,
+            &Hash::default(),
+            SystemTime::UNIX_EPOCH,
+        );
+        assert!(
+            ret.is_ok(),
+            "ticket at the redemption floor must be accepted, got: {ret:?}"
+        );
         Ok(())
     }
 }

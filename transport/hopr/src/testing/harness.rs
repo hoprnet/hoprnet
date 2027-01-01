@@ -356,6 +356,8 @@ async fn peer_setup_for_with_all(
         let codec_config = HoprCodecConfig {
             outgoing_ticket_price: Some(*DEFAULT_PRICE_PER_PACKET),
             min_incoming_ticket_price: None,
+            // The harness prices certain-win tickets at a fraction of the default redemption floor.
+            min_incoming_ticket_value: HoprBalance::zero(),
             outgoing_win_prob: Some(WinningProbability::ALWAYS),
             // The default generation holds ten million tokens, i.e. tens of megabytes per decoder, and these
             // harnesses build a decoder per peer. The smallest accepted size keeps a five-node cluster in the

@@ -39,8 +39,25 @@ pub fn create_blokli_client() -> anyhow::Result<BlokliTestClient<StaticState>> {
 pub fn create_blokli_client_without_channel(
     missing: Option<(usize, usize)>,
 ) -> anyhow::Result<BlokliTestClient<StaticState>> {
+    build_blokli_client(missing, None, None)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn create_blokli_client_with_ticket_values(
+    ticket_price: HoprBalance,
+    minimum_win_prob: WinningProbability,
+) -> anyhow::Result<BlokliTestClient<StaticState>> {
+    build_blokli_client(None, Some(ticket_price), Some(minimum_win_prob))
+}
+
+fn build_blokli_client(
+    missing: Option<(usize, usize)>,
+    ticket_price: Option<HoprBalance>,
+    minimum_win_prob: Option<WinningProbability>,
+) -> anyhow::Result<BlokliTestClient<StaticState>> {
     let keep = |source: usize, destination: usize| missing != Some((source, destination));
-    Ok(BlokliTestStateBuilder::default()
+    let mut builder = BlokliTestStateBuilder::default()
         .with_accounts(PEERS.iter().enumerate().map(|(i, (chain_key, offchain_key))| {
             (
                 AccountEntry {
@@ -88,8 +105,14 @@ pub fn create_blokli_client_without_channel(
                                 .unwrap()
                         }),
                 ),
-        )
-        .build_static_client())
+        );
+    if let Some(ticket_price) = ticket_price {
+        builder = builder.with_ticket_price(ticket_price);
+    }
+    if let Some(minimum_win_prob) = minimum_win_prob {
+        builder = builder.with_minimum_win_prob(minimum_win_prob);
+    }
+    Ok(builder.build_static_client())
 }
 
 pub async fn create_node(index: usize, blokli_client: &BlokliTestClient<StaticState>) -> anyhow::Result<Node> {
