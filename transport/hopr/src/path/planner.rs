@@ -443,6 +443,24 @@ fn apply_exclusions(weights: &mut [f64], is_excluded: impl Fn(usize) -> bool) {
     }
 }
 
+/// Zeroes only the hard-excluded candidates, keeping implausible ones for the probe budget, unless no
+/// plausible candidate is left.
+fn zero_hard_exclusions(weights: &mut [f64], is_excluded: impl Fn(usize) -> bool) {
+    let floor = weights.iter().copied().fold(0.0, f64::max) * PLAUSIBLE_WEIGHT_FRACTION;
+    if !(0..weights.len()).any(|i| !is_excluded(i) && weights[i] >= floor) {
+        return;
+    }
+    for (i, weight) in weights.iter_mut().enumerate() {
+        if is_excluded(i) {
+            *weight = 0.0;
+        }
+    }
+}
+
+/// Relative weight left to a candidate on probation for an Exit when exploring: below
+/// [`PLAUSIBLE_WEIGHT_FRACTION`], so only a probe-budget grant draws it.
+const PROBATION_RETURN_WEIGHT_FRACTION: f64 = 1e-6;
+
 /// Flattens `weights` by raising each to `temper`, compressing the spread between good and bad
 /// candidates without reordering them.
 ///
@@ -703,6 +721,9 @@ type PlannerCacheKey = (OffchainPublicKey, OffchainPublicKey, u32);
 pub type ForwardExclusions = Arc<dyn Fn(&OffchainPublicKey) -> Vec<OffchainPublicKey> + Send + Sync>;
 /// The relayers excluded from return draws from an Exit.
 pub type ReturnExclusions = Arc<dyn Fn(&OffchainPublicKey) -> Vec<OffchainPublicKey> + Send + Sync>;
+/// The relayers on probation for return draws from an Exit: kept out of ordinary draws, left to
+/// exploration probes within the probe budget.
+pub type ReturnProbation = Arc<dyn Fn(&OffchainPublicKey) -> Vec<OffchainPublicKey> + Send + Sync>;
 /// A dictionary key paired with the immutable collection it identifies. IDs do not order cache
 /// updates: pointer equality below remains the authority for rejecting stale refreshes.
 type CandidateSet = (u64, hopr_utils::statistics::WeightedCollection<ValidatedPath>);
@@ -826,6 +847,7 @@ pub struct PathPlanner<Surb, R, S> {
     me: OffchainPublicKey,
     forward_exclusions: Option<ForwardExclusions>,
     return_exclusions: Option<ReturnExclusions>,
+    return_probation: Option<ReturnProbation>,
     pub surb_store: Surb,
     paths: Arc<PathBuilder<R, S>>,
     cache: moka::future::Cache<PlannerCacheKey, PlannerCacheValue>,
@@ -866,6 +888,7 @@ where
             me,
             forward_exclusions: None,
             return_exclusions: None,
+            return_probation: None,
             surb_store,
             paths: Arc::new(PathBuilder {
                 resolver,
@@ -897,6 +920,13 @@ where
     /// is shared.
     pub fn with_return_exclusions(mut self, exclusions: ReturnExclusions) -> Self {
         self.return_exclusions = Some(exclusions);
+        self
+    }
+
+    /// Keeps ordinary return draws from the Exit off the relayers `probation` names for it, while
+    /// leaving them eligible for exploration probes within the probe budget.
+    pub fn with_return_probation(mut self, probation: ReturnProbation) -> Self {
+        self.return_probation = Some(probation);
         self
     }
 
@@ -1300,27 +1330,68 @@ where
         let candidates = self.cached_paths(destination, me, hops).await?;
         let items: Vec<&(ValidatedPath, f64)> = candidates.1.iter().collect();
         let mut weights = items.iter().map(|(_, w)| *w).collect::<Vec<_>>();
-        if let Some(exclusions) = &self.return_exclusions {
+        let mut weighted_weights: Option<Vec<f64>> = None;
+        if self.return_exclusions.is_some() || self.return_probation.is_some() {
             let exit = match exit {
                 Some(exit) => exit,
                 None => self.resolve_node_id_to_offchain_key(&destination).await?,
             };
-            let excluded = exclusions(&exit);
-            if !excluded.is_empty() {
-                let through_excluded: Vec<bool> = items
+            let excluded = self
+                .return_exclusions
+                .as_ref()
+                .map(|exclusions| exclusions(&exit))
+                .unwrap_or_default();
+            let probation = self
+                .return_probation
+                .as_ref()
+                .map(|probation| probation(&exit))
+                .unwrap_or_default();
+            if !excluded.is_empty() || !probation.is_empty() {
+                let hard: Vec<bool> = items
                     .iter()
                     .map(|(path, _)| {
                         let path = path.transport_path();
                         path[..path.len().saturating_sub(1)]
                             .iter()
-                            .any(|relayer| excluded.contains(relayer))
+                            .any(|relayer| excluded.contains(relayer) && !probation.contains(relayer))
                     })
                     .collect();
-                apply_exclusions(&mut weights, |i| through_excluded[i]);
+                let soft: Vec<bool> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (path, _))| {
+                        if hard[i] {
+                            return false;
+                        }
+                        let path = path.transport_path();
+                        path[..path.len().saturating_sub(1)]
+                            .iter()
+                            .any(|relayer| probation.contains(relayer))
+                    })
+                    .collect();
+                // Ordinary draws avoid both hard-excluded and probation candidates.
+                let mut ordinary = weights.clone();
+                apply_exclusions(&mut ordinary, |i| hard[i] || soft[i]);
+                weighted_weights = Some(ordinary);
+                // Exploring draws keep probation candidates at an implausible weight, so only a
+                // probe-budget grant picks them.
+                if hard.iter().any(|is_hard| *is_hard) {
+                    zero_hard_exclusions(&mut weights, |i| hard[i]);
+                }
+                if soft.iter().any(|is_soft| *is_soft) {
+                    let best = weights.iter().copied().fold(0.0, f64::max);
+                    let soft_weight = best * PROBATION_RETURN_WEIGHT_FRACTION;
+                    for (weight, is_soft) in weights.iter_mut().zip(&soft) {
+                        if *is_soft {
+                            *weight = soft_weight;
+                        }
+                    }
+                }
             }
         }
+        let weighted = weighted_weights.as_deref().unwrap_or(&weights);
 
-        if weights.iter().all(|w| *w <= 0.0) {
+        if weights.iter().all(|w| *w <= 0.0) || weighted.iter().all(|w| *w <= 0.0) {
             return Err(PathPlannerError::Path(PathError::PathNotFound(
                 hops.into(),
                 destination.to_string(),
@@ -1358,7 +1429,7 @@ where
                 if should_explore(self.paths.weighting.return_path_exploration) {
                     pick_exploring_index(&weights, || self.probe_budget.take())
                 } else {
-                    pick_weighted_index(&weights)
+                    pick_weighted_index(weighted)
                 }
                 .map(|i| {
                     tracing::trace!(
@@ -3194,6 +3265,53 @@ mod tests {
             via_b += usize::from(path.first() == Some(&b));
         }
         assert!(via_b > 0, "a draw from another Exit still goes through the relayer");
+        Ok(())
+    }
+
+    /// A return relayer on probation for the Exit is kept out of ordinary return draws and probed only
+    /// within the node-wide probe budget.
+    #[tokio::test]
+    async fn return_draws_should_probe_a_probationary_relayer_only_within_the_probe_budget() -> anyhow::Result<()> {
+        let (a, b, dest) = (pubkey(&SECRET_A), pubkey(&SECRET_B), pubkey(&SECRET_DEST));
+        let probation_planner = |exploration: f64| -> anyhow::Result<TestPlanner> {
+            let (planner, _) = two_relayer_return_planner();
+            let mut planner = planner
+                .with_return_exclusions(Arc::new(move |exit| if *exit == dest { vec![b] } else { vec![] }))
+                .with_return_probation(Arc::new(move |exit| if *exit == dest { vec![b] } else { vec![] }));
+            Arc::get_mut(&mut planner.paths)
+                .context("the planner is not shared")?
+                .weighting
+                .return_path_exploration = exploration;
+            Ok(planner)
+        };
+
+        let planner = probation_planner(0.0)?;
+        for _ in 0..1000 {
+            let path = planner
+                .resolve_diverse_return_paths(NodeId::Offchain(dest), RoutingOptions::Hops(1.try_into()?), 1)
+                .await?
+                .pop()
+                .context("one return path was requested")?;
+            assert_eq!(Some(&a), path.first(), "an ordinary draw avoids a probationary relayer");
+        }
+
+        let planner = probation_planner(1.0)?;
+        let (mut via_a, mut via_b) = (0, 0);
+        for _ in 0..4000 {
+            let path = planner
+                .resolve_diverse_return_paths(NodeId::Offchain(dest), RoutingOptions::Hops(1.try_into()?), 1)
+                .await?
+                .pop()
+                .context("one return path was requested")?;
+            if path.first() == Some(&b) {
+                via_b += 1;
+            } else {
+                assert_eq!(Some(&a), path.first());
+                via_a += 1;
+            }
+        }
+        assert_eq!(1, via_b, "only one probe is granted per interval");
+        assert_eq!(3999, via_a);
         Ok(())
     }
 

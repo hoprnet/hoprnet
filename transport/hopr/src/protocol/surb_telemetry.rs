@@ -37,20 +37,22 @@
 //!   other on `MIN_RACES_OVER_ONE_HOP` replies with none home over that hop since, is only suspected at first, and
 //!   judged when the next flush finds the hop still silent (`RelayerHealth::has_stood`). Effect, when the Exit is
 //!   unknown: health `0`, the walk prunes it. Reply races are kept per Exit otherwise, at most two relayers judged dead
-//!   per Exit; a per-Exit verdict prunes only that Exit's return draws, advances only its sessions, and expires after
-//!   `REPLY_VERDICT_TTL`. A verdict is lifted by a reply home through the relayer, over the hop it is about if reached
-//!   while the other delivered. From the moment the verdict is acted on (`VERDICT_CONFIRMATION`), only a reply on a
-//!   SURB minted after it counts: the late replies a slow relayer still delivers are what the verdict was about, not
-//!   news that it ended (`RelayerHealth::is_fresh_for`). Once no reply through it is out any more (about
-//!   `PENDING_SURB_TTL`) the condition lapses, and the relayer goes on *probation*: published at `PROBATION_HEALTH`,
-//!   which weighted selection all but never draws while the planner's exploration still does, and that draw is the
-//!   probe. Probation lasts until a probe is out: once a SURB has been minted through the relayer, the next flush puts
-//!   it back to dead, without a new SURB generation, for a wait of `PROBE_WAIT` (`PENDING_SURB_TTL`), after which the
-//!   verdict lapses into probation again. A probe is a SURB the counterparty holds, so a new SURB generation takes it
-//!   along: the wait of a relayer whose probe is out then ends at once, and it is probed again
-//!   (`RelayerHealth::probes_wiped`). A probe is minted after the verdict, so a probe reply home through it revives it
-//!   whenever it comes, to the health its lost races leave it, so gradually; a probe that goes missing leaves it where
-//!   it is. Must not fight: common-mode outages, where no partner gets home and nothing is judged.
+//!   per Exit; a per-Exit verdict prunes only that Exit's return draws and advances only its sessions, and after
+//!   `REPLY_VERDICT_TTL` lapses into probation for that Exit: published at `PROBATION_HEALTH`, excluded from its
+//!   ordinary return draws and left to the probe budget. A verdict is lifted by a reply home through the relayer, over
+//!   the hop it is about if reached while the other delivered. From the moment the verdict is acted on
+//!   (`VERDICT_CONFIRMATION`), only a reply on a SURB minted after it counts: the late replies a slow relayer still
+//!   delivers are what the verdict was about, not news that it ended (`RelayerHealth::is_fresh_for`). Once no reply
+//!   through it is out any more (about `PENDING_SURB_TTL`) an unscoped verdict lapses, and the relayer goes on
+//!   *probation*: published at `PROBATION_HEALTH`, which weighted selection all but never draws while the planner's
+//!   exploration still does, and that draw is the probe. Probation lasts until a probe is out: once a SURB has been
+//!   minted through the relayer, the next flush puts it back to dead, without a new SURB generation, for a wait of
+//!   `PROBE_WAIT` (`PENDING_SURB_TTL`), after which the verdict lapses into probation again. A probe is a SURB the
+//!   counterparty holds, so a new SURB generation takes it along: the wait of a relayer whose probe is out then ends at
+//!   once, and it is probed again (`RelayerHealth::probes_wiped`). A probe is minted after the verdict, so a probe
+//!   reply home through it revives it whenever it comes, to the health its lost races leave it, so gradually; a probe
+//!   that goes missing leaves it where it is. Must not fight: common-mode outages, where no partner gets home and
+//!   nothing is judged.
 //! - **Invalid SURBs.** Trigger: a dead verdict, or probation. Effect: each session is told how many SURBs in its
 //!   counterparty's store run through that relayer; the balancer subtracts them from its level and sends replacements.
 //!   A lapsed verdict is only a timeout and the counterparty still holds the SURBs, probe SURBs included, so the
@@ -908,12 +910,20 @@ pub(crate) struct StockThroughDead {
 /// A relayer judged dead from the reply races of one Exit's replies.
 #[derive(Debug, Clone, Copy)]
 struct ReplyVerdict {
-    /// When the verdict was reached, for [`VERDICT_CONFIRMATION`] and [`REPLY_VERDICT_TTL`].
+    /// When the verdict was reached, for [`VERDICT_CONFIRMATION`], [`REPLY_VERDICT_TTL`] and
+    /// [`PROBE_WAIT`].
     since: Instant,
     /// When the relayer was first known dead for this Exit; a SURB minted after it is a probe, not stock.
     known_dead_since: Instant,
     /// Whether the verdict held for [`VERDICT_CONFIRMATION`].
     confirmed: bool,
+    /// A confirmed verdict past [`REPLY_VERDICT_TTL`]: on probation for this Exit, published at
+    /// `PROBATION_HEALTH`, excluded from its ordinary return draws and left to the probe budget.
+    lapsed: bool,
+    /// Whether a SURB was minted through the relayer for this Exit while the verdict was lapsed.
+    probed: bool,
+    /// Until when a lapsed verdict whose probe went out stays dead again (see [`PROBE_WAIT`]).
+    probe_wait: Option<Instant>,
     /// The hop the verdict is about, when it delivered over the other one (see [`Hop`]).
     over: Option<Hop>,
 }
@@ -1645,6 +1655,20 @@ impl RelayerHealth {
         self.reply_verdicts.iter().any(|entry| entry.key().1 == *relayer)
     }
 
+    /// Whether `relayer` has an active (not lapsed into probation) per-Exit reply verdict.
+    fn has_scoped_active(&self, relayer: &OffchainPublicKey) -> bool {
+        self.reply_verdicts
+            .iter()
+            .any(|entry| entry.key().1 == *relayer && !entry.value().lapsed)
+    }
+
+    /// Whether `relayer` has a per-Exit reply verdict that lapsed into probation.
+    fn has_scoped_lapsed(&self, relayer: &OffchainPublicKey) -> bool {
+        self.reply_verdicts
+            .iter()
+            .any(|entry| entry.key().1 == *relayer && entry.value().lapsed)
+    }
+
     /// Whether `relayer` has a confirmed per-Exit reply verdict.
     fn has_scoped_confirmed(&self, relayer: &OffchainPublicKey) -> bool {
         self.reply_verdicts
@@ -1652,10 +1676,11 @@ impl RelayerHealth {
             .any(|entry| entry.key().1 == *relayer && entry.value().confirmed)
     }
 
-    /// Whether the relayer's health in the graph comes only from per-Exit reply verdicts, which prune
-    /// return paths to their Exit rather than every edge into the relayer.
+    /// Whether the relayer's health in the graph comes only from active per-Exit reply verdicts, which
+    /// apply to return draws to their Exit rather than every edge into the relayer. A lapsed verdict
+    /// publishes `PROBATION_HEALTH`, so forward draws gate the relayer out too.
     fn is_scoped_dead_only(&self, relayer: &OffchainPublicKey) -> bool {
-        self.has_scoped_verdict(relayer)
+        self.has_scoped_active(relayer)
             && !self.probation.contains(relayer)
             && !(self.dead.contains(relayer) && self.dead_since.contains_key(relayer))
     }
@@ -1701,6 +1726,20 @@ impl RelayerHealth {
         self.reply_verdicts
             .iter()
             .filter(|entry| entry.key().0 == tag)
+            .map(|entry| entry.key().1)
+            .collect()
+    }
+
+    /// The relayers whose per-Exit verdict for `exit` lapsed into probation: excluded from ordinary
+    /// return draws to `exit`, left to exploration probes within the planner's probe budget.
+    pub fn probation_return_relayers(&self, exit: &OffchainPublicKey) -> Vec<OffchainPublicKey> {
+        if !self.any_reply_verdict.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let tag = exit_tag(exit);
+        self.reply_verdicts
+            .iter()
+            .filter(|entry| entry.key().0 == tag && entry.value().lapsed)
             .map(|entry| entry.key().1)
             .collect()
     }
@@ -1770,6 +1809,22 @@ impl RelayerHealth {
             let about = self.dead_over.get(&relayer).map(|over| *over);
             if self.probation.contains(&relayer) && about.is_none_or(|over| over == hop) {
                 *self.probed.entry(relayer).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// A SURB was minted for `exit` over `leg`: for a relayer whose per-Exit verdict lapsed into
+    /// probation and is on it, over the hop its verdict is about if any, that SURB is its probe.
+    fn note_minted_scoped(&self, exit: u32, leg: &ReturnRelayers) {
+        if exit == 0 || !self.any_reply_verdict.load(Ordering::Relaxed) {
+            return;
+        }
+        for (relayer, hop, _) in hops_of(leg) {
+            if let Some(mut verdict) = self.reply_verdicts.get_mut(&(exit, relayer))
+                && verdict.lapsed
+                && verdict.over.is_none_or(|over| over == hop)
+            {
+                verdict.probed = true;
             }
         }
     }
@@ -2064,15 +2119,18 @@ impl RelayerHealth {
         }
         let now = Instant::now();
 
-        // Per-Exit reply verdicts: confirm, withdraw or expire standing ones, then judge new black
-        // holes up to the per-Exit cap.
-        let mut expired: std::collections::HashSet<(u32, OffchainPublicKey)> = std::collections::HashSet::new();
+        // Per-Exit reply verdicts: confirm, withdraw, expire into probation or probe standing ones, then
+        // judge new black holes up to the per-Exit cap.
+        let mut lapsed: std::collections::HashSet<(u32, OffchainPublicKey)> = std::collections::HashSet::new();
+        let mut clear_open: Vec<(u32, OffchainPublicKey)> = Vec::new();
         let scoped_keys: Vec<(u32, OffchainPublicKey)> = self.reply_verdicts.iter().map(|entry| *entry.key()).collect();
         enum Change {
             Keep,
             Withdraw,
-            Expire,
             Confirm,
+            Lapse,
+            Reconfirm,
+            Probing,
         }
         for key in scoped_keys {
             let (exit, relayer) = key;
@@ -2083,16 +2141,39 @@ impl RelayerHealth {
                 let Some(mut verdict) = self.reply_verdicts.get_mut(&key) else {
                     continue;
                 };
-                if now.saturating_duration_since(verdict.since) >= REPLY_VERDICT_TTL {
-                    Change::Expire
-                } else if !black && !verdict.confirmed {
-                    Change::Withdraw
-                } else if black
-                    && !verdict.confirmed
-                    && now.saturating_duration_since(verdict.since) >= VERDICT_CONFIRMATION
-                {
-                    verdict.confirmed = true;
-                    Change::Confirm
+                let elapsed = now.saturating_duration_since(verdict.since);
+                if !verdict.confirmed {
+                    if !black || elapsed >= REPLY_VERDICT_TTL {
+                        Change::Withdraw
+                    } else if elapsed >= VERDICT_CONFIRMATION {
+                        verdict.confirmed = true;
+                        Change::Confirm
+                    } else {
+                        Change::Keep
+                    }
+                } else if !verdict.lapsed {
+                    let wait_over = verdict.probe_wait.is_none_or(|until| now >= until);
+                    if elapsed >= REPLY_VERDICT_TTL && wait_over {
+                        verdict.lapsed = true;
+                        verdict.probed = false;
+                        verdict.probe_wait = None;
+                        verdict.since = now;
+                        Change::Lapse
+                    } else {
+                        Change::Keep
+                    }
+                } else if black {
+                    verdict.lapsed = false;
+                    verdict.probed = false;
+                    verdict.probe_wait = None;
+                    verdict.since = now;
+                    Change::Reconfirm
+                } else if verdict.probed {
+                    verdict.lapsed = false;
+                    verdict.probed = false;
+                    verdict.probe_wait = Some(now + PROBE_WAIT);
+                    verdict.since = now;
+                    Change::Probing
                 } else {
                     Change::Keep
                 }
@@ -2102,17 +2183,31 @@ impl RelayerHealth {
                     self.remove_reply_verdict(key);
                     tracing::info!(%relayer, exit, "reply verdict withdrawn before it was confirmed");
                 }
-                Change::Expire => {
-                    self.remove_reply_verdict(key);
-                    self.clear_open_for_exit(&relayer, exit);
-                    expired.insert(key);
-                    tracing::info!(%relayer, exit, "reply verdict expired for this exit");
+                Change::Lapse => {
+                    lapsed.insert(key);
+                    clear_open.push(key);
+                    tracing::info!(%relayer, exit, "reply verdict lapsed into probation for this exit");
                 }
                 Change::Confirm => {
                     self.confirmed.insert(relayer);
                 }
+                Change::Reconfirm => {
+                    self.confirmed.insert(relayer);
+                    tracing::info!(%relayer, exit, "relayer on probation judged dead again for an exit");
+                }
+                Change::Probing => {
+                    self.confirmed.insert(relayer);
+                    tracing::info!(
+                        %relayer,
+                        exit,
+                        "probe out through a relayer on probation, dead again until its verdict lapses"
+                    );
+                }
                 Change::Keep => {}
             }
+        }
+        for (exit, relayer) in clear_open {
+            self.clear_open_for_exit(&relayer, exit);
         }
         let mut exits: Vec<u32> = black_holes_by_exit.keys().copied().filter(|exit| *exit != 0).collect();
         exits.sort_unstable();
@@ -2123,7 +2218,7 @@ impl RelayerHealth {
                 .unwrap_or_default();
             relayers.sort_by_key(|relayer| relayer.to_string());
             for relayer in relayers {
-                if expired.contains(&(exit, relayer)) || self.is_known_dead_for(exit, &relayer) {
+                if lapsed.contains(&(exit, relayer)) || self.is_known_dead_for(exit, &relayer) {
                     continue;
                 }
                 if self.reply_verdicts.iter().filter(|entry| entry.key().0 == exit).count()
@@ -2142,6 +2237,9 @@ impl RelayerHealth {
                                     since: now,
                                     known_dead_since: now,
                                     confirmed: true,
+                                    lapsed: false,
+                                    probed: false,
+                                    probe_wait: None,
                                     over: Some(hop),
                                 },
                             );
@@ -2156,6 +2254,9 @@ impl RelayerHealth {
                                 since: now,
                                 known_dead_since: now,
                                 confirmed: false,
+                                lapsed: false,
+                                probed: false,
+                                probe_wait: None,
                                 over: None,
                             },
                         );
@@ -2164,7 +2265,7 @@ impl RelayerHealth {
             }
         }
         self.reply_suspected.retain(|(exit, relayer), _| {
-            !expired.contains(&(*exit, *relayer))
+            !lapsed.contains(&(*exit, *relayer))
                 && black_holes_by_exit
                     .get(exit)
                     .is_some_and(|relayers| relayers.contains(relayer))
@@ -2341,7 +2442,8 @@ impl RelayerHealth {
             let current = match (judged.get(&relayer), unit) {
                 _ if globally_dead => 0.0,
                 _ if self.probation.contains(&relayer) => PROBATION_HEALTH,
-                _ if self.has_scoped_verdict(&relayer) => 0.0,
+                _ if self.has_scoped_active(&relayer) => 0.0,
+                _ if self.has_scoped_lapsed(&relayer) => PROBATION_HEALTH,
                 (Some(judgement), Some(unit)) if memory > 0 => {
                     if previous > 0.0 && judgement.indistinct(unit).contains(&previous) {
                         continue;
@@ -2685,6 +2787,7 @@ impl<C> SurbTelemetryCodec<C> {
         let Some(destination) = forward.last().copied() else {
             return;
         };
+        let destination_tag = exit_tag(&destination);
 
         tracing::trace!(
             minted = minted.len(),
@@ -2718,12 +2821,15 @@ impl<C> SurbTelemetryCodec<C> {
                 continue;
             };
             self.registry.relayer_health.note_minted(&return_relayers[i]);
+            self.registry
+                .relayer_health
+                .note_minted_scoped(destination_tag, &return_relayers[i]);
 
             self.registry.record_minted(paths, 1, destination);
             self.registry.remember(
                 *surb_id,
                 PendingSurb {
-                    exit_tag: exit_tag(&destination),
+                    exit_tag: destination_tag,
                     paths,
                     pseudonym: *pseudonym,
                     return_relayers: return_relayers[i],

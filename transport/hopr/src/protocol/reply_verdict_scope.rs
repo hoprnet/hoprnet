@@ -1,7 +1,7 @@
 //! Reply verdicts from one Exit's withheld replies stay scoped to that Exit, its return draws and its
 //! sessions. The scenario tests are driven through the codec's own hooks (`on_minted`, `on_replied`)
-//! and the flush (`refresh_relayer_health`), in real time, with nothing backdated; the two trailing
-//! tests drive `RelayerHealth` directly and backdate races and verdicts.
+//! and the flush (`refresh_relayer_health`), in real time, with nothing backdated; the later tests
+//! drive `RelayerHealth` directly and backdate races and verdicts.
 
 use anyhow::Context;
 use hopr_api::{
@@ -355,31 +355,233 @@ fn overdue_replies_from(
     Ok(())
 }
 
+fn ago(by: Duration) -> anyhow::Result<Instant> {
+    Instant::now().checked_sub(by).context("monotonic clock too young")
+}
+
+fn pending_at(session: HoprPseudonym, tag: u32, relayer: OffchainPublicKey, minted_at: Instant) -> PendingSurb {
+    PendingSurb {
+        exit_tag: tag,
+        paths: ForwardAndReturnPath {
+            forward: [0; PATH_ID_SLOTS],
+            reply: [0; PATH_ID_SLOTS],
+        },
+        pseudonym: session,
+        return_relayers: leg(&[relayer]),
+        minted_at,
+        partner: None,
+        pair_index: 0,
+        partner_replied: None,
+    }
+}
+
 #[test]
-fn a_reply_verdict_should_expire_after_its_ttl_and_drop_its_evidence() -> anyhow::Result<()> {
+fn a_reply_verdict_should_lapse_into_scoped_probation_after_its_ttl() -> anyhow::Result<()> {
     let health = RelayerHealth::default();
-    let [exit, relayer, healthy] = [(); 3].map(|_| *OffchainKeypair::random().public());
+    let [exit, other_exit, relayer, healthy] = [(); 4].map(|_| *OffchainKeypair::random().public());
     overdue_replies_from(&health, exit, relayer, healthy)?;
 
-    assert!(
-        !health.refresh(4).is_empty(),
-        "the withheld replies judge the relayer for the Exit"
-    );
+    health.refresh(4);
     let key = (exit_tag(&exit), relayer);
     assert!(health.reply_verdicts.contains_key(&key));
+    health.reply_verdicts.get_mut(&key).context("verdict")?.since =
+        ago(VERDICT_CONFIRMATION + Duration::from_millis(1))?;
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&key)
+            .is_some_and(|verdict| verdict.confirmed && !verdict.lapsed)
+    );
+    assert_eq!(vec![relayer], health.excluded_return_relayers(&exit));
+    assert!(health.probation_return_relayers(&exit).is_empty());
+
+    health.reply_verdicts.get_mut(&key).context("verdict")?.since = ago(REPLY_VERDICT_TTL + Duration::from_secs(1))?;
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&key)
+            .is_some_and(|verdict| verdict.lapsed && verdict.confirmed),
+        "the verdict lapses rather than being dropped"
+    );
+    assert!(health.is_known_dead(&relayer));
+    assert!(!health.is_scoped_dead_only(&relayer), "probation health is published");
+    assert_eq!(
+        PROBATION_HEALTH,
+        health.published.get(&relayer).map_or(1.0, |health| *health)
+    );
+    assert_eq!(vec![relayer], health.excluded_return_relayers(&exit));
+    assert_eq!(vec![relayer], health.probation_return_relayers(&exit));
+    assert_eq!(
+        0,
+        health.relayers.get(&relayer).map_or(0, |history| history.open.len()),
+        "overdue evidence is dropped with the lapse"
+    );
+    // The next flush does not judge it again at once.
+    health.refresh(4);
+    assert!(health.reply_verdicts.get(&key).is_some_and(|verdict| verdict.lapsed));
+
+    // A SURB for another Exit is no probe; one for this Exit puts the relayer back to dead for PROBE_WAIT.
+    health.note_minted_scoped(exit_tag(&other_exit), &leg(&[relayer]));
+    health.refresh(4);
+    assert!(health.reply_verdicts.get(&key).is_some_and(|verdict| verdict.lapsed));
+    health.note_minted_scoped(exit_tag(&exit), &leg(&[relayer]));
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&key)
+            .is_some_and(|verdict| verdict.confirmed && !verdict.lapsed && verdict.probe_wait.is_some())
+    );
+    assert!(health.probation_return_relayers(&exit).is_empty());
     assert_eq!(vec![relayer], health.excluded_return_relayers(&exit));
 
-    health.reply_verdicts.get_mut(&key).context("verdict")?.since =
-        Instant::now() - REPLY_VERDICT_TTL - Duration::from_secs(1);
+    // Even past REPLY_VERDICT_TTL, an active wait stays dead until PROBE_WAIT is over.
+    health.reply_verdicts.get_mut(&key).context("verdict")?.since = ago(REPLY_VERDICT_TTL + Duration::from_secs(1))?;
     health.refresh(4);
+    assert!(health.reply_verdicts.get(&key).is_some_and(|verdict| !verdict.lapsed));
+    health.reply_verdicts.get_mut(&key).context("verdict")?.probe_wait = Some(ago(Duration::from_secs(1))?);
+    health.refresh(4);
+    assert!(health.reply_verdicts.get(&key).is_some_and(|verdict| verdict.lapsed));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lapsed_reply_verdict_should_publish_probation_health_for_forward_draws() -> anyhow::Result<()> {
+    let me = *OffchainKeypair::random().public();
+    let [exit, other_exit, relayer, healthy] = [(); 4].map(|_| *OffchainKeypair::random().public());
+    let graph = ChannelGraph::new(me);
+    for node in [exit, other_exit, relayer] {
+        graph.add_node(node);
+    }
+    graph.add_edge(&me, &relayer)?;
+    graph.add_edge(&exit, &relayer)?;
+    graph.add_edge(&other_exit, &relayer)?;
+    let registry = SurbRoundTripRegistry::default();
+    let health = registry.relayer_health();
+    overdue_replies_from(&health, exit, relayer, healthy)?;
+
+    refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+    let key = (exit_tag(&exit), relayer);
+    health.reply_verdicts.get_mut(&key).context("verdict")?.since =
+        ago(VERDICT_CONFIRMATION + Duration::from_millis(1))?;
+    refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+    assert_eq!(
+        None,
+        graph.edge(&me, &relayer).and_then(|edge| edge.health()),
+        "an active per-Exit verdict does not publish health node-wide"
+    );
+
+    health.reply_verdicts.get_mut(&key).context("verdict")?.since = ago(REPLY_VERDICT_TTL + Duration::from_secs(1))?;
+    refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+    assert_eq!(
+        Some(PROBATION_HEALTH),
+        graph.edge(&me, &relayer).and_then(|edge| edge.health()),
+        "probation health gates the relayer out of forward draws"
+    );
+    assert_eq!(
+        Some(PROBATION_HEALTH),
+        graph.edge(&other_exit, &relayer).and_then(|edge| edge.health()),
+        "the lapsed verdict publishes probation on every edge into the relayer"
+    );
+
+    // A probe puts the relayer back to active dead: hidden node-wide, probation health stays on the graph.
+    health.note_minted_scoped(exit_tag(&exit), &leg(&[relayer]));
+    refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+    assert!(health.reply_verdicts.get(&key).is_some_and(|verdict| !verdict.lapsed));
+    assert_eq!(
+        Some(PROBATION_HEALTH),
+        graph.edge(&me, &relayer).and_then(|edge| edge.health())
+    );
+
+    // A fresh reply lifts the verdict and restores health.
+    health.revive_by_reply(&leg(&[relayer]), Instant::now());
+    refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+    let after = graph.edge(&me, &relayer).and_then(|edge| edge.health());
+    assert!(
+        after.is_none_or(|health| health > 0.5),
+        "health restored after revival: {after:?}"
+    );
+    Ok(())
+}
+
+/// A lapsed verdict keeps the session's bump mark across a gap longer than `REBUMP_COOLDOWN`, so
+/// reaching the verdict again does not advance the session a second time for the same death.
+#[test]
+fn a_lapsed_verdict_keeps_the_session_bumped_until_a_reply_revives_the_relayer() -> anyhow::Result<()> {
+    let registry = SurbRoundTripRegistry::default();
+    let health = registry.relayer_health();
+    let [exit, relayer, healthy] = [(); 3].map(|_| *OffchainKeypair::random().public());
+    let tag = exit_tag(&exit);
+    let session = HoprPseudonym::random();
+    let key = (tag, relayer);
+
+    registry
+        .pending
+        .insert(id(1), pending_at(session, tag, relayer, Instant::now()));
+    overdue_replies_from(&health, exit, relayer, healthy)?;
+    health.refresh(4);
+    health.reply_verdicts.get_mut(&key).context("verdict")?.since =
+        ago(VERDICT_CONFIRMATION + Duration::from_millis(1))?;
+    health.refresh(4);
+    assert_eq!(
+        vec![session],
+        registry.write_off_dead(),
+        "the confirmed verdict bumps the session"
+    );
+    assert!(registry.bumped.contains_key(&(session, relayer)));
+
+    // TTL expiry lapses the verdict: the relayer stays low instead of returning to full health.
+    health.reply_verdicts.get_mut(&key).context("verdict")?.since = ago(REPLY_VERDICT_TTL + Duration::from_secs(1))?;
+    health.refresh(4);
+    assert!(health.reply_verdicts.get(&key).is_some_and(|verdict| verdict.lapsed));
+    assert_eq!(
+        PROBATION_HEALTH,
+        health.published.get(&relayer).map_or(1.0, |health| *health)
+    );
+
+    // A gap longer than REBUMP_COOLDOWN must not age the mark out while the verdict stands.
+    let old = ago(REBUMP_COOLDOWN + Duration::from_secs(1))?;
+    registry
+        .bumped
+        .iter_mut()
+        .for_each(|mut entry| *entry.value_mut() = old);
+    registry.age_write_offs();
+    assert!(
+        registry.bumped.contains_key(&(session, relayer)),
+        "the bump mark is kept while the relayer is known dead"
+    );
+
+    // Re-judged on fresh withheld replies: leftover stock from before the death is not bumped again.
+    registry
+        .pending
+        .insert(id(2), pending_at(session, tag, relayer, ago(Duration::from_secs(120))?));
+    overdue_replies_from(&health, exit, relayer, healthy)?;
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&key)
+            .is_some_and(|verdict| verdict.confirmed && !verdict.lapsed)
+    );
+    assert!(
+        registry.write_off_dead().is_empty(),
+        "no second SURB generation advance for the same death"
+    );
+
+    // Only a fresh reply revives the relayer and lets the cooldown start.
+    health.revive_by_reply(&leg(&[relayer]), Instant::now());
     assert!(!health.reply_verdicts.contains_key(&key));
     assert!(!health.is_known_dead(&relayer));
     assert!(health.excluded_return_relayers(&exit).is_empty());
-    // The overdue replies the verdict was made on are dropped with it, so the next flush does not
-    // judge it again at once.
-    health.refresh(4);
-    assert!(!health.reply_verdicts.contains_key(&key));
-    assert!(!health.is_known_dead(&relayer));
+    assert!(health.probation_return_relayers(&exit).is_empty());
+    registry
+        .bumped
+        .iter_mut()
+        .for_each(|mut entry| *entry.value_mut() = old);
+    registry.age_write_offs();
+    assert!(registry.bumped.is_empty(), "the mark ages out after the revival");
     Ok(())
 }
 
