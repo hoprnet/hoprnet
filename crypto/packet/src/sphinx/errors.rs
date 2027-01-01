@@ -15,9 +15,10 @@ pub enum SphinxError {
     /// shared secret does not match the packet's.
     ///
     /// A typed variant rather than a formatted [`SphinxError::PacketDecodingError`] so a caller can recognize the
-    /// opener mismatch specifically. It says nothing about *why* an opener is gone: a concurrent copy of the same
-    /// reply may have consumed it, or it may have expired, been evicted, or been lost with the cache on restart. The
-    /// pseudonym is carried so a log line points at the pseudonym whose openers went missing.
+    /// opener mismatch specifically. It says nothing about *why* no opener matched: a concurrent copy of the same
+    /// reply may have consumed the stored opener, or the opener may have expired, been evicted, or been lost with
+    /// the cache on restart, or the packet was not a genuine reply. The pseudonym is carried so a log line points
+    /// at the pseudonym whose opener lookup failed.
     #[error("no matching reply opener for the reply's sender id (pseudonym {0})")]
     MissingReplyOpener(String),
 
