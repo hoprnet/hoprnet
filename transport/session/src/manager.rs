@@ -9800,10 +9800,16 @@ where
     /// re-checks the two cheap halves of it (slot present, or initiation pending) as a backstop, but
     /// deliberately not the variant — see there.
     fn ssa_request_names_local_state(&self, session_id: &SessionId) -> bool {
-        self.pending_outgoing.contains_key(session_id)
+        self.holds_outgoing_session_state(session_id)
+    }
+
+    /// Whether this node holds the Entry side of an outgoing Session under `pseudonym`: a `Forward`
+    /// slot, or an initiation still in flight (`pending_outgoing`).
+    fn holds_outgoing_session_state(&self, pseudonym: &HoprPseudonym) -> bool {
+        self.pending_outgoing.contains_key(pseudonym)
             || self
                 .sessions
-                .get(session_id)
+                .get(pseudonym)
                 .is_some_and(|slot| matches!(slot.routing_opts, DestinationRouting::Forward { .. }))
     }
 
@@ -9813,7 +9819,17 @@ where
     /// bogus message will never have — `handle_ssa_request` waits up to a second for a Session slot
     /// a random pseudonym never gets. Deciding admission here, where the session lookup is already
     /// being done, keeps those messages off the pool entirely.
-    fn start_message_is_for_local_state(&self, pseudonym: &HoprPseudonym, msg: &HoprStartProtocol) -> bool {
+    fn start_message_is_for_local_state(
+        &self,
+        pseudonym: &HoprPseudonym,
+        msg: &HoprStartProtocol,
+        on_surb: bool,
+    ) -> bool {
+        // The Exit reaches the Entry, and replies to its initiation, only over the Entry's SURBs.
+        // Forward-path Start traffic naming local outgoing state is dropped like an unknown pseudonym.
+        if !on_surb && self.holds_outgoing_session_state(pseudonym) {
+            return false;
+        }
         match msg {
             // Creates the state the other arms are checked against.
             HoprStartProtocol::StartSession(_) => true,
@@ -9891,13 +9907,15 @@ where
         in_data: ApplicationDataIn,
     ) -> errors::Result<DispatchResult> {
         if in_data.data.application_tag == HoprStartProtocol::START_PROTOCOL_MESSAGE_TAG {
+            let on_surb = in_data.packet_info.forward_receipt_tag.is_none();
             // Start-protocol traffic bypasses `session_rx`, but an Exit → Entry message still
             // consumed one return SURB and unlocked one PIX share. Count it on outgoing Sessions
             // before anything else: the decode and the admission filter below can both drop the
             // message, and a packet that is dropped here has already spent its return SURB, so the
             // credit must not depend on it being decodable or admitted. Incoming Sessions receive
             // this traffic from the Entry over the forward path and must not be credited.
-            if let Some(session_slot) = self.sessions.get(&pseudonym)
+            if on_surb
+                && let Some(session_slot) = self.sessions.get(&pseudonym)
                 && matches!(&session_slot.routing_opts, DestinationRouting::Forward { .. })
             {
                 session_slot
@@ -9947,7 +9965,7 @@ where
                 }
             };
 
-            if !self.start_message_is_for_local_state(&pseudonym, &msg) {
+            if !self.start_message_is_for_local_state(&pseudonym, &msg, on_surb) {
                 // Quiet on purpose: a peer spraying Start messages for pseudonyms we never issued
                 // must not be able to fill the log any more than it can fill the handler pool.
                 trace!(%pseudonym, "dropping Start protocol message that names no local session");
@@ -10058,6 +10076,18 @@ where
 
             return if let Some(session_slot) = self.sessions.get(&session_id) {
                 trace!(%session_id, "received data for a registered session");
+
+                // The Exit reaches an outgoing (Forward) Session only over its SURBs; a forward-path
+                // packet under its pseudonym is dropped like one for an unknown Session.
+                if in_data.packet_info.forward_receipt_tag.is_some()
+                    && matches!(&session_slot.routing_opts, DestinationRouting::Forward { .. })
+                {
+                    trace!(%session_id, "dropping forward-path data for an outgoing session");
+                    crate::counters::SESSION_UNKNOWN_DATA_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(all(feature = "telemetry", not(test)))]
+                    METRIC_DISPATCHED_MSGS.increment_by(&["dropped_unregistered"], 1);
+                    return Ok(DispatchResult::Dropped(DropReason::Unregistered));
+                }
 
                 // Recorded here rather than once the Session reads the packet, because the send
                 // below can drop it for local backpressure and the reader would never see it. What
@@ -41430,5 +41460,115 @@ mod tests {
         assert_eq!(exit_egress_buffer_size(0, DEFAULT_EXIT_EGRESS_BUFFER_CAP), 1);
         assert_eq!(exit_egress_buffer_size(7_000, 1), 1);
         assert_eq!(exit_egress_buffer_size(7_000, 0), 1);
+    }
+
+    /// A forward-path packet under the Entry's own pseudonym must be dropped like an unknown
+    /// pseudonym, so the Exit cannot tell an Entry apart from any other node.
+    #[test_log::test(tokio::test)]
+    async fn l7_1_entry_reacts_to_forward_path_data_under_its_pseudonym() -> anyhow::Result<()> {
+        let mgr: TestManager = SessionManager::new(Default::default());
+
+        // An outgoing (Forward) session under pseudonym P, as an Entry holds.
+        let p = HoprPseudonym::random();
+        let forward_routing = DestinationRouting::Forward {
+            destination: Box::new(Address::default().into()),
+            pseudonym: Some(p),
+            forward_options: RoutingOptions::Hops(1.try_into()?),
+            return_options: Some(RoutingOptions::Hops(1.try_into()?)),
+        };
+        let held_rx = mgr.pre_populate_session_with_receiver(p, forward_routing);
+
+        // A plain session-data packet that did NOT arrive on a SURB.
+        let mut probe = session_data_packet(b"c9 probe payload")?;
+        probe.packet_info = IncomingPacketInfo {
+            forward_receipt_tag: Some(1),
+            ..Default::default()
+        };
+
+        let at_entry = mgr.dispatch_message(p, probe.clone())?;
+        let delivered_at_entry = held_rx.try_recv().is_ok();
+
+        let other = HoprPseudonym::random();
+        let at_other = mgr.dispatch_message(other, probe.clone())?;
+
+        assert!(
+            matches!(at_other, DispatchResult::Dropped(DropReason::Unregistered)),
+            "control: a node without the pseudonym must drop the forward-path packet, got {at_other:?}"
+        );
+        assert!(
+            matches!(at_entry, DispatchResult::Dropped(DropReason::Unregistered)),
+            "LEAK: the Entry accepted forward-path session data under its own pseudonym: \
+             result={at_entry:?}, delivered_to_socket={delivered_at_entry}"
+        );
+        assert!(!delivered_at_entry);
+
+        Ok(())
+    }
+
+    /// Forward-path Start messages naming an outgoing Session must be dropped like those naming an
+    /// unknown pseudonym; SURB arrivals and Exit-side forward-path traffic must still pass.
+    #[test_log::test(tokio::test)]
+    async fn l7_1_entry_drops_forward_path_start_messages_under_its_pseudonym() -> anyhow::Result<()> {
+        let mgr: TestManager = SessionManager::new(Default::default());
+        let (new_session_tx, _new_session_rx) = futures::channel::mpsc::channel(1);
+        let (sender, _handle) = mock_packet_planning(MockMsgSender::new());
+        mgr.start(sender, new_session_tx, None, None)?;
+
+        let p = HoprPseudonym::random();
+        let forward_routing = DestinationRouting::Forward {
+            destination: Box::new(Address::default().into()),
+            pseudonym: Some(p),
+            forward_options: RoutingOptions::Hops(1.try_into()?),
+            return_options: Some(RoutingOptions::Hops(1.try_into()?)),
+        };
+        let _rx = mgr.pre_populate_session_with_receiver(p, forward_routing);
+
+        let mut ssa = ssa_request_packet(p)?;
+        ssa.packet_info.forward_receipt_tag = Some(1);
+        assert!(matches!(
+            mgr.dispatch_message(p, ssa)?,
+            DispatchResult::Dropped(DropReason::StaleStartMessage)
+        ));
+
+        let mut keep_alive = keep_alive_packet_signalling(p, PacketSignals::default())?;
+        keep_alive.packet_info.forward_receipt_tag = Some(2);
+        assert!(matches!(
+            mgr.dispatch_message(p, keep_alive)?,
+            DispatchResult::Dropped(DropReason::StaleStartMessage)
+        ));
+
+        let mut opening = start_packet(HoprStartProtocol::StartSession(StartInitiation {
+            challenge: StartChallenge::MAX,
+            target: SessionTarget::UdpStream(SealedHost::Plain("127.0.0.1:1234".parse()?)),
+            capabilities: HoprSessionCapabilities::try_from(0u8)?,
+            additional_data: 0,
+        }))?;
+        opening.packet_info.forward_receipt_tag = Some(3);
+        assert!(matches!(
+            mgr.dispatch_message(p, opening)?,
+            DispatchResult::Dropped(DropReason::StaleStartMessage)
+        ));
+
+        // The same messages arriving on the Entry's own SURBs pass admission.
+        assert!(matches!(
+            mgr.dispatch_message(p, ssa_request_packet(p)?)?,
+            DispatchResult::Processed
+        ));
+        assert!(matches!(
+            mgr.dispatch_message(p, keep_alive_packet_signalling(p, PacketSignals::default())?)?,
+            DispatchResult::Processed
+        ));
+
+        // An Exit-side (Return) session still accepts forward-path traffic from its Entry.
+        let exit_p = HoprPseudonym::random();
+        let _exit_rx = mgr.pre_populate_session_with_receiver(exit_p, DestinationRouting::Return(exit_p.into()));
+        let mut from_entry = keep_alive_packet_signalling(exit_p, PacketSignals::default())?;
+        from_entry.packet_info.forward_receipt_tag = Some(4);
+        assert!(matches!(
+            mgr.dispatch_message(exit_p, from_entry)?,
+            DispatchResult::Processed
+        ));
+
+        Ok(())
     }
 }
