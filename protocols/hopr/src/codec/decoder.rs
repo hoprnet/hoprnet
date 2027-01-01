@@ -229,12 +229,14 @@ where
 
             // We currently take the maximum of the win prob from the incoming ticket
             // and the one configured on this node, capped so the outgoing ticket stays
-            // above the node's redemption floor.
+            // above the node's redemption floor. The network minimum is always allowed
+            // because validation does not apply the floor to it.
             let max_outgoing_win_prob = max_win_prob_for_ticket_value(
                 outgoing_ticket_price,
                 fwd.path_pos - 1,
                 self.cfg.min_incoming_ticket_value,
-            );
+            )
+            .max(&win_prob);
             let outgoing_ticket_win_prob = outgoing_ticket_win_prob
                 .max(&verified_incoming_ticket.win_prob())
                 .min(&max_outgoing_win_prob);

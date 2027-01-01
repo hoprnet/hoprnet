@@ -34,8 +34,8 @@ fn min_face_value(min_ticket_amount: HoprBalance, win_prob: WinningProbability, 
 /// This is a higher-level function, hence it is not in `hopr-internal-types` crate.
 /// `path_pos` is this node's 1-based path position, i.e. the number of hops `min_ticket_amount` covers;
 /// values below 1 are treated as 1.
-/// `min_incoming_ticket_value` is the minimum face value accepted regardless of the winning probability;
-/// zero disables the floor.
+/// `min_incoming_ticket_value` is the minimum face value required when the winning probability exceeds
+/// `required_win_prob`; a ticket at the required minimum is accepted at its expected value. Zero disables the floor.
 /// `now` is the current time used to reject pending-to-close channels whose closure time has passed.
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "trace", skip_all, err)]
@@ -64,9 +64,13 @@ pub fn validate_unacknowledged_ticket(
     let inner_ticket = verified_ticket.verified_ticket();
 
     // The ticket face value MUST meet the minimum acceptable for min_ticket_amount at its winning
-    // probability, and the minimum the node is willing to redeem.
-    let min_face_value =
-        min_face_value(min_ticket_amount, verified_ticket.win_prob(), path_pos).max(min_incoming_ticket_value);
+    // probability. A ticket whose winning probability exceeds the network minimum must also reach
+    // the minimum face value the node is willing to redeem; the network-minimum winner is the honest
+    // default and is not raised to that floor.
+    let mut min_face_value = min_face_value(min_ticket_amount, verified_ticket.win_prob(), path_pos);
+    if verified_ticket.win_prob().approx_cmp(&required_win_prob).is_gt() {
+        min_face_value = min_face_value.max(min_incoming_ticket_value);
+    }
     if inner_ticket.amount.lt(&min_face_value) {
         return Err(TicketValidationError {
             kind: ValidationErrorKind::LowValue(min_face_value),
@@ -592,6 +596,7 @@ mod tests {
     async fn ticket_validation_should_reject_ticket_below_redeemable_floor() -> anyhow::Result<()> {
         let face: HoprBalance = "0.002 wxHOPR".parse()?;
         let floor: HoprBalance = "1 wxHOPR".parse()?;
+        let required_win_prob: WinningProbability = 0.01f64.try_into().context("should convert required win prob")?;
         let ticket = TicketBuilder::default()
             .counterparty(&*TARGET_PRIV_KEY)
             .balance(face)
@@ -609,7 +614,7 @@ mod tests {
             &channel,
             face,
             floor,
-            WinningProbability::ALWAYS,
+            required_win_prob,
             2,
             face,
             &Hash::default(),
@@ -628,7 +633,7 @@ mod tests {
             &channel,
             face,
             face,
-            WinningProbability::ALWAYS,
+            required_win_prob,
             2,
             face,
             &Hash::default(),
@@ -637,6 +642,41 @@ mod tests {
         assert!(
             ret.is_ok(),
             "ticket at the redemption floor must be accepted, got: {ret:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ticket_validation_should_accept_honest_minimum_winner_below_floor() -> anyhow::Result<()> {
+        let required_win_prob: WinningProbability = 0.000125f64.try_into().context("valid win prob")?;
+        let floor: HoprBalance = "1 wxHOPR".parse()?;
+        let price_per_hop = HoprBalance::from(100u64);
+        let face = HoprBalance::from(1_600_000u64);
+        let ticket = TicketBuilder::default()
+            .counterparty(&*TARGET_PRIV_KEY)
+            .balance(face)
+            .index(1)
+            .win_prob(required_win_prob)
+            .channel_epoch(1)
+            .eth_challenge(Default::default())
+            .build_signed(&SENDER_PRIV_KEY, &Hash::default())
+            .context("should build signed ticket")?
+            .leak();
+
+        let ret = validate_unacknowledged_ticket(
+            ticket,
+            &create_channel_entry(),
+            price_per_hop * U256::from(2u64),
+            floor,
+            required_win_prob,
+            2,
+            face,
+            &Hash::default(),
+            SystemTime::UNIX_EPOCH,
+        );
+        assert!(
+            ret.is_ok(),
+            "network-minimum winner must not be raised to the redemption floor, got: {ret:?}"
         );
         Ok(())
     }
