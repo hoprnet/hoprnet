@@ -169,10 +169,10 @@ pub struct SsaReconstructorConfig {
     /// Default is 2 minutes.
     #[default(Self::DEFAULT_INCOMPLETE_COMMITMENT_LIFETIME)]
     pub incomplete_commitment_lifetime: std::time::Duration,
-    /// Maximum time an SSA cycle can go without progress before the Session supervisor abandons it.
+    /// Upper bound on the Session supervisor's recovery deadlines.
     ///
     /// Retained for configuration compatibility and for the supervisor's deadline validation. A
-    /// published cycle itself is no longer reclaimed on this idle timer: a committed successor may
+    /// published cycle itself is no longer reclaimed on an idle timer: a committed successor may
     /// legitimately wait behind its predecessor for longer than this, so cycles live until
     /// explicitly retired by [`retire_ssa`](ExitAcknowledgementShareProcessor::retire_ssa) or
     /// removed by a terminal transition.

@@ -796,10 +796,10 @@ pub struct PixReconstructorConfig {
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
     pub incomplete_commitment_lifetime: Duration,
 
-    /// Maximum time an SSA cycle can go without progress before the Session supervisor abandons it.
+    /// Upper bound on the Session supervisor's recovery deadlines.
     ///
     /// Retained for configuration compatibility and supervisor deadline validation; published
-    /// reconstructor cycles live until explicitly retired rather than on this idle timer.
+    /// reconstructor cycles live until explicitly retired rather than on an idle timer.
     /// Defaults to 30 minutes. See [`SsaReconstructorConfig::unused_verifier_lifetime`].
     #[default(SsaReconstructorConfig::DEFAULT_UNUSED_VERIFIER_LIFETIME)]
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
