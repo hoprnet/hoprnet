@@ -796,7 +796,8 @@ pub struct PixReconstructorConfig {
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
     pub incomplete_commitment_lifetime: Duration,
 
-    /// Upper bound on the Session supervisor's recovery deadlines.
+    /// Upper bound on the Session supervisor's `max_recovery_idle` and `max_recovery_silence`
+    /// deadlines; `max_recovery_time` has its own, higher default.
     ///
     /// Retained for configuration compatibility and supervisor deadline validation; published
     /// reconstructor cycles live until explicitly retired rather than on an idle timer.

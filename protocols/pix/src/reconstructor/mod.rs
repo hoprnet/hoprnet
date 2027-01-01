@@ -169,7 +169,8 @@ pub struct SsaReconstructorConfig {
     /// Default is 2 minutes.
     #[default(Self::DEFAULT_INCOMPLETE_COMMITMENT_LIFETIME)]
     pub incomplete_commitment_lifetime: std::time::Duration,
-    /// Upper bound on the Session supervisor's recovery deadlines.
+    /// Upper bound on the Session supervisor's `max_recovery_idle` and `max_recovery_silence`
+    /// deadlines; it does not bound `max_recovery_time`, whose default is four hours.
     ///
     /// Retained for configuration compatibility and for the supervisor's deadline validation. A
     /// published cycle itself is no longer reclaimed on an idle timer: a committed successor may
