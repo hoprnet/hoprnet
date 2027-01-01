@@ -2851,7 +2851,8 @@ mod tests {
     /// are siblings, and the one doing the checking could not see the other.
     ///
     /// `max_recovery_idle` must stay below the reconstructor's `unused_verifier_lifetime`, the
-    /// retained upper bound for supervisor recovery deadlines. Shortening that value is therefore
+    /// retained upper bound for the supervisor's `max_recovery_idle` and `max_recovery_silence`
+    /// deadlines (not `max_recovery_time`). Shortening that value is therefore
     /// enough to invalidate a supervisor that was valid at the defaults, and that is exactly what a
     /// validator reading the default cannot notice.
     #[test]
