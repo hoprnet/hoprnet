@@ -3127,6 +3127,39 @@ mod tests {
         Ok(())
     }
 
+    /// Forward draws to the Exit a relayer was judged dead for avoid it, while another Exit's draws
+    /// keep using it.
+    #[tokio::test]
+    async fn forward_draws_should_avoid_a_relayer_judged_dead_for_the_exit() -> anyhow::Result<()> {
+        let (me, b, dest) = (pubkey(&SECRET_ME), pubkey(&SECRET_B), pubkey(&SECRET_DEST));
+        let other_exit = *OffchainKeypair::random().public();
+        let health = Arc::new(crate::protocol::surb_telemetry::RelayerHealth::default());
+        health.judge_reply_verdict_at(&dest, b, std::time::Instant::now());
+        assert_eq!(vec![b], health.excluded_return_relayers(&dest));
+        assert!(health.excluded_return_relayers(&other_exit).is_empty());
+        for exploration in [0.0, 1.0] {
+            let (planner, _) = two_relayer_forward_planner();
+            let verdicts = health.clone();
+            let mut planner =
+                planner.with_forward_exclusions(Arc::new(move |exit| verdicts.excluded_return_relayers(exit)));
+            Arc::get_mut(&mut planner.paths)
+                .context("the planner is not shared")?
+                .weighting
+                .return_path_exploration = exploration;
+            for _ in 0..500 {
+                let path = planner
+                    .resolve_path(
+                        NodeId::Offchain(me),
+                        NodeId::Offchain(dest),
+                        RoutingOptions::Hops(1.try_into()?),
+                    )
+                    .await?;
+                assert_ne!(Some(&b), path.first(), "exploration {exploration}");
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn forward_draws_should_fall_back_when_every_candidate_is_excluded() -> anyhow::Result<()> {
         let (me, a, b, dest) = (

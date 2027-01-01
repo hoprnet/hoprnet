@@ -406,11 +406,11 @@ fn a_reply_verdict_should_lapse_into_scoped_probation_after_its_ttl() -> anyhow:
         "the verdict lapses rather than being dropped"
     );
     assert!(health.is_known_dead(&relayer));
-    assert!(!health.is_scoped_dead_only(&relayer), "probation health is published");
-    assert_eq!(
-        PROBATION_HEALTH,
-        health.published.get(&relayer).map_or(1.0, |health| *health)
+    assert!(
+        health.is_scoped_dead_only(&relayer),
+        "probation health is not published node-wide"
     );
+    assert_eq!(None, health.published.get(&relayer).map(|health| *health));
     assert_eq!(vec![relayer], health.excluded_return_relayers(&exit));
     assert_eq!(vec![relayer], health.probation_return_relayers(&exit));
     assert_eq!(
@@ -448,7 +448,7 @@ fn a_reply_verdict_should_lapse_into_scoped_probation_after_its_ttl() -> anyhow:
 }
 
 #[tokio::test]
-async fn a_lapsed_reply_verdict_should_publish_probation_health_for_forward_draws() -> anyhow::Result<()> {
+async fn a_lapsed_reply_verdict_should_not_publish_node_wide_health_and_stays_scoped() -> anyhow::Result<()> {
     let me = *OffchainKeypair::random().public();
     let [exit, other_exit, relayer, healthy] = [(); 4].map(|_| *OffchainKeypair::random().public());
     let graph = ChannelGraph::new(me);
@@ -475,25 +475,26 @@ async fn a_lapsed_reply_verdict_should_publish_probation_health_for_forward_draw
 
     health.reply_verdicts.get_mut(&key).context("verdict")?.since = ago(REPLY_VERDICT_TTL + Duration::from_secs(1))?;
     refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+    assert!(health.reply_verdicts.get(&key).is_some_and(|verdict| verdict.lapsed));
+    assert!(health.probation_return_relayers(&exit).contains(&relayer));
+    assert_eq!(vec![relayer], health.excluded_return_relayers(&exit));
     assert_eq!(
-        Some(PROBATION_HEALTH),
+        None,
         graph.edge(&me, &relayer).and_then(|edge| edge.health()),
-        "probation health gates the relayer out of forward draws"
+        "a lapsed per-Exit verdict does not publish health node-wide"
     );
     assert_eq!(
-        Some(PROBATION_HEALTH),
+        None,
         graph.edge(&other_exit, &relayer).and_then(|edge| edge.health()),
-        "the lapsed verdict publishes probation on every edge into the relayer"
+        "another Exit's edge into the relayer is untouched"
     );
 
-    // A probe puts the relayer back to active dead: hidden node-wide, probation health stays on the graph.
+    // A probe puts the relayer back to active dead for this Exit only, still hidden node-wide.
     health.note_minted_scoped(exit_tag(&exit), &leg(&[relayer]));
     refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
     assert!(health.reply_verdicts.get(&key).is_some_and(|verdict| !verdict.lapsed));
-    assert_eq!(
-        Some(PROBATION_HEALTH),
-        graph.edge(&me, &relayer).and_then(|edge| edge.health())
-    );
+    assert_eq!(None, graph.edge(&me, &relayer).and_then(|edge| edge.health()));
+    assert_eq!(None, graph.edge(&other_exit, &relayer).and_then(|edge| edge.health()));
 
     // A fresh reply lifts the verdict and restores health.
     health.revive_by_reply(&leg(&[relayer]), Instant::now());
@@ -532,14 +533,12 @@ fn a_lapsed_verdict_keeps_the_session_bumped_until_a_reply_revives_the_relayer()
     );
     assert!(registry.bumped.contains_key(&(session, relayer)));
 
-    // TTL expiry lapses the verdict: the relayer stays low instead of returning to full health.
+    // TTL expiry lapses the verdict: it stays scoped to the Exit instead of returning to full health.
     health.reply_verdicts.get_mut(&key).context("verdict")?.since = ago(REPLY_VERDICT_TTL + Duration::from_secs(1))?;
     health.refresh(4);
     assert!(health.reply_verdicts.get(&key).is_some_and(|verdict| verdict.lapsed));
-    assert_eq!(
-        PROBATION_HEALTH,
-        health.published.get(&relayer).map_or(1.0, |health| *health)
-    );
+    assert!(health.is_scoped_dead_only(&relayer));
+    assert_eq!(None, health.published.get(&relayer).map(|health| *health));
 
     // A gap longer than REBUMP_COOLDOWN must not age the mark out while the verdict stands.
     let old = ago(REBUMP_COOLDOWN + Duration::from_secs(1))?;
@@ -600,5 +599,148 @@ fn a_fresh_reply_through_the_relayer_should_lift_a_reply_verdict_from_an_indepen
     assert!(!health.reply_verdicts.contains_key(&key));
     assert!(!health.is_known_dead(&relayer));
     assert!(health.excluded_return_relayers(&exit).is_empty());
+    Ok(())
+}
+
+/// A reply minted since one Exit's verdict lifts that verdict even when a newer verdict for another
+/// Exit on the same relayer is newer than the reply.
+#[test]
+fn a_reply_should_lift_only_the_scoped_verdicts_it_was_minted_since() -> anyhow::Result<()> {
+    let health = RelayerHealth::default();
+    let [exit_x, exit_y, relayer] = [(); 3].map(|_| *OffchainKeypair::random().public());
+    let (t_x, reply, t_y) = (
+        ago(Duration::from_secs(20))?,
+        ago(Duration::from_secs(10))?,
+        ago(Duration::from_secs(5))?,
+    );
+    for (exit, since) in [(exit_x, t_x), (exit_y, t_y)] {
+        health.insert_reply_verdict(
+            exit_tag(&exit),
+            relayer,
+            ReplyVerdict {
+                since,
+                known_dead_since: since,
+                confirmed: true,
+                lapsed: false,
+                probed: false,
+                probe_wait: None,
+                over: None,
+            },
+        );
+    }
+    assert_eq!(vec![relayer], health.excluded_return_relayers(&exit_x));
+    assert_eq!(vec![relayer], health.excluded_return_relayers(&exit_y));
+
+    health.revive_by_reply(&leg(&[relayer]), reply);
+    assert!(
+        !health.reply_verdicts.contains_key(&(exit_tag(&exit_x), relayer)),
+        "the verdict the reply was minted since is lifted"
+    );
+    assert!(
+        health.reply_verdicts.contains_key(&(exit_tag(&exit_y), relayer)),
+        "the newer verdict of another Exit stays"
+    );
+    assert!(health.excluded_return_relayers(&exit_x).is_empty());
+    assert_eq!(vec![relayer], health.excluded_return_relayers(&exit_y));
+
+    health.revive_by_reply(&leg(&[relayer]), Instant::now());
+    assert!(!health.reply_verdicts.contains_key(&(exit_tag(&exit_y), relayer)));
+    assert!(!health.is_known_dead(&relayer));
+    Ok(())
+}
+
+/// A scoped probe counted but wiped before a flush does not end the probation.
+#[test]
+fn a_scoped_probe_counted_before_a_wipe_should_not_end_the_probation() -> anyhow::Result<()> {
+    let health = RelayerHealth::default();
+    let [exit, relayer] = [(); 2].map(|_| *OffchainKeypair::random().public());
+    let key = (exit_tag(&exit), relayer);
+    let since = ago(Duration::from_secs(60))?;
+    health.insert_reply_verdict(
+        exit_tag(&exit),
+        relayer,
+        ReplyVerdict {
+            since,
+            known_dead_since: since,
+            confirmed: true,
+            lapsed: true,
+            probed: false,
+            probe_wait: None,
+            over: None,
+        },
+    );
+    health.note_minted_scoped(exit_tag(&exit), &leg(&[relayer]));
+    assert!(health.reply_verdicts.get(&key).is_some_and(|verdict| verdict.probed));
+
+    health.probes_wiped();
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&key)
+            .is_some_and(|verdict| verdict.lapsed && !verdict.probed),
+        "the probe that was wiped is no probe"
+    );
+    assert_eq!(vec![relayer], health.probation_return_relayers(&exit));
+
+    health.note_minted_scoped(exit_tag(&exit), &leg(&[relayer]));
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&key)
+            .is_some_and(|verdict| verdict.confirmed && !verdict.lapsed && verdict.probe_wait.is_some())
+    );
+    Ok(())
+}
+
+/// A new generation takes a scoped probe with it and ends its wait, returning the relayer to probation.
+#[test]
+fn a_new_generation_for_a_session_should_end_the_wait_of_a_scoped_probe() -> anyhow::Result<()> {
+    let registry = SurbRoundTripRegistry::default();
+    let health = &registry.relayer_health;
+    let [exit, relayer] = [(); 2].map(|_| *OffchainKeypair::random().public());
+    let key = (exit_tag(&exit), relayer);
+    let session = HoprPseudonym::random();
+    let since = ago(Duration::from_secs(60))?;
+    health.insert_reply_verdict(
+        exit_tag(&exit),
+        relayer,
+        ReplyVerdict {
+            since,
+            known_dead_since: since,
+            confirmed: true,
+            lapsed: true,
+            probed: false,
+            probe_wait: None,
+            over: None,
+        },
+    );
+    health.note_minted_scoped(exit_tag(&exit), &leg(&[relayer]));
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&key)
+            .is_some_and(|verdict| !verdict.lapsed && verdict.probe_wait.is_some_and(|until| until > Instant::now()))
+    );
+
+    registry.write_off_pending(&session, Instant::now());
+
+    assert!(
+        health
+            .reply_verdicts
+            .get(&key)
+            .is_some_and(|verdict| verdict.lapsed && verdict.probe_wait.is_none() && !verdict.probed),
+        "its probe went with the stock"
+    );
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&key)
+            .is_some_and(|verdict| verdict.lapsed && !verdict.probed)
+    );
+    assert_eq!(vec![relayer], health.probation_return_relayers(&exit));
     Ok(())
 }

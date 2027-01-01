@@ -37,22 +37,21 @@
 //!   other on `MIN_RACES_OVER_ONE_HOP` replies with none home over that hop since, is only suspected at first, and
 //!   judged when the next flush finds the hop still silent (`RelayerHealth::has_stood`). Effect, when the Exit is
 //!   unknown: health `0`, the walk prunes it. Reply races are kept per Exit otherwise, at most two relayers judged dead
-//!   per Exit; a per-Exit verdict prunes only that Exit's return draws and advances only its sessions, and after
-//!   `REPLY_VERDICT_TTL` lapses into probation for that Exit: published at `PROBATION_HEALTH`, excluded from its
-//!   ordinary return draws and left to the probe budget. A verdict is lifted by a reply home through the relayer, over
-//!   the hop it is about if reached while the other delivered. From the moment the verdict is acted on
-//!   (`VERDICT_CONFIRMATION`), only a reply on a SURB minted after it counts: the late replies a slow relayer still
-//!   delivers are what the verdict was about, not news that it ended (`RelayerHealth::is_fresh_for`). Once no reply
-//!   through it is out any more (about `PENDING_SURB_TTL`) an unscoped verdict lapses, and the relayer goes on
-//!   *probation*: published at `PROBATION_HEALTH`, which weighted selection all but never draws while the planner's
-//!   exploration still does, and that draw is the probe. Probation lasts until a probe is out: once a SURB has been
-//!   minted through the relayer, the next flush puts it back to dead, without a new SURB generation, for a wait of
-//!   `PROBE_WAIT` (`PENDING_SURB_TTL`), after which the verdict lapses into probation again. A probe is a SURB the
-//!   counterparty holds, so a new SURB generation takes it along: the wait of a relayer whose probe is out then ends at
-//!   once, and it is probed again (`RelayerHealth::probes_wiped`). A probe is minted after the verdict, so a probe
-//!   reply home through it revives it whenever it comes, to the health its lost races leave it, so gradually; a probe
-//!   that goes missing leaves it where it is. Must not fight: common-mode outages, where no partner gets home and
-//!   nothing is judged.
+//!   per Exit; a per-Exit verdict prunes only that Exit's forward and return draws and advances only its sessions, and
+//!   after `REPLY_VERDICT_TTL` lapses into probation for that Exit: excluded from its ordinary return draws and left to
+//!   the probe budget. A verdict is lifted by a reply home through the relayer, over the hop it is about if reached
+//!   while the other delivered. From the moment the verdict is acted on (`VERDICT_CONFIRMATION`), only a reply on a
+//!   SURB minted after it counts: the late replies a slow relayer still delivers are what the verdict was about, not
+//!   news that it ended (`RelayerHealth::is_fresh_for`). Once no reply through it is out any more (about
+//!   `PENDING_SURB_TTL`) an unscoped verdict lapses, and the relayer goes on *probation*: published at
+//!   `PROBATION_HEALTH`, which weighted selection all but never draws while the planner's exploration still does, and
+//!   that draw is the probe. Probation lasts until a probe is out: once a SURB has been minted through the relayer, the
+//!   next flush puts it back to dead, without a new SURB generation, for a wait of `PROBE_WAIT` (`PENDING_SURB_TTL`),
+//!   after which the verdict lapses into probation again. A probe is a SURB the counterparty holds, so a new SURB
+//!   generation takes it along: the wait of a relayer whose probe is out then ends at once, and it is probed again
+//!   (`RelayerHealth::probes_wiped`). A probe is minted after the verdict, so a probe reply home through it revives it
+//!   whenever it comes, to the health its lost races leave it, so gradually; a probe that goes missing leaves it where
+//!   it is. Must not fight: common-mode outages, where no partner gets home and nothing is judged.
 //! - **Invalid SURBs.** Trigger: a dead verdict, or probation. Effect: each session is told how many SURBs in its
 //!   counterparty's store run through that relayer; the balancer subtracts them from its level and sends replacements.
 //!   A lapsed verdict is only a timeout and the counterparty still holds the SURBs, probe SURBs included, so the
@@ -917,8 +916,8 @@ struct ReplyVerdict {
     known_dead_since: Instant,
     /// Whether the verdict held for [`VERDICT_CONFIRMATION`].
     confirmed: bool,
-    /// A confirmed verdict past [`REPLY_VERDICT_TTL`]: on probation for this Exit, published at
-    /// `PROBATION_HEALTH`, excluded from its ordinary return draws and left to the probe budget.
+    /// A confirmed verdict past [`REPLY_VERDICT_TTL`]: on probation for this Exit, excluded from its
+    /// forward and ordinary return draws and left to the probe budget.
     lapsed: bool,
     /// Whether a SURB was minted through the relayer for this Exit while the verdict was lapsed.
     probed: bool,
@@ -1662,13 +1661,6 @@ impl RelayerHealth {
             .any(|entry| entry.key().1 == *relayer && !entry.value().lapsed)
     }
 
-    /// Whether `relayer` has a per-Exit reply verdict that lapsed into probation.
-    fn has_scoped_lapsed(&self, relayer: &OffchainPublicKey) -> bool {
-        self.reply_verdicts
-            .iter()
-            .any(|entry| entry.key().1 == *relayer && entry.value().lapsed)
-    }
-
     /// Whether `relayer` has a confirmed per-Exit reply verdict.
     fn has_scoped_confirmed(&self, relayer: &OffchainPublicKey) -> bool {
         self.reply_verdicts
@@ -1676,11 +1668,10 @@ impl RelayerHealth {
             .any(|entry| entry.key().1 == *relayer && entry.value().confirmed)
     }
 
-    /// Whether the relayer's health in the graph comes only from active per-Exit reply verdicts, which
-    /// apply to return draws to their Exit rather than every edge into the relayer. A lapsed verdict
-    /// publishes `PROBATION_HEALTH`, so forward draws gate the relayer out too.
+    /// Whether the relayer's health in the graph comes only from per-Exit reply verdicts, active or
+    /// lapsed, which apply to draws for their Exit rather than every edge into the relayer.
     fn is_scoped_dead_only(&self, relayer: &OffchainPublicKey) -> bool {
-        self.has_scoped_active(relayer)
+        self.has_scoped_verdict(relayer)
             && !self.probation.contains(relayer)
             && !(self.dead.contains(relayer) && self.dead_since.contains_key(relayer))
     }
@@ -1716,8 +1707,8 @@ impl RelayerHealth {
         Some(removed)
     }
 
-    /// The relayers whose return draws to `exit` should avoid, from per-Exit reply verdicts. Cheap
-    /// while there is none.
+    /// The relayers whose forward and return draws for `exit` should avoid, from per-Exit reply
+    /// verdicts. Cheap while there is none.
     pub fn excluded_return_relayers(&self, exit: &OffchainPublicKey) -> Vec<OffchainPublicKey> {
         if !self.any_reply_verdict.load(Ordering::Relaxed) {
             return Vec::new();
@@ -1728,6 +1719,24 @@ impl RelayerHealth {
             .filter(|entry| entry.key().0 == tag)
             .map(|entry| entry.key().1)
             .collect()
+    }
+
+    /// Records a confirmed per-Exit reply verdict for `relayer`, for tests of the planner exclusions.
+    #[cfg(test)]
+    pub(crate) fn judge_reply_verdict_at(&self, exit: &OffchainPublicKey, relayer: OffchainPublicKey, since: Instant) {
+        self.insert_reply_verdict(
+            exit_tag(exit),
+            relayer,
+            ReplyVerdict {
+                since,
+                known_dead_since: since,
+                confirmed: true,
+                lapsed: false,
+                probed: false,
+                probe_wait: None,
+                over: None,
+            },
+        );
     }
 
     /// The relayers whose per-Exit verdict for `exit` lapsed into probation: excluded from ordinary
@@ -1841,6 +1850,15 @@ impl RelayerHealth {
     fn probes_wiped(&self) {
         self.probed.clear();
         self.probe_wait.clear();
+        let now = Instant::now();
+        for mut entry in self.reply_verdicts.iter_mut() {
+            let verdict = entry.value_mut();
+            verdict.probed = false;
+            if verdict.probe_wait.take().is_some() {
+                verdict.lapsed = true;
+                verdict.since = now;
+            }
+        }
     }
 
     /// Records a relayer entering `dead` now, which starts its death.
@@ -1917,17 +1935,9 @@ impl RelayerHealth {
     /// and taking them as proof put a stalling relayer back into routing after every verdict. Before
     /// the verdict is confirmed they still count, so that a relayer that is merely slow is revived by
     /// its own late replies without costing a wipe, and a probe minted after the verdict always counts.
+    /// This is the unscoped predicate; per-Exit reply verdicts are judged one by one in [`Self::revive_by_reply`].
     fn is_fresh_for(&self, relayer: &OffchainPublicKey, minted_at: Instant) -> bool {
-        if self.is_confirmed_dead(relayer) && self.known_dead_since(relayer).is_some_and(|since| minted_at < since) {
-            return false;
-        }
-        if !self.any_reply_verdict.load(Ordering::Relaxed) {
-            return true;
-        }
-        self.reply_verdicts
-            .iter()
-            .filter(|entry| entry.key().1 == *relayer && entry.value().confirmed)
-            .all(|entry| minted_at >= entry.value().known_dead_since)
+        !self.is_confirmed_dead(relayer) || self.known_dead_since(relayer).is_none_or(|since| minted_at >= since)
     }
 
     /// A reply on a SURB minted at `minted_at` came home over `leg`, so every relayer on it is
@@ -1939,19 +1949,28 @@ impl RelayerHealth {
         for (relayer, hop, _) in hops_of(leg) {
             // Looked up before it is taken out: this is on the path of every reply, and the sets are
             // empty nearly always.
-            if !self.is_known_dead(&relayer) || !self.is_fresh_for(&relayer, minted_at) {
+            if !self.is_known_dead(&relayer) {
                 continue;
             }
-            // Scoped verdicts: lifted only by a reply over the hop each is about.
+            // Scoped verdicts: each is lifted on its own by a reply minted since it and over the hop it
+            // is about, whatever other Exits' verdicts on the relayer say.
             let scoped: Vec<(u32, bool)> = self
                 .reply_verdicts
                 .iter()
-                .filter(|entry| entry.key().1 == relayer && entry.value().over.is_none_or(|over| over == hop))
+                .filter(|entry| {
+                    entry.key().1 == relayer
+                        && entry.value().over.is_none_or(|over| over == hop)
+                        && minted_at >= entry.value().known_dead_since
+                })
                 .map(|entry| (entry.key().0, entry.value().confirmed))
                 .collect();
             for (exit, confirmed) in scoped {
                 self.remove_reply_verdict((exit, relayer));
                 tracing::info!(%relayer, exit, confirmed, "reply verdict lifted by a reply");
+            }
+            // Unscoped/legacy verdicts also require the reply to be fresh for the relayer.
+            if !self.is_fresh_for(&relayer, minted_at) {
+                continue;
             }
             // A verdict about one of its hops is not lifted over the other: it was reached while that one
             // delivered, and a reply over it is what the relayer was doing all along.
@@ -2443,7 +2462,6 @@ impl RelayerHealth {
                 _ if globally_dead => 0.0,
                 _ if self.probation.contains(&relayer) => PROBATION_HEALTH,
                 _ if self.has_scoped_active(&relayer) => 0.0,
-                _ if self.has_scoped_lapsed(&relayer) => PROBATION_HEALTH,
                 (Some(judgement), Some(unit)) if memory > 0 => {
                     if previous > 0.0 && judgement.indistinct(unit).contains(&previous) {
                         continue;
