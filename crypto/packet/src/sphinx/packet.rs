@@ -561,25 +561,30 @@ impl<S: SphinxSuite, H: SphinxHeaderSpec, const P: usize> MetaPacket<S, H, P> {
         };
         on_authenticated();
 
-        // A reply needs its opener; resolve it before touching the payload. The opener's last secret is the one
-        // the SURB's creator shares with itself as the final hop of the return path, i.e. `secret` again. The
-        // generic flow removes that layer (`inverse`) and the reply flow then re-applies it (`forward`) on the
-        // way to the relays' layers: the two permutations are exact inverses, so both are skipped when the
-        // secrets are equal. Each skipped pass is a wide-block permutation over the whole payload.
+        // A reply needs its opener; resolve it before touching the payload. The packet is a reply only if its
+        // derived secret equals the opener's last secret, so a forged reply-flagged packet fails like a missing
+        // opener. For a genuine reply that secret is `secret` again: the generic `inverse` and the reply flow's
+        // final `forward` cancel, so both passes are skipped.
         let reply_opener = match &fwd_header {
             ForwardedHeader::Final {
                 receiver_data,
                 is_reply: true,
                 ..
-            } => Some(
-                reply_openers(receiver_data).ok_or_else(|| SphinxError::MissingReplyOpener(receiver_data.to_hex()))?,
-            ),
+            } => {
+                let opener = reply_openers(receiver_data)
+                    .ok_or_else(|| SphinxError::MissingReplyOpener(receiver_data.to_hex()))?;
+                let bound = opener
+                    .shared_secrets
+                    .last()
+                    .is_some_and(|last| bool::from(last.ct_eq(&secret)));
+                if !bound {
+                    return Err(SphinxError::MissingReplyOpener(receiver_data.to_hex()));
+                }
+                Some(opener)
+            }
             _ => None,
         };
-        let own_layer_cancels = reply_opener
-            .as_ref()
-            .and_then(|opener| opener.shared_secrets.last())
-            .is_some_and(|last| bool::from(last.ct_eq(&secret)));
+        let own_layer_cancels = reply_opener.is_some();
 
         // Perform initial decryption over the payload
         let decrypted = self.payload_mut();

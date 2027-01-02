@@ -823,7 +823,12 @@ mod tests {
     use parameterized::parameterized;
 
     use super::*;
-    use crate::{expand::DirectKeyExpander, types::PacketSignal};
+    use crate::{
+        errors::PacketError,
+        expand::DirectKeyExpander,
+        sphinx::{errors::SphinxError, routing::RoutingInfo},
+        types::PacketSignal,
+    };
 
     lazy_static::lazy_static! {
         static ref PEERS: [(ChainKeypair, OffchainKeypair); 5] = [
@@ -1637,6 +1642,93 @@ mod tests {
             bail!("expected an outgoing packet");
         };
         assert_eq!(surfaced, out.encrypted_pix_share.is_some());
+        Ok(())
+    }
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn fill(&mut self, buf: &mut [u8]) {
+            for b in buf.iter_mut() {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                *b = (x >> 24) as u8;
+            }
+        }
+    }
+
+    /// Builds a 0-hop forward packet to `victim` with the reply flag, the victim SURB's sender id and a random
+    /// payload. Its header MAC verifies under the victim's key, but its alpha is not bound to the SURB.
+    fn forge_reply_probe(
+        mapper: &SimpleBiMapper<HoprSphinxSuite, HoprSphinxHeaderSpec>,
+        victim_pubkey: &OffchainPublicKey,
+        victim_sid: &HoprSenderId,
+        rng: &mut XorShift,
+    ) -> Vec<u8> {
+        let expanded = DirectKeyExpander
+            .expand_path(&[*victim_pubkey])
+            .expect("expand victim key");
+        let sk = HoprSphinxSuite::new_shared_keys_expanded(&expanded).expect("shared keys for probe");
+        let key_id = mapper.map_key_to_id(victim_pubkey).expect("victim key id");
+        let routing = RoutingInfo::<HoprSphinxHeaderSpec>::new(&[key_id], &sk.secrets, &[], victim_sid, true, false)
+            .expect("forged routing info");
+
+        let meta_len = MetaPacket::<HoprSphinxSuite, HoprSphinxHeaderSpec, PAYLOAD_SIZE_INT>::PACKET_LEN;
+        let mut wire = vec![0u8; HoprPacket::SIZE];
+        let a: &[u8] = sk.alpha.as_ref();
+        let r: &[u8] = routing.as_ref();
+        wire[..a.len()].copy_from_slice(a);
+        wire[a.len()..a.len() + r.len()].copy_from_slice(r);
+        rng.fill(&mut wire[a.len() + r.len()..meta_len]);
+        wire
+    }
+
+    /// A reply-flagged packet whose sender id names a stored opener is only a reply when its alpha yields the
+    /// opener's final shared secret. Otherwise it must fail exactly like a node without the opener, so it is never
+    /// acknowledged and cannot be used to probe which node holds the opener.
+    #[test]
+    fn forged_reply_probe_is_not_acknowledged_by_the_opener_holder() -> anyhow::Result<()> {
+        const PROBES: usize = 1000;
+
+        let pseudonym = SimplePseudonym::random();
+        let (_, mut openers) = create_packet(1, pseudonym, vec![1], b"forward payload that carries a SURB")?;
+        assert_eq!(1, openers.len(), "expected exactly one opener");
+        let (surb_id, opener) = openers.pop().unwrap();
+        let victim_pubkey = *PEERS[0].1.public();
+        let prev_hop = *PEERS[1].1.public();
+        let victim_sid = HoprSenderId::from_pseudonym_and_id(&pseudonym, surb_id);
+
+        let mut rng = XorShift(0x1234_5678_9abc_def0);
+        for _ in 0..PROBES {
+            let wire = forge_reply_probe(&MAPPER, &victim_pubkey, &victim_sid, &mut rng);
+            let result = HoprPacket::from_incoming(&wire, &PEERS[0].1, prev_hop, &*MAPPER, |sid: &HoprSenderId| {
+                (sid.pseudonym() == victim_sid.pseudonym() && sid.surb_id() == victim_sid.surb_id())
+                    .then(|| opener.clone())
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(PacketError::SphinxError(SphinxError::MissingReplyOpener(_)))
+                ),
+                "the opener holder must fail a forged reply probe like a missing opener"
+            );
+        }
+
+        let mut rng = XorShift(0x1234_5678_9abc_def0);
+        for _ in 0..PROBES {
+            let wire = forge_reply_probe(&MAPPER, &victim_pubkey, &victim_sid, &mut rng);
+            let result = HoprPacket::from_incoming(&wire, &PEERS[0].1, prev_hop, &*MAPPER, |_: &HoprSenderId| None);
+            assert!(
+                matches!(
+                    result,
+                    Err(PacketError::SphinxError(SphinxError::MissingReplyOpener(_)))
+                ),
+                "a node without the opener must report a missing opener for every probe"
+            );
+        }
+
         Ok(())
     }
 
