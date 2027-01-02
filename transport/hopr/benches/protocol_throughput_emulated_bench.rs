@@ -18,7 +18,7 @@ use hopr_crypto_packet::{HoprPixSpec, HoprSurb, prelude::HoprPacket};
 use hopr_protocol_app::prelude::{ApplicationDataIn, ApplicationDataOut};
 use hopr_protocol_hopr::{
     HoprCodecConfig, HoprDecoder, HoprEncoder, HoprUnacknowledgedTicketProcessor,
-    HoprUnacknowledgedTicketProcessorConfig, MemorySurbStore, SurbStoreConfig,
+    HoprUnacknowledgedTicketProcessorConfig, MemorySurbStore, OutgoingTicketLedger, SurbStoreConfig,
 };
 use hopr_protocol_pix::{
     DEFAULT_POLY_THRESHOLD, EntryShareGenerator, MAX_POLYS_PER_SSA, SsaGeneratorConfig, SsaIndex, SsaShareGenerator,
@@ -187,15 +187,26 @@ pub fn protocol_throughput_sender(c: &mut Criterion) {
                             let codec_config = HoprCodecConfig {
                                 outgoing_ticket_price: Some(HoprBalance::from_str("0.1 wxHOPR").unwrap()),
                                 outgoing_win_prob: Some(WinningProbability::ALWAYS),
+                                outgoing_exposure_multiplier: 1_000_000,
                                 ..Default::default()
                             };
 
+                            let outgoing_ticket_ledger = std::sync::Arc::new(
+                                OutgoingTicketLedger::new()
+                                    .with_balance_multiplier(codec_config.outgoing_exposure_multiplier),
+                            );
                             let ticket_proc = HoprUnacknowledgedTicketProcessor::new(
                                 connectors[TESTED_PEER_ID].clone(),
                                 PEERS_CHAIN[TESTED_PEER_ID].clone(),
                                 channels_dst,
-                                HoprUnacknowledgedTicketProcessorConfig::default(),
-                            );
+                                HoprUnacknowledgedTicketProcessorConfig {
+                                    // The benchmark does not acknowledge most tickets; keep the bad-debt gate out of
+                                    // the measured path, as the default limit would refuse packets partway through.
+                                    max_expired_unacked_value: HoprBalance::new_base(1_000_000_000_u32),
+                                    ..Default::default()
+                                },
+                            )
+                            .with_outgoing_ticket_ledger(outgoing_ticket_ledger.clone());
 
                             let encoder = HoprEncoder::new(
                                 PEERS_CHAIN[TESTED_PEER_ID].clone(),
@@ -215,7 +226,8 @@ pub fn protocol_throughput_sender(c: &mut Criterion) {
                                 channels_dst,
                                 codec_config,
                                 ticket_proc.unacked_value_ledger(),
-                            );
+                            )
+                            .with_outgoing_ticket_ledger(outgoing_ticket_ledger);
 
                             let processes =
                                 hopr_transport::protocol::PacketPipelineBuilder::new(PEERS[TESTED_PEER_ID].clone())

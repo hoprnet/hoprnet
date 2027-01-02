@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -9,8 +9,15 @@ use parking_lot::{Mutex, RwLock};
 
 /// Number of most recent ticket indices of the current epoch that [`ReplayWindow`] is guaranteed to remember.
 const REPLAY_WINDOW: u64 = 4096;
+/// Default per-issuer limit of expired, never-acknowledged expected value before relaying is refused (1 wxHOPR).
+pub fn default_max_expired_unacked() -> HoprBalance {
+    HoprBalance::new_base(1)
+}
 /// Words of the ring bitmap: the window plus one spare word, so that the oldest index of the window stays in the ring.
 const REPLAY_WORDS: usize = (REPLAY_WINDOW / 64) as usize + 1;
+/// Maximum number of expired tickets per issuer whose charge is remembered, so a late acknowledgement, hand-over or
+/// release can reverse exactly that ticket's bad debt without unbounded retention.
+const MAX_TRACKED_EXPIRED_CHARGES: usize = REPLAY_WINDOW as usize;
 
 /// Sliding window of the ticket indices accepted in the current channel epoch, as a ring bitmap without a timer.
 ///
@@ -74,12 +81,38 @@ impl ReplayWindow {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReservationEntry {
+    value: HoprBalance,
+    /// Set when the reservation resolved as a winning ticket, so its expiry does not count as bad debt.
+    acknowledged: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ExpiredCharge {
+    seq: u64,
+    value: HoprBalance,
+}
+
 /// Reservations of one issuer: lookup by `(epoch, index)` plus insertion order for lazy expiry.
 #[derive(Default)]
 struct IssuerReservations {
-    entries: HashMap<(u32, u64), HoprBalance>,
+    entries: HashMap<(u32, u64), ReservationEntry>,
     order: VecDeque<(Instant, (u32, u64))>,
     reserved: HoprBalance,
+    /// Expected value of reservations that expired without an acknowledgement or hand-over (bad debt).
+    ///
+    /// Expiry moves value here instead of returning it to the free stake; the bucket is keyed by issuer and therefore
+    /// survives channel epoch changes and close/reopen cycles.
+    expired_unacked: HoprBalance,
+    /// Charges already in [`Self::expired_unacked`], keyed by ticket, so that a late acknowledgement, hand-over or
+    /// release can reverse only that ticket's debt. Bounded to [`MAX_TRACKED_EXPIRED_CHARGES`]; charges evicted from
+    /// this map stay counted in the bad-debt bucket.
+    expired_charges: HashMap<(u32, u64), ExpiredCharge>,
+    /// Expired charges ordered by when they were recorded, so eviction drops the oldest expired charge.
+    expired_order: BTreeMap<u64, (u32, u64)>,
+    /// Monotonic sequence for [`Self::expired_order`].
+    next_expired_seq: u64,
     /// Cumulative face value handed over to the ticket manager; monotonic, as slots are never removed.
     handed_over: HoprBalance,
     /// Indices accepted so far; `None` until the first ticket.
@@ -93,11 +126,40 @@ impl IssuerReservations {
                 break;
             }
             self.order.pop_front();
-            // Released reservations have no entry anymore.
-            if let Some(value) = self.entries.remove(&key) {
-                self.reserved -= value;
+            // Released or handed-over reservations have no entry anymore. An unacknowledged entry becomes bad
+            // debt instead of returning to the available stake; an acknowledged win is dropped (so an undelivered
+            // hand-over cannot hold it forever) without creating debt.
+            if let Some(entry) = self.entries.remove(&key) {
+                self.reserved -= entry.value;
+                if !entry.acknowledged {
+                    self.expired_unacked += entry.value;
+                    self.track_expired_charge(key, entry.value);
+                }
             }
         }
+    }
+
+    fn track_expired_charge(&mut self, key: (u32, u64), value: HoprBalance) {
+        let seq = self.next_expired_seq;
+        self.next_expired_seq += 1;
+        if let Some(previous) = self.expired_charges.insert(key, ExpiredCharge { seq, value }) {
+            self.expired_order.remove(&previous.seq);
+        }
+        self.expired_order.insert(seq, key);
+        while self.expired_charges.len() > MAX_TRACKED_EXPIRED_CHARGES {
+            let Some((_, oldest)) = self.expired_order.pop_first() else {
+                break;
+            };
+            self.expired_charges.remove(&oldest);
+        }
+    }
+
+    /// Reverses the bad debt of one expired ticket once it is settled late; returns the reversed value.
+    fn settle_expired(&mut self, key: (u32, u64)) -> Option<HoprBalance> {
+        let charge = self.expired_charges.remove(&key)?;
+        self.expired_order.remove(&charge.seq);
+        self.expired_unacked -= charge.value;
+        Some(charge.value)
     }
 }
 
@@ -106,19 +168,30 @@ impl IssuerReservations {
 pub enum ReserveError {
     /// The ticket index was already used, is too old to be told apart from a used one, or belongs to a past epoch.
     IndexUsed,
-    /// The face value does not fit; carries the net available stake (`stake - reserved`).
+    /// The face value does not fit; carries the net available stake (`stake - reserved - expired_unacked`), which
+    /// also excludes value handed over to the ticket manager since the handoff mark was read.
     Insufficient(HoprBalance),
+    /// The issuer's cumulative expired-unacknowledged value exceeds the configured bad-debt limit.
+    BadDebtExceeded {
+        /// Expired unacknowledged expected value of the issuer.
+        debt: HoprBalance,
+        /// Configured per-issuer limit.
+        limit: HoprBalance,
+    },
 }
 
-/// Releases a reservation on drop unless [disarmed](Self::disarm), so a failed decode leaves nothing reserved.
-pub(crate) struct ReservationGuard<'a> {
-    ledger: &'a UnackedValueLedger,
+/// Releases an incoming ticket's reservation on drop unless [disarmed](Self::disarm), so a failed decode or a
+/// decoded packet dropped before the ticket processor accepts it leaves nothing reserved.
+pub struct IncomingReservationGuard {
+    ledger: Arc<UnackedValueLedger>,
     key: (Address, u32, u64),
     armed: bool,
 }
 
-impl<'a> ReservationGuard<'a> {
-    pub(crate) fn new(ledger: &'a UnackedValueLedger, issuer: Address, epoch: u32, index: u64) -> Self {
+impl IncomingReservationGuard {
+    /// Creates a guard that releases the reservation of the ticket `(issuer, epoch, index)` on drop unless
+    /// [disarmed](Self::disarm).
+    pub fn new(ledger: Arc<UnackedValueLedger>, issuer: Address, epoch: u32, index: u64) -> Self {
         Self {
             ledger,
             key: (issuer, epoch, index),
@@ -126,13 +199,13 @@ impl<'a> ReservationGuard<'a> {
         }
     }
 
-    /// Keeps the reservation.
-    pub(crate) fn disarm(mut self) {
+    /// Keeps the reservation once the ticket processor has accepted the ticket.
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
-impl Drop for ReservationGuard<'_> {
+impl Drop for IncomingReservationGuard {
     fn drop(&mut self) {
         if self.armed {
             self.ledger.release(&self.key.0, self.key.1, self.key.2);
@@ -140,24 +213,59 @@ impl Drop for ReservationGuard<'_> {
     }
 }
 
+impl std::fmt::Debug for IncomingReservationGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncomingReservationGuard")
+            .field("armed", &self.armed)
+            .finish()
+    }
+}
+
 /// Tracks the expected value (`amount * win_prob`) of accepted but not yet acknowledged incoming tickets
 /// per issuer, so that the funds check of a relay counts them against the channel stake.
 ///
-/// A reservation is released on acknowledgement or expires lazily after the given time-to-live.
+/// A reservation is released on a losing acknowledgement, handed over on a winning ticket, or expires lazily after
+/// the given time-to-live. A winning ticket whose acknowledgement arrived is marked acknowledged, so expiry before
+/// hand-over releases it without bad debt. An unacknowledged reservation's expiry does **not** return it to the
+/// available stake: it is moved into a per-issuer expired-unacknowledged (bad debt) bucket, which stays counted
+/// against the stake across channel epochs and close/reopen cycles. Once that bucket exceeds the configured
+/// per-issuer limit, further packets from the issuer are refused before the relay looks up its outgoing channel or
+/// signs a ticket.
+///
+/// The bad-debt bucket is not repaid by unrelated traffic and does not decay, so an honest issuer whose packets
+/// repeatedly go unacknowledged (for example because the next hop is offline, the relay's own transport fails, or a
+/// malicious next hop withholds acknowledgements) accumulates debt until the limit is reached, after which that relay
+/// refuses the issuer until a restart. A ticket that is settled after its reservation expired (a late acknowledgement,
+/// hand-over or release) reverses only its own charge. Debt can therefore be attributed to an honest issuer by a
+/// malicious or slow next hop that withholds acknowledgements. The default 1 wxHOPR limit is intended to
+/// leave a margin at production economics, but the ticket price comes from an on-chain oracle and is not bounded by
+/// this crate: if the minimum price times the path position exceeds the limit, a single expired ticket refuses the
+/// issuer until a restart. Operators should size the limit accordingly.
 ///
 /// It also refuses ticket indices that were already used, with a per-issuer window of the last 4096 indices of the
-/// current epoch (about 0.5 KiB per issuer). The window is kept in memory only and does not outlive a restart.
+/// current epoch (about 0.5 KiB per issuer). The window and the bad-debt bucket are kept in memory only and do not
+/// outlive a restart.
 pub struct UnackedValueLedger {
     ttl: Duration,
+    /// Per-issuer cumulative expected value of expired, never-acknowledged tickets allowed before relaying stops.
+    max_expired_unacked: HoprBalance,
     /// One slot per issuer; bounded by the number of signature-verified incoming channel issuers.
     issuers: RwLock<HashMap<Address, Arc<Mutex<IssuerReservations>>>>,
 }
 
 impl UnackedValueLedger {
-    /// Creates a ledger whose reservations expire after `ttl`.
+    /// Creates a ledger whose reservations expire after `ttl` and whose default bad-debt limit per issuer is
+    /// `default_max_expired_unacked` (1 wxHOPR).
     pub fn new(ttl: Duration) -> Self {
+        Self::new_with_bad_debt_limit(ttl, default_max_expired_unacked())
+    }
+
+    /// Creates a ledger whose reservations expire after `ttl` and which refuses an issuer once its cumulative
+    /// expired-unacknowledged expected value exceeds `max_expired_unacked`.
+    pub fn new_with_bad_debt_limit(ttl: Duration, max_expired_unacked: HoprBalance) -> Self {
         Self {
             ttl,
+            max_expired_unacked,
             issuers: RwLock::default(),
         }
     }
@@ -179,21 +287,57 @@ impl UnackedValueLedger {
     }
 
     /// Releases the reservation of the ticket and adds its `face_amount` to the handoff mark, once it was queued.
+    ///
+    /// A winning ticket whose acknowledgement arrives within the TTL is marked acknowledged via
+    /// [`Self::mark_acknowledged`], so if hand-over is delayed past the TTL or never delivered, expiry releases the
+    /// reservation without counting it as bad debt. If the reservation already expired into bad debt, the hand-over
+    /// reverses that ticket's charge.
     pub fn hand_over(&self, issuer: &Address, epoch: u32, index: u64, face_amount: HoprBalance) {
         let slot = self.slot(issuer);
         let mut slot = slot.lock();
-        if let Some(value) = slot.entries.remove(&(epoch, index)) {
-            slot.reserved -= value;
+        if let Some(entry) = slot.entries.remove(&(epoch, index)) {
+            slot.reserved -= entry.value;
+        } else {
+            slot.settle_expired((epoch, index));
         }
         slot.handed_over += face_amount;
+    }
+
+    /// Marks the reservation of an acknowledged winning ticket, so expiry before [hand-over](Self::hand_over)
+    /// releases the reservation without counting it as expired bad debt.
+    ///
+    /// If the reservation already expired into bad debt, its charge is reversed and the value is restored as an
+    /// acknowledged reservation until the hand-over or its next expiry.
+    pub fn mark_acknowledged(&self, issuer: &Address, epoch: u32, index: u64) {
+        if let Some(slot) = self.issuers.read().get(issuer).cloned() {
+            let mut slot = slot.lock();
+            if let Some(entry) = slot.entries.get_mut(&(epoch, index)) {
+                entry.acknowledged = true;
+            } else if let Some(value) = slot.settle_expired((epoch, index)) {
+                let now = Instant::now();
+                slot.entries.insert(
+                    (epoch, index),
+                    ReservationEntry {
+                        value,
+                        acknowledged: true,
+                    },
+                );
+                slot.order.push_back((now, (epoch, index)));
+                slot.reserved += value;
+            }
+        }
     }
 
     /// Atomically reserves `expected_value` for the ticket `(issuer, epoch, index)`.
     ///
     /// Succeeds iff the index was not used yet, which a later release or expiry does not undo, and `face_amount` fits
-    /// into `stake` minus what is already reserved and minus what was handed over since `mark`
-    /// ([`Self::handoff_mark`], read before `stake`), which `stake` may or may not already include; counting it
-    /// twice is the conservative direction.
+    /// into `stake` minus what is already reserved, minus the issuer's expired-unacknowledged bad debt, and minus
+    /// what was handed over since `mark` ([`Self::handoff_mark`], read before `stake`), which `stake` may or may not
+    /// already include; counting it twice is the conservative direction.
+    ///
+    /// Expired reservations are moved to the issuer's bad-debt bucket before the checks. The issuer is refused first
+    /// when its bad debt is above the configured limit (a clear [`ReserveError::BadDebtExceeded`] regardless of the
+    /// remaining stake), and then when the face value does not fit.
     #[allow(clippy::too_many_arguments)]
     pub fn try_reserve(
         &self,
@@ -215,7 +359,20 @@ impl UnackedValueLedger {
             return Err(ReserveError::IndexUsed);
         }
 
-        let available = stake - slot.reserved - (slot.handed_over - mark);
+        if slot.expired_unacked > self.max_expired_unacked {
+            tracing::warn!(
+                %issuer,
+                debt = %slot.expired_unacked,
+                limit = %self.max_expired_unacked,
+                "issuer exceeded expired-unacknowledged bad-debt limit"
+            );
+            return Err(ReserveError::BadDebtExceeded {
+                debt: slot.expired_unacked,
+                limit: self.max_expired_unacked,
+            });
+        }
+
+        let available = stake - slot.reserved - slot.expired_unacked - (slot.handed_over - mark);
         if face_amount > available {
             return Err(ReserveError::Insufficient(available));
         }
@@ -225,18 +382,28 @@ impl UnackedValueLedger {
             Some(window) => window.record(epoch, index),
             None => slot.window = Some(ReplayWindow::new(epoch, index)),
         }
-        slot.entries.insert(key, expected_value);
+        slot.entries.insert(
+            key,
+            ReservationEntry {
+                value: expected_value,
+                acknowledged: false,
+            },
+        );
         slot.order.push_back((now, key));
         slot.reserved += expected_value;
         Ok(())
     }
 
     /// Releases the reservation of the ticket `(issuer, epoch, index)`, if any.
+    ///
+    /// If the reservation already expired into bad debt, the release reverses that ticket's charge.
     pub fn release(&self, issuer: &Address, epoch: u32, index: u64) {
         if let Some(slot) = self.issuers.read().get(issuer).cloned() {
             let mut slot = slot.lock();
-            if let Some(value) = slot.entries.remove(&(epoch, index)) {
-                slot.reserved -= value;
+            if let Some(entry) = slot.entries.remove(&(epoch, index)) {
+                slot.reserved -= entry.value;
+            } else {
+                slot.settle_expired((epoch, index));
             }
         }
     }
@@ -252,6 +419,25 @@ impl UnackedValueLedger {
                 slot.prune(Instant::now(), self.ttl);
                 slot.reserved
             })
+    }
+
+    /// The cumulative expected value of expired unacknowledged tickets of the issuer (expired reservations are pruned
+    /// first).
+    pub fn expired_unacked(&self, issuer: &Address) -> HoprBalance {
+        self.issuers
+            .read()
+            .get(issuer)
+            .cloned()
+            .map_or_else(HoprBalance::zero, |slot| {
+                let mut slot = slot.lock();
+                slot.prune(Instant::now(), self.ttl);
+                slot.expired_unacked
+            })
+    }
+
+    /// Alias for [`Self::expired_unacked`].
+    pub fn bad_debt(&self, issuer: &Address) -> HoprBalance {
+        self.expired_unacked(issuer)
     }
 }
 
@@ -329,8 +515,8 @@ mod tests {
     }
 
     #[test]
-    fn reservations_expire_lazily_after_the_ttl() {
-        let ledger = UnackedValueLedger::new(Duration::from_millis(100));
+    fn reservations_expire_into_bad_debt_and_are_not_reused() {
+        let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_millis(100), bal(10));
         let issuer = Address::from([1u8; 20]);
 
         assert!(
@@ -343,12 +529,233 @@ mod tests {
             Err(ReserveError::Insufficient(bal(0)))
         );
         std::thread::sleep(Duration::from_millis(150));
+
+        // The reservation is no longer reserved: it is bad debt, and still counts against the stake.
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+        assert_eq!(ledger.expired_unacked(&issuer), bal(100));
+        assert_eq!(ledger.bad_debt(&issuer), bal(100));
+        // Debt above the limit is refused with a clear error before the stake check.
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100), bal(0)),
+            Err(ReserveError::BadDebtExceeded {
+                debt: bal(100),
+                limit: bal(10),
+            })
+        );
+        assert_eq!(
+            ledger.try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(150), bal(0)),
+            Err(ReserveError::BadDebtExceeded {
+                debt: bal(100),
+                limit: bal(10),
+            })
+        );
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+
+        // With a higher limit the bad debt stays counted against the available stake: 150 - 100 = 50.
+        let generous = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_millis(100), bal(200));
+        assert!(
+            generous
+                .try_reserve(&issuer, 1, 1, bal(100), bal(100), bal(100), bal(0))
+                .is_ok()
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            generous.try_reserve(&issuer, 1, 2, bal(10), bal(60), bal(150), bal(0)),
+            Err(ReserveError::Insufficient(bal(50)))
+        );
+        assert!(
+            generous
+                .try_reserve(&issuer, 1, 2, bal(10), bal(50), bal(150), bal(0))
+                .is_ok()
+        );
+        assert_eq!(generous.expired_unacked(&issuer), bal(100));
+        assert_eq!(generous.reserved(&issuer), bal(10));
+    }
+
+    #[test]
+    fn acknowledged_win_expires_without_bad_debt_and_hand_over_still_advances_the_mark() {
+        let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_millis(80), bal(10));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(20), bal(20), bal(100), bal(0))
+                .is_ok()
+        );
+        ledger.mark_acknowledged(&issuer, 1, 1);
+        assert_eq!(
+            ledger.reserved(&issuer),
+            bal(20),
+            "an acknowledged win stays reserved until its hand-over or expiry"
+        );
+
+        std::thread::sleep(Duration::from_millis(130));
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+        assert_eq!(
+            ledger.expired_unacked(&issuer),
+            bal(0),
+            "an acknowledged winning ticket must not expire into bad debt when hand-over is late or lost"
+        );
+
+        ledger.hand_over(&issuer, 1, 1, bal(20));
+        assert_eq!(ledger.handoff_mark(&issuer), bal(20));
+        assert_eq!(ledger.expired_unacked(&issuer), bal(0));
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100), bal(0))
+                .is_ok(),
+            "the issuer must remain usable after an acknowledged win expires before hand-over"
+        );
+    }
+
+    #[test]
+    fn late_release_reverses_only_the_settled_tickets_bad_debt() {
+        let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_millis(80), bal(100));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(20), bal(20), bal(100), bal(0))
+                .is_ok()
+        );
         assert!(
             ledger
                 .try_reserve(&issuer, 1, 2, bal(10), bal(10), bal(100), bal(0))
                 .is_ok()
         );
-        assert_eq!(ledger.reserved(&issuer), bal(10));
+        std::thread::sleep(Duration::from_millis(130));
+        assert_eq!(ledger.expired_unacked(&issuer), bal(30));
+
+        // A late losing acknowledgement (or drop) of ticket 1 must reverse only ticket 1's charge.
+        ledger.release(&issuer, 1, 1);
+        assert_eq!(ledger.expired_unacked(&issuer), bal(10));
+
+        // A late hand-over of ticket 2 reverses its charge and advances the hand-off mark.
+        ledger.hand_over(&issuer, 1, 2, bal(10));
+        assert_eq!(ledger.expired_unacked(&issuer), bal(0));
+        assert_eq!(ledger.handoff_mark(&issuer), bal(10));
+    }
+
+    #[test]
+    fn expired_charge_eviction_keeps_the_most_recently_expired_tickets() {
+        let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_secs(60), bal(10_000));
+        let issuer = Address::from([1u8; 20]);
+
+        // Reserve in descending index order so that the lowest index expires last, after the tracking capacity is full.
+        for index in (0..=MAX_TRACKED_EXPIRED_CHARGES as u64).rev() {
+            assert_eq!(
+                ledger.try_reserve(&issuer, 1, index, bal(1), bal(1), bal(10_000), bal(0)),
+                Ok(()),
+                "index {index}"
+            );
+        }
+        {
+            let slot = ledger.slot(&issuer);
+            let mut slot = slot.lock();
+            slot.prune(Instant::now() + ledger.ttl + Duration::from_millis(1), ledger.ttl);
+            assert_eq!(slot.expired_unacked, bal(MAX_TRACKED_EXPIRED_CHARGES as u64 + 1));
+        }
+
+        // The newest expired charge (index 0) must remain reversible; the oldest one (index 4096) was evicted and
+        // stays in the bad-debt bucket.
+        ledger.release(&issuer, 1, 0);
+        assert_eq!(ledger.expired_unacked(&issuer), bal(MAX_TRACKED_EXPIRED_CHARGES as u64));
+        ledger.release(&issuer, 1, MAX_TRACKED_EXPIRED_CHARGES as u64);
+        assert_eq!(ledger.expired_unacked(&issuer), bal(MAX_TRACKED_EXPIRED_CHARGES as u64));
+    }
+
+    #[test]
+    fn late_winning_acknowledgement_reverses_bad_debt_and_keeps_the_reservation() {
+        let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_millis(80), bal(10));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(20), bal(20), bal(100), bal(0))
+                .is_ok()
+        );
+        std::thread::sleep(Duration::from_millis(130));
+        assert_eq!(ledger.expired_unacked(&issuer), bal(20));
+
+        // The acknowledgement resolved after the reservation expired: reverse the debt, but keep the value
+        // counted as reserved until its hand-over (or until the acknowledged reservation expires).
+        ledger.mark_acknowledged(&issuer, 1, 1);
+        assert_eq!(ledger.expired_unacked(&issuer), bal(0));
+        assert_eq!(ledger.reserved(&issuer), bal(20));
+
+        std::thread::sleep(Duration::from_millis(130));
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+        assert_eq!(ledger.expired_unacked(&issuer), bal(0));
+        ledger.hand_over(&issuer, 1, 1, bal(20));
+        assert_eq!(ledger.handoff_mark(&issuer), bal(20));
+    }
+
+    #[test]
+    fn release_and_hand_over_do_not_create_bad_debt() {
+        let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_millis(80), bal(10));
+        let issuer = Address::from([1u8; 20]);
+
+        for (index, hand_over) in [(1u64, false), (2, true)] {
+            assert!(
+                ledger
+                    .try_reserve(&issuer, 1, index, bal(20), bal(20), bal(100), bal(0))
+                    .is_ok()
+            );
+            if hand_over {
+                ledger.hand_over(&issuer, 1, index, bal(20));
+            } else {
+                ledger.release(&issuer, 1, index);
+            }
+        }
+        // Both are settled before the TTL; nothing turns into bad debt.
+        std::thread::sleep(Duration::from_millis(130));
+        assert_eq!(ledger.reserved(&issuer), bal(0));
+        assert_eq!(ledger.expired_unacked(&issuer), bal(0));
+        assert_eq!(ledger.handoff_mark(&issuer), bal(20));
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 3, bal(10), bal(10), bal(100), bal(0))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn bad_debt_is_tracked_across_channel_epochs() {
+        let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_millis(60), bal(15));
+        let issuer = Address::from([1u8; 20]);
+
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(20), bal(20), bal(100), bal(0))
+                .is_ok()
+        );
+        std::thread::sleep(Duration::from_millis(110));
+        assert_eq!(ledger.expired_unacked(&issuer), bal(20));
+
+        // A new epoch does not reset the issuer's bad debt, and its replay window starts fresh.
+        assert_eq!(
+            ledger.try_reserve(&issuer, 2, 0, bal(5), bal(5), bal(100), bal(0)),
+            Err(ReserveError::BadDebtExceeded {
+                debt: bal(20),
+                limit: bal(15),
+            })
+        );
+        assert_eq!(ledger.expired_unacked(&issuer), bal(20));
+
+        let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_millis(60), bal(100));
+        assert!(
+            ledger
+                .try_reserve(&issuer, 1, 1, bal(20), bal(20), bal(100), bal(0))
+                .is_ok()
+        );
+        std::thread::sleep(Duration::from_millis(110));
+        assert!(
+            ledger
+                .try_reserve(&issuer, 2, 0, bal(5), bal(5), bal(100), bal(0))
+                .is_ok()
+        );
+        assert_eq!(ledger.expired_unacked(&issuer), bal(20));
+        assert_eq!(ledger.reserved(&issuer), bal(5));
     }
 
     #[test]
@@ -370,7 +777,7 @@ mod tests {
 
     #[test]
     fn dropped_guard_releases_and_disarmed_guard_keeps() {
-        let ledger = UnackedValueLedger::new(Duration::from_secs(60));
+        let ledger = Arc::new(UnackedValueLedger::new(Duration::from_secs(60)));
         let issuer = Address::from([1u8; 20]);
 
         assert!(
@@ -378,7 +785,7 @@ mod tests {
                 .try_reserve(&issuer, 1, 1, bal(30), bal(30), bal(100), bal(0))
                 .is_ok()
         );
-        drop(ReservationGuard::new(&ledger, issuer, 1, 1));
+        drop(IncomingReservationGuard::new(ledger.clone(), issuer, 1, 1));
         assert_eq!(ledger.reserved(&issuer), bal(0));
 
         assert!(
@@ -386,7 +793,7 @@ mod tests {
                 .try_reserve(&issuer, 1, 2, bal(30), bal(30), bal(100), bal(0))
                 .is_ok()
         );
-        ReservationGuard::new(&ledger, issuer, 1, 2).disarm();
+        IncomingReservationGuard::new(ledger.clone(), issuer, 1, 2).disarm();
         assert_eq!(ledger.reserved(&issuer), bal(30));
     }
 

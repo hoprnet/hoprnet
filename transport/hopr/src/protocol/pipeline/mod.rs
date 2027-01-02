@@ -345,6 +345,7 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
     app_incoming: AppIn,
     counters: super::counters::PeerProtocolCounterRegistry,
     concurrency: usize,
+    map_next_hop: fn(&OffchainPublicKey) -> Option<PeerId>,
 ) where
     WIn: futures::Stream<Item = (PeerId, Bytes)> + Send + 'static,
     WOut: futures::Sink<(PeerId, Bytes)> + Clone + Unpin + Send + 'static,
@@ -588,6 +589,8 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                             ack_key_prev_hop,
                             ack_challenge,
                             received_ticket,
+                            mut outgoing_exposure,
+                            mut incoming_reservation,
                             ..
                         } = *fwd_packet;
                         // Per requirements, this call is not blocking
@@ -608,7 +611,8 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
                                 .await {
                                 tracing::error!(%error, "failed to notify rejection of the ticket not accepted by the ticket processor");
                             }
-                            // The packet is not forwarded, but we send back a random acknowledgement
+                            // The packet is not forwarded, but we send back a random acknowledgement.
+                            // Dropping `outgoing_exposure` releases the signed outgoing ticket's exposure.
                             ack_outgoing_success
                                 .send((previous_hop, None))
                                 .await
@@ -624,23 +628,40 @@ async fn start_incoming_packet_pipeline<WIn, WOut, D, T, TEvt, AckIn, AckOut, Ap
 
                             return None;
                         }
+                        // The ticket processor accepted the ticket, so its ledger entry owns the reservation from
+                        // here; later drops release it via `drop_unforwarded_ticket`.
+                        if let Some(guard) = incoming_reservation.as_mut() {
+                            guard.disarm();
+                        }
 
                         // First, relay the packet to the next hop
                         tracing::trace!("forwarding packet to the next hop");
 
-                        let Some(next_peer) = peer_id_mapper().map_key_to_id(&next_hop) else {
+                        let Some(next_peer) = map_next_hop(&next_hop) else {
                             tracing::error!(%next_hop, "failed to forward a packet - no peer id for the next hop");
+                            // The packet never left, so the incoming ticket can never be acknowledged: release its
+                            // reservation instead of letting it expire into the issuer's bad debt.
+                            ticket_proc.drop_unforwarded_ticket(&next_hop, ack_challenge, &received_ticket);
                             return None;
                         };
                         match wire_outgoing.send((next_peer, data)).await {
                             Ok(()) => {
+                                // The packet left this node: keep the outgoing exposure charged until the next hop
+                                // acknowledges it, its ticket settles on chain, the epoch changes or its TTL expires.
+                                if let Some(guard) = outgoing_exposure.as_mut() {
+                                    guard.disarm();
+                                }
                                 counters.get_or_create(&next_hop).record_message_sent();
 
                                 #[cfg(all(feature = "telemetry", not(test)))]
                                 METRIC_PACKET_COUNT.increment(&["forwarded"]);
                             }
                             Err(error) => {
+                                // The signed packet was dropped, so dropping `outgoing_exposure` releases the
+                                // outgoing ticket's exposure immediately.
                                 tracing::error!(%error, "failed to forward a packet to the transport layer");
+                                // Nothing was forwarded, so the incoming ticket can never be acknowledged either.
+                                ticket_proc.drop_unforwarded_ticket(&next_hop, ack_challenge, &received_ticket);
                                 return None;
                             }
                         }
@@ -1259,6 +1280,7 @@ where
                 app_out,
                 counters.clone(),
                 input_concurrency,
+                |key| peer_id_mapper().map_key_to_id(key),
             )
             .in_current_span()
             .with_current_subscriber()
@@ -1338,9 +1360,19 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::VecDeque, num::NonZeroU8, sync::Mutex};
+
     use futures::channel::mpsc;
-    use hopr_api::types::crypto_random::Randomizable;
+    use hopr_api::{
+        chain::{ChainReadChannelOperations, ChannelSelector},
+        types::{
+            crypto_random::Randomizable,
+            internal::channels::ChannelStatus,
+            primitive::prelude::{Address, HoprBalance},
+        },
+    };
     use hopr_crypto_packet::prelude::PacketSignals;
+    use hopr_ticket_manager::{HoprTicketFactory, MemoryStore};
 
     use super::*;
 
@@ -1426,6 +1458,7 @@ mod tests {
                 ContextSender::new(app_tx).with_timeout(QUEUE_SEND_TIMEOUT),
                 PeerProtocolCounterRegistry::default(),
                 2,
+                |key| peer_id_mapper().map_key_to_id(key),
             )
             .await;
             let messages = app_rx.collect::<Vec<_>>().await;
@@ -1557,6 +1590,7 @@ mod tests {
             ContextSender::new(app_tx).with_timeout(QUEUE_SEND_TIMEOUT),
             PeerProtocolCounterRegistry::default(),
             1,
+            |key| peer_id_mapper().map_key_to_id(key),
         )
         .await;
 
@@ -3075,6 +3109,7 @@ mod tests {
             app_out,
             PeerProtocolCounterRegistry::default(),
             1,
+            |key| peer_id_mapper().map_key_to_id(key),
         ));
 
         // One replayed packet in; the pipeline must swallow it without an ack.
@@ -3201,6 +3236,619 @@ mod tests {
             delivered.iter().any(|data| data.last() == Some(&9)),
             "the egress must still deliver its own packet when another sender takes a slot after its poll_ready \
              (#8802); it ended with Full instead. Delivered: {delivered:?}"
+        );
+        Ok(())
+    }
+
+    /// Minimal chain reader for [`HoprUnacknowledgedTicketProcessor`]; ticket insertion never queries it.
+    #[derive(Clone)]
+    struct NoopChain {
+        me: Address,
+    }
+
+    impl ChainReadChannelOperations for NoopChain {
+        type Error = std::io::Error;
+
+        fn me(&self) -> &Address {
+            &self.me
+        }
+
+        fn channel_by_id(&self, _: &ChannelId) -> Result<Option<ChannelEntry>, Self::Error> {
+            Ok(None)
+        }
+
+        fn stream_channels<'a>(
+            &'a self,
+            _: ChannelSelector,
+        ) -> Result<futures::stream::BoxStream<'a, ChannelEntry>, Self::Error> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+
+    struct ScriptedForwardedDecoder {
+        packets: Mutex<VecDeque<IncomingForwardedPacket>>,
+    }
+
+    impl ScriptedForwardedDecoder {
+        fn new(packets: impl IntoIterator<Item = IncomingForwardedPacket>) -> Self {
+            Self {
+                packets: Mutex::new(packets.into_iter().collect()),
+            }
+        }
+    }
+
+    impl PacketDecoder for ScriptedForwardedDecoder {
+        type Error = std::io::Error;
+
+        fn decode(&self, _: PeerId, _: Bytes) -> Result<IncomingPacket, IncomingPacketError<Self::Error>> {
+            self.packets
+                .lock()
+                .expect("decoder mutex")
+                .pop_front()
+                .map(|packet| IncomingPacket::Forwarded(Box::new(packet)))
+                .ok_or_else(|| IncomingPacketError::Undecodable(std::io::Error::other("no scripted packet")))
+        }
+    }
+
+    /// A wire sink that fails every send immediately, to exercise the pipeline's transport-failure drop path.
+    #[derive(Clone)]
+    struct FailingWire;
+
+    impl futures::Sink<(PeerId, Bytes)> for FailingWire {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, _: (PeerId, Bytes)) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("injected forwarding failure"))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn build_incoming_ticket(
+        issuer: &ChainKeypair,
+        counterparty: &ChainKeypair,
+        index: u64,
+    ) -> anyhow::Result<UnacknowledgedTicket> {
+        let own_share = HalfKey::random();
+        let ack_share = HalfKey::random();
+        let challenge = Challenge::from_own_share_and_half_key(&own_share.to_challenge()?, &ack_share)?;
+        Ok(TicketBuilder::default()
+            .counterparty(counterparty)
+            .index(index)
+            .channel_epoch(1)
+            .amount(10_u32)
+            .challenge(challenge)
+            .build_signed(issuer, &Hash::default())?
+            .into_unacknowledged(own_share))
+    }
+
+    fn charge_outgoing(
+        ledger: &std::sync::Arc<OutgoingTicketLedger>,
+        factory: &HoprTicketFactory<MemoryStore>,
+        channel: &ChannelEntry,
+        next_hop: OffchainPublicKey,
+        ack_challenge: HalfKeyChallenge,
+    ) -> anyhow::Result<OutgoingTicketExposureGuard> {
+        let (_builder, exposure) = ledger
+            .new_multihop_ticket(
+                factory,
+                channel,
+                NonZeroU8::new(2).expect("path position"),
+                WinningProbability::ALWAYS,
+                HoprBalance::from(1_u32),
+                Some((next_hop, ack_challenge)),
+            )
+            .map_err(|error| anyhow::anyhow!("issue outgoing ticket: {error}"))?;
+        Ok(OutgoingTicketExposureGuard::new(ledger.clone(), exposure))
+    }
+
+    fn forwarded_packet(
+        previous_hop: OffchainPublicKey,
+        next_hop: OffchainPublicKey,
+        ack_challenge: HalfKeyChallenge,
+        received_ticket: UnacknowledgedTicket,
+        outgoing_exposure: OutgoingTicketExposureGuard,
+        incoming_reservation: Option<IncomingReservationGuard>,
+    ) -> IncomingForwardedPacket {
+        IncomingForwardedPacket {
+            packet_tag: Default::default(),
+            previous_hop,
+            next_hop,
+            data: Bytes::from_static(b"forwarded"),
+            ack_challenge,
+            received_ticket,
+            ack_key_prev_hop: HalfKey::random(),
+            outgoing_exposure: Some(outgoing_exposure),
+            incoming_reservation,
+        }
+    }
+
+    /// Two packets with the same sender-chosen acknowledgement hint: the first is forwarded, the second is rejected
+    /// by the ticket processor as a duplicate hint. Dropping the second signed packet must release its outgoing
+    /// exposure, so the channel's outstanding exposure returns to its prior value.
+    #[tokio::test]
+    async fn duplicate_acknowledgement_hint_releases_the_outgoing_exposure_of_the_dropped_packet() -> anyhow::Result<()>
+    {
+        let ledger = std::sync::Arc::new(OutgoingTicketLedger::new());
+        let factory = HoprTicketFactory::new(MemoryStore::default());
+        let channel = ChannelEntry::builder()
+            .between(&ChainKeypair::random(), &ChainKeypair::random())
+            .balance(HoprBalance::from(100_u32))
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+        let previous_hop = *OffchainKeypair::random().public();
+        let next_hop = *OffchainKeypair::random().public();
+        let ack_share = HalfKey::random();
+        let ack_challenge = ack_share.to_challenge()?;
+        let issuer = ChainKeypair::random();
+        let relay_key = ChainKeypair::random();
+
+        let first_ticket = build_incoming_ticket(&issuer, &relay_key, 0)?;
+        let second_ticket = build_incoming_ticket(&issuer, &relay_key, 1)?;
+        let first_guard = charge_outgoing(&ledger, &factory, &channel, next_hop, ack_challenge)?;
+        let second_guard = charge_outgoing(&ledger, &factory, &channel, next_hop, ack_challenge)?;
+        assert_eq!(
+            ledger.outstanding(channel.get_id()),
+            HoprBalance::from(2_u32),
+            "both signed packets are charged before the pipeline runs"
+        );
+
+        let decoder = std::sync::Arc::new(ScriptedForwardedDecoder::new([
+            forwarded_packet(previous_hop, next_hop, ack_challenge, first_ticket, first_guard, None),
+            forwarded_packet(previous_hop, next_hop, ack_challenge, second_ticket, second_guard, None),
+        ]));
+        let ticket_proc = std::sync::Arc::new(HoprUnacknowledgedTicketProcessor::new(
+            NoopChain {
+                me: relay_key.public().to_address(),
+            },
+            relay_key.clone(),
+            Hash::default(),
+            HoprUnacknowledgedTicketProcessorConfig::default(),
+        ));
+        let (ack_out_tx, _ack_out_rx) = mpsc::unbounded();
+        let (ack_in_tx, _ack_in_rx) = mpsc::unbounded();
+        let (app_tx, _app_rx) = hopr_utils::network_types::crossfire_sink::bounded_sink_channel(4);
+
+        start_incoming_packet_pipeline(
+            (
+                futures::sink::drain(),
+                futures::stream::iter([
+                    (PeerId::from(previous_hop), Bytes::from_static(&[1])),
+                    (PeerId::from(previous_hop), Bytes::from_static(&[2])),
+                ]),
+            ),
+            decoder,
+            ticket_proc,
+            futures::sink::drain::<TicketEvent>(),
+            (ack_out_tx, ack_in_tx),
+            ContextSender::new(app_tx).with_timeout(QUEUE_SEND_TIMEOUT),
+            PeerProtocolCounterRegistry::default(),
+            1,
+            |key| peer_id_mapper().map_key_to_id(key),
+        )
+        .await;
+
+        assert_eq!(
+            ledger.outstanding(channel.get_id()),
+            HoprBalance::from(1_u32),
+            "only the forwarded packet's exposure may stay charged; the duplicate hint's exposure must be released"
+        );
+        Ok(())
+    }
+
+    /// Creates a ticket processor whose incoming reservation expires after `timeout` and reserves `ticket` in its
+    /// incoming-value ledger, exactly as the decoder does before the pipeline sees the forwarded packet.
+    fn ticket_processor_with_incoming_reservation(
+        relay_key: &ChainKeypair,
+        issuer: &ChainKeypair,
+        ticket: &UnacknowledgedTicket,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<(
+        std::sync::Arc<HoprUnacknowledgedTicketProcessor<NoopChain>>,
+        std::sync::Arc<UnackedValueLedger>,
+        Address,
+    )> {
+        let ticket_proc = HoprUnacknowledgedTicketProcessor::new(
+            NoopChain {
+                me: relay_key.public().to_address(),
+            },
+            relay_key.clone(),
+            Hash::default(),
+            HoprUnacknowledgedTicketProcessorConfig {
+                unack_ticket_timeout: timeout,
+                ..HoprUnacknowledgedTicketProcessorConfig::default()
+            },
+        );
+        let ledger = ticket_proc.unacked_value_ledger();
+        let issuer_addr = issuer.public().to_address();
+        let verified = ticket.verified_ticket();
+        ledger
+            .try_reserve(
+                &issuer_addr,
+                verified.channel_epoch,
+                verified.index,
+                verified.amount,
+                verified.amount,
+                HoprBalance::from(100_u32),
+                HoprBalance::zero(),
+            )
+            .map_err(|error| anyhow::anyhow!("reserve incoming ticket: {error:?}"))?;
+        assert_eq!(
+            verified.amount,
+            ledger.reserved(&issuer_addr),
+            "the decoder reservation must be counted before the pipeline runs"
+        );
+        Ok((std::sync::Arc::new(ticket_proc), ledger, issuer_addr))
+    }
+
+    /// Asserts that the incoming reservation of a dropped packet was released and does not expire into the
+    /// issuer's permanent bad debt after the ledger TTL.
+    async fn assert_incoming_reservation_released_without_bad_debt(ledger: &UnackedValueLedger, issuer: &Address) {
+        assert_eq!(
+            HoprBalance::zero(),
+            ledger.reserved(issuer),
+            "the dropped packet's incoming reservation must be released immediately"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            HoprBalance::zero(),
+            ledger.expired_unacked(issuer),
+            "a packet the relay dropped itself must not expire into the issuer's bad debt"
+        );
+    }
+
+    /// A signed outgoing packet whose send to the transport fails must release its outgoing exposure and the
+    /// incoming reservation of the ticket it carried immediately, so neither expires into the issuer's bad debt.
+    #[tokio::test]
+    async fn transport_send_failure_releases_the_outgoing_exposure_of_the_dropped_packet() -> anyhow::Result<()> {
+        let ledger = std::sync::Arc::new(OutgoingTicketLedger::new());
+        let factory = HoprTicketFactory::new(MemoryStore::default());
+        let channel = ChannelEntry::builder()
+            .between(&ChainKeypair::random(), &ChainKeypair::random())
+            .balance(HoprBalance::from(100_u32))
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+        let previous_hop = *OffchainKeypair::random().public();
+        let next_hop = *OffchainKeypair::random().public();
+        let ack_challenge = HalfKey::random().to_challenge()?;
+        let issuer = ChainKeypair::random();
+        let relay_key = ChainKeypair::random();
+        let ticket = build_incoming_ticket(&issuer, &relay_key, 0)?;
+        let guard = charge_outgoing(&ledger, &factory, &channel, next_hop, ack_challenge)?;
+        assert_eq!(ledger.outstanding(channel.get_id()), HoprBalance::from(1_u32));
+        let (ticket_proc, incoming_ledger, issuer_addr) = ticket_processor_with_incoming_reservation(
+            &relay_key,
+            &issuer,
+            &ticket,
+            std::time::Duration::from_millis(50),
+        )?;
+
+        let decoder = std::sync::Arc::new(ScriptedForwardedDecoder::new([forwarded_packet(
+            previous_hop,
+            next_hop,
+            ack_challenge,
+            ticket,
+            guard,
+            None,
+        )]));
+        let (ack_out_tx, _ack_out_rx) = mpsc::unbounded();
+        let (ack_in_tx, _ack_in_rx) = mpsc::unbounded();
+        let (app_tx, _app_rx) = hopr_utils::network_types::crossfire_sink::bounded_sink_channel(4);
+
+        start_incoming_packet_pipeline(
+            (
+                FailingWire,
+                futures::stream::iter([(PeerId::from(previous_hop), Bytes::from_static(&[1]))]),
+            ),
+            decoder,
+            ticket_proc,
+            futures::sink::drain::<TicketEvent>(),
+            (ack_out_tx, ack_in_tx),
+            ContextSender::new(app_tx).with_timeout(QUEUE_SEND_TIMEOUT),
+            PeerProtocolCounterRegistry::default(),
+            1,
+            |key| peer_id_mapper().map_key_to_id(key),
+        )
+        .await;
+
+        assert_eq!(
+            ledger.outstanding(channel.get_id()),
+            HoprBalance::zero(),
+            "the send failure must release the signed packet's outgoing exposure"
+        );
+        assert_incoming_reservation_released_without_bad_debt(&incoming_ledger, &issuer_addr).await;
+        Ok(())
+    }
+
+    /// A forwarded packet whose next hop has no peer id is dropped before the transport sink is called. The
+    /// incoming reservation and cache entry of its ticket must be released instead of expiring into the issuer's
+    /// bad debt.
+    #[tokio::test]
+    async fn missing_next_hop_peer_id_releases_the_incoming_reservation_of_the_dropped_packet() -> anyhow::Result<()> {
+        let ledger = std::sync::Arc::new(OutgoingTicketLedger::new());
+        let factory = HoprTicketFactory::new(MemoryStore::default());
+        let channel = ChannelEntry::builder()
+            .between(&ChainKeypair::random(), &ChainKeypair::random())
+            .balance(HoprBalance::from(100_u32))
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+        let previous_hop = *OffchainKeypair::random().public();
+        let next_hop = *OffchainKeypair::random().public();
+        let ack_challenge = HalfKey::random().to_challenge()?;
+        let issuer = ChainKeypair::random();
+        let relay_key = ChainKeypair::random();
+        let ticket = build_incoming_ticket(&issuer, &relay_key, 0)?;
+        let guard = charge_outgoing(&ledger, &factory, &channel, next_hop, ack_challenge)?;
+        let (ticket_proc, incoming_ledger, issuer_addr) = ticket_processor_with_incoming_reservation(
+            &relay_key,
+            &issuer,
+            &ticket,
+            std::time::Duration::from_millis(50),
+        )?;
+
+        let decoder = std::sync::Arc::new(ScriptedForwardedDecoder::new([forwarded_packet(
+            previous_hop,
+            next_hop,
+            ack_challenge,
+            ticket,
+            guard,
+            None,
+        )]));
+        let (wire_out, mut wire_out_rx) = futures::channel::mpsc::unbounded::<(PeerId, Bytes)>();
+        let (ack_out_tx, _ack_out_rx) = mpsc::unbounded();
+        let (ack_in_tx, _ack_in_rx) = mpsc::unbounded();
+        let (app_tx, _app_rx) = hopr_utils::network_types::crossfire_sink::bounded_sink_channel(4);
+
+        start_incoming_packet_pipeline(
+            (
+                wire_out,
+                futures::stream::iter([(PeerId::from(previous_hop), Bytes::from_static(&[1]))]),
+            ),
+            decoder,
+            ticket_proc,
+            futures::sink::drain::<TicketEvent>(),
+            (ack_out_tx, ack_in_tx),
+            ContextSender::new(app_tx).with_timeout(QUEUE_SEND_TIMEOUT),
+            PeerProtocolCounterRegistry::default(),
+            1,
+            |_| None,
+        )
+        .await;
+
+        assert!(
+            wire_out_rx.try_recv().is_err(),
+            "a packet without a next-hop peer id must not reach the transport sink"
+        );
+        assert_eq!(
+            ledger.outstanding(channel.get_id()),
+            HoprBalance::zero(),
+            "the dropped packet must release its outgoing exposure"
+        );
+        assert_incoming_reservation_released_without_bad_debt(&incoming_ledger, &issuer_addr).await;
+        Ok(())
+    }
+
+    /// A ticket processor that rejects every insertion without touching the ledger, so the pipeline's pre-forward
+    /// failure path can only release the reservation through the incoming reservation guard.
+    struct RejectingTicketProc;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("injected ticket rejection")]
+    struct RejectedTicket;
+
+    impl UnacknowledgedTicketProcessor for RejectingTicketProc {
+        type Error = RejectedTicket;
+
+        fn insert_unacknowledged_ticket(
+            &self,
+            _: &OffchainPublicKey,
+            _: HalfKeyChallenge,
+            _: UnacknowledgedTicket,
+        ) -> Result<(), Self::Error> {
+            Err(RejectedTicket)
+        }
+
+        fn acknowledge_tickets(
+            &self,
+            _: OffchainPublicKey,
+            _: Vec<Acknowledgement>,
+        ) -> Result<Vec<ResolvedAcknowledgement>, TicketAcknowledgementError<Self::Error>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A packet carrying an armed incoming-reservation guard must keep its reservation after the ticket processor
+    /// accepts the ticket and the packet is forwarded; the pipeline disarms the guard before dropping the packet.
+    #[tokio::test]
+    async fn successful_forwarding_keeps_the_incoming_reservation_of_an_accepted_packet() -> anyhow::Result<()> {
+        let ledger = std::sync::Arc::new(OutgoingTicketLedger::new());
+        let factory = HoprTicketFactory::new(MemoryStore::default());
+        let channel = ChannelEntry::builder()
+            .between(&ChainKeypair::random(), &ChainKeypair::random())
+            .balance(HoprBalance::from(100_u32))
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+        let previous_hop = *OffchainKeypair::random().public();
+        let next_hop = *OffchainKeypair::random().public();
+        let ack_challenge = HalfKey::random().to_challenge()?;
+        let issuer = ChainKeypair::random();
+        let relay_key = ChainKeypair::random();
+        let ticket = build_incoming_ticket(&issuer, &relay_key, 0)?;
+        let guard = charge_outgoing(&ledger, &factory, &channel, next_hop, ack_challenge)?;
+        let (ticket_proc, incoming_ledger, issuer_addr) = ticket_processor_with_incoming_reservation(
+            &relay_key,
+            &issuer,
+            &ticket,
+            std::time::Duration::from_secs(60),
+        )?;
+        let (channel_epoch, index, expected) = {
+            let verified = ticket.verified_ticket();
+            (verified.channel_epoch, verified.index, verified.amount)
+        };
+        let reservation = IncomingReservationGuard::new(incoming_ledger.clone(), issuer_addr, channel_epoch, index);
+        let decoder = std::sync::Arc::new(ScriptedForwardedDecoder::new([forwarded_packet(
+            previous_hop,
+            next_hop,
+            ack_challenge,
+            ticket,
+            guard,
+            Some(reservation),
+        )]));
+        let (wire_out, mut wire_out_rx) = futures::channel::mpsc::unbounded::<(PeerId, Bytes)>();
+        let (ack_out_tx, mut ack_out_rx) = mpsc::unbounded();
+        let (ack_in_tx, _ack_in_rx) = mpsc::unbounded();
+        let (app_tx, _app_rx) = hopr_utils::network_types::crossfire_sink::bounded_sink_channel(4);
+
+        start_incoming_packet_pipeline(
+            (
+                wire_out,
+                futures::stream::iter([(PeerId::from(previous_hop), Bytes::from_static(&[1]))]),
+            ),
+            decoder,
+            ticket_proc,
+            futures::sink::drain::<TicketEvent>(),
+            (ack_out_tx, ack_in_tx),
+            ContextSender::new(app_tx).with_timeout(QUEUE_SEND_TIMEOUT),
+            PeerProtocolCounterRegistry::default(),
+            1,
+            |key| peer_id_mapper().map_key_to_id(key),
+        )
+        .await;
+
+        assert!(
+            wire_out_rx.try_recv().is_ok(),
+            "the accepted packet must be forwarded to the next hop"
+        );
+        assert!(
+            ack_out_rx.try_recv().is_ok(),
+            "the forwarded packet must be acknowledged to the previous hop"
+        );
+        assert_eq!(
+            incoming_ledger.reserved(&issuer_addr),
+            expected,
+            "the accepted ticket's incoming reservation must stay charged; dropping the armed guard must not release \
+             it"
+        );
+        assert_eq!(
+            incoming_ledger.expired_unacked(&issuer_addr),
+            HoprBalance::zero(),
+            "an accepted reservation must not expire into bad debt"
+        );
+        Ok(())
+    }
+
+    /// A ticket rejected before forwarding must release its armed incoming reservation when the guard is dropped.
+    #[tokio::test]
+    async fn failed_ticket_insert_releases_the_armed_incoming_reservation_of_the_dropped_packet() -> anyhow::Result<()>
+    {
+        let ledger = std::sync::Arc::new(OutgoingTicketLedger::new());
+        let factory = HoprTicketFactory::new(MemoryStore::default());
+        let channel = ChannelEntry::builder()
+            .between(&ChainKeypair::random(), &ChainKeypair::random())
+            .balance(HoprBalance::from(100_u32))
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+        let previous_hop = *OffchainKeypair::random().public();
+        let next_hop = *OffchainKeypair::random().public();
+        let ack_challenge = HalfKey::random().to_challenge()?;
+        let issuer = ChainKeypair::random();
+        let relay_key = ChainKeypair::random();
+        let ticket = build_incoming_ticket(&issuer, &relay_key, 0)?;
+        let guard = charge_outgoing(&ledger, &factory, &channel, next_hop, ack_challenge)?;
+        let (channel_epoch, index, amount) = {
+            let verified = ticket.verified_ticket();
+            (verified.channel_epoch, verified.index, verified.amount)
+        };
+        let issuer_addr = issuer.public().to_address();
+        let incoming_ledger = std::sync::Arc::new(UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        incoming_ledger
+            .try_reserve(
+                &issuer_addr,
+                channel_epoch,
+                index,
+                amount,
+                amount,
+                HoprBalance::from(100_u32),
+                HoprBalance::zero(),
+            )
+            .map_err(|error| anyhow::anyhow!("reserve incoming ticket: {error:?}"))?;
+        let reservation = IncomingReservationGuard::new(incoming_ledger.clone(), issuer_addr, channel_epoch, index);
+        let decoder = std::sync::Arc::new(ScriptedForwardedDecoder::new([forwarded_packet(
+            previous_hop,
+            next_hop,
+            ack_challenge,
+            ticket,
+            guard,
+            Some(reservation),
+        )]));
+        let (wire_out, mut wire_out_rx) = futures::channel::mpsc::unbounded::<(PeerId, Bytes)>();
+        let (ack_out_tx, _ack_out_rx) = mpsc::unbounded();
+        let (ack_in_tx, _ack_in_rx) = mpsc::unbounded();
+        let (app_tx, _app_rx) = hopr_utils::network_types::crossfire_sink::bounded_sink_channel(4);
+
+        start_incoming_packet_pipeline(
+            (
+                wire_out,
+                futures::stream::iter([(PeerId::from(previous_hop), Bytes::from_static(&[1]))]),
+            ),
+            decoder,
+            std::sync::Arc::new(RejectingTicketProc),
+            futures::sink::drain::<TicketEvent>(),
+            (ack_out_tx, ack_in_tx),
+            ContextSender::new(app_tx).with_timeout(QUEUE_SEND_TIMEOUT),
+            PeerProtocolCounterRegistry::default(),
+            1,
+            |key| peer_id_mapper().map_key_to_id(key),
+        )
+        .await;
+
+        assert!(
+            wire_out_rx.try_recv().is_err(),
+            "a packet whose ticket was rejected must not reach the transport sink"
+        );
+        assert_eq!(
+            ledger.outstanding(channel.get_id()),
+            HoprBalance::zero(),
+            "the dropped packet must release its outgoing exposure"
+        );
+        assert_eq!(
+            incoming_ledger.reserved(&issuer_addr),
+            HoprBalance::zero(),
+            "dropping the still-armed guard must release the incoming reservation"
+        );
+        assert_eq!(
+            incoming_ledger.expired_unacked(&issuer_addr),
+            HoprBalance::zero(),
+            "the released reservation must not expire into bad debt"
         );
         Ok(())
     }

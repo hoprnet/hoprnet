@@ -18,8 +18,8 @@ use hopr_api::{
 use hopr_crypto_packet::{HoprSurb, prelude::HoprPacket};
 use hopr_protocol_app::prelude::{ApplicationDataIn, ApplicationDataOut};
 use hopr_protocol_hopr::{
-    HoprCodecConfig, HoprDecoder, HoprEncoder, HoprUnacknowledgedTicketProcessor, MemorySurbStore, PacketEncoder,
-    SurbStoreConfig,
+    HoprCodecConfig, HoprDecoder, HoprEncoder, HoprUnacknowledgedTicketProcessor,
+    HoprUnacknowledgedTicketProcessorConfig, MemorySurbStore, OutgoingTicketLedger, PacketEncoder, SurbStoreConfig,
 };
 use hopr_protocol_pix::{SsaGeneratorConfig, SsaShareGenerator};
 use hopr_ticket_manager::{HoprTicketFactory, MemoryStore};
@@ -122,6 +122,7 @@ fn pipeline_e2e_forward(c: &mut Criterion) {
     let codec_config = HoprCodecConfig {
         outgoing_ticket_price: Some(HoprBalance::from_str("0.1 wxHOPR").expect("valid balance")),
         outgoing_win_prob: Some(WinningProbability::try_from_f64(WIN_PROB).expect("valid win prob")),
+        outgoing_exposure_multiplier: 1_000_000,
         ..Default::default()
     };
 
@@ -230,12 +231,22 @@ fn pipeline_e2e_forward(c: &mut Criterion) {
 
                         let unack_proc = MemorySurbStore::new(SurbStoreConfig::default());
 
+                        let outgoing_ticket_ledger = std::sync::Arc::new(
+                            OutgoingTicketLedger::new()
+                                .with_balance_multiplier(codec_config.outgoing_exposure_multiplier),
+                        );
                         let ticket_proc = HoprUnacknowledgedTicketProcessor::new(
                             chain_api.clone(),
                             PEERS_CHAIN[SENDER_IDX].clone(),
                             Default::default(),
-                            Default::default(),
-                        );
+                            HoprUnacknowledgedTicketProcessorConfig {
+                                // The benchmark does not acknowledge most tickets; keep the bad-debt gate out of the
+                                // measured path, as the default limit would refuse packets partway through a run.
+                                max_expired_unacked_value: HoprBalance::new_base(1_000_000_000_u32),
+                                ..Default::default()
+                            },
+                        )
+                        .with_outgoing_ticket_ledger(outgoing_ticket_ledger.clone());
 
                         let ticket_mgr = std::sync::Arc::new(HoprTicketFactory::new(MemoryStore::default()));
 
@@ -267,7 +278,8 @@ fn pipeline_e2e_forward(c: &mut Criterion) {
                             Default::default(),
                             codec_config,
                             ticket_proc.unacked_value_ledger(),
-                        );
+                        )
+                        .with_outgoing_ticket_ledger(outgoing_ticket_ledger);
 
                         let processes = hopr_transport::protocol::PacketPipelineBuilder::new(PEERS[SENDER_IDX].clone())
                             .transport((mixer_tx, wire_in_rx))

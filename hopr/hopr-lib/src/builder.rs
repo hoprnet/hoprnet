@@ -1148,8 +1148,9 @@ macro_rules! impl_build_methods {
             let tmgr_clone = ticket_manager.clone();
             // The transport's decoder and ticket processor reserve unacknowledged ticket values in this ledger;
             // this task releases a winner's value once the ticket is in the manager queue.
-            let unacked_value_ledger = Arc::new(hopr_transport::UnackedValueLedger::new(
+            let unacked_value_ledger = Arc::new(hopr_transport::UnackedValueLedger::new_with_bad_debt_limit(
                 pre.cfg.protocol.packet.ack_processor.unack_ticket_timeout,
+                pre.cfg.protocol.packet.ack_processor.max_expired_unacked_value,
             ));
             let ledger_for_events = unacked_value_ledger.clone();
             spawn(

@@ -477,12 +477,17 @@ where
         let chain_key = chain_key.expect("identity() must be called before building the pipeline");
         let channels_dst = channels_dst.expect("channels_dst() must be called before building the pipeline");
 
+        let outgoing_ticket_ledger = std::sync::Arc::new(
+            hopr_protocol_hopr::OutgoingTicketLedger::new_with_ttl(cfg.ack_processor.unack_ticket_timeout)
+                .with_balance_multiplier(cfg.codec.outgoing_exposure_multiplier),
+        );
         let mut unack_ticket_proc = HoprUnacknowledgedTicketProcessor::new(
             chain_api.clone(),
             chain_key.clone(),
             channels_dst,
             cfg.ack_processor,
-        );
+        )
+        .with_outgoing_ticket_ledger(outgoing_ticket_ledger.clone());
         if let Some(ledger) = unacked_value_ledger {
             unack_ticket_proc = unack_ticket_proc.with_unacked_value_ledger(ledger);
         }
@@ -505,7 +510,8 @@ where
             channels_dst,
             cfg.codec,
             unack_ticket_proc.unacked_value_ledger(),
-        );
+        )
+        .with_outgoing_ticket_ledger(outgoing_ticket_ledger);
 
         // Wrapped unconditionally: with no resolver configured nothing places a node, so no leg is
         // ever identified and the decorator costs one closure call per minted SURB.
