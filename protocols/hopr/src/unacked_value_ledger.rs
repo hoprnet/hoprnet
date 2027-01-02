@@ -88,6 +88,12 @@ struct ReservationEntry {
     acknowledged: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ExpiredCharge {
+    seq: u64,
+    value: HoprBalance,
+}
+
 /// Reservations of one issuer: lookup by `(epoch, index)` plus insertion order for lazy expiry.
 #[derive(Default)]
 struct IssuerReservations {
@@ -102,7 +108,11 @@ struct IssuerReservations {
     /// Charges already in [`Self::expired_unacked`], keyed by ticket, so that a late acknowledgement, hand-over or
     /// release can reverse only that ticket's debt. Bounded to [`MAX_TRACKED_EXPIRED_CHARGES`]; charges evicted from
     /// this map stay counted in the bad-debt bucket.
-    expired_charges: BTreeMap<(u32, u64), HoprBalance>,
+    expired_charges: HashMap<(u32, u64), ExpiredCharge>,
+    /// Expired charges ordered by when they were recorded, so eviction drops the oldest expired charge.
+    expired_order: BTreeMap<u64, (u32, u64)>,
+    /// Monotonic sequence for [`Self::expired_order`].
+    next_expired_seq: u64,
     /// Cumulative face value handed over to the ticket manager; monotonic, as slots are never removed.
     handed_over: HoprBalance,
     /// Indices accepted so far; `None` until the first ticket.
@@ -130,17 +140,26 @@ impl IssuerReservations {
     }
 
     fn track_expired_charge(&mut self, key: (u32, u64), value: HoprBalance) {
-        self.expired_charges.insert(key, value);
+        let seq = self.next_expired_seq;
+        self.next_expired_seq += 1;
+        if let Some(previous) = self.expired_charges.insert(key, ExpiredCharge { seq, value }) {
+            self.expired_order.remove(&previous.seq);
+        }
+        self.expired_order.insert(seq, key);
         while self.expired_charges.len() > MAX_TRACKED_EXPIRED_CHARGES {
-            self.expired_charges.pop_first();
+            let Some((_, oldest)) = self.expired_order.pop_first() else {
+                break;
+            };
+            self.expired_charges.remove(&oldest);
         }
     }
 
     /// Reverses the bad debt of one expired ticket once it is settled late; returns the reversed value.
     fn settle_expired(&mut self, key: (u32, u64)) -> Option<HoprBalance> {
-        let value = self.expired_charges.remove(&key)?;
-        self.expired_unacked -= value;
-        Some(value)
+        let charge = self.expired_charges.remove(&key)?;
+        self.expired_order.remove(&charge.seq);
+        self.expired_unacked -= charge.value;
+        Some(charge.value)
     }
 }
 
@@ -236,7 +255,7 @@ pub struct UnackedValueLedger {
 
 impl UnackedValueLedger {
     /// Creates a ledger whose reservations expire after `ttl` and whose default bad-debt limit per issuer is
-    /// [`default_max_expired_unacked`] (1 wxHOPR).
+    /// `default_max_expired_unacked` (1 wxHOPR).
     pub fn new(ttl: Duration) -> Self {
         Self::new_with_bad_debt_limit(ttl, default_max_expired_unacked())
     }
@@ -615,6 +634,34 @@ mod tests {
         ledger.hand_over(&issuer, 1, 2, bal(10));
         assert_eq!(ledger.expired_unacked(&issuer), bal(0));
         assert_eq!(ledger.handoff_mark(&issuer), bal(10));
+    }
+
+    #[test]
+    fn expired_charge_eviction_keeps_the_most_recently_expired_tickets() {
+        let ledger = UnackedValueLedger::new_with_bad_debt_limit(Duration::from_secs(60), bal(10_000));
+        let issuer = Address::from([1u8; 20]);
+
+        // Reserve in descending index order so that the lowest index expires last, after the tracking capacity is full.
+        for index in (0..=MAX_TRACKED_EXPIRED_CHARGES as u64).rev() {
+            assert_eq!(
+                ledger.try_reserve(&issuer, 1, index, bal(1), bal(1), bal(10_000), bal(0)),
+                Ok(()),
+                "index {index}"
+            );
+        }
+        {
+            let slot = ledger.slot(&issuer);
+            let mut slot = slot.lock();
+            slot.prune(Instant::now() + ledger.ttl + Duration::from_millis(1), ledger.ttl);
+            assert_eq!(slot.expired_unacked, bal(MAX_TRACKED_EXPIRED_CHARGES as u64 + 1));
+        }
+
+        // The newest expired charge (index 0) must remain reversible; the oldest one (index 4096) was evicted and
+        // stays in the bad-debt bucket.
+        ledger.release(&issuer, 1, 0);
+        assert_eq!(ledger.expired_unacked(&issuer), bal(MAX_TRACKED_EXPIRED_CHARGES as u64));
+        ledger.release(&issuer, 1, MAX_TRACKED_EXPIRED_CHARGES as u64);
+        assert_eq!(ledger.expired_unacked(&issuer), bal(MAX_TRACKED_EXPIRED_CHARGES as u64));
     }
 
     #[test]

@@ -250,7 +250,7 @@ struct IssuanceState {
 /// the same balance. It is released when:
 /// - the packet carrying the ticket is not handed to the transport layer ([`OutgoingTicketExposureGuard`]),
 /// - the next hop's acknowledgement for the packet arrives ([`Self::on_acknowledgement`]),
-/// - the on-chain ticket index shows the ticket's index was settled or neglected ([`ChannelExposure::prune`]),
+/// - the on-chain ticket index shows the ticket's index was settled or neglected (`ChannelExposure::prune`),
 /// - the channel epoch changes, which makes the old epoch's tickets unredeemable and resets the exposure,
 /// - the ticket is not acknowledged within the ledger TTL ([`Self::new_with_ttl`]), pruned lazily on access.
 ///
