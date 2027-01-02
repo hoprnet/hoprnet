@@ -36,6 +36,17 @@ pub struct HoprCodecConfig {
         serde_as(as = "Option<serde_with::DisplayFromStr>")
     )]
     pub min_incoming_ticket_price: Option<hopr_api::types::primitive::balance::HoprBalance>,
+    /// Minimum face value required for incoming tickets whose winning probability exceeds the network minimum.
+    ///
+    /// Tickets at the network minimum probability are accepted at their expected value. Defaults to 1 wxHOPR
+    /// (the default auto-redeeming strategy minimum); zero disables the floor.
+    #[default(default_min_incoming_ticket_value())]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_min_incoming_ticket_value"),
+        serde_as(as = "serde_with::DisplayFromStr")
+    )]
+    pub min_incoming_ticket_value: hopr_api::types::primitive::balance::HoprBalance,
     /// Optional probability of winning an outgoing ticket.
     ///
     /// If not set (default), the network default will be used, which is the minimum allowed winning probability in the
@@ -56,10 +67,15 @@ pub struct HoprCodecConfig {
     pub replay_filter: crate::ReplayFilterConfig,
 }
 
+fn default_min_incoming_ticket_value() -> hopr_api::types::primitive::balance::HoprBalance {
+    hopr_api::types::primitive::balance::HoprBalance::new_base(1)
+}
+
 impl PartialEq for HoprCodecConfig {
     fn eq(&self, other: &Self) -> bool {
         self.outgoing_ticket_price.eq(&other.outgoing_ticket_price)
             && self.min_incoming_ticket_price.eq(&other.min_incoming_ticket_price)
+            && self.min_incoming_ticket_value.eq(&other.min_incoming_ticket_value)
             && self.replay_filter.eq(&other.replay_filter)
             && match (self.outgoing_win_prob, other.outgoing_win_prob) {
                 (Some(a), Some(b)) => a.approx_eq(&b),
@@ -82,14 +98,14 @@ mod tests {
         crypto::prelude::*,
         crypto_random::Randomizable,
         internal::{prelude::*, routing::ResolvedTransportRouting},
-        primitive::prelude::HoprBalance,
+        primitive::{prelude::HoprBalance, traits::BytesEncodable},
     };
     use hopr_chain_connector::{
         HoprBlockchainSafeConnector,
         testing::{BlokliTestClient, StaticState},
     };
     use hopr_crypto_packet::{
-        HoprKeyIdent, HoprPixSpec, HoprSphinxHeaderSpec, HoprSurb, prelude::HoprPacket,
+        HoprKeyIdent, HoprPixSpec, HoprSphinxHeaderSpec, HoprSurb, errors::ValidationErrorKind, prelude::HoprPacket,
         sphinx::prelude::SphinxHeaderSpec as _,
     };
     use hopr_protocol_pix::{EntryShareGenerator, ExitAcknowledgementShareProcessor, SsaId, SsaShareGenerator};
@@ -117,6 +133,10 @@ mod tests {
     const MAX_PACKETS: usize = 2_000;
 
     pub fn create_encoder(sender: &Node) -> TestEncoder {
+        create_encoder_with_config(sender, HoprCodecConfig::default())
+    }
+
+    fn create_encoder_with_config(sender: &Node, cfg: HoprCodecConfig) -> TestEncoder {
         HoprEncoder::new(
             sender.chain_key.clone(),
             sender.chain_api.clone(),
@@ -124,7 +144,7 @@ mod tests {
             HoprTicketFactory::new(MemoryStore::default()),
             Hash::default(),
             sender.ssa_gen.clone(),
-            HoprCodecConfig::default(),
+            cfg,
         )
     }
 
@@ -133,6 +153,19 @@ mod tests {
     /// The replay filter defaults to a 10-million-token generation, which allocates tens of megabytes per
     /// decoder; the codec tests build several, so they use the smallest generation the config accepts.
     pub fn test_codec_config() -> HoprCodecConfig {
+        HoprCodecConfig {
+            // The codec tests use the test client's default 1 wxHOPR ticket price.
+            min_incoming_ticket_value: HoprBalance::zero(),
+            replay_filter: crate::ReplayFilterConfig {
+                max_tracked_packets: crate::MIN_TRACKED_PACKETS,
+                ..Default::default()
+            },
+            ..HoprCodecConfig::default()
+        }
+    }
+
+    /// Codec config with the default redemption floor and a small replay filter.
+    fn default_floor_codec_config() -> HoprCodecConfig {
         HoprCodecConfig {
             replay_filter: crate::ReplayFilterConfig {
                 max_tracked_packets: crate::MIN_TRACKED_PACKETS,
@@ -143,13 +176,17 @@ mod tests {
     }
 
     pub fn create_decoder(receiver: &Node) -> TestDecoder {
+        create_decoder_with_config(receiver, test_codec_config())
+    }
+
+    fn create_decoder_with_config(receiver: &Node, cfg: HoprCodecConfig) -> TestDecoder {
         HoprDecoder::new(
             (receiver.offchain_key.clone(), receiver.chain_key.clone()),
             receiver.chain_api.clone(),
             receiver.surb_store.clone(),
             HoprTicketFactory::new(MemoryStore::default()),
             Hash::default(),
-            test_codec_config(),
+            cfg,
             // These decoders are driven without acknowledgements, so reservations must lapse at once.
             Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(1))),
         )
@@ -399,6 +436,181 @@ mod tests {
         let in_packet = in_packet.try_as_final().ok_or(anyhow::anyhow!("packet is not final"))?;
 
         assert_eq!(data, in_packet.plain_text.as_ref());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relay_caps_propagated_win_prob_to_keep_outgoing_ticket_above_floor() -> anyhow::Result<()> {
+        let price: HoprBalance = "0.75 wxHOPR".parse()?;
+        let floor = HoprBalance::new_base(1);
+        let min_win_prob = WinningProbability::try_from_f64(0.5)?;
+        let blokli_client = create_blokli_client_with_ticket_values(price, min_win_prob)?;
+        let sender = create_node(0, &blokli_client).await?;
+        let relay = create_node(1, &blokli_client).await?;
+        let next = create_node(2, &blokli_client).await?;
+        let receiver = create_node(3, &blokli_client).await?;
+
+        let sender_encoder = create_encoder_with_config(
+            &sender,
+            HoprCodecConfig {
+                outgoing_win_prob: Some(WinningProbability::ALWAYS),
+                ..test_codec_config()
+            },
+        );
+        let relay_decoder = HoprDecoder::new(
+            (relay.offchain_key.clone(), relay.chain_key.clone()),
+            relay.chain_api.clone(),
+            relay.surb_store.clone(),
+            HoprTicketFactory::new(MemoryStore::default()),
+            Hash::default(),
+            HoprCodecConfig {
+                min_incoming_ticket_value: floor,
+                ..test_codec_config()
+            },
+            Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(30))),
+        );
+
+        let out_packet = sender_encoder.encode_packet(
+            b"capped ticket",
+            ResolvedTransportRouting::Forward {
+                pseudonym: HoprPseudonym::random(),
+                forward_path: ValidatedPath::new(
+                    sender.chain_key.public().to_address(),
+                    vec![
+                        relay.chain_key.public().to_address(),
+                        next.chain_key.public().to_address(),
+                        receiver.chain_key.public().to_address(),
+                    ],
+                    &sender.chain_api.as_path_resolver(),
+                )
+                .await?,
+                return_paths: vec![],
+            },
+            None,
+            None,
+        )?;
+
+        let fwd_packet = relay_decoder.decode(sender.offchain_key.public().into(), out_packet.data)?;
+        let fwd_packet = fwd_packet
+            .try_as_forwarded()
+            .ok_or(anyhow::anyhow!("packet is not forwarded"))?;
+        let outgoing_ticket = Ticket::try_from(&fwd_packet.data[fwd_packet.data.len() - Ticket::SIZE..])?;
+
+        let expected_cap = WinningProbability::try_from_f64(0.75)?;
+        assert!(
+            outgoing_ticket.win_prob().approx_eq(&expected_cap),
+            "incoming probability 1.0 must be capped to {expected_cap}, got {}",
+            outgoing_ticket.win_prob()
+        );
+        assert!(
+            outgoing_ticket.amount >= floor,
+            "outgoing ticket {} must stay at or above the redemption floor {floor}",
+            outgoing_ticket.amount
+        );
+        Ok(())
+    }
+
+    /// A dev-chain node mints honest tickets at the network minimum probability, whose face value is far
+    /// below the default 1 wxHOPR redemption floor. Both relays must still accept and forward them.
+    #[tokio::test]
+    async fn default_floor_accepts_honest_dev_chain_tickets_end_to_end() -> anyhow::Result<()> {
+        let min_win_prob = WinningProbability::try_from_f64(0.000125)?;
+        let blokli_client = create_blokli_client_with_ticket_values(HoprBalance::from(100u64), min_win_prob)?;
+        let sender = create_node(0, &blokli_client).await?;
+        let relay = create_node(1, &blokli_client).await?;
+        let next = create_node(2, &blokli_client).await?;
+        let receiver = create_node(3, &blokli_client).await?;
+
+        let out_packet = create_encoder(&sender).encode_packet(
+            b"honest dev chain ticket",
+            ResolvedTransportRouting::Forward {
+                pseudonym: HoprPseudonym::random(),
+                forward_path: ValidatedPath::new(
+                    sender.chain_key.public().to_address(),
+                    vec![
+                        relay.chain_key.public().to_address(),
+                        next.chain_key.public().to_address(),
+                        receiver.chain_key.public().to_address(),
+                    ],
+                    &sender.chain_api.as_path_resolver(),
+                )
+                .await?,
+                return_paths: vec![],
+            },
+            None,
+            None,
+        )?;
+
+        let relay_decoder = create_decoder_with_config(&relay, default_floor_codec_config());
+        let fwd_packet = relay_decoder.decode(sender.offchain_key.public().into(), out_packet.data)?;
+        let fwd_packet = fwd_packet
+            .try_as_forwarded()
+            .ok_or(anyhow::anyhow!("honest dev-chain packet was not forwarded"))?;
+        let outgoing_ticket = Ticket::try_from(&fwd_packet.data[fwd_packet.data.len() - Ticket::SIZE..])?;
+        assert!(
+            outgoing_ticket.win_prob().approx_eq(&min_win_prob),
+            "outgoing probability must stay at the network minimum, got {}",
+            outgoing_ticket.win_prob()
+        );
+        assert_eq!(HoprBalance::from(800_000u64), outgoing_ticket.amount);
+
+        let next_decoder = create_decoder_with_config(&next, default_floor_codec_config());
+        let next_packet = next_decoder.decode(relay.offchain_key.public().into(), fwd_packet.data.clone())?;
+        assert!(
+            next_packet.try_as_forwarded().is_some(),
+            "the second relay must accept the honest dev-chain ticket"
+        );
+        Ok(())
+    }
+
+    /// On the same dev-chain economics, a sender-chosen probability of 1.0 cutting the face value below
+    /// the default redemption floor must be rejected.
+    #[tokio::test]
+    async fn default_floor_rejects_dev_chain_ticket_at_probability_one() -> anyhow::Result<()> {
+        let min_win_prob = WinningProbability::try_from_f64(0.000125)?;
+        let floor = HoprBalance::new_base(1);
+        let blokli_client = create_blokli_client_with_ticket_values(HoprBalance::from(100u64), min_win_prob)?;
+        let sender = create_node(0, &blokli_client).await?;
+        let relay = create_node(1, &blokli_client).await?;
+        let next = create_node(2, &blokli_client).await?;
+        let receiver = create_node(3, &blokli_client).await?;
+
+        let sender_encoder = create_encoder_with_config(
+            &sender,
+            HoprCodecConfig {
+                outgoing_win_prob: Some(WinningProbability::ALWAYS),
+                ..test_codec_config()
+            },
+        );
+        let out_packet = sender_encoder.encode_packet(
+            b"inflated probability ticket",
+            ResolvedTransportRouting::Forward {
+                pseudonym: HoprPseudonym::random(),
+                forward_path: ValidatedPath::new(
+                    sender.chain_key.public().to_address(),
+                    vec![
+                        relay.chain_key.public().to_address(),
+                        next.chain_key.public().to_address(),
+                        receiver.chain_key.public().to_address(),
+                    ],
+                    &sender.chain_api.as_path_resolver(),
+                )
+                .await?,
+                return_paths: vec![],
+            },
+            None,
+            None,
+        )?;
+
+        let relay_decoder = create_decoder_with_config(&relay, default_floor_codec_config());
+        match relay_decoder.decode(sender.offchain_key.public().into(), out_packet.data) {
+            Err(IncomingPacketError::InvalidTicket(_, validation)) => assert!(
+                matches!(validation.kind, ValidationErrorKind::LowValue(value) if value == floor),
+                "expected LowValue({floor}), got: {:?}",
+                validation.kind
+            ),
+            other => anyhow::bail!("expected probability-1.0 ticket to be rejected, got: {other:?}"),
+        }
         Ok(())
     }
 
@@ -1847,6 +2059,7 @@ mod tests {
     #[test]
     fn codec_config_equality_should_include_the_replay_filter() {
         let base = HoprCodecConfig::default();
+        assert_eq!(HoprBalance::new_base(1), base.min_incoming_ticket_value);
         assert_eq!(base, HoprCodecConfig::default());
 
         let other = HoprCodecConfig {
@@ -1866,6 +2079,15 @@ mod tests {
             ..base
         };
         assert_ne!(base, other, "a different shard count must make the configs unequal");
+
+        let other = HoprCodecConfig {
+            min_incoming_ticket_value: HoprBalance::zero(),
+            ..base
+        };
+        assert_ne!(
+            base, other,
+            "a different incoming ticket value floor must make the configs unequal"
+        );
     }
 
     #[cfg(feature = "serde")]
@@ -1884,6 +2106,7 @@ mod tests {
         // An omitted block must fall back to the defaults, not fail under `deny_unknown_fields`.
         let omitted: HoprCodecConfig = serde_saphyr::from_str("outgoing_ticket_price: null\n")?;
         assert_eq!(crate::ReplayFilterConfig::default(), omitted.replay_filter);
+        assert_eq!(HoprBalance::new_base(1), omitted.min_incoming_ticket_value);
 
         Ok(())
     }

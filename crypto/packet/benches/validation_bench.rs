@@ -42,6 +42,7 @@ pub fn validate_ticket_bench(c: &mut Criterion) {
         .unwrap();
 
     let now = SystemTime::now();
+    let min_incoming_ticket_value = HoprBalance::new_base(1);
     let mut group = c.benchmark_group("validate_ticket_bench");
     group.sample_size(SAMPLE_SIZE);
     group.throughput(Throughput::Elements(1));
@@ -51,6 +52,7 @@ pub fn validate_ticket_bench(c: &mut Criterion) {
                 ticket.leak(),
                 &channel,
                 HoprBalance::new_base(10),
+                min_incoming_ticket_value,
                 WinningProbability::ALWAYS,
                 1,
                 HoprBalance::new_base(200),

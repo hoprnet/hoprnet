@@ -58,7 +58,10 @@ pub fn create_decoder(receiver: &Node) -> TestDecoder {
         MemorySurbStore::new(SurbStoreConfig::default()),
         HoprTicketFactory::new(RedbStore::new_temp().unwrap()),
         Hash::default(),
-        HoprCodecConfig::default(),
+        HoprCodecConfig {
+            min_incoming_ticket_value: hopr_api::types::primitive::balance::HoprBalance::zero(),
+            ..Default::default()
+        },
         Arc::new(hopr_protocol_hopr::UnackedValueLedger::new(
             std::time::Duration::from_secs(30),
         )),
