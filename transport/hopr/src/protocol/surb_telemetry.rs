@@ -1753,8 +1753,9 @@ impl RelayerHealth {
             .collect()
     }
 
-    /// Relayers known dead for any of `exits` (tag `0` is unscoped), for settling a wipe across the
-    /// verdicts standing in the same flush.
+    /// Relayers known dead for any of `exits` (tag `0` being an unscoped verdict, which sweeps in
+    /// every per-Exit verdict too), for settling a wipe across the verdicts standing in the same
+    /// flush.
     fn known_dead_relayers_for(&self, exits: &std::collections::HashSet<u32>) -> Vec<OffchainPublicKey> {
         let all_scoped = exits.contains(&0);
         let mut relayers: Vec<OffchainPublicKey> = self.probation.iter().map(|relayer| *relayer).collect();

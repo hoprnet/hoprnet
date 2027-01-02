@@ -1145,8 +1145,8 @@ where
     /// computed on a miss.
     ///
     /// Single-path callers draw with `pick_one`; batch callers (see
-    /// [`PathPlanner::resolve_diverse_return_paths`]) work over the collection directly, paying one
-    /// cache lookup instead of one per path.
+    /// [`PathPlanner::resolve_diverse_return_paths_from`]) work over the collection directly, paying
+    /// one cache lookup instead of one per path.
     #[tracing::instrument(name = "planner.cached_paths", level = "trace", skip_all)]
     async fn cached_paths(
         &self,
