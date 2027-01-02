@@ -29,14 +29,11 @@ pub mod errors;
 /// Contains the main implementation of a SPHINX packet.
 mod packet;
 /// Implementation of the SPHINX header format
-mod routing;
+pub(crate) mod routing;
 /// Derivation of shared keys for SPHINX header
 mod shared_keys;
 /// Contains Return Path and SURB-related types
 mod surb;
-
-#[cfg(test)]
-mod reply_binding;
 
 pub mod prelude {
     pub use super::{
