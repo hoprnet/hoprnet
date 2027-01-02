@@ -476,6 +476,29 @@ fn prefer_allowed_candidates(weights: &mut [f64], is_excluded: impl Fn(usize) ->
 /// [`PLAUSIBLE_WEIGHT_FRACTION`], so only a probe-budget grant draws it.
 const PROBATION_RETURN_WEIGHT_FRACTION: f64 = 1e-6;
 
+/// Rewrites the exploring weights of probation candidates to [`PROBATION_RETURN_WEIGHT_FRACTION`]
+/// of the best candidate that is not on probation. Falls back to the overall best when no other
+/// candidate weighs something, so a pool made only of probation candidates remains drawable.
+fn scale_probation_weights(weights: &mut [f64], is_probation: impl Fn(usize) -> bool) {
+    let best_allowed = weights
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !is_probation(*index))
+        .map(|(_, weight)| *weight)
+        .fold(0.0, f64::max);
+    let best = if best_allowed > 0.0 {
+        best_allowed
+    } else {
+        weights.iter().copied().fold(0.0, f64::max)
+    };
+    let soft_weight = best * PROBATION_RETURN_WEIGHT_FRACTION;
+    for (index, weight) in weights.iter_mut().enumerate() {
+        if is_probation(index) {
+            *weight = soft_weight;
+        }
+    }
+}
+
 /// Flattens `weights` by raising each to `temper`, compressing the spread between good and bad
 /// candidates without reordering them.
 ///
@@ -1394,13 +1417,7 @@ where
                     zero_hard_exclusions(&mut weights, |i| hard[i]);
                 }
                 if soft.iter().any(|is_soft| *is_soft) {
-                    let best = weights.iter().copied().fold(0.0, f64::max);
-                    let soft_weight = best * PROBATION_RETURN_WEIGHT_FRACTION;
-                    for (weight, is_soft) in weights.iter_mut().zip(&soft) {
-                        if *is_soft {
-                            *weight = soft_weight;
-                        }
-                    }
+                    scale_probation_weights(&mut weights, |index| soft[index]);
                 }
             }
         }
@@ -3387,9 +3404,37 @@ mod tests {
                 via_a += 1;
             }
         }
-        assert_eq!(1, via_b, "only one probe is granted per interval");
-        assert_eq!(3999, via_a);
+        // The probe budget runs on real time; a slow worker can cross interval boundaries during
+        // the loop, so bound the probes by the intervals that actually elapsed.
+        let intervals = planner.probe_budget.epoch.elapsed().as_nanos() / IMPLAUSIBLE_PROBE_INTERVAL.as_nanos();
+        let max_probes = usize::try_from(intervals).unwrap_or(usize::MAX - 1) + 1;
+        assert!(via_b >= 1, "the first probe is granted");
+        assert!(
+            via_b <= max_probes,
+            "at most one probe per interval: {via_b} probes across {intervals} elapsed intervals"
+        );
+        assert_eq!(4000, via_a + via_b);
         Ok(())
+    }
+
+    #[test]
+    fn probation_weights_should_scale_from_allowed_candidates() {
+        // Allowed candidate far below the probation one: scaling from the probation weight itself
+        // would leave it plausible and drawn without a probe-budget grant.
+        let mut weights = [1e-8, 1.0];
+        scale_probation_weights(&mut weights, |index| index == 1);
+        assert_eq!(1e-8, weights[0]);
+        assert_eq!(1e-8 * PROBATION_RETURN_WEIGHT_FRACTION, weights[1]);
+        assert!(
+            pick_exploring_index(&weights, || false).is_some_and(|index| index == 0),
+            "without a grant only the allowed candidate is drawn"
+        );
+
+        // A pool made only of probation candidates stays drawable instead of resolving to nothing.
+        let mut only_probation = [0.6, 0.3];
+        scale_probation_weights(&mut only_probation, |_| true);
+        assert_eq!([0.6 * PROBATION_RETURN_WEIGHT_FRACTION; 2], only_probation);
+        assert!(pick_exploring_index(&only_probation, || false).is_some());
     }
 
     #[test]

@@ -602,7 +602,7 @@ fn a_lapsed_verdict_keeps_the_session_bumped_until_a_reply_revives_the_relayer()
         registry.write_off_dead(),
         "the confirmed verdict bumps the session"
     );
-    assert!(registry.bumped.contains_key(&(session, relayer)));
+    assert!(registry.bumped.contains_key(&(session, relayer, tag)));
 
     // TTL expiry lapses the verdict: it stays scoped to the Exit instead of returning to full health.
     health.reply_verdicts.get_mut(&key).context("verdict")?.since = ago(REPLY_VERDICT_TTL + Duration::from_secs(1))?;
@@ -619,7 +619,7 @@ fn a_lapsed_verdict_keeps_the_session_bumped_until_a_reply_revives_the_relayer()
         .for_each(|mut entry| *entry.value_mut() = old);
     registry.age_write_offs();
     assert!(
-        registry.bumped.contains_key(&(session, relayer)),
+        registry.bumped.contains_key(&(session, relayer, tag)),
         "the bump mark is kept while the relayer is known dead"
     );
 
@@ -904,6 +904,285 @@ fn a_lapsed_verdict_should_clear_the_spent_races_of_relayers_behind_it() -> anyh
             .iter()
             .filter(|entry| entry.key().0 == tag)
             .count()
+    );
+    Ok(())
+}
+
+/// Helper to insert a confirmed per-Exit verdict directly, for tests that only care about the
+/// verdict's lifecycle or cap.
+fn confirmed_reply_verdict(since: Instant, lapsed: bool) -> ReplyVerdict {
+    ReplyVerdict {
+        since,
+        known_dead_since: since,
+        confirmed: true,
+        lapsed,
+        probed: false,
+        probe_wait: None,
+        over: None,
+    }
+}
+
+/// A relayer on both legs over the same hop holds no race, so a flat-hop verdict relayer explains
+/// races owned by the relayer behind it. Their lapse must clear those races too, or the relayer
+/// behind is judged from evidence already spent.
+#[test]
+fn a_lapsed_flat_hop_verdict_should_clear_the_races_it_explained_without_owning() -> anyhow::Result<()> {
+    let health = RelayerHealth::default();
+    let [exit, shared, behind, healthy, home_exit] = [(); 5].map(|_| *OffchainKeypair::random().public());
+    for _ in 0..MIN_RACES {
+        health.record(
+            healthy,
+            Race {
+                at: ago(Duration::from_secs(10))?,
+                margin: 0.05,
+                winning_round_trip: ROUND_TRIP.as_secs_f64(),
+            },
+        );
+    }
+    // `shared`'s own overdue replies.
+    for seed in 1..=MIN_RACES as u8 {
+        health.open_race_to(
+            exit_tag(&exit),
+            &leg(&[shared]),
+            id(seed.into()),
+            &leg(&[healthy]),
+            ROUND_TRIP,
+        );
+    }
+    // Replies on [shared, behind] whose partner came home over [shared, home_exit]: `shared` cancels
+    // out, so only `behind` holds their races.
+    for seed in 10..10 + MIN_RACES as u8 {
+        health.open_race_to(
+            exit_tag(&exit),
+            &leg(&[shared, behind]),
+            id(seed.into()),
+            &leg(&[shared, home_exit]),
+            ROUND_TRIP,
+        );
+    }
+    let at = ago(Duration::from_secs(5))?;
+    for relayer in [shared, behind] {
+        if let Some(mut history) = health.relayers.get_mut(&relayer) {
+            history.open.values_mut().for_each(|race| race.at = at);
+        }
+    }
+    health.record_reply();
+
+    let tag = exit_tag(&exit);
+    health.refresh(4);
+    assert!(health.reply_verdicts.contains_key(&(tag, shared)));
+    assert!(!health.reply_verdicts.contains_key(&(tag, behind)));
+    assert_eq!(
+        MIN_RACES,
+        health.relayers.get(&behind).map_or(0, |history| history.open.len()),
+        "the shared-hop races live on the relayer behind"
+    );
+
+    health.reply_verdicts.get_mut(&(tag, shared)).context("verdict")?.since =
+        ago(VERDICT_CONFIRMATION + Duration::from_millis(1))?;
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&(tag, shared))
+            .is_some_and(|verdict| verdict.confirmed && !verdict.lapsed)
+    );
+
+    health.reply_verdicts.get_mut(&(tag, shared)).context("verdict")?.since =
+        ago(REPLY_VERDICT_TTL + Duration::from_secs(1))?;
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&(tag, shared))
+            .is_some_and(|verdict| verdict.lapsed)
+    );
+    assert_eq!(
+        0,
+        health.relayers.get(&behind).map_or(0, |history| history.open.len()),
+        "the lapse clears the races explained by the flat-hop relayer"
+    );
+    health.refresh(4);
+    assert!(
+        !health.reply_verdicts.contains_key(&(tag, behind)),
+        "the relayer behind is not judged from the spent shared-hop races"
+    );
+    Ok(())
+}
+
+/// Two lapsed verdicts must not keep both cap slots for good; the oldest makes way for a genuine
+/// new black hole, while two active verdicts still fill the cap.
+#[test]
+fn lapsed_verdicts_should_not_hold_the_per_exit_cap_slots() -> anyhow::Result<()> {
+    let health = RelayerHealth::default();
+    let [exit, stale_old, stale_new, third, healthy] = [(); 5].map(|_| *OffchainKeypair::random().public());
+    let tag = exit_tag(&exit);
+    let old = ago(REPLY_VERDICT_TTL + Duration::from_secs(20))?;
+    let newer = ago(REPLY_VERDICT_TTL + Duration::from_secs(10))?;
+    health.insert_reply_verdict(tag, stale_old, confirmed_reply_verdict(old, true));
+    health.insert_reply_verdict(tag, stale_new, confirmed_reply_verdict(newer, true));
+
+    overdue_replies_from(&health, exit, third, healthy)?;
+    health.refresh(4);
+    assert!(
+        health.reply_verdicts.contains_key(&(tag, third)),
+        "a genuine new black hole gets a slot by evicting a lapsed verdict"
+    );
+    assert!(
+        !health.reply_verdicts.contains_key(&(tag, stale_old)),
+        "oldest lapsed is evicted"
+    );
+    assert!(
+        health.reply_verdicts.contains_key(&(tag, stale_new)),
+        "newer lapsed stays"
+    );
+    assert_eq!(
+        2,
+        health
+            .reply_verdicts
+            .iter()
+            .filter(|entry| entry.key().0 == tag)
+            .count()
+    );
+
+    let health = RelayerHealth::default();
+    let [exit, first, second, third, healthy] = [(); 5].map(|_| *OffchainKeypair::random().public());
+    let tag = exit_tag(&exit);
+    let now = Instant::now();
+    health.insert_reply_verdict(tag, first, confirmed_reply_verdict(now, false));
+    health.insert_reply_verdict(tag, second, confirmed_reply_verdict(now, false));
+    overdue_replies_from(&health, exit, third, healthy)?;
+    health.refresh(4);
+    assert!(
+        !health.reply_verdicts.contains_key(&(tag, third)),
+        "two active verdicts keep the cap"
+    );
+    assert!(health.reply_verdicts.contains_key(&(tag, first)));
+    assert!(health.reply_verdicts.contains_key(&(tag, second)));
+    Ok(())
+}
+
+/// An active per-Exit verdict hides its scoped `0.0` from the graph, but once it lapses the node-wide
+/// health is published again, including recovery to `1.0`.
+#[tokio::test]
+async fn a_lapsed_reply_verdict_should_let_node_wide_health_recover_in_the_graph() -> anyhow::Result<()> {
+    let me = *OffchainKeypair::random().public();
+    let [exit, slow, fast, other_exit] = [(); 4].map(|_| *OffchainKeypair::random().public());
+    let graph = ChannelGraph::new(me);
+    for node in [exit, slow, fast, other_exit] {
+        graph.add_node(node);
+    }
+    graph.add_edge(&me, &slow)?;
+    graph.add_edge(&exit, &slow)?;
+    let registry = SurbRoundTripRegistry::default();
+    let health = registry.relayer_health();
+    let now = Instant::now();
+    for _ in 0..MIN_RACES {
+        health.record(
+            slow,
+            Race {
+                at: now,
+                margin: 0.666,
+                winning_round_trip: ROUND_TRIP.as_secs_f64(),
+            },
+        );
+        health.record(
+            fast,
+            Race {
+                at: now,
+                margin: 0.0,
+                winning_round_trip: ROUND_TRIP.as_secs_f64(),
+            },
+        );
+    }
+    refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+    let published = graph.edge(&me, &slow).and_then(|edge| edge.health());
+    assert!(
+        published.is_some_and(|health| (0.2..0.4).contains(&health)),
+        "node-wide health ~0.3 is published: {published:?}"
+    );
+
+    let tag = exit_tag(&exit);
+    health.insert_reply_verdict(tag, slow, confirmed_reply_verdict(now, false));
+    refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+    assert_eq!(
+        published,
+        graph.edge(&me, &slow).and_then(|edge| edge.health()),
+        "an active per-Exit verdict hides its scoped 0.0"
+    );
+
+    health.reply_verdicts.get_mut(&(tag, slow)).context("verdict")?.since =
+        ago(REPLY_VERDICT_TTL + Duration::from_secs(1))?;
+    if let Some(mut history) = health.relayers.get_mut(&slow) {
+        history.races.clear();
+    }
+    if let Some(mut history) = health.relayers.get_mut(&fast) {
+        history.races.clear();
+    }
+    refresh_relayer_health(&registry, &graph, 4, 1.0, || async {}).await;
+    assert!(
+        health
+            .reply_verdicts
+            .get(&(tag, slow))
+            .is_some_and(|verdict| verdict.lapsed)
+    );
+    let after = graph.edge(&me, &slow).and_then(|edge| edge.health());
+    assert!(
+        after.is_none_or(|health| health > 0.99),
+        "recovery to 1.0 clears the node-wide health, got {after:?}"
+    );
+    Ok(())
+}
+
+/// Another Exit's standing verdict on the same relayer must not keep a session's bump mark in this
+/// Exit's cooldown alive past `REBUMP_COOLDOWN`.
+#[test]
+fn another_exits_verdict_should_not_extend_a_bump_mark_past_its_cooldown() -> anyhow::Result<()> {
+    let registry = SurbRoundTripRegistry::default();
+    let health = &registry.relayer_health;
+    let [exit_x, exit_y, relayer] = [(); 3].map(|_| *OffchainKeypair::random().public());
+    let (tag_x, tag_y) = (exit_tag(&exit_x), exit_tag(&exit_y));
+    let session = HoprPseudonym::random();
+    let since = ago(Duration::from_secs(20))?;
+    for tag in [tag_x, tag_y] {
+        health.insert_reply_verdict(tag, relayer, confirmed_reply_verdict(since, false));
+    }
+    registry.pending.insert(
+        id(1),
+        pending_at(session, tag_x, relayer, ago(Duration::from_secs(30))?),
+    );
+    assert_eq!(
+        vec![session],
+        registry.write_off_dead(),
+        "X's verdict bumps the session"
+    );
+    assert!(registry.bumped.contains_key(&(session, relayer, tag_x)));
+
+    assert!(health.remove_reply_verdict((tag_x, relayer)).is_some());
+    assert!(health.is_known_dead_for(tag_y, &relayer));
+    assert!(!health.is_known_dead_for(tag_x, &relayer));
+
+    let old = ago(REBUMP_COOLDOWN + Duration::from_secs(1))?;
+    for mut entry in registry.bumped.iter_mut() {
+        if entry.key().2 == tag_x {
+            *entry.value_mut() = old;
+        }
+    }
+    registry.age_write_offs();
+    assert!(
+        !registry.bumped.contains_key(&(session, relayer, tag_x)),
+        "Y's verdict must not extend X's bump mark"
+    );
+
+    health.insert_reply_verdict(tag_x, relayer, confirmed_reply_verdict(Instant::now(), false));
+    registry.pending.insert(
+        id(2),
+        pending_at(session, tag_x, relayer, ago(Duration::from_secs(10))?),
+    );
+    assert_eq!(
+        vec![session],
+        registry.write_off_dead(),
+        "a new death for X after its cooldown bumps the session again"
     );
     Ok(())
 }

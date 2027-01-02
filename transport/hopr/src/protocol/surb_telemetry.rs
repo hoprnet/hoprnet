@@ -274,10 +274,11 @@ pub struct SurbRoundTripRegistry {
     /// their number.
     written_off: Arc<DashMap<HoprPseudonym, HashMap<OffchainPublicKey, VecDeque<WriteOff>>>>,
     /// When a dead verdict last made [`write_off_dead`](Self::write_off_dead) report a session for a
-    /// relayer, so that the same pair is not reported again. Kept for as long as the relayer is known
-    /// dead, and for `REBUMP_COOLDOWN` after it is not, so a pair advanced in this death stays
-    /// advanced, and a quick re-death after a revival is not advanced again either.
-    bumped: Arc<DashMap<(HoprPseudonym, OffchainPublicKey), Instant>>,
+    /// relayer and Exit tag (`0` for an unscoped verdict), so that the same pair is not reported again.
+    /// Kept for as long as that verdict is known dead, and for `REBUMP_COOLDOWN` after it is not, so a
+    /// pair advanced in this death stays advanced, and a quick re-death after a revival is not advanced
+    /// again either.
+    bumped: Arc<DashMap<(HoprPseudonym, OffchainPublicKey, u32), Instant>>,
     /// The return legs of SURBs written off or wiped, for as long as a SURB is remembered.
     ///
     /// Writing a SURB off takes it out of `pending`, but the counterparty still holds it and may spend
@@ -526,11 +527,12 @@ impl SurbRoundTripRegistry {
             });
         }
         self.written_off.retain(|_, session| !session.is_empty());
-        // A mark stays while its relayer is known dead, its time moved on by every such pass, so that
-        // `REBUMP_COOLDOWN` runs from the revival however long the death lasted.
+        // A mark stays while the verdict that set it is known dead, its time moved on by every such
+        // pass, so that `REBUMP_COOLDOWN` runs from the revival however long the death lasted. Another
+        // Exit's verdict on the relayer must not extend it.
         let pass = Instant::now();
-        self.bumped.retain(|(_, relayer), at| {
-            if health.is_known_dead(relayer) {
+        self.bumped.retain(|(_, relayer, exit), at| {
+            if health.is_known_dead_for(*exit, relayer) {
                 *at = pass;
                 true
             } else {
@@ -693,7 +695,7 @@ impl SurbRoundTripRegistry {
                 );
                 continue;
             }
-            if self.bumped.contains_key(&(pseudonym, dead)) {
+            if self.bumped.contains_key(&(pseudonym, dead, verdict_exit)) {
                 if first_for_pair {
                     tracing::debug!(
                         %pseudonym,
@@ -703,7 +705,7 @@ impl SurbRoundTripRegistry {
                 }
                 continue;
             }
-            self.bumped.insert((pseudonym, dead), Instant::now());
+            self.bumped.insert((pseudonym, dead, verdict_exit), Instant::now());
             if !reached.contains(&pseudonym) {
                 reached.push(pseudonym);
             }
@@ -725,8 +727,8 @@ impl SurbRoundTripRegistry {
             let now = Instant::now();
             for pseudonym in &reached {
                 let exits = reached_exits.get(pseudonym).cloned().unwrap_or_default();
-                for relayer in health.known_dead_relayers_for(&exits) {
-                    self.bumped.entry((*pseudonym, relayer)).or_insert(now);
+                for (exit, relayer) in health.known_dead_marks_for(&exits) {
+                    self.bumped.entry((*pseudonym, relayer, exit)).or_insert(now);
                 }
             }
 
@@ -816,7 +818,7 @@ impl SurbRoundTripRegistry {
     /// Drops the write-off and the re-bump cooldown of a session that no longer exists.
     pub fn forget_session(&self, pseudonym: &HoprPseudonym) {
         self.written_off.remove(pseudonym);
-        self.bumped.retain(|(session, _), _| session != pseudonym);
+        self.bumped.retain(|(session, ..), _| session != pseudonym);
     }
 
     /// Records that `count` replies arrived over these legs.
@@ -1676,6 +1678,13 @@ impl RelayerHealth {
             && !(self.dead.contains(relayer) && self.dead_since.contains_key(relayer))
     }
 
+    /// Whether node-wide health must be kept from the graph this flush: an active per-Exit verdict
+    /// writes a scoped `0.0` into `published`, which applies only to that Exit. Once every scoped
+    /// verdict has lapsed, node-wide health, including recovery to `1.0`, is published again.
+    fn hides_node_wide_health(&self, relayer: &OffchainPublicKey) -> bool {
+        self.is_scoped_dead_only(relayer) && self.has_scoped_active(relayer)
+    }
+
     /// Adds a per-Exit reply verdict and keeps the node-wide verdict sets in step for the rest of the module.
     fn insert_reply_verdict(&self, exit: u32, relayer: OffchainPublicKey, verdict: ReplyVerdict) {
         self.reply_verdicts.insert((exit, relayer), verdict);
@@ -1705,6 +1714,35 @@ impl RelayerHealth {
             self.confirmed.remove(&relayer);
         }
         Some(removed)
+    }
+
+    /// Makes room for a new per-Exit reply verdict when the cap is reached: evicts the oldest lapsed
+    /// verdict, returning `false` while every slot holds an active verdict.
+    fn ensure_reply_verdict_slot(&self, exit: u32) -> bool {
+        loop {
+            let mut count = 0usize;
+            let mut oldest_lapsed: Option<((u32, OffchainPublicKey), Instant)> = None;
+            for entry in self.reply_verdicts.iter() {
+                if entry.key().0 != exit {
+                    continue;
+                }
+                count += 1;
+                if entry.value().lapsed {
+                    let key = *entry.key();
+                    let since = entry.value().since;
+                    if oldest_lapsed.is_none_or(|(_, oldest)| since < oldest) {
+                        oldest_lapsed = Some((key, since));
+                    }
+                }
+            }
+            if count < MAX_REPLY_VERDICTS_PER_EXIT {
+                return true;
+            }
+            let Some((key, _)) = oldest_lapsed else {
+                return false;
+            };
+            self.remove_reply_verdict(key);
+        }
     }
 
     /// The relayers whose forward and return draws for `exit` should avoid, from per-Exit reply
@@ -1753,47 +1791,56 @@ impl RelayerHealth {
             .collect()
     }
 
-    /// Relayers known dead for any of `exits` (tag `0` being an unscoped verdict, which sweeps in
-    /// every per-Exit verdict too), for settling a wipe across the verdicts standing in the same
-    /// flush.
-    fn known_dead_relayers_for(&self, exits: &std::collections::HashSet<u32>) -> Vec<OffchainPublicKey> {
+    /// Exit-tagged relayers known dead for any of `exits` (tag `0` being an unscoped verdict, which
+    /// sweeps in every per-Exit verdict too), for settling a wipe across the verdicts standing in the
+    /// same flush.
+    fn known_dead_marks_for(&self, exits: &std::collections::HashSet<u32>) -> Vec<(u32, OffchainPublicKey)> {
         let all_scoped = exits.contains(&0);
-        let mut relayers: Vec<OffchainPublicKey> = self.probation.iter().map(|relayer| *relayer).collect();
-        relayers.extend(
+        let mut marks: Vec<(u32, OffchainPublicKey)> = self.probation.iter().map(|relayer| (0, *relayer)).collect();
+        marks.extend(
             self.dead
                 .iter()
                 .map(|relayer| *relayer)
-                .filter(|relayer| self.dead_since.contains_key(relayer)),
+                .filter(|relayer| self.dead_since.contains_key(relayer))
+                .map(|relayer| (0, relayer)),
         );
-        relayers.extend(
+        marks.extend(
             self.reply_verdicts
                 .iter()
                 .filter(|entry| all_scoped || exits.contains(&entry.key().0))
-                .map(|entry| entry.key().1),
+                .map(|entry| (entry.key().0, entry.key().1)),
         );
-        relayers.sort_by_key(|relayer| relayer.to_string());
-        relayers.dedup();
-        relayers
+        marks.sort_by_key(|(exit, relayer)| (*exit, relayer.to_string()));
+        marks.dedup();
+        marks
     }
 
-    /// Drops the open replies of `relayer` that were out from `exit`, from every relayer on their
-    /// waiting leg, so an expired verdict cannot be re-judged at once from the same evidence.
+    /// Drops the open replies from `exit` that were out through `relayer`, whether it held a race on
+    /// them or only sat on their waiting leg (a relayer on both legs over the same hop holds none,
+    /// see `open_race_to`), from every relayer on their waiting leg, so an expired verdict cannot be
+    /// re-judged at once from the same evidence.
     fn clear_open_for_exit(&self, relayer: &OffchainPublicKey, exit: u32) {
-        let (on_legs, without_leg): (Vec<(ReturnRelayers, HoprSurbId)>, Vec<HoprSurbId>) = {
-            let Some(history) = self.relayers.get(relayer) else {
-                return;
-            };
-            let mut on_legs = Vec::new();
-            let mut without_leg = Vec::new();
-            for surb in history
-                .open_exits
-                .iter()
-                .filter(|(_, out_from)| **out_from == exit)
-                .map(|(surb, _)| *surb)
-            {
-                match history.open_legs.get(&surb) {
-                    Some((leg, _)) => on_legs.push((*leg, surb)),
-                    None => without_leg.push(surb),
+        let (on_legs, without_leg) = {
+            let mut on_legs: Vec<(ReturnRelayers, HoprSurbId)> = Vec::new();
+            let mut without_leg: Vec<(OffchainPublicKey, HoprSurbId)> = Vec::new();
+            for mut entry in self.relayers.iter_mut() {
+                let owner = *entry.key();
+                let history = entry.value_mut();
+                let ids: Vec<HoprSurbId> = history
+                    .open_exits
+                    .iter()
+                    .filter(|(_, out_from)| **out_from == exit)
+                    .map(|(surb, _)| *surb)
+                    .collect();
+                for surb in ids {
+                    match history.open_legs.get(&surb) {
+                        Some((leg, _)) if owner == *relayer || relayers_of(leg).any(|other| other == *relayer) => {
+                            on_legs.push((*leg, surb));
+                        }
+                        Some(_) => {}
+                        None if owner == *relayer => without_leg.push((owner, surb)),
+                        None => {}
+                    }
                 }
             }
             (on_legs, without_leg)
@@ -1801,8 +1848,8 @@ impl RelayerHealth {
         for (leg, surb) in on_legs {
             self.discard_race(&leg, &surb);
         }
-        if let Some(mut history) = self.relayers.get_mut(relayer) {
-            for surb in without_leg {
+        for (owner, surb) in without_leg {
+            if let Some(mut history) = self.relayers.get_mut(&owner) {
                 history.open.remove(&surb);
                 history.open_legs.remove(&surb);
                 history.open_exits.remove(&surb);
@@ -2257,9 +2304,7 @@ impl RelayerHealth {
                 if lapsed.contains(&(exit, relayer)) || self.is_known_dead_for(exit, &relayer) {
                     continue;
                 }
-                if self.reply_verdicts.iter().filter(|entry| entry.key().0 == exit).count()
-                    >= MAX_REPLY_VERDICTS_PER_EXIT
-                {
+                if !self.ensure_reply_verdict_slot(exit) {
                     continue;
                 }
                 match hop_at_fault.get(&(exit, relayer)).copied() {
@@ -2714,12 +2759,12 @@ where
     let healths: Vec<(OffchainPublicKey, f64)> = health
         .published
         .iter()
-        .filter(|entry| !health.is_scoped_dead_only(entry.key()))
+        .filter(|entry| !health.hides_node_wide_health(entry.key()))
         .map(|entry| (*entry.key(), *entry.value()))
         .chain(
             changed
                 .iter()
-                .filter(|(relayer, .., current)| *current >= 1.0 && !health.is_scoped_dead_only(relayer))
+                .filter(|(relayer, .., current)| *current >= 1.0 && !health.hides_node_wide_health(relayer))
                 .map(|(relayer, _, current)| (*relayer, *current)),
         )
         .map(|(relayer, health)| (relayer, health.powf(weight)))
@@ -4754,7 +4799,7 @@ mod tests {
         let health = recorder.registry.relayer_health();
         let relayer = key();
         put_on_probation(&health, relayer)?;
-        recorder.registry.bumped.insert((*SESSION, relayer), Instant::now());
+        recorder.registry.bumped.insert((*SESSION, relayer, 0), Instant::now());
         recorder
             .registry
             .pending
@@ -5075,7 +5120,7 @@ mod tests {
         }
 
         // The verdict that put it on probation advanced the session; a probe is no first verdict.
-        recorder.registry.bumped.insert((*SESSION, relayer), Instant::now());
+        recorder.registry.bumped.insert((*SESSION, relayer, 0), Instant::now());
         recorder
             .registry
             .pending
@@ -5669,8 +5714,8 @@ mod tests {
         assert!(registry.invalid().is_empty(), "nothing is dead yet");
 
         // Both sessions were advanced for this relayer already, so what is counted is not wiped with them.
-        registry.bumped.insert((*SESSION, dead), Instant::now());
-        registry.bumped.insert((other, dead), Instant::now());
+        registry.bumped.insert((*SESSION, dead, 0), Instant::now());
+        registry.bumped.insert((other, dead, 0), Instant::now());
         judge_dead(&registry.relayer_health, dead);
         registry.write_off_dead();
         assert_eq!(
@@ -5691,7 +5736,7 @@ mod tests {
             registry.pending.insert(surb_id(seed), pending_to(&[relayer], None, 0));
         }
         // The session was advanced for this relayer already, so what is counted is not wiped with it.
-        registry.bumped.insert((*SESSION, dead), Instant::now());
+        registry.bumped.insert((*SESSION, dead, 0), Instant::now());
         judge_dead(&registry.relayer_health, dead);
         registry.write_off_dead();
 
@@ -5879,7 +5924,7 @@ mod tests {
 
         registry.forget_session(&SESSION);
         assert_eq!(
-            vec![(other, dead)],
+            vec![(other, dead, 0)],
             registry.bumped.iter().map(|entry| *entry.key()).collect::<Vec<_>>(),
             "only the closed session's cooldown goes"
         );
@@ -7027,7 +7072,7 @@ mod tests {
         health.known_dead_since.insert(dead, Instant::now());
         health.probation.insert(dead);
         // Bumped already in this death, so the write-off is all that happens.
-        registry.bumped.insert((*SESSION, dead), Instant::now());
+        registry.bumped.insert((*SESSION, dead, 0), Instant::now());
         registry.pending.insert(surb_id(1), pending_to(&[dead], None, 0));
         assert!(registry.write_off_dead().is_empty());
         assert_eq!(HashMap::from([(*SESSION, (1, 1.0))]), registry.invalid());
@@ -7738,7 +7783,7 @@ mod tests {
             assert_eq!(Vec::<HoprPseudonym>::new(), reached, "revived: no session is reached");
             assert!(registry.pending.contains_key(&surb_id(1)) && registry.pending.contains_key(&surb_id(2)));
             assert!(registry.invalid().is_empty(), "and nothing is written off");
-            assert!(!registry.bumped.contains_key(&(stocked, dead)));
+            assert!(!registry.bumped.contains_key(&(stocked, dead, 0)));
         } else {
             assert_eq!(
                 vec![stocked],
@@ -7793,7 +7838,7 @@ mod tests {
         );
         assert!(registry.pending.contains_key(&surb_id(1)), "the probe stays pending");
         assert!(registry.invalid().is_empty(), "and nothing is written off");
-        assert!(!registry.bumped.contains_key(&(unreached, dead)));
+        assert!(!registry.bumped.contains_key(&(unreached, dead, 0)));
     }
 
     /// A SURB whose reply came home between the walk and the write-off is settled, not written off: the
@@ -7823,7 +7868,7 @@ mod tests {
 
         registry.pending.insert(surb_id(1), pending_to(&[dead], None, 0));
         // Bumped for already, so that the write-off stays counted instead of going with a wipe.
-        registry.bumped.insert((*SESSION, dead), Instant::now());
+        registry.bumped.insert((*SESSION, dead, 0), Instant::now());
         judge_dead(&health, dead);
         assert!(health.any_known_dead());
         registry.write_off_dead();
