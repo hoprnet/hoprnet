@@ -1502,12 +1502,35 @@ where
             selector,
             planner_config,
         );
-        let path_planner = match forward_receipts {
-            Some(forward) => {
-                path_planner.with_forward_exclusions(Arc::new(move |exit| forward.excluded_relayers(exit)))
+        let reply_verdicts = surb_round_trips.relayer_health();
+        let relayer_health_weight = cfg.relayer_health_weight;
+        let forward_verdicts = reply_verdicts.clone();
+        let path_planner = path_planner.with_forward_exclusions(Arc::new(move |exit| {
+            let mut excluded = forward_receipts
+                .as_ref()
+                .map(|forward| forward.excluded_relayers(exit))
+                .unwrap_or_default();
+            if relayer_health_weight != 0.0 {
+                excluded.extend(forward_verdicts.excluded_return_relayers(exit));
             }
-            None => path_planner,
-        };
+            excluded
+        }));
+        let excluded_verdicts = reply_verdicts.clone();
+        let path_planner = path_planner
+            .with_return_exclusions(Arc::new(move |exit| {
+                if relayer_health_weight == 0.0 {
+                    Vec::new()
+                } else {
+                    excluded_verdicts.excluded_return_relayers(exit)
+                }
+            }))
+            .with_return_probation(Arc::new(move |exit| {
+                if relayer_health_weight == 0.0 {
+                    Vec::new()
+                } else {
+                    reply_verdicts.probation_return_relayers(exit)
+                }
+            }));
 
         // Bound before the struct literal rather than inside it so `set_surb_admission` below can
         // reach the manager: the seam depends on `path_planner`, which does not exist inside the

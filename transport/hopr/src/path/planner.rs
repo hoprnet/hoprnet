@@ -409,7 +409,7 @@ fn pick_exploring_index(weights: &[f64], allow_implausible: impl FnOnce() -> boo
     }
     let floor = best * PLAUSIBLE_WEIGHT_FRACTION;
     let drawn = pick_uniform_index(weights.len())?;
-    if weights[drawn] >= floor || allow_implausible() {
+    if weights[drawn] >= floor || (weights[drawn] > 0.0 && allow_implausible()) {
         return Some(drawn);
     }
     let plausible: Vec<usize> = (0..weights.len()).filter(|&i| weights[i] >= floor).collect();
@@ -439,6 +439,62 @@ fn apply_exclusions(weights: &mut [f64], is_excluded: impl Fn(usize) -> bool) {
     for (i, weight) in weights.iter_mut().enumerate() {
         if is_excluded(i) || *weight < floor {
             *weight = 0.0;
+        }
+    }
+}
+
+/// Zeroes only the hard-excluded candidates, keeping implausible ones for the probe budget, whenever
+/// any candidate that is not excluded has positive weight.
+fn zero_hard_exclusions(weights: &mut [f64], is_excluded: impl Fn(usize) -> bool) {
+    if !(0..weights.len()).any(|i| !is_excluded(i) && weights[i] > 0.0) {
+        return;
+    }
+    for (i, weight) in weights.iter_mut().enumerate() {
+        if is_excluded(i) {
+            *weight = 0.0;
+        }
+    }
+}
+
+/// Zeroes excluded candidates whenever any allowed one has positive weight, and gates implausible
+/// ones only if an allowed plausible candidate remains. If only allowed candidates below the floor
+/// remain, they are kept rather than falling back to an excluded one.
+fn prefer_allowed_candidates(weights: &mut [f64], is_excluded: impl Fn(usize) -> bool) {
+    let floor = weights.iter().copied().fold(0.0, f64::max) * PLAUSIBLE_WEIGHT_FRACTION;
+    if !(0..weights.len()).any(|i| !is_excluded(i) && weights[i] > 0.0) {
+        return;
+    }
+    let gate = (0..weights.len()).any(|i| !is_excluded(i) && weights[i] >= floor);
+    for (i, weight) in weights.iter_mut().enumerate() {
+        if is_excluded(i) || (gate && *weight < floor) {
+            *weight = 0.0;
+        }
+    }
+}
+
+/// Relative weight left to a candidate on probation for an Exit when exploring: below
+/// [`PLAUSIBLE_WEIGHT_FRACTION`], so only a probe-budget grant draws it.
+const PROBATION_RETURN_WEIGHT_FRACTION: f64 = 1e-6;
+
+/// Rewrites the exploring weights of probation candidates to [`PROBATION_RETURN_WEIGHT_FRACTION`]
+/// of the best candidate that is not on probation. Falls back to the overall best when no other
+/// candidate weighs something, so a pool made only of probation candidates remains drawable.
+fn scale_probation_weights(weights: &mut [f64], is_probation: impl Fn(usize) -> bool) {
+    let best_allowed = weights
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !is_probation(*index))
+        .map(|(_, weight)| *weight)
+        .fold(0.0, f64::max);
+    let best = if best_allowed > 0.0 {
+        best_allowed
+    } else {
+        weights.iter().copied().fold(0.0, f64::max)
+    };
+    let soft_weight = best * PROBATION_RETURN_WEIGHT_FRACTION;
+    for (index, weight) in weights.iter_mut().enumerate() {
+        if is_probation(index) {
+            *weight = soft_weight;
         }
     }
 }
@@ -701,6 +757,11 @@ fn weights_moved(
 type PlannerCacheKey = (OffchainPublicKey, OffchainPublicKey, u32);
 /// The relayers excluded from forward draws to an Exit.
 pub type ForwardExclusions = Arc<dyn Fn(&OffchainPublicKey) -> Vec<OffchainPublicKey> + Send + Sync>;
+/// The relayers excluded from return draws from an Exit.
+pub type ReturnExclusions = Arc<dyn Fn(&OffchainPublicKey) -> Vec<OffchainPublicKey> + Send + Sync>;
+/// The relayers on probation for return draws from an Exit: kept out of ordinary draws, left to
+/// exploration probes within the probe budget.
+pub type ReturnProbation = Arc<dyn Fn(&OffchainPublicKey) -> Vec<OffchainPublicKey> + Send + Sync>;
 /// A dictionary key paired with the immutable collection it identifies. IDs do not order cache
 /// updates: pointer equality below remains the authority for rejecting stale refreshes.
 type CandidateSet = (u64, hopr_utils::statistics::WeightedCollection<ValidatedPath>);
@@ -823,6 +884,8 @@ where
 pub struct PathPlanner<Surb, R, S> {
     me: OffchainPublicKey,
     forward_exclusions: Option<ForwardExclusions>,
+    return_exclusions: Option<ReturnExclusions>,
+    return_probation: Option<ReturnProbation>,
     pub surb_store: Surb,
     paths: Arc<PathBuilder<R, S>>,
     cache: moka::future::Cache<PlannerCacheKey, PlannerCacheValue>,
@@ -862,6 +925,8 @@ where
         Self {
             me,
             forward_exclusions: None,
+            return_exclusions: None,
+            return_probation: None,
             surb_store,
             paths: Arc::new(PathBuilder {
                 resolver,
@@ -886,6 +951,20 @@ where
     /// planner is shared.
     pub fn with_forward_exclusions(mut self, exclusions: ForwardExclusions) -> Self {
         self.forward_exclusions = Some(exclusions);
+        self
+    }
+
+    /// Keeps return draws from the Exit off the relayers `exclusions` names for it. Attach it before the planner
+    /// is shared.
+    pub fn with_return_exclusions(mut self, exclusions: ReturnExclusions) -> Self {
+        self.return_exclusions = Some(exclusions);
+        self
+    }
+
+    /// Keeps ordinary return draws from the Exit off the relayers `probation` names for it, while
+    /// leaving them eligible for exploration probes within the probe budget.
+    pub fn with_return_probation(mut self, probation: ReturnProbation) -> Self {
+        self.return_probation = Some(probation);
         self
     }
 
@@ -1089,8 +1168,8 @@ where
     /// computed on a miss.
     ///
     /// Single-path callers draw with `pick_one`; batch callers (see
-    /// [`PathPlanner::resolve_diverse_return_paths`]) work over the collection directly, paying one
-    /// cache lookup instead of one per path.
+    /// [`PathPlanner::resolve_diverse_return_paths_from`]) work over the collection directly, paying
+    /// one cache lookup instead of one per path.
     #[tracing::instrument(name = "planner.cached_paths", level = "trace", skip_all)]
     async fn cached_paths(
         &self,
@@ -1226,15 +1305,30 @@ where
     ///
     /// Only `Hops` routing has alternatives to draw over — an explicit path resolves to itself, so
     /// those fall back to plain repeated resolution.
-    #[tracing::instrument(name = "planner.resolve_diverse_return_paths", level = "trace", skip_all)]
+    #[cfg(test)]
     async fn resolve_diverse_return_paths(
         &self,
         destination: NodeId,
         options: RoutingOptions,
         count: usize,
     ) -> Result<Vec<ValidatedPath>> {
+        self.resolve_diverse_return_paths_from(destination, options, count, None)
+            .await
+    }
+
+    /// Draw return paths like the test-only `resolve_diverse_return_paths`. When `exit` is given, return
+    /// draws to that Exit keep off the relayers excluded for it (see `with_return_exclusions`); otherwise
+    /// the Exit key is resolved from `destination`.
+    #[tracing::instrument(name = "planner.resolve_diverse_return_paths", level = "trace", skip_all)]
+    async fn resolve_diverse_return_paths_from(
+        &self,
+        destination: NodeId,
+        options: RoutingOptions,
+        count: usize,
+        exit: Option<OffchainPublicKey>,
+    ) -> Result<Vec<ValidatedPath>> {
         let result = self
-            .resolve_diverse_return_paths_inner(destination, options, count)
+            .resolve_diverse_return_paths_inner(destination, options, count, exit)
             .await;
         if count > 0 {
             self.record_resolution(destination, NodeId::Offchain(self.me), result.is_ok());
@@ -1248,6 +1342,7 @@ where
         destination: NodeId,
         options: RoutingOptions,
         count: usize,
+        exit: Option<OffchainPublicKey>,
     ) -> Result<Vec<ValidatedPath>> {
         // No return paths requested (e.g. the message fills the payload, leaving no room for
         // SURBs). Resolve nothing — querying the planner here would turn "none wanted" into a
@@ -1272,9 +1367,63 @@ where
 
         let candidates = self.cached_paths(destination, me, hops).await?;
         let items: Vec<&(ValidatedPath, f64)> = candidates.1.iter().collect();
-        let weights = items.iter().map(|(_, w)| *w).collect::<Vec<_>>();
+        let mut weights = items.iter().map(|(_, w)| *w).collect::<Vec<_>>();
+        let mut weighted_weights: Option<Vec<f64>> = None;
+        if self.return_exclusions.is_some() || self.return_probation.is_some() {
+            let exit = match exit {
+                Some(exit) => exit,
+                None => self.resolve_node_id_to_offchain_key(&destination).await?,
+            };
+            let excluded = self
+                .return_exclusions
+                .as_ref()
+                .map(|exclusions| exclusions(&exit))
+                .unwrap_or_default();
+            let probation = self
+                .return_probation
+                .as_ref()
+                .map(|probation| probation(&exit))
+                .unwrap_or_default();
+            if !excluded.is_empty() || !probation.is_empty() {
+                let hard: Vec<bool> = items
+                    .iter()
+                    .map(|(path, _)| {
+                        let path = path.transport_path();
+                        path[..path.len().saturating_sub(1)]
+                            .iter()
+                            .any(|relayer| excluded.contains(relayer) && !probation.contains(relayer))
+                    })
+                    .collect();
+                let soft: Vec<bool> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (path, _))| {
+                        if hard[i] {
+                            return false;
+                        }
+                        let path = path.transport_path();
+                        path[..path.len().saturating_sub(1)]
+                            .iter()
+                            .any(|relayer| probation.contains(relayer))
+                    })
+                    .collect();
+                // Ordinary draws avoid both hard-excluded and probation candidates.
+                let mut ordinary = weights.clone();
+                prefer_allowed_candidates(&mut ordinary, |i| hard[i] || soft[i]);
+                weighted_weights = Some(ordinary);
+                // Exploring draws keep probation candidates at an implausible weight, so only a
+                // probe-budget grant picks them.
+                if hard.iter().any(|is_hard| *is_hard) {
+                    zero_hard_exclusions(&mut weights, |i| hard[i]);
+                }
+                if soft.iter().any(|is_soft| *is_soft) {
+                    scale_probation_weights(&mut weights, |index| soft[index]);
+                }
+            }
+        }
+        let weighted = weighted_weights.as_deref().unwrap_or(&weights);
 
-        if weights.iter().all(|w| *w <= 0.0) {
+        if weights.iter().all(|w| *w <= 0.0) || weighted.iter().all(|w| *w <= 0.0) {
             return Err(PathPlannerError::Path(PathError::PathNotFound(
                 hops.into(),
                 destination.to_string(),
@@ -1312,7 +1461,7 @@ where
                 if should_explore(self.paths.weighting.return_path_exploration) {
                     pick_exploring_index(&weights, || self.probe_budget.take())
                 } else {
-                    pick_weighted_index(&weights)
+                    pick_weighted_index(weighted)
                 }
                 .map(|i| {
                     tracing::trace!(
@@ -1411,7 +1560,12 @@ where
                     );
 
                     let return_paths: Vec<_> = self
-                        .resolve_diverse_return_paths(*destination, return_options, num_possible_surbs)
+                        .resolve_diverse_return_paths_from(
+                            *destination,
+                            return_options,
+                            num_possible_surbs,
+                            forward_path.transport_path().last().copied(),
+                        )
                         .await?
                         .into_iter()
                         .enumerate()
@@ -3005,6 +3159,39 @@ mod tests {
         Ok(())
     }
 
+    /// Forward draws to the Exit a relayer was judged dead for avoid it, while another Exit's draws
+    /// keep using it.
+    #[tokio::test]
+    async fn forward_draws_should_avoid_a_relayer_judged_dead_for_the_exit() -> anyhow::Result<()> {
+        let (me, b, dest) = (pubkey(&SECRET_ME), pubkey(&SECRET_B), pubkey(&SECRET_DEST));
+        let other_exit = *OffchainKeypair::random().public();
+        let health = Arc::new(crate::protocol::surb_telemetry::RelayerHealth::default());
+        health.judge_reply_verdict_at(&dest, b, std::time::Instant::now());
+        assert_eq!(vec![b], health.excluded_return_relayers(&dest));
+        assert!(health.excluded_return_relayers(&other_exit).is_empty());
+        for exploration in [0.0, 1.0] {
+            let (planner, _) = two_relayer_forward_planner();
+            let verdicts = health.clone();
+            let mut planner =
+                planner.with_forward_exclusions(Arc::new(move |exit| verdicts.excluded_return_relayers(exit)));
+            Arc::get_mut(&mut planner.paths)
+                .context("the planner is not shared")?
+                .weighting
+                .return_path_exploration = exploration;
+            for _ in 0..500 {
+                let path = planner
+                    .resolve_path(
+                        NodeId::Offchain(me),
+                        NodeId::Offchain(dest),
+                        RoutingOptions::Hops(1.try_into()?),
+                    )
+                    .await?;
+                assert_ne!(Some(&b), path.first(), "exploration {exploration}");
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn forward_draws_should_fall_back_when_every_candidate_is_excluded() -> anyhow::Result<()> {
         let (me, a, b, dest) = (
@@ -3103,6 +3290,151 @@ mod tests {
         }
         assert!(via_b > 0, "a return draw still goes through the relayer");
         Ok(())
+    }
+
+    /// Return draws from the Exit avoid a relayer excluded for it, exploring or not, and draws from
+    /// another Exit keep using it.
+    #[tokio::test]
+    async fn return_draws_should_avoid_a_relayer_excluded_for_the_exit() -> anyhow::Result<()> {
+        let (a, b, dest) = (pubkey(&SECRET_A), pubkey(&SECRET_B), pubkey(&SECRET_DEST));
+        for exploration in [0.0, 1.0] {
+            let (planner, _) = two_relayer_return_planner();
+            let mut planner =
+                planner.with_return_exclusions(Arc::new(move |exit| if *exit == dest { vec![b] } else { vec![] }));
+            Arc::get_mut(&mut planner.paths)
+                .context("the planner is not shared")?
+                .weighting
+                .return_path_exploration = exploration;
+            for _ in 0..500 {
+                let path = planner
+                    .resolve_diverse_return_paths(NodeId::Offchain(dest), RoutingOptions::Hops(1.try_into()?), 1)
+                    .await?
+                    .pop()
+                    .context("one return path was requested")?;
+                assert_ne!(Some(&b), path.first(), "exploration {exploration}");
+                assert_eq!(Some(&a), path.first());
+            }
+        }
+
+        let other_exit = *OffchainKeypair::random().public();
+        let (planner, _) = two_relayer_return_planner();
+        let planner =
+            planner.with_return_exclusions(Arc::new(move |exit| if *exit == other_exit { vec![b] } else { vec![] }));
+        let mut via_b = 0;
+        for _ in 0..500 {
+            let path = planner
+                .resolve_diverse_return_paths(NodeId::Offchain(dest), RoutingOptions::Hops(1.try_into()?), 1)
+                .await?
+                .pop()
+                .context("one return path was requested")?;
+            via_b += usize::from(path.first() == Some(&b));
+        }
+        assert!(via_b > 0, "a draw from another Exit still goes through the relayer");
+        Ok(())
+    }
+
+    /// A return draw keeps an allowed relayer even when its weight is below the plausibility floor
+    /// against an excluded one, rather than falling back to the excluded candidate.
+    #[tokio::test]
+    async fn return_draws_should_keep_an_allowed_implausible_relayer_over_an_excluded_one() -> anyhow::Result<()> {
+        use hopr_api::graph::NetworkGraphUpdate;
+
+        let (a, b, dest) = (pubkey(&SECRET_A), pubkey(&SECRET_B), pubkey(&SECRET_DEST));
+        for exploration in [0.0, 1.0] {
+            let (planner, graph) = two_relayer_return_planner();
+            graph.record_node_health(&a, 1e-4);
+            planner.refresh_cached_paths().await;
+            let mut planner =
+                planner.with_return_exclusions(Arc::new(move |exit| if *exit == dest { vec![b] } else { vec![] }));
+            Arc::get_mut(&mut planner.paths)
+                .context("the planner is not shared")?
+                .weighting
+                .return_path_exploration = exploration;
+            for _ in 0..500 {
+                let path = planner
+                    .resolve_diverse_return_paths(NodeId::Offchain(dest), RoutingOptions::Hops(1.try_into()?), 1)
+                    .await?
+                    .pop()
+                    .context("one return path was requested")?;
+                assert_eq!(Some(&a), path.first(), "exploration {exploration}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A return relayer on probation for the Exit is kept out of ordinary return draws and probed only
+    /// within the node-wide probe budget.
+    #[tokio::test]
+    async fn return_draws_should_probe_a_probationary_relayer_only_within_the_probe_budget() -> anyhow::Result<()> {
+        let (a, b, dest) = (pubkey(&SECRET_A), pubkey(&SECRET_B), pubkey(&SECRET_DEST));
+        let probation_planner = |exploration: f64| -> anyhow::Result<TestPlanner> {
+            let (planner, _) = two_relayer_return_planner();
+            let mut planner = planner
+                .with_return_exclusions(Arc::new(move |exit| if *exit == dest { vec![b] } else { vec![] }))
+                .with_return_probation(Arc::new(move |exit| if *exit == dest { vec![b] } else { vec![] }));
+            Arc::get_mut(&mut planner.paths)
+                .context("the planner is not shared")?
+                .weighting
+                .return_path_exploration = exploration;
+            Ok(planner)
+        };
+
+        let planner = probation_planner(0.0)?;
+        for _ in 0..1000 {
+            let path = planner
+                .resolve_diverse_return_paths(NodeId::Offchain(dest), RoutingOptions::Hops(1.try_into()?), 1)
+                .await?
+                .pop()
+                .context("one return path was requested")?;
+            assert_eq!(Some(&a), path.first(), "an ordinary draw avoids a probationary relayer");
+        }
+
+        let planner = probation_planner(1.0)?;
+        let (mut via_a, mut via_b) = (0, 0);
+        for _ in 0..4000 {
+            let path = planner
+                .resolve_diverse_return_paths(NodeId::Offchain(dest), RoutingOptions::Hops(1.try_into()?), 1)
+                .await?
+                .pop()
+                .context("one return path was requested")?;
+            if path.first() == Some(&b) {
+                via_b += 1;
+            } else {
+                assert_eq!(Some(&a), path.first());
+                via_a += 1;
+            }
+        }
+        // The probe budget runs on real time; a slow worker can cross interval boundaries during
+        // the loop, so bound the probes by the intervals that actually elapsed.
+        let intervals = planner.probe_budget.epoch.elapsed().as_nanos() / IMPLAUSIBLE_PROBE_INTERVAL.as_nanos();
+        let max_probes = usize::try_from(intervals).unwrap_or(usize::MAX - 1) + 1;
+        assert!(via_b >= 1, "the first probe is granted");
+        assert!(
+            via_b <= max_probes,
+            "at most one probe per interval: {via_b} probes across {intervals} elapsed intervals"
+        );
+        assert_eq!(4000, via_a + via_b);
+        Ok(())
+    }
+
+    #[test]
+    fn probation_weights_should_scale_from_allowed_candidates() {
+        // Allowed candidate far below the probation one: scaling from the probation weight itself
+        // would leave it plausible and drawn without a probe-budget grant.
+        let mut weights = [1e-8, 1.0];
+        scale_probation_weights(&mut weights, |index| index == 1);
+        assert_eq!(1e-8, weights[0]);
+        assert_eq!(1e-8 * PROBATION_RETURN_WEIGHT_FRACTION, weights[1]);
+        assert!(
+            pick_exploring_index(&weights, || false).is_some_and(|index| index == 0),
+            "without a grant only the allowed candidate is drawn"
+        );
+
+        // A pool made only of probation candidates stays drawable instead of resolving to nothing.
+        let mut only_probation = [0.6, 0.3];
+        scale_probation_weights(&mut only_probation, |_| true);
+        assert_eq!([0.6 * PROBATION_RETURN_WEIGHT_FRACTION; 2], only_probation);
+        assert!(pick_exploring_index(&only_probation, || false).is_some());
     }
 
     #[test]
