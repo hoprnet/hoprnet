@@ -590,6 +590,78 @@ mod tests {
         Ok(())
     }
 
+    /// A non-relaying decoder (Entry or Exit) must refuse a forwarded packet before reserving the
+    /// incoming ticket or signing one on the outgoing channel.
+    #[tokio::test]
+    async fn non_relaying_decoder_refuses_forwarded_packet_without_tickets() -> anyhow::Result<()> {
+        use hopr_api::chain::ChainReadChannelOperations;
+
+        let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_secs(60)));
+        let blokli_client = create_blokli_client()?;
+        let sender = create_node(0, &blokli_client).await?;
+        let relay = create_node(1, &blokli_client).await?;
+        let ticket_factory = Arc::new(HoprTicketFactory::new(MemoryStore::default()));
+        let decoder = HoprDecoder::new(
+            (relay.offchain_key.clone(), relay.chain_key.clone()),
+            relay.chain_api.clone(),
+            relay.surb_store.clone(),
+            ticket_factory.clone(),
+            Hash::default(),
+            test_codec_config(),
+            ledger.clone(),
+        )
+        .with_relaying(false);
+        let encoder = create_encoder(&sender);
+        let envelope = encoder.encode_packet(
+            b"a non-relaying node must refuse this",
+            ResolvedTransportRouting::Forward {
+                pseudonym: HoprPseudonym::random(),
+                forward_path: ValidatedPath::new(
+                    sender.chain_key.public().to_address(),
+                    vec![
+                        relay.chain_key.public().to_address(),
+                        PEERS[2].0.public().to_address(),
+                        PEERS[3].0.public().to_address(),
+                    ],
+                    &sender.chain_api.as_path_resolver(),
+                )
+                .await?,
+                return_paths: vec![],
+            },
+            None,
+            None,
+        )?;
+
+        let result = decoder.decode(sender.offchain_key.public().into(), envelope.data);
+        assert!(
+            matches!(
+                result,
+                Err(IncomingPacketError::ProcessingError(
+                    _,
+                    HoprProtocolError::InvalidState(_)
+                ))
+            ),
+            "expected InvalidState, got {result:?}"
+        );
+        assert_eq!(
+            HoprBalance::zero(),
+            ledger.reserved(&sender.chain_key.public().to_address())
+        );
+        let outgoing_channel = relay
+            .chain_api
+            .channel_by_parties(
+                &relay.chain_key.public().to_address(),
+                &PEERS[2].0.public().to_address(),
+            )?
+            .context("relay -> next hop channel must exist")?;
+        assert_eq!(
+            ticket_factory.next_outgoing_ticket_index(&outgoing_channel),
+            0,
+            "no outgoing ticket may be signed for a refused forwarded packet"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_repeated_index_is_still_refused_after_the_ledger_ttl() -> anyhow::Result<()> {
         let ledger = Arc::new(crate::UnackedValueLedger::new(std::time::Duration::from_millis(100)));

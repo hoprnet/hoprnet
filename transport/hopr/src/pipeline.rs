@@ -437,9 +437,13 @@ where
     /// Builds the codec pair (and capture wiring when enabled) and the unacknowledged ticket
     /// processor, returning them together with an [`AbortableList`] already containing the
     /// capture task if any was started.
+    ///
+    /// `relaying` tells the decoder to accept and replace forwarded packets; it is `false` on
+    /// non-relaying terminals.
     #[allow(clippy::type_complexity)]
     fn prepare(
         self,
+        relaying: bool,
     ) -> (
         OffchainKeypair,
         (WOut, WIn),
@@ -505,7 +509,8 @@ where
             channels_dst,
             cfg.codec,
             unack_ticket_proc.unacked_value_ledger(),
-        );
+        )
+        .with_relaying(relaying);
 
         // Wrapped unconditionally: with no resolver configured nothing places a node, so no leg is
         // ever identified and the decorator costs one closure call per minted SURB.
@@ -634,7 +639,7 @@ where
             _cfg,
             mut processes,
             codec,
-        ) = self.prepare();
+        ) = self.prepare(true);
 
         let ticket_events = ticket_events.expect("Relay node requires ticket events; call with_ticket_events() first");
 
@@ -708,7 +713,7 @@ where
             cfg,
             mut processes,
             codec,
-        ) = self.prepare();
+        ) = self.prepare(false);
 
         let inner = match codec {
             #[cfg(not(feature = "capture"))]
@@ -750,7 +755,7 @@ where
             cfg,
             mut processes,
             codec,
-        ) = self.prepare();
+        ) = self.prepare(false);
 
         let inner = match codec {
             #[cfg(not(feature = "capture"))]

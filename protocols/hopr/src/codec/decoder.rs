@@ -41,6 +41,7 @@ pub struct HoprDecoder<Chain, S, T> {
     cfg: HoprCodecConfig,
     replay_filter: TagReplayFilter,
     unacked_value_ledger: std::sync::Arc<crate::UnackedValueLedger>,
+    relaying: bool,
 }
 
 impl<Chain, S, T> HoprDecoder<Chain, S, T>
@@ -69,7 +70,18 @@ where
             ticket_factory,
             replay_filter: TagReplayFilter::new(&cfg.replay_filter),
             unacked_value_ledger,
+            relaying: true,
         }
+    }
+
+    /// Configures whether forwarded packets are accepted and have their tickets replaced.
+    ///
+    /// Non-relaying nodes must set this to `false`: they refuse forwarded packets without reserving or issuing
+    /// tickets.
+    #[must_use]
+    pub fn with_relaying(mut self, relaying: bool) -> Self {
+        self.relaying = relaying;
+        self
     }
 
     /// The replay filter, for tests and telemetry.
@@ -464,6 +476,13 @@ where
                 Ok(result)
             }
             HoprPacket::Forwarded(fwd) => {
+                if !self.relaying {
+                    return Err(IncomingPacketError::ProcessingError(
+                        previous_hop.into(),
+                        HoprProtocolError::InvalidState("forwarded packet on a non-relaying node"),
+                    ));
+                }
+
                 // Phase 3: Ticket validation and replacement for forwarded packets
                 // Transform the ticket so it can be sent to the next hop
                 let (fwd, verified_unack_ticket) = trace_timed!("ticket_validation complete", {

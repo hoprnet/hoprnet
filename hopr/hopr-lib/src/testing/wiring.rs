@@ -1,10 +1,17 @@
 //! Node assembly helpers: canonical type aliases and build functions used by cluster fixtures.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use futures::StreamExt;
+use hopr_api::{
+    graph::{
+        NetworkGraphTraverse, NetworkGraphView,
+        traits::{Balance, ValueFn},
+    },
+    types::{crypto::prelude::OffchainPublicKey, internal::routing::PathId},
+};
 use hopr_chain_connector::api::HoprChainApi;
-use hopr_network_graph::{ChannelGraph, SharedChannelGraph};
+use hopr_network_graph::{ChannelGraph, FocusRelevance, FocusedLoopback, Observations, SharedChannelGraph};
 use hopr_ticket_manager::{
     HoprTicketManager, RedbStore, RedbTicketQueue, ticket_factory_from_chain, ticket_manager_from_chain,
 };
@@ -36,8 +43,117 @@ type FullyConfiguredBuilder<Chain> = crate::builder::HoprBuilderConfigured<
     Chain,
     SharedChannelGraph,
     HoprNetwork,
-    hopr_ct_full_network::FullNetworkDiscovery<SharedChannelGraph>,
+    hopr_ct_full_network::FullNetworkDiscovery<LoopbackExcludingGraph>,
 >;
+
+/// Graph view that hides non-relaying nodes from loopback path selection.
+///
+/// Role clusters run Entry and Exit-only pipelines, which refuse forwarded packets. Background
+/// loopbacks whose intermediates contain one of those nodes can never complete and would poison
+/// the edge scores. Production Exits run the relay pipeline, so only the test topology needs this.
+#[derive(Clone)]
+struct LoopbackExcludingGraph {
+    inner: SharedChannelGraph,
+    excluded: Arc<HashSet<OffchainPublicKey>>,
+}
+
+impl LoopbackExcludingGraph {
+    fn keeps(&self, path: &[OffchainPublicKey]) -> bool {
+        let me = NetworkGraphView::identity(&self.inner);
+        path.iter().all(|node| node == me || !self.excluded.contains(node))
+    }
+}
+
+impl NetworkGraphView for LoopbackExcludingGraph {
+    type NodeId = OffchainPublicKey;
+    type Observed = Observations;
+
+    fn ticket_face_value(&self) -> Option<Balance> {
+        self.inner.ticket_face_value()
+    }
+
+    fn node_count(&self) -> usize {
+        self.inner.node_count()
+    }
+
+    fn contains_node(&self, key: &Self::NodeId) -> bool {
+        self.inner.contains_node(key)
+    }
+
+    fn nodes(&self) -> futures::stream::BoxStream<'static, Self::NodeId> {
+        self.inner.nodes()
+    }
+
+    fn edge(&self, src: &Self::NodeId, dest: &Self::NodeId) -> Option<Self::Observed> {
+        self.inner.edge(src, dest)
+    }
+
+    fn identity(&self) -> &Self::NodeId {
+        self.inner.identity()
+    }
+
+    fn path_slot(&self, key: &Self::NodeId) -> Option<u64> {
+        self.inner.path_slot(key)
+    }
+}
+
+impl NetworkGraphTraverse for LoopbackExcludingGraph {
+    type NodeId = OffchainPublicKey;
+    type Observed = Observations;
+
+    fn simple_paths<V: ValueFn<Weight = Self::Observed>>(
+        &self,
+        source: &Self::NodeId,
+        destination: &Self::NodeId,
+        length: usize,
+        take_count: Option<usize>,
+        value_fn: V,
+    ) -> Vec<(Vec<Self::NodeId>, PathId, V::Value)> {
+        self.inner
+            .simple_paths(source, destination, length, take_count, value_fn)
+    }
+
+    fn simple_paths_from<V: ValueFn<Weight = Self::Observed>>(
+        &self,
+        source: &Self::NodeId,
+        length: usize,
+        take_count: Option<usize>,
+        value_fn: V,
+    ) -> Vec<(Vec<Self::NodeId>, PathId, V::Value)> {
+        self.inner.simple_paths_from(source, length, take_count, value_fn)
+    }
+
+    fn simple_loopback_to_self(&self, length: usize, take_count: Option<usize>) -> Vec<(Vec<Self::NodeId>, PathId)> {
+        self.inner
+            .simple_loopback_to_self(length, take_count)
+            .into_iter()
+            .filter(|(path, _)| self.keeps(path))
+            .collect()
+    }
+}
+
+impl FocusedLoopback for LoopbackExcludingGraph {
+    fn focused_loopback(
+        &self,
+        hops: usize,
+        take_count: Option<usize>,
+        exits: &HashSet<OffchainPublicKey>,
+    ) -> Vec<(Vec<OffchainPublicKey>, PathId, FocusRelevance)> {
+        self.inner
+            .focused_loopback(hops, take_count, exits)
+            .into_iter()
+            .filter(|(path, ..)| self.keeps(path))
+            .collect()
+    }
+
+    fn surb_anomalous_peers(&self) -> Vec<OffchainPublicKey> {
+        self.inner
+            .surb_anomalous_peers()
+            .into_iter()
+            .filter(|peer| !self.excluded.contains(peer))
+            .collect()
+    }
+}
 
 /// Assemble the emulated node factories without installing application-owned reporting policy.
 fn make_builder<Chain>(
@@ -46,6 +162,7 @@ fn make_builder<Chain>(
     config: HoprLibConfig,
     prober_cfg: hopr_ct_full_network::EgressConfig,
     chain_connector: Chain,
+    excluded_loopback_nodes: Arc<HashSet<OffchainPublicKey>>,
 ) -> anyhow::Result<FullyConfiguredBuilder<Chain>>
 where
     Chain: HoprChainApi + Clone + Send + Sync + 'static,
@@ -67,7 +184,10 @@ where
         )
         .map_err(|e| anyhow::anyhow!("invalid channel graph config: {e}"))?,
     );
-    let graph_for_ct = graph.clone();
+    let graph_for_ct = LoopbackExcludingGraph {
+        inner: graph.clone(),
+        excluded: excluded_loopback_nodes,
+    };
     let safe_address = config.safe_module.safe_address;
     let module_address = config.safe_module.module_address;
 
@@ -135,6 +255,7 @@ where
         config,
         probe_cfg.unwrap_or_default(),
         chain_connector,
+        Default::default(),
     )?;
 
     let node = builder.with_session_server(server).build_edge(ticket_factory).await?;
@@ -161,6 +282,37 @@ pub async fn build_full_with_chain<
 where
     Chain: HoprChainApi + Clone + Send + Sync + 'static,
 {
+    build_full_with_chain_excluding_loopback_nodes(
+        chain_key,
+        packet_key,
+        config,
+        probe_cfg,
+        chain_connector,
+        server,
+        Default::default(),
+    )
+    .await
+}
+
+pub(crate) async fn build_full_with_chain_excluding_loopback_nodes<
+    Chain,
+    Srv: hopr_api::node::HoprSessionServer<Session = hopr_transport::IncomingSession, Error: std::fmt::Display>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+>(
+    chain_key: &ChainKeypair,
+    packet_key: &OffchainKeypair,
+    config: HoprLibConfig,
+    probe_cfg: Option<hopr_ct_full_network::EgressConfig>,
+    chain_connector: Chain,
+    server: Srv,
+    excluded_loopback_nodes: Arc<HashSet<OffchainPublicKey>>,
+) -> anyhow::Result<Arc<FullHopr<Chain>>>
+where
+    Chain: HoprChainApi + Clone + Send + Sync + 'static,
+{
     if let Some(ref pcfg) = probe_cfg {
         validator::Validate::validate(pcfg)?;
     }
@@ -175,6 +327,7 @@ where
         config,
         probe_cfg.unwrap_or_default(),
         chain_connector,
+        excluded_loopback_nodes,
     )?;
 
     let node = builder
@@ -207,6 +360,37 @@ pub async fn build_entry_with_chain<
 where
     Chain: HoprChainApi + Clone + Send + Sync + 'static,
 {
+    build_entry_with_chain_excluding_loopback_nodes(
+        chain_key,
+        packet_key,
+        config,
+        probe_cfg,
+        chain_connector,
+        server,
+        Default::default(),
+    )
+    .await
+}
+
+pub(crate) async fn build_entry_with_chain_excluding_loopback_nodes<
+    Chain,
+    Srv: hopr_api::node::HoprSessionServer<Session = hopr_transport::IncomingSession, Error: std::fmt::Display>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+>(
+    chain_key: &ChainKeypair,
+    packet_key: &OffchainKeypair,
+    config: HoprLibConfig,
+    probe_cfg: Option<hopr_ct_full_network::EgressConfig>,
+    chain_connector: Chain,
+    server: Srv,
+    excluded_loopback_nodes: Arc<HashSet<OffchainPublicKey>>,
+) -> anyhow::Result<Arc<EdgeHopr<Chain>>>
+where
+    Chain: HoprChainApi + Clone + Send + Sync + 'static,
+{
     if let Some(ref pcfg) = probe_cfg {
         validator::Validate::validate(pcfg)?;
     }
@@ -221,6 +405,7 @@ where
         config,
         probe_cfg.unwrap_or_default(),
         chain_connector,
+        excluded_loopback_nodes,
     )?;
 
     let node = builder.with_session_server(server).build_entry(ticket_factory).await?;
@@ -250,6 +435,37 @@ pub async fn build_exit_with_chain<
 where
     Chain: HoprChainApi + Clone + Send + Sync + 'static,
 {
+    build_exit_with_chain_excluding_loopback_nodes(
+        chain_key,
+        packet_key,
+        config,
+        probe_cfg,
+        chain_connector,
+        server,
+        Default::default(),
+    )
+    .await
+}
+
+pub(crate) async fn build_exit_with_chain_excluding_loopback_nodes<
+    Chain,
+    Srv: hopr_api::node::HoprSessionServer<Session = hopr_transport::IncomingSession, Error: std::fmt::Display>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+>(
+    chain_key: &ChainKeypair,
+    packet_key: &OffchainKeypair,
+    config: HoprLibConfig,
+    probe_cfg: Option<hopr_ct_full_network::EgressConfig>,
+    chain_connector: Chain,
+    server: Srv,
+    excluded_loopback_nodes: Arc<HashSet<OffchainPublicKey>>,
+) -> anyhow::Result<Arc<EdgeHopr<Chain>>>
+where
+    Chain: HoprChainApi + Clone + Send + Sync + 'static,
+{
     if let Some(ref pcfg) = probe_cfg {
         validator::Validate::validate(pcfg)?;
     }
@@ -264,6 +480,7 @@ where
         config,
         probe_cfg.unwrap_or_default(),
         chain_connector,
+        excluded_loopback_nodes,
     )?;
 
     let node = builder.with_session_server(server).build_exit(ticket_factory).await?;
@@ -442,6 +659,59 @@ pub(crate) mod tests {
                 .context("dropping the node must cancel its reporter")?
                 .is_err()
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod loopback_excluding_graph_tests {
+    use hopr_api::graph::{
+        NetworkGraphWrite,
+        traits::{EdgeObservableWrite, EdgeWeightType},
+    };
+
+    use super::*;
+
+    #[test]
+    fn loopback_excluding_graph_keeps_relay_loops_and_drops_excluded() -> anyhow::Result<()> {
+        let me = *OffchainKeypair::random().public();
+        let relay = *OffchainKeypair::random().public();
+        let other_relay = *OffchainKeypair::random().public();
+        let exit = *OffchainKeypair::random().public();
+
+        let graph: SharedChannelGraph = Arc::new(ChannelGraph::new(me));
+        for node in [relay, other_relay, exit] {
+            graph.add_node(node);
+        }
+        for (src, dst) in [
+            (me, relay),
+            (relay, exit),
+            (exit, me),
+            (relay, other_relay),
+            (other_relay, me),
+        ] {
+            graph.upsert_edge(&src, &dst, |obs| {
+                obs.record(EdgeWeightType::Connected(true));
+                obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(50))));
+                obs.record(EdgeWeightType::Balance(Some(Balance::from(1000u64))));
+            });
+        }
+
+        let unfiltered = graph.simple_loopback_to_self(2, Some(100));
+        assert!(
+            unfiltered.iter().any(|(path, _)| path.contains(&exit)),
+            "test topology must contain a loop through the excluded node"
+        );
+
+        let view = LoopbackExcludingGraph {
+            inner: graph,
+            excluded: Arc::new(HashSet::from([exit])),
+        };
+        let filtered = view.simple_loopback_to_self(2, Some(100));
+        assert!(!filtered.is_empty(), "relay-only loops must remain probeable");
+        assert!(filtered.iter().all(|(path, _)| !path.contains(&exit)));
+        assert!(filtered.iter().any(|(path, _)| path.contains(&other_relay)));
+
         Ok(())
     }
 }

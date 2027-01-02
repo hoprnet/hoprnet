@@ -1058,12 +1058,21 @@ where
             module_address: *module,
         })
         .collect::<Vec<_>>();
+    // Entry and Exit run non-relaying pipelines that refuse forwarded packets. Keep them out of
+    // background loopback intermediates, which would otherwise fail at and poison those hops.
+    let non_relaying = std::sync::Arc::new(
+        [offchain_keys[0].public(), offchain_keys[total_size - 1].public()]
+            .into_iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>(),
+    );
 
     let handles: Vec<_> = (0..total_size)
         .map(|i| {
             let onchain_keys = onchain_keys.clone();
             let offchain_keys = offchain_keys.clone();
             let safes = safes.clone();
+            let non_relaying = non_relaying.clone();
             let cfg = all_cfgs[i].clone();
             let blokli_client = chain_client
                 .clone()
@@ -1127,35 +1136,38 @@ where
                     let prober = Some(hopr_ct_full_network::EgressConfig::default());
 
                     let node: anyhow::Result<RawRoleNode> = if is_entry {
-                        let instance = crate::testing::wiring::build_entry_with_chain(
+                        let instance = crate::testing::wiring::build_entry_with_chain_excluding_loopback_nodes(
                             &onchain_keys[i],
                             &offchain_keys[i],
                             config,
                             prober,
                             connector.clone(),
                             EchoServer::new(),
+                            non_relaying,
                         )
                         .await?;
                         Ok(RawRoleNode::Entry(instance, connector))
                     } else if is_exit {
-                        let instance = crate::testing::wiring::build_exit_with_chain(
+                        let instance = crate::testing::wiring::build_exit_with_chain_excluding_loopback_nodes(
                             &onchain_keys[i],
                             &offchain_keys[i],
                             config,
                             prober,
                             connector.clone(),
                             exit_server,
+                            non_relaying,
                         )
                         .await?;
                         Ok(RawRoleNode::Exit(instance, connector))
                     } else {
-                        let instance = crate::testing::wiring::build_full_with_chain(
+                        let instance = crate::testing::wiring::build_full_with_chain_excluding_loopback_nodes(
                             &onchain_keys[i],
                             &offchain_keys[i],
                             config,
                             prober,
                             connector.clone(),
                             EchoServer::new(),
+                            non_relaying,
                         )
                         .await?;
                         Ok(RawRoleNode::Relay(instance, connector))

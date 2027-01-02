@@ -3160,6 +3160,8 @@ mod pix_recovery_event_tests {
 #[cfg(test)]
 mod tests {
     mod dispatch;
+    #[cfg(feature = "testing")]
+    mod entry_and_exit_role;
 
     pub(crate) mod support {
         //! Capture structured records and formatted ancestry using the same subscriber.
