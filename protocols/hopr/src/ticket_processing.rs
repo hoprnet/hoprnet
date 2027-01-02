@@ -128,9 +128,9 @@ pub struct HoprUnacknowledgedTicketProcessorConfig {
     ///
     /// Expired reservations are not returned to the available stake; they are accumulated per issuer in a bad-debt
     /// bucket that survives channel epoch changes and close/reopen cycles. While the bucket is below or equal to
-    /// this limit and the new ticket fits the remaining stake, the issuer is still relayed. The bucket is never
-    /// repaid or decayed and is kept in memory only, so a relay restart clears it; an issuer over the limit is
-    /// refused until then.
+    /// this limit and the new ticket fits the remaining stake, the issuer is still relayed. The bucket is not repaid
+    /// by unrelated traffic or decayed, though a ticket settled after expiry reverses its own charge, and it is kept
+    /// in memory only, so a relay restart clears it; an issuer over the limit is refused until then.
     ///
     /// Default is 1 wxHOPR.
     #[default(default_max_expired_unacked())]
@@ -721,6 +721,106 @@ mod tests {
             ledger.expired_unacked(&issuer),
             "acknowledged loss and handed-over win must not turn into bad debt"
         );
+        assert_eq!(amount, ledger.handoff_mark(&issuer));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_acknowledgement_after_ledger_ttl_reverses_bad_debt() -> anyhow::Result<()> {
+        let blokli_client = create_blokli_client()?;
+        let node = create_node(1, &blokli_client).await?;
+        // Short ledger TTL, long processor cache TTL: the ledger prunes a reservation before the
+        // acknowledgement resolves, as when the cache and ledger clocks differ or resolution crosses the TTL.
+        let ledger = std::sync::Arc::new(crate::UnackedValueLedger::new_with_bad_debt_limit(
+            std::time::Duration::from_millis(50),
+            HoprBalance::from(100_u32),
+        ));
+        let ticket_processor = HoprUnacknowledgedTicketProcessor::new(
+            node.chain_api.clone(),
+            node.chain_key.clone(),
+            Hash::default(),
+            HoprUnacknowledgedTicketProcessorConfig::default(),
+        )
+        .with_unacked_value_ledger(ledger.clone());
+        let issuer = PEERS[0].0.public().to_address();
+        let amount = HoprBalance::from(10_u32);
+
+        let loss_ack_share = HalfKey::random();
+        let loss_own_share = HalfKey::random();
+        let loss_challenge = Challenge::from_own_share_and_half_key(&loss_own_share.to_challenge()?, &loss_ack_share)?;
+        let loss_ticket = TicketBuilder::default()
+            .counterparty(&PEERS[1].0)
+            .index(0)
+            .win_prob(WinningProbability::NEVER)
+            .channel_epoch(1)
+            .amount(10_u32)
+            .challenge(loss_challenge)
+            .build_signed(&PEERS[0].0, &Hash::default())?
+            .into_unacknowledged(loss_own_share);
+        ledger
+            .try_reserve(
+                &issuer,
+                1,
+                0,
+                amount,
+                amount,
+                HoprBalance::new_base(100),
+                HoprBalance::zero(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ticket_processor.insert_unacknowledged_ticket(
+            PEERS[2].1.public(),
+            loss_ack_share.to_challenge()?,
+            loss_ticket,
+        )?;
+
+        let win_ack_share = HalfKey::random();
+        let win_ticket = build_unack_ticket(1, 1, &win_ack_share)?;
+        ledger
+            .try_reserve(
+                &issuer,
+                1,
+                1,
+                amount,
+                amount,
+                HoprBalance::new_base(100),
+                HoprBalance::zero(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ticket_processor.insert_unacknowledged_ticket(
+            PEERS[2].1.public(),
+            win_ack_share.to_challenge()?,
+            win_ticket,
+        )?;
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        // Another ledger access prunes both expired reservations into bad debt before the acks resolve.
+        assert_eq!(HoprBalance::from(20_u32), ledger.expired_unacked(&issuer));
+
+        let resolved = ticket_processor.acknowledge_tickets(
+            *PEERS[2].1.public(),
+            vec![
+                VerifiedAcknowledgement::new(loss_ack_share, &PEERS[2].1).leak(),
+                VerifiedAcknowledgement::new(win_ack_share, &PEERS[2].1).leak(),
+            ],
+        )?;
+        assert!(
+            resolved
+                .iter()
+                .any(|resolution| matches!(resolution, ResolvedAcknowledgement::RelayingLoss(_)))
+        );
+        assert!(
+            resolved
+                .iter()
+                .any(|resolution| matches!(resolution, ResolvedAcknowledgement::RelayingWin(_)))
+        );
+
+        // Both late settlements reverse only their own debt: the loss is released, the win stays reserved.
+        assert_eq!(HoprBalance::zero(), ledger.expired_unacked(&issuer));
+        assert_eq!(amount, ledger.reserved(&issuer));
+
+        ledger.hand_over(&issuer, 1, 1, win_ticket.verified_ticket().amount);
+        assert_eq!(HoprBalance::zero(), ledger.reserved(&issuer));
         assert_eq!(amount, ledger.handoff_mark(&issuer));
         Ok(())
     }
