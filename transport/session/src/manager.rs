@@ -3784,14 +3784,16 @@ pub enum DropReason {
     /// keeping up. Distinct from [`SinkClosed`](Self::SinkClosed) because it is transient, not a
     /// teardown.
     SinkFull,
-    /// No slot for this session id is registered (formerly the `UnknownData` error): the session
-    /// was fully deregistered before this packet arrived.
+    /// No usable slot for this session id: either the session was fully deregistered before this
+    /// packet arrived, or it is a registered outgoing (`Forward`) Session that received a
+    /// forward-path packet, which the Exit reaches only over its SURBs.
     Unregistered,
-    /// A Start-protocol message that names no state on this node it could ever be handled by:
-    /// neither a Session slot nor a pending initiation under the pseudonym it arrives under. That
-    /// includes one naming a *registered* Session under a mismatched sender pseudonym, which speaks
-    /// about someone else's Session. Rejected at dispatch, before it can occupy a shared handler;
-    /// benign, and quiet for the same reason the others are.
+    /// A Start-protocol message that names no state on this node it could ever be handled by, or
+    /// that names Entry-side state but arrived on the forward path rather than a SURB
+    /// (`StartSession` is admitted everywhere). That includes one naming a *registered* Session
+    /// under a mismatched sender pseudonym, which speaks about someone else's Session. Rejected at
+    /// dispatch, before it can occupy a shared handler; benign, and quiet for the same reason the
+    /// others are.
     StaleStartMessage,
     /// A Start-tagged packet that failed to decode. Anyone can send these for free, so the volume
     /// must never become the log.
@@ -6528,8 +6530,13 @@ where
                                         .await
                                     {
                                         Ok(false) => {
-                                            let opened =
-                                                myself.handle_incoming_session_initiation(pseudonym, session_req).await;
+                                            let opened = myself
+                                                .handle_incoming_session_initiation_with(
+                                                    pseudonym,
+                                                    session_req,
+                                                    packet_info.forward_receipt_tag.is_some(),
+                                                )
+                                                .await;
                                             // The opening's SURBs are in the pseudonym's ring already, promoted
                                             // into the admitted class with it, but arrived before the Session
                                             // existed, so dispatch could not book them. Without them the Exit's
@@ -9800,10 +9807,16 @@ where
     /// re-checks the two cheap halves of it (slot present, or initiation pending) as a backstop, but
     /// deliberately not the variant — see there.
     fn ssa_request_names_local_state(&self, session_id: &SessionId) -> bool {
-        self.pending_outgoing.contains_key(session_id)
+        self.holds_outgoing_session_state(session_id)
+    }
+
+    /// Whether this node holds the Entry side of an outgoing Session under `pseudonym`: a `Forward`
+    /// slot, or an initiation still in flight (`pending_outgoing`).
+    fn holds_outgoing_session_state(&self, pseudonym: &HoprPseudonym) -> bool {
+        self.pending_outgoing.contains_key(pseudonym)
             || self
                 .sessions
-                .get(session_id)
+                .get(pseudonym)
                 .is_some_and(|slot| matches!(slot.routing_opts, DestinationRouting::Forward { .. }))
     }
 
@@ -9813,7 +9826,21 @@ where
     /// bogus message will never have — `handle_ssa_request` waits up to a second for a Session slot
     /// a random pseudonym never gets. Deciding admission here, where the session lookup is already
     /// being done, keeps those messages off the pool entirely.
-    fn start_message_is_for_local_state(&self, pseudonym: &HoprPseudonym, msg: &HoprStartProtocol) -> bool {
+    fn start_message_is_for_local_state(
+        &self,
+        pseudonym: &HoprPseudonym,
+        msg: &HoprStartProtocol,
+        on_surb: bool,
+    ) -> bool {
+        // The Exit reaches the Entry, and replies to its initiation, only over the Entry's SURBs.
+        // Forward-path control traffic naming local outgoing state is dropped like an unknown
+        // pseudonym; `StartSession` is admitted everywhere, answered like a node without the pseudonym.
+        if !on_surb
+            && !matches!(msg, HoprStartProtocol::StartSession(_))
+            && self.holds_outgoing_session_state(pseudonym)
+        {
+            return false;
+        }
         match msg {
             // Creates the state the other arms are checked against.
             HoprStartProtocol::StartSession(_) => true,
@@ -9841,15 +9868,20 @@ where
 
             // Both are replies to something this node sent: an initiation named by challenge, or —
             // for `SessionError` only — a post-establishment error naming a registered Session by
-            // its id.
-            HoprStartProtocol::SessionEstablished(est) => self.session_initiations.contains_key(&est.orig_challenge),
-            HoprStartProtocol::SessionResumed(res) => self.session_initiations.contains_key(&res.orig_challenge),
+            // its id. Challenge-keyed arms name Entry-side state only and arrive on its SURBs.
+            HoprStartProtocol::SessionEstablished(est) => {
+                on_surb && self.session_initiations.contains_key(&est.orig_challenge)
+            }
+            HoprStartProtocol::SessionResumed(res) => {
+                on_surb && self.session_initiations.contains_key(&res.orig_challenge)
+            }
             HoprStartProtocol::SessionError(err) => match err.identifier {
                 // A pending initiation, or a Session of this node under the sender's pseudonym that this
                 // very challenge opened, set up or not (a challenge-scoped post-reply error).
                 ErrorIdentifier::Challenge(challenge) => {
-                    self.session_initiations.contains_key(&challenge)
-                        || self.forward_instance_of_challenge(pseudonym, challenge).is_some()
+                    on_surb
+                        && (self.session_initiations.contains_key(&challenge)
+                            || self.forward_instance_of_challenge(pseudonym, challenge).is_some())
                 }
                 ErrorIdentifier::SessionId(id) => id == *pseudonym && self.sessions.contains_key(&id),
             },
@@ -9891,13 +9923,15 @@ where
         in_data: ApplicationDataIn,
     ) -> errors::Result<DispatchResult> {
         if in_data.data.application_tag == HoprStartProtocol::START_PROTOCOL_MESSAGE_TAG {
+            let on_surb = in_data.packet_info.forward_receipt_tag.is_none();
             // Start-protocol traffic bypasses `session_rx`, but an Exit → Entry message still
             // consumed one return SURB and unlocked one PIX share. Count it on outgoing Sessions
             // before anything else: the decode and the admission filter below can both drop the
             // message, and a packet that is dropped here has already spent its return SURB, so the
             // credit must not depend on it being decodable or admitted. Incoming Sessions receive
             // this traffic from the Entry over the forward path and must not be credited.
-            if let Some(session_slot) = self.sessions.get(&pseudonym)
+            if on_surb
+                && let Some(session_slot) = self.sessions.get(&pseudonym)
                 && matches!(&session_slot.routing_opts, DestinationRouting::Forward { .. })
             {
                 session_slot
@@ -9947,7 +9981,7 @@ where
                 }
             };
 
-            if !self.start_message_is_for_local_state(&pseudonym, &msg) {
+            if !self.start_message_is_for_local_state(&pseudonym, &msg, on_surb) {
                 // Quiet on purpose: a peer spraying Start messages for pseudonyms we never issued
                 // must not be able to fill the log any more than it can fill the handler pool.
                 trace!(%pseudonym, "dropping Start protocol message that names no local session");
@@ -10058,6 +10092,18 @@ where
 
             return if let Some(session_slot) = self.sessions.get(&session_id) {
                 trace!(%session_id, "received data for a registered session");
+
+                // The Exit reaches an outgoing (Forward) Session only over its SURBs; a forward-path
+                // packet under its pseudonym is dropped like one for an unknown Session.
+                if in_data.packet_info.forward_receipt_tag.is_some()
+                    && matches!(&session_slot.routing_opts, DestinationRouting::Forward { .. })
+                {
+                    trace!(%session_id, "dropping forward-path data for an outgoing session");
+                    crate::counters::SESSION_UNKNOWN_DATA_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(all(feature = "telemetry", not(test)))]
+                    METRIC_DISPATCHED_MSGS.increment_by(&["dropped_unregistered"], 1);
+                    return Ok(DispatchResult::Dropped(DropReason::Unregistered));
+                }
 
                 // Recorded here rather than once the Session reads the packet, because the send
                 // below can drop it for local backpressure and the reader would never see it. What
@@ -11159,11 +11205,25 @@ where
             .await
     }
 
-    #[tracing::instrument(level = "debug", skip(self, session_req))]
+    #[cfg(test)]
     async fn handle_incoming_session_initiation(
         &self,
         pseudonym: HoprPseudonym,
         session_req: StartInitiation<SessionTarget, HoprSessionCapabilities>,
+    ) -> errors::Result<()> {
+        self.handle_incoming_session_initiation_with(pseudonym, session_req, false)
+            .await
+    }
+
+    /// `forward_path` marks a `StartSession` that did not arrive on a SURB. If it names an outgoing
+    /// Session held here, admission is answered like at a node without the pseudonym, without
+    /// allocating another slot under it.
+    #[tracing::instrument(level = "debug", skip(self, session_req))]
+    async fn handle_incoming_session_initiation_with(
+        &self,
+        pseudonym: HoprPseudonym,
+        session_req: StartInitiation<SessionTarget, HoprSessionCapabilities>,
+        forward_path: bool,
     ) -> errors::Result<()> {
         trace!(challenge = session_req.challenge, "received session initiation request");
 
@@ -11546,6 +11606,34 @@ where
         let Some(mut slot_guard) =
             self.allocate_session_slot_within(self.incoming_session_limit(), session_id, slot.clone())
         else {
+            // A node without the pseudonym would have allocated a slot here and accepted; answer a
+            // forward-path opening under held outgoing state the same way, without a second slot.
+            if forward_path
+                && self
+                    .sessions
+                    .get(&session_id)
+                    .is_some_and(|held| matches!(held.routing_opts, DestinationRouting::Forward { .. }))
+            {
+                let data = HoprStartProtocol::SessionEstablished(StartEstablished {
+                    orig_challenge: session_req.challenge,
+                    session_id,
+                });
+                let estimator = AtomicSurbFlowEstimator::default();
+                count_exit_control_send(
+                    ExitControlKind::SessionEstablished,
+                    ExitSessionKind::of(session_req.capabilities.0),
+                    send_counted_via_msg_sender(
+                        &mut msg_sender,
+                        reply_routing.clone(),
+                        data,
+                        &estimator,
+                        &session_id,
+                        "session establishment message",
+                    )
+                    .await,
+                )?;
+                return Ok(());
+            }
             // No slots available for this pseudonym
             debug!("no slots available for this pseudonym");
             return self
@@ -41430,5 +41518,400 @@ mod tests {
         assert_eq!(exit_egress_buffer_size(0, DEFAULT_EXIT_EGRESS_BUFFER_CAP), 1);
         assert_eq!(exit_egress_buffer_size(7_000, 1), 1);
         assert_eq!(exit_egress_buffer_size(7_000, 0), 1);
+    }
+
+    /// A forward-path packet under the Entry's own pseudonym must be dropped like an unknown
+    /// pseudonym, so the Exit cannot tell an Entry apart from any other node.
+    #[test_log::test(tokio::test)]
+    async fn l7_1_entry_reacts_to_forward_path_data_under_its_pseudonym() -> anyhow::Result<()> {
+        let mgr: TestManager = SessionManager::new(Default::default());
+
+        // An outgoing (Forward) session under pseudonym P, as an Entry holds.
+        let p = HoprPseudonym::random();
+        let forward_routing = DestinationRouting::Forward {
+            destination: Box::new(Address::default().into()),
+            pseudonym: Some(p),
+            forward_options: RoutingOptions::Hops(1.try_into()?),
+            return_options: Some(RoutingOptions::Hops(1.try_into()?)),
+        };
+        let held_rx = mgr.pre_populate_session_with_receiver(p, forward_routing);
+
+        // A plain session-data packet that did NOT arrive on a SURB.
+        let mut probe = session_data_packet(b"c9 probe payload")?;
+        probe.packet_info = IncomingPacketInfo {
+            forward_receipt_tag: Some(1),
+            ..Default::default()
+        };
+
+        let at_entry = mgr.dispatch_message(p, probe.clone())?;
+        let delivered_at_entry = held_rx.try_recv().is_ok();
+
+        let other = HoprPseudonym::random();
+        let at_other = mgr.dispatch_message(other, probe.clone())?;
+
+        assert!(
+            matches!(at_other, DispatchResult::Dropped(DropReason::Unregistered)),
+            "control: a node without the pseudonym must drop the forward-path packet, got {at_other:?}"
+        );
+        assert!(
+            matches!(at_entry, DispatchResult::Dropped(DropReason::Unregistered)),
+            "LEAK: the Entry accepted forward-path session data under its own pseudonym: result={at_entry:?}, \
+             delivered_to_socket={delivered_at_entry}"
+        );
+        assert!(!delivered_at_entry);
+
+        Ok(())
+    }
+
+    /// Forward-path Start control messages naming an outgoing Session must be dropped like those
+    /// naming an unknown pseudonym; SURB arrivals and Exit-side forward-path traffic must pass.
+    #[test_log::test(tokio::test)]
+    async fn l7_1_entry_drops_forward_path_start_messages_under_its_pseudonym() -> anyhow::Result<()> {
+        let mgr: TestManager = SessionManager::new(Default::default());
+        let (new_session_tx, _new_session_rx) = futures::channel::mpsc::channel(1);
+        let (sender, _handle) = mock_packet_planning(MockMsgSender::new());
+        mgr.start(sender, new_session_tx, None, None)?;
+
+        let p = HoprPseudonym::random();
+        let forward_routing = DestinationRouting::Forward {
+            destination: Box::new(Address::default().into()),
+            pseudonym: Some(p),
+            forward_options: RoutingOptions::Hops(1.try_into()?),
+            return_options: Some(RoutingOptions::Hops(1.try_into()?)),
+        };
+        let _rx = mgr.pre_populate_session_with_receiver(p, forward_routing);
+
+        let mut ssa = ssa_request_packet(p)?;
+        ssa.packet_info.forward_receipt_tag = Some(1);
+        assert!(matches!(
+            mgr.dispatch_message(p, ssa)?,
+            DispatchResult::Dropped(DropReason::StaleStartMessage)
+        ));
+
+        let mut keep_alive = keep_alive_packet_signalling(p, PacketSignals::default())?;
+        keep_alive.packet_info.forward_receipt_tag = Some(2);
+        assert!(matches!(
+            mgr.dispatch_message(p, keep_alive)?,
+            DispatchResult::Dropped(DropReason::StaleStartMessage)
+        ));
+
+        // The same messages arriving on the Entry's own SURBs pass admission.
+        assert!(matches!(
+            mgr.dispatch_message(p, ssa_request_packet(p)?)?,
+            DispatchResult::Processed
+        ));
+        assert!(matches!(
+            mgr.dispatch_message(p, keep_alive_packet_signalling(p, PacketSignals::default())?)?,
+            DispatchResult::Processed
+        ));
+
+        // An Exit-side (Return) session still accepts forward-path traffic from its Entry.
+        let exit_p = HoprPseudonym::random();
+        let _exit_rx = mgr.pre_populate_session_with_receiver(exit_p, DestinationRouting::Return(exit_p.into()));
+        let mut from_entry = keep_alive_packet_signalling(exit_p, PacketSignals::default())?;
+        from_entry.packet_info.forward_receipt_tag = Some(4);
+        assert!(matches!(
+            mgr.dispatch_message(exit_p, from_entry)?,
+            DispatchResult::Processed
+        ));
+
+        Ok(())
+    }
+
+    /// A forward-path `StartSession` under the Entry's pseudonym gets the same answer as at a node
+    /// that does not hold it, without allocating a second slot.
+    #[test_log::test(tokio::test)]
+    async fn l7_1_entry_answers_forward_path_start_session_like_a_node_without_the_pseudonym() -> anyhow::Result<()> {
+        type MsgRx = futures::channel::mpsc::UnboundedReceiver<(DestinationRouting, ApplicationDataOut)>;
+
+        let started = |cfg: SessionManagerConfig| -> anyhow::Result<(
+            TestManager,
+            MsgRx,
+            futures::channel::mpsc::Receiver<IncomingSession>,
+            Vec<AbortHandle>,
+        )> {
+            let mgr: TestManager = SessionManager::new(cfg);
+            let (msg_tx, msg_rx) = futures::channel::mpsc::unbounded();
+            let (new_session_tx, new_session_rx) = futures::channel::mpsc::channel(8);
+            let aborts = mgr.start(msg_tx, new_session_tx, None, None)?;
+            Ok((mgr, msg_rx, new_session_rx, aborts))
+        };
+        let opening = |challenge: StartChallenge| -> anyhow::Result<ApplicationDataIn> {
+            let mut packet = start_packet(HoprStartProtocol::StartSession(StartInitiation {
+                challenge,
+                target: SessionTarget::UdpStream(SealedHost::Plain("127.0.0.1:1234".parse()?)),
+                capabilities: HoprSessionCapabilities::try_from(0u8)?,
+                additional_data: 0,
+            }))?;
+            packet.packet_info.forward_receipt_tag = Some(3);
+            Ok(packet)
+        };
+        async fn start_reply_matching(
+            rx: &mut MsgRx,
+            mut matches: impl FnMut(&HoprStartProtocol) -> bool,
+        ) -> anyhow::Result<HoprStartProtocol> {
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    let (_, data) = rx.next().await.context("the transport channel ended")?;
+                    if let Ok(msg) = HoprStartProtocol::decode(data.data.application_tag, &data.data.plain_text)
+                        && matches(&msg)
+                    {
+                        return Ok(msg);
+                    }
+                }
+            })
+            .await
+            .context("no matching Start-protocol reply was sent")?
+        }
+
+        let p = HoprPseudonym::random();
+        let challenge = MIN_CHALLENGE;
+
+        let challenge_reply = |msg: &HoprStartProtocol| match msg {
+            HoprStartProtocol::SessionEstablished(StartEstablished { orig_challenge, .. }) => {
+                *orig_challenge == challenge
+            }
+            HoprStartProtocol::SessionError(StartErrorType {
+                identifier: ErrorIdentifier::Challenge(c),
+                ..
+            }) => *c == challenge,
+            _ => false,
+        };
+
+        // A node that does not hold P admits the forward-path opening and accepts it.
+        let (stranger, mut stranger_rx, _stranger_notify, stranger_aborts) = started(Default::default())?;
+        assert!(matches!(
+            stranger.dispatch_message(p, opening(challenge)?)?,
+            DispatchResult::Processed
+        ));
+        let stranger_reply = start_reply_matching(&mut stranger_rx, challenge_reply).await?;
+        assert!(matches!(
+            stranger_reply,
+            HoprStartProtocol::SessionEstablished(StartEstablished { orig_challenge, session_id })
+                if orig_challenge == challenge && session_id == p
+        ));
+
+        // The Entry holds outgoing state under P: it gives the same answer without a second slot.
+        let (entry, mut entry_rx, _entry_notify, entry_aborts) = started(Default::default())?;
+        let _entry_session = entry.pre_populate_session_with_receiver(
+            p,
+            DestinationRouting::Forward {
+                destination: Box::new(Address::default().into()),
+                pseudonym: Some(p),
+                forward_options: RoutingOptions::Hops(1.try_into()?),
+                return_options: Some(RoutingOptions::Hops(1.try_into()?)),
+            },
+        );
+        assert!(matches!(
+            entry.dispatch_message(p, opening(challenge)?)?,
+            DispatchResult::Processed
+        ));
+        let entry_reply = start_reply_matching(&mut entry_rx, challenge_reply).await?;
+        assert_eq!(
+            entry_reply, stranger_reply,
+            "the Entry must answer a forward-path opening like a node without the pseudonym"
+        );
+        assert!(
+            entry
+                .sessions
+                .get(&p)
+                .is_some_and(|slot| matches!(&slot.routing_opts, DestinationRouting::Forward { .. })),
+            "the Entry must not allocate a second slot under its pseudonym"
+        );
+
+        // At the incoming session limit, both run the admission gates and refuse alike.
+        let (full, mut full_rx, _full_notify, full_aborts) = started(SessionManagerConfig {
+            maximum_sessions: 2,
+            ..Default::default()
+        })?;
+        full.handle_incoming_session_initiation(
+            HoprPseudonym::random(),
+            StartInitiation {
+                challenge: MIN_CHALLENGE + 1,
+                target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                capabilities: HoprSessionCapabilities::empty(),
+                additional_data: 0,
+            },
+        )
+        .await?;
+        assert!(matches!(
+            full.dispatch_message(p, opening(challenge)?)?,
+            DispatchResult::Processed
+        ));
+        let full_reply = start_reply_matching(&mut full_rx, challenge_reply).await?;
+
+        let (full_entry, mut full_entry_rx, _full_entry_notify, full_entry_aborts) = started(SessionManagerConfig {
+            maximum_sessions: 2,
+            ..Default::default()
+        })?;
+        let _full_entry_session = full_entry.pre_populate_session_with_receiver(
+            p,
+            DestinationRouting::Forward {
+                destination: Box::new(Address::default().into()),
+                pseudonym: Some(p),
+                forward_options: RoutingOptions::Hops(1.try_into()?),
+                return_options: Some(RoutingOptions::Hops(1.try_into()?)),
+            },
+        );
+        full_entry
+            .handle_incoming_session_initiation(
+                HoprPseudonym::random(),
+                StartInitiation {
+                    challenge: MIN_CHALLENGE + 1,
+                    target: SessionTarget::TcpStream(SealedHost::Plain("127.0.0.1:80".parse()?)),
+                    capabilities: HoprSessionCapabilities::empty(),
+                    additional_data: 0,
+                },
+            )
+            .await?;
+        assert!(matches!(
+            full_entry.dispatch_message(p, opening(challenge)?)?,
+            DispatchResult::Processed
+        ));
+        let full_entry_reply = start_reply_matching(&mut full_entry_rx, challenge_reply).await?;
+
+        assert_eq!(
+            full_entry_reply, full_reply,
+            "at the session limit the Entry must refuse like a node without the pseudonym"
+        );
+        assert!(matches!(
+            full_entry_reply,
+            HoprStartProtocol::SessionError(StartErrorType {
+                identifier: ErrorIdentifier::Challenge(c),
+                reason: StartErrorReason::NoSlotsAvailable,
+            }) if c == challenge
+        ));
+
+        for ah in stranger_aborts
+            .into_iter()
+            .chain(entry_aborts)
+            .chain(full_aborts)
+            .chain(full_entry_aborts)
+        {
+            ah.abort();
+        }
+        Ok(())
+    }
+
+    /// Challenge-keyed replies name Entry-side state only, so a forward-path arrival must be
+    /// dropped even under a decoy sender pseudonym; a node without the initiation drops it too.
+    #[test_log::test(tokio::test)]
+    async fn l7_1_forward_path_initiation_replies_under_decoy_pseudonym_are_dropped() -> anyhow::Result<()> {
+        let mgr: TestManager = SessionManager::new(Default::default());
+        let (new_session_tx, _new_session_rx) = futures::channel::mpsc::channel(1);
+        let (sender, _handle) = mock_packet_planning(MockMsgSender::new());
+        mgr.start(sender, new_session_tx, None, None)?;
+
+        // Pending initiations, reserved the way `new_session` reserves them; receivers are kept so
+        // that a reply the control worker forwards has somewhere to go.
+        let established_challenge = MIN_CHALLENGE;
+        let resumed_challenge = MIN_CHALLENGE + 1;
+        let error_challenge = MIN_CHALLENGE + 2;
+        let receivers = [established_challenge, resumed_challenge, error_challenge]
+            .into_iter()
+            .map(|challenge| {
+                let (tx, rx): (
+                    crossfire::MTx<crossfire::mpsc::One<_>>,
+                    crossfire::AsyncRx<crossfire::mpsc::One<_>>,
+                ) = crossfire::mpsc::build(crossfire::mpsc::One::new());
+                mgr.session_initiations.insert(challenge, tx);
+                rx
+            })
+            .collect::<Vec<_>>();
+
+        let p = HoprPseudonym::random();
+        let decoy = HoprPseudonym::random();
+        let on_forward_path = |mut packet: ApplicationDataIn, tag: u32| {
+            packet.packet_info.forward_receipt_tag = Some(tag);
+            packet
+        };
+        let established = |challenge, session_id| {
+            start_packet(HoprStartProtocol::SessionEstablished(StartEstablished {
+                orig_challenge: challenge,
+                session_id,
+            }))
+        };
+        let resumed = |challenge, session_id| {
+            start_packet(HoprStartProtocol::SessionResumed(StartResumed {
+                orig_challenge: challenge,
+                session_id,
+                stream_base: 1,
+            }))
+        };
+        let error = |challenge| {
+            start_packet(HoprStartProtocol::SessionError(StartErrorType {
+                identifier: ErrorIdentifier::Challenge(challenge),
+                reason: StartErrorReason::NoSlotsAvailable,
+            }))
+        };
+
+        // Control: a node without these initiations drops the same forward-path replies.
+        let stranger: TestManager = SessionManager::new(Default::default());
+        let (stranger_new_session_tx, _stranger_rx) = futures::channel::mpsc::channel(1);
+        let (stranger_sender, _stranger_handle) = mock_packet_planning(MockMsgSender::new());
+        stranger.start(stranger_sender, stranger_new_session_tx, None, None)?;
+        for packet in [
+            on_forward_path(established(established_challenge, p)?, 1),
+            on_forward_path(resumed(resumed_challenge, p)?, 2),
+            on_forward_path(error(error_challenge)?, 3),
+        ] {
+            assert!(matches!(
+                stranger.dispatch_message(decoy, packet)?,
+                DispatchResult::Dropped(DropReason::StaleStartMessage)
+            ));
+        }
+
+        // At the Entry holding the initiations, both its own and a self-declared decoy pseudonym
+        // must be dropped when the reply did not arrive on a SURB.
+        for (tag, packet) in [
+            (4, established(established_challenge, p)?),
+            (5, resumed(resumed_challenge, p)?),
+            (6, error(error_challenge)?),
+        ] {
+            for (which, pseudonym) in [("own", p), ("decoy", decoy)] {
+                assert!(
+                    matches!(
+                        mgr.dispatch_message(pseudonym, on_forward_path(packet.clone(), tag))?,
+                        DispatchResult::Dropped(DropReason::StaleStartMessage)
+                    ),
+                    "{which} pseudonym on the forward path must be dropped as stale"
+                );
+            }
+        }
+
+        // The same replies arriving on the Entry's own SURBs are admitted and delivered, so the
+        // forward-path drops neither consumed nor failed the pending initiations.
+        assert!(matches!(
+            mgr.dispatch_message(p, established(established_challenge, p)?)?,
+            DispatchResult::Processed
+        ));
+        assert!(matches!(
+            mgr.dispatch_message(p, resumed(resumed_challenge, p)?)?,
+            DispatchResult::Processed
+        ));
+        assert!(matches!(
+            mgr.dispatch_message(p, error(error_challenge)?)?,
+            DispatchResult::Processed
+        ));
+
+        let established_reply = timeout(Duration::from_secs(2), receivers[0].recv()).await??;
+        assert!(matches!(
+            established_reply,
+            Ok(InitiationReply::Established(StartEstablished { orig_challenge, session_id }))
+                if orig_challenge == established_challenge && session_id == p
+        ));
+        let resumed_reply = timeout(Duration::from_secs(2), receivers[1].recv()).await??;
+        assert!(matches!(
+            resumed_reply,
+            Ok(InitiationReply::Resumed(StartResumed { orig_challenge, session_id, stream_base: 1 }))
+                if orig_challenge == resumed_challenge && session_id == p
+        ));
+        let error_reply = timeout(Duration::from_secs(2), receivers[2].recv()).await??;
+        assert!(matches!(
+            error_reply,
+            Err(StartErrorType { identifier: ErrorIdentifier::Challenge(challenge), reason: StartErrorReason::NoSlotsAvailable })
+                if challenge == error_challenge
+        ));
+        Ok(())
     }
 }
