@@ -434,6 +434,7 @@ fn a_reply_verdict_should_lapse_into_scoped_probation_after_its_ttl() -> anyhow:
             .get(&key)
             .is_some_and(|verdict| verdict.confirmed && !verdict.lapsed && verdict.probe_wait.is_some())
     );
+    assert!(health.is_scoped_dead_only(&relayer), "after probe still scoped");
     assert!(health.probation_return_relayers(&exit).is_empty());
     assert_eq!(vec![relayer], health.excluded_return_relayers(&exit));
 

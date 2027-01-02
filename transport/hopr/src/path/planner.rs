@@ -443,15 +443,30 @@ fn apply_exclusions(weights: &mut [f64], is_excluded: impl Fn(usize) -> bool) {
     }
 }
 
-/// Zeroes only the hard-excluded candidates, keeping implausible ones for the probe budget, unless no
-/// plausible candidate is left.
+/// Zeroes only the hard-excluded candidates, keeping implausible ones for the probe budget, whenever
+/// any candidate that is not excluded has positive weight.
 fn zero_hard_exclusions(weights: &mut [f64], is_excluded: impl Fn(usize) -> bool) {
-    let floor = weights.iter().copied().fold(0.0, f64::max) * PLAUSIBLE_WEIGHT_FRACTION;
-    if !(0..weights.len()).any(|i| !is_excluded(i) && weights[i] >= floor) {
+    if !(0..weights.len()).any(|i| !is_excluded(i) && weights[i] > 0.0) {
         return;
     }
     for (i, weight) in weights.iter_mut().enumerate() {
         if is_excluded(i) {
+            *weight = 0.0;
+        }
+    }
+}
+
+/// Zeroes excluded candidates whenever any allowed one has positive weight, and gates implausible
+/// ones only if an allowed plausible candidate remains. If only allowed candidates below the floor
+/// remain, they are kept rather than falling back to an excluded one.
+fn prefer_allowed_candidates(weights: &mut [f64], is_excluded: impl Fn(usize) -> bool) {
+    let floor = weights.iter().copied().fold(0.0, f64::max) * PLAUSIBLE_WEIGHT_FRACTION;
+    if !(0..weights.len()).any(|i| !is_excluded(i) && weights[i] > 0.0) {
+        return;
+    }
+    let gate = (0..weights.len()).any(|i| !is_excluded(i) && weights[i] >= floor);
+    for (i, weight) in weights.iter_mut().enumerate() {
+        if is_excluded(i) || (gate && *weight < floor) {
             *weight = 0.0;
         }
     }
@@ -1371,7 +1386,7 @@ where
                     .collect();
                 // Ordinary draws avoid both hard-excluded and probation candidates.
                 let mut ordinary = weights.clone();
-                apply_exclusions(&mut ordinary, |i| hard[i] || soft[i]);
+                prefer_allowed_candidates(&mut ordinary, |i| hard[i] || soft[i]);
                 weighted_weights = Some(ordinary);
                 // Exploring draws keep probation candidates at an implausible weight, so only a
                 // probe-budget grant picks them.
@@ -3298,6 +3313,35 @@ mod tests {
             via_b += usize::from(path.first() == Some(&b));
         }
         assert!(via_b > 0, "a draw from another Exit still goes through the relayer");
+        Ok(())
+    }
+
+    /// A return draw keeps an allowed relayer even when its weight is below the plausibility floor
+    /// against an excluded one, rather than falling back to the excluded candidate.
+    #[tokio::test]
+    async fn return_draws_should_keep_an_allowed_implausible_relayer_over_an_excluded_one() -> anyhow::Result<()> {
+        use hopr_api::graph::NetworkGraphUpdate;
+
+        let (a, b, dest) = (pubkey(&SECRET_A), pubkey(&SECRET_B), pubkey(&SECRET_DEST));
+        for exploration in [0.0, 1.0] {
+            let (planner, graph) = two_relayer_return_planner();
+            graph.record_node_health(&a, 1e-4);
+            planner.refresh_cached_paths().await;
+            let mut planner =
+                planner.with_return_exclusions(Arc::new(move |exit| if *exit == dest { vec![b] } else { vec![] }));
+            Arc::get_mut(&mut planner.paths)
+                .context("the planner is not shared")?
+                .weighting
+                .return_path_exploration = exploration;
+            for _ in 0..500 {
+                let path = planner
+                    .resolve_diverse_return_paths(NodeId::Offchain(dest), RoutingOptions::Hops(1.try_into()?), 1)
+                    .await?
+                    .pop()
+                    .context("one return path was requested")?;
+                assert_eq!(Some(&a), path.first(), "exploration {exploration}");
+            }
+        }
         Ok(())
     }
 
