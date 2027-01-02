@@ -1775,17 +1775,33 @@ impl RelayerHealth {
         relayers
     }
 
-    /// Drops the open replies of `relayer` that were out from `exit`, so an expired verdict cannot be
-    /// re-judged at once from the same evidence.
+    /// Drops the open replies of `relayer` that were out from `exit`, from every relayer on their
+    /// waiting leg, so an expired verdict cannot be re-judged at once from the same evidence.
     fn clear_open_for_exit(&self, relayer: &OffchainPublicKey, exit: u32) {
-        if let Some(mut history) = self.relayers.get_mut(relayer) {
-            let surbs: Vec<HoprSurbId> = history
+        let (on_legs, without_leg): (Vec<(ReturnRelayers, HoprSurbId)>, Vec<HoprSurbId>) = {
+            let Some(history) = self.relayers.get(relayer) else {
+                return;
+            };
+            let mut on_legs = Vec::new();
+            let mut without_leg = Vec::new();
+            for surb in history
                 .open_exits
                 .iter()
                 .filter(|(_, out_from)| **out_from == exit)
                 .map(|(surb, _)| *surb)
-                .collect();
-            for surb in surbs {
+            {
+                match history.open_legs.get(&surb) {
+                    Some((leg, _)) => on_legs.push((*leg, surb)),
+                    None => without_leg.push(surb),
+                }
+            }
+            (on_legs, without_leg)
+        };
+        for (leg, surb) in on_legs {
+            self.discard_race(&leg, &surb);
+        }
+        if let Some(mut history) = self.relayers.get_mut(relayer) {
+            for surb in without_leg {
                 history.open.remove(&surb);
                 history.open_legs.remove(&surb);
                 history.open_exits.remove(&surb);

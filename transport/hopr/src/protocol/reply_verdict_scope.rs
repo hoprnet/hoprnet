@@ -355,6 +355,76 @@ fn overdue_replies_from(
     Ok(())
 }
 
+/// `MIN_RACES` overdue replies of `exit` on the two-hop leg `first -> behind`, the network delivering
+/// through `healthy`.
+fn overdue_over_two_hops(
+    health: &RelayerHealth,
+    exit: OffchainPublicKey,
+    first: OffchainPublicKey,
+    behind: OffchainPublicKey,
+    healthy: OffchainPublicKey,
+) -> anyhow::Result<()> {
+    for _ in 0..MIN_RACES {
+        health.record(
+            healthy,
+            Race {
+                at: ago(Duration::from_secs(10))?,
+                margin: 0.05,
+                winning_round_trip: ROUND_TRIP.as_secs_f64(),
+            },
+        );
+    }
+    for seed in 1..=MIN_RACES as u8 {
+        health.open_race_to(
+            exit_tag(&exit),
+            &leg(&[first, behind]),
+            id(seed.into()),
+            &leg(&[healthy]),
+            ROUND_TRIP,
+        );
+    }
+    let at = ago(Duration::from_secs(5))?;
+    for relayer in [first, behind] {
+        if let Some(mut history) = health.relayers.get_mut(&relayer) {
+            history.open.values_mut().for_each(|race| race.at = at);
+        }
+    }
+    health.record_reply();
+    Ok(())
+}
+
+/// Flush 1 judges `first`, flush 2 confirms it, and `behind` is never judged.
+fn judge_and_confirm_first(
+    health: &RelayerHealth,
+    exit: &OffchainPublicKey,
+    first: OffchainPublicKey,
+    behind: OffchainPublicKey,
+) -> anyhow::Result<((u32, OffchainPublicKey), u32)> {
+    let tag = exit_tag(exit);
+    let first_key = (tag, first);
+    let behind_key = (tag, behind);
+    health.refresh(4);
+    assert!(
+        health.reply_verdicts.contains_key(&first_key),
+        "the first hop is judged"
+    );
+    assert!(
+        !health.reply_verdicts.contains_key(&behind_key),
+        "the relayer behind it is explained by it"
+    );
+    health.reply_verdicts.get_mut(&first_key).context("verdict")?.since =
+        ago(VERDICT_CONFIRMATION + Duration::from_millis(1))?;
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&first_key)
+            .is_some_and(|verdict| verdict.confirmed && !verdict.lapsed)
+    );
+    assert!(!health.reply_verdicts.contains_key(&behind_key));
+    Ok((first_key, tag))
+}
+
 fn ago(by: Duration) -> anyhow::Result<Instant> {
     Instant::now().checked_sub(by).context("monotonic clock too young")
 }
@@ -743,5 +813,97 @@ fn a_new_generation_for_a_session_should_end_the_wait_of_a_scoped_probe() -> any
             .is_some_and(|verdict| verdict.lapsed && !verdict.probed)
     );
     assert_eq!(vec![relayer], health.probation_return_relayers(&exit));
+    Ok(())
+}
+
+/// Control: without the lapse, the relayer behind the judged one is never judged or excluded for the Exit.
+#[test]
+fn a_verdict_that_did_not_lapse_should_not_judge_the_relayer_behind_it() -> anyhow::Result<()> {
+    let health = RelayerHealth::default();
+    let [exit, first, behind, healthy] = [(); 4].map(|_| *OffchainKeypair::random().public());
+    overdue_over_two_hops(&health, exit, first, behind, healthy)?;
+    let (first_key, tag) = judge_and_confirm_first(&health, &exit, first, behind)?;
+
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&first_key)
+            .is_some_and(|verdict| verdict.confirmed && !verdict.lapsed)
+    );
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&first_key)
+            .is_some_and(|verdict| verdict.confirmed && !verdict.lapsed)
+    );
+    assert!(!health.reply_verdicts.contains_key(&(tag, behind)));
+    assert_eq!(vec![first], health.excluded_return_relayers(&exit));
+    Ok(())
+}
+
+/// A per-Exit verdict's lapse discards the spent reply races of every relayer on their waiting leg, so
+/// relayers behind the verdict's relayer are not judged from evidence already spent.
+#[test]
+fn a_lapsed_verdict_should_clear_the_spent_races_of_relayers_behind_it() -> anyhow::Result<()> {
+    let health = RelayerHealth::default();
+    let [exit, first, behind, healthy, other] = [(); 5].map(|_| *OffchainKeypair::random().public());
+    overdue_over_two_hops(&health, exit, first, behind, healthy)?;
+    let (first_key, tag) = judge_and_confirm_first(&health, &exit, first, behind)?;
+
+    // Flush 3: the verdict lapses into probation for this Exit; its overdue evidence is spent.
+    health.reply_verdicts.get_mut(&first_key).context("verdict")?.since =
+        ago(REPLY_VERDICT_TTL + Duration::from_secs(1))?;
+    health.refresh(4);
+    assert!(
+        health
+            .reply_verdicts
+            .get(&first_key)
+            .is_some_and(|verdict| verdict.lapsed)
+    );
+    assert!(!health.reply_verdicts.contains_key(&(tag, behind)));
+
+    // Flush 4: the same overdue replies must not judge the relayer behind now that the first hop no
+    // longer explains them.
+    health.refresh(4);
+    assert!(
+        !health.reply_verdicts.contains_key(&(tag, behind)),
+        "the relayer behind the lapsed first hop was judged from the spent evidence (behind lapsed = {:?}, excluded = \
+         {:?})",
+        health.reply_verdicts.get(&(tag, behind)).map(|verdict| verdict.lapsed),
+        health.excluded_return_relayers(&exit),
+    );
+    assert_eq!(vec![first], health.excluded_return_relayers(&exit));
+    assert_eq!(
+        1,
+        health
+            .reply_verdicts
+            .iter()
+            .filter(|entry| entry.key().0 == tag)
+            .count(),
+        "the relayer behind did not consume the per-Exit verdict cap"
+    );
+    assert_eq!(
+        0,
+        health.relayers.get(&behind).map_or(0, |history| history.open.len()),
+        "the spent races are cleared from the relayer behind as well"
+    );
+
+    // A genuine second black hole for the same Exit is still accepted under the cap.
+    overdue_replies_from(&health, exit, other, healthy)?;
+    health.refresh(4);
+    assert!(
+        health.reply_verdicts.contains_key(&(tag, other)),
+        "the per-Exit verdict cap still has room for a genuine black hole"
+    );
+    assert_eq!(
+        2,
+        health
+            .reply_verdicts
+            .iter()
+            .filter(|entry| entry.key().0 == tag)
+            .count()
+    );
     Ok(())
 }
